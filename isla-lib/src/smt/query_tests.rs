@@ -3829,6 +3829,107 @@ fn entry_and(left: Exp<Sym>, right: Exp<Sym>) -> Exp<Sym> {
     And(Box::new(left), Box::new(right))
 }
 
+#[test]
+fn optional_bool_proof_stops_preparation_at_expiry() {
+    in_default_process("optional_bool_proof_stops_preparation_at_expiry", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let root = Ast::mk_bool(&ctx, true);
+        z3_timeout::TEST_OPTIONAL_BOOL_PROOF_BUDGET.set(Duration::ZERO);
+        let budget = z3_timeout::OptionalBoolProof::start(info).unwrap();
+        assert!(matches!(
+            finite_domain::singleton::boolean_proof_assumptions(&ctx, [root.z3_ast], None),
+            finite_domain::singleton::SingletonOutcome::Stopped
+        ));
+        assert_eq!(
+            solver.flat_query(&[], 0, &[], None, info, query::FlatQueryMode::BooleanProof).err(),
+            Some(SmtError::DeferredQuery { source_loc: info, purpose: "boolean_proof" })
+        );
+        drop(budget);
+    });
+}
+
+#[test]
+fn optional_bool_proof_limits_simplification_after_cached_witness() {
+    in_default_process("optional_bool_proof_limits_simplification_after_cached_witness", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let goal = Var(solver.declare_const(Ty::Bool, info));
+        assert_eq!(solver.check_sat_with(&goal, info), Sat);
+        let before = AST_SIMPLIFY_CALLS.get();
+        z3_timeout::TEST_OPTIONAL_BOOL_PROOF_BUDGET.set(Duration::ZERO);
+        assert_eq!(solver.check_sat_with_for_bool(&goal, info), Sat);
+        assert_eq!(AST_SIMPLIFY_CALLS.get(), before);
+        let expired = Unproven(SmtError::DeferredQuery { source_loc: info, purpose: "boolean_proof" });
+        assert_eq!(solver.check_sat_with_for_bool(&Bool(false), info), expired);
+        assert!(solver.bool_proof_expired());
+        assert_eq!(AST_SIMPLIFY_CALLS.get(), before);
+        // 目标恒假，无需原生搜索。只有化简本身登记看门线程才会触发中断。
+        z3_timeout::TEST_OPTIONAL_BOOL_PROOF_BUDGET.set(Duration::from_millis(100));
+        z3_timeout::TEST_WAIT_FOR_WATCHDOG.set(true);
+        assert_eq!(solver.check_sat_with_for_bool(&Bool(false), info), expired);
+        assert!(!z3_timeout::TEST_WAIT_FOR_WATCHDOG.get());
+        assert_eq!(AST_SIMPLIFY_CALLS.get(), before + 1);
+        assert!(z3_timeout::query_deadline().is_none());
+        assert_eq!(solver.check_sat_with(&Bool(false), info), Unsat);
+    });
+}
+
+#[cfg(has_bitwuzla)]
+#[test]
+fn optional_bool_proof_checks_the_path_for_a_simplified_tautology() {
+    if !crate::run_in_test_process(concat!(
+        module_path!(),
+        "::optional_bool_proof_checks_the_path_for_a_simplified_tautology"
+    )) {
+        return;
+    }
+    configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let word = flat_query_prefix(&mut solver, info);
+    let tautology = entry_eq(Var(word), Var(word));
+    let (release, gate) = std::sync::mpsc::channel();
+    bitwuzla::TEST_START_SEARCH.set(Some(gate));
+    let result = solver.check_sat_with_for_bool(&tautology, info);
+    release.send(()).unwrap();
+    assert_eq!(result, Unproven(SmtError::DeferredQuery { source_loc: info, purpose: "boolean_proof" }));
+    assert!(bitwuzla::TEST_START_SEARCH.take().is_none());
+    assert!(!solver.has_stashed_model());
+    z3_timeout::TEST_OPTIONAL_BOOL_PROOF_BUDGET.set(Duration::from_secs(5));
+    assert_eq!(solver.check_sat_with_for_bool(&tautology, info), Sat);
+    solver.assert_eq(Var(word), smtlib::bits64(514, 16));
+    assert_eq!(solver.check_sat_with_for_bool(&tautology, info), Unsat);
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn optional_bool_proof_cached_model_uses_the_outer_deadline() {
+    in_default_process("optional_bool_proof_cached_model_uses_the_outer_deadline", || {
+        configure_z3_timeout(Some(Duration::from_secs(1)));
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let goal = Var(solver.declare_const(Ty::Bool, info));
+        assert_eq!(solver.check_sat_with(&goal, info), Sat);
+        z3_timeout::TEST_OPTIONAL_BOOL_PROOF_BUDGET.set(Duration::ZERO);
+        z3_timeout::TEST_INTERRUPT_NEXT_MODEL_EVAL.set(true);
+        let outer = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_millis(50), info);
+        let result = z3_timeout::with_query_deadline(outer, || solver.check_sat_with_for_bool(&goal, info));
+        let Error(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout))) = result else {
+            panic!("缓存求值应报告外层超时，实际为 {result:?}");
+        };
+        assert_eq!(timeout.operation, SmtOperation::ModelEval);
+        assert_eq!(timeout.limit, Duration::from_millis(50));
+        assert!(!z3_timeout::TEST_INTERRUPT_NEXT_MODEL_EVAL.get());
+        assert!(!solver.bool_proof_expired());
+        assert_eq!(solver.check_sat_with_for_bool(&goal, info), Sat);
+    });
+}
+
 #[cfg(has_bitwuzla)]
 #[test]
 fn optional_bool_proof_interrupts_race_and_discards_prefix() {
@@ -3884,9 +3985,18 @@ fn optional_bool_proof_interrupts_race_and_discards_prefix() {
     assert!(!solver.has_stashed_model());
     assert!(solver.bitwuzla_boolean.is_none());
     assert_eq!(path_smt_stats().timeouts, 0);
+    // 模拟原生预处理尚未轮询停止回调。调用方必须能先返回，再放行原生线程。
+    let (release, gate) = std::sync::mpsc::channel();
+    bitwuzla::TEST_START_SEARCH.set(Some(gate));
+    assert_eq!(solver.check_sat_with_for_bool(&easy, info), result);
+    assert!(bitwuzla::TEST_START_SEARCH.take().is_none());
+    assert!(solver.bool_proof_expired());
+    assert!(!solver.has_stashed_model());
+    assert!(solver.bitwuzla_boolean.is_none());
+    release.send(()).unwrap();
     z3_timeout::TEST_OPTIONAL_BOOL_PROOF_BUDGET.set(Duration::from_secs(30));
     assert_eq!(solver.check_sat_with_for_bool(&easy, info), Sat);
-    assert_eq!(bitwuzla::TEST_SESSIONS.get(), 3);
+    assert_eq!(bitwuzla::TEST_SESSIONS.get(), 4);
     assert!(solver.bitwuzla_boolean.is_some());
     assert_eq!(solver.cached_bool_value(&easy).unwrap(), Some(true));
 }
@@ -3907,12 +4017,15 @@ fn optional_bool_proof_skips_second_polarity_after_expiry() {
     let rem = solver.define_const(Bvsrem(Box::new(index), Box::new(smtlib::bits64(10, 8))), info);
     enable_native_check_count();
     z3_timeout::TEST_OPTIONAL_BOOL_PROOF_BUDGET.set(Duration::from_millis(100));
-    z3_timeout::TEST_WAIT_FOR_WATCHDOG.set(true);
+    z3_timeout::TEST_BEFORE_ASSUMPTION_CHECK.set(Some(Box::new(|_, _| {
+        z3_timeout::TEST_WAIT_FOR_WATCHDOG.set(true);
+    })));
     let value = solver.with_deferred_region_queries(|solver| {
         crate::primop::eq_bits(Val::Symbolic(rem), Val::Bits(B64::new(5, 8)), solver, info).unwrap()
     });
     assert!(matches!(value, Val::Symbolic(_)));
     assert_eq!(native_check_count(), 1);
+    assert!(z3_timeout::TEST_BEFORE_ASSUMPTION_CHECK.take().is_none());
     assert!(!z3_timeout::TEST_WAIT_FOR_WATCHDOG.get());
     assert_eq!(path_smt_stats().timeouts, 0);
     assert!(z3_timeout::query_deadline().is_none());
@@ -4281,7 +4394,8 @@ fn bitwuzla_deferred_boolean_verifies_before_caching_sat() {
     let index = entry_xor(&mut solver, info);
     let remainder = Bvsrem(Box::new(index), Box::new(smtlib::bits64(10, 8)));
     let goal = Not(Box::new(entry_eq(remainder, smtlib::bits64(5, 8))));
-    let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_millis(500), info);
+    // 外层先于子时限到期，验真必须报告外层模型求值超时。
+    let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_millis(250), info);
     z3_timeout::TEST_INTERRUPT_NEXT_MODEL_EVAL.set(true);
     let result = z3_timeout::with_query_deadline(deadline, || {
         solver.with_deferred_region_queries(|solver| solver.check_sat_with_for_bool(&goal, info))
@@ -6453,5 +6567,51 @@ fn compound_branch_repairs_an_unsatisfied_term_after_a_wide_guard() {
         drop(model);
         assert_eq!(z3_timeout::test_query_count() - before, 0);
         solver.rollback_transaction(tx);
+    });
+}
+
+#[test]
+fn managed_context_releases_on_program_stop() {
+    in_default_process("managed_context_releases_on_program_stop", || {
+        use crate::executor::program_control::{self, CheckScope, ProgramControl};
+        let control = ProgramControl::install();
+        let checks = CheckScope::enter(true);
+        let (created, dropped) = TEST_CONTEXT_LIFETIMES.get();
+        let mut managed = ManagedContext::new(Config::new());
+        let result = managed.with_solver(&Checkpoint::<B64>::new(), |_| {
+            program_control::cancel_internal();
+            if program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(ExecError::ProgramStopped)));
+        assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (created + 1, dropped + 1));
+        drop(checks);
+        drop(control);
+    });
+}
+
+#[test]
+fn run_scopes_进程停止后释放且不再创建上下文() {
+    in_default_process("run_scopes_进程停止后释放且不再创建上下文", || {
+        use crate::executor::program_control::{self, CheckScope, ProgramControl};
+        let control = ProgramControl::install();
+        let checks = CheckScope::enter(true);
+        let mut managed = ManagedContext::new(Config::new());
+        let (created, dropped) = TEST_CONTEXT_LIFETIMES.get();
+        let result = managed.run_scopes::<()>(|ctx, budget| {
+            assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (created + 1, dropped));
+            let solver = Solver::<B64>::new(ctx);
+            assert!(!budget.record_job());
+            program_control::cancel_internal();
+            drop(solver);
+            ScopeAction::Recycle
+        });
+        assert_eq!(result, None);
+        assert_eq!(managed.run_scopes::<()>(|_, _| panic!("停止后不应进入回调")), None);
+        assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (created + 1, dropped + 1));
+        drop(checks);
+        drop(control);
     });
 }

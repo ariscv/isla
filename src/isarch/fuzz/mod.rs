@@ -35,7 +35,7 @@ mod shadow {
         bitvector::BV,
         executor::samples::{Sample, ShadowSpec},
         ir::SharedState,
-        smt::{Context, Solver},
+        smt::ManagedContext,
     };
     use rand::RngCore;
 
@@ -50,32 +50,53 @@ mod shadow {
         pub fn from_harness(_harness: &toml::Value) -> Self {
             Self
         }
+        #[cfg(feature = "fuzz-ablation")]
+        pub fn frozen_initial(self) -> Self {
+            self
+        }
     }
     pub struct ShadowCatalog<B: BV>(std::marker::PhantomData<B>);
     impl<B: BV> ShadowCatalog<B> {
         pub fn empty() -> Self {
             Self(std::marker::PhantomData)
         }
-        pub fn from_paths(_paths: &[ResidentPath<B>], _shared: &SharedState<B>, _threads: usize) -> Self {
+        pub fn from_paths(
+            _paths: &[ResidentPath<B>],
+            _shared: &SharedState<B>,
+            _threads: usize,
+            _isa: &dyn crate::isarch::isa::Isa,
+        ) -> Self {
             Self(std::marker::PhantomData)
         }
         pub fn has_candidates(&self) -> bool {
             false
         }
-        pub fn new_solver_cache<'ctx>(&self) -> Vec<Option<Solver<'ctx, B>>> {
-            Vec::new()
-        }
         #[allow(clippy::too_many_arguments)]
-        pub fn synthesize_or_grow<'ctx>(
+        pub fn synthesize_or_grow(
             &self,
             _: &Sample,
             _: FlushSlots,
             _: usize,
             _: ShadowGrowthConfig,
+            _: &dyn crate::isarch::isa::Isa,
             _: &mut impl RngCore,
             _: &[ResidentPath<B>],
-            _: &'ctx Context,
-            _: &mut [Option<Solver<'ctx, B>>],
+            _: &mut ManagedContext,
+        ) -> Option<(Sample, ShadowSpec, bool)> {
+            None
+        }
+        #[cfg(feature = "fuzz-ablation")]
+        #[allow(clippy::too_many_arguments)]
+        pub fn synthesize_random(
+            &self,
+            _: &Sample,
+            _: FlushSlots,
+            _: usize,
+            _: ShadowGrowthConfig,
+            _: &dyn crate::isarch::isa::Isa,
+            _: &mut impl RngCore,
+            _: &[ResidentPath<B>],
+            _: &mut ManagedContext,
         ) -> Option<(Sample, ShadowSpec, bool)> {
             None
         }

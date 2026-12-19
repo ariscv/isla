@@ -3509,9 +3509,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     }
                 }
                 if !primop::sym_bits::supports_binary(*f, &args) {
-                    for value in &mut args {
-                        primop::sym_bits::concretize(value, solver, *info)?;
-                    }
+                    primop::sym_bits::concretize_args(&mut args, solver, *info)?;
                 }
                 assert_eq!(args.len(), 2, "二元算子必须有两个操作数");
                 let arg2 = args.pop().unwrap();
@@ -3603,9 +3601,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     }
                 }
                 if !primop::sym_bits::supports_variadic(*f, &args, solver) {
-                    for value in &mut args {
-                        primop::sym_bits::concretize(value, solver, *info)?;
-                    }
+                    primop::sym_bits::concretize_args(&mut args, solver, *info)?;
                 }
                 let value = match merge_record::evaluate_primop(
                     frame,
@@ -3790,6 +3786,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                         let cond = solver.define_const(equal, *info);
                                         if !symbolic_length::fork_retry_operand(
                                             RetryOperandKind::Condition,
+                                            None,
                                             cond,
                                             smtlib::Exp::Var(cond),
                                             smtlib::Exp::Not(Box::new(smtlib::Exp::Var(cond))),
@@ -3828,6 +3825,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                     let cond = solver.define_const(zero, *info);
                                     if !symbolic_length::fork_retry_operand(
                                         RetryOperandKind::Condition,
+                                        None,
                                         cond,
                                         smtlib::Exp::Var(cond),
                                         smtlib::Exp::Not(Box::new(smtlib::Exp::Var(cond))),
@@ -14993,6 +14991,7 @@ fn zcaller(za, zb) {
                     .map(|retry| retry == symbolic_length::ValueRetry::Forked),
                     RetryOperand => symbolic_length::fork_retry_operand(
                         RetryOperandKind::Condition,
+                        None,
                         sym,
                         condition.clone(),
                         smtlib::Exp::Not(Box::new(condition)),

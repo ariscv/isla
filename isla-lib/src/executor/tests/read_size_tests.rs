@@ -10,6 +10,87 @@ fn equal(symbol: Sym, value: u64, width: u32) -> Formula<Sym> {
 }
 
 #[test]
+fn derived_read_size_retries_discard_each_dead_head_once() {
+    use Formula::{Bvule, Eq, Or, Var, ZeroExtend};
+    if !crate::run_in_test_process(concat!(module_path!(), "::derived_read_size_retries_discard_each_dead_head_once")) {
+        return;
+    }
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let input = solver.declare_bitvector(8, info());
+    solver.assert(
+        [4, 8, 2, 1].map(|n| equal(input, n, 8)).into_iter().reduce(|a, b| Or(Box::new(a), Box::new(b))).unwrap(),
+    );
+    // 独立输入的残余约束让前两项不可达，长度本身仍有四值上界。
+    let other = solver.declare_bitvector(8, info());
+    solver.assert(Eq(Box::new(Var(input)), Box::new(Var(other))));
+    solver.assert(Bvule(Box::new(Var(other)), Box::new(smtlib::bits64(2, 8))));
+    let bytes = solver.define_const(ZeroExtend(120, Box::new(Var(input))), info());
+    let read = primop::variadic_primops()["read_mem"];
+    let args = vec![Val::Unit, Val::I128(64), Val::Bits(B64::new(ADDRESS, 64)), Val::Symbolic(bytes)];
+    let shared = empty_shared_state();
+    let state = TaskState::new();
+    let queue = Worker::new_lifo();
+    let mut frame = make_frame(vec![Instr::PrimopVariadic(Loc::Id(RETURN), read, vec![], info()), Instr::End]);
+    let mut fraction = Fraction::one();
+    for expected in [&[4, 8, 2, 1][..], &[8, 2, 1], &[2, 1]] {
+        let projections = Solver::<B64>::test_domain_projections();
+        let error = read(args.clone(), &mut solver, &mut frame, info()).unwrap_err();
+        assert_eq!(
+            solver.resolve_scalar(bytes, info()),
+            FiniteDomain::Bounded(expected.iter().map(|n| smtlib::bits64(*n, 128)).collect())
+        );
+        assert!(symbolic_length::retry_symbolic_length(
+            error,
+            &args,
+            Some((0, PathTimeout::unlimited())),
+            TaskId::fresh(),
+            &mut fraction,
+            None,
+            &SingleForkSink { queue: &queue },
+            &mut frame,
+            &state,
+            &mut solver,
+            &shared,
+        )
+        .unwrap());
+        assert_eq!(frame.pc, 0);
+        if expected != [4, 8, 2, 1] {
+            assert_eq!(Solver::<B64>::test_domain_projections() - projections, 0, "单侧重试应沿用余集");
+        }
+        assert_eq!(queue.len(), usize::from(expected == [2, 1]));
+        assert!(!solver.trace().to_vec().iter().any(|event| event.is_memory_read_or_write()));
+    }
+    let child = queue.pop().unwrap();
+    let mut remaining = Solver::from_checkpoint(&ctx, child.checkpoint);
+    let (def, event) = child.fork_cond.unwrap();
+    remaining.add_event(event);
+    remaining.add(def);
+    for (mut s, mut frame, expected) in [(solver, frame, 2), (remaining, unfreeze_frame(&child.frame), 1)] {
+        let projections = Solver::<B64>::test_domain_projections();
+        let cached = symbolic_length::eval_operands(&[], &mut frame, &shared, &mut s, info()).unwrap();
+        assert_eq!(cached, args);
+        read(cached, &mut s, &mut frame, info()).unwrap();
+        assert_eq!(Solver::<B64>::test_domain_projections() - projections, 0);
+        let reads: Vec<_> = s
+            .trace()
+            .events_with_guards_rev()
+            .filter_map(|(event, _)| match event {
+                Event::ReadMem { bytes, .. } => Some(*bytes),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reads, [expected]);
+        assert!(s.check_sat(info()).is_sat().unwrap());
+        assert!(s
+            .check_sat_with(&Formula::Not(Box::new(equal(input, expected.into(), 8))), info())
+            .is_unsat()
+            .unwrap());
+    }
+}
+
+#[test]
 fn zero_byte_read_is_allowed_when_resolving_memory_width() {
     if !crate::run_in_test_process(concat!(module_path!(), "::zero_byte_read_is_allowed_when_resolving_memory_width")) {
         return;

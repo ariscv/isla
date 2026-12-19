@@ -21,7 +21,7 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
         let mut pending = vec![(target.z3_ast, true)];
         let mut seen = ahash::AHashSet::new();
         while let Some((term, positive)) = pending.pop() {
-            if program_control::stopping() {
+            if z3_timeout::check_query().is_err() {
                 break;
             }
             if !seen.insert((term, positive)) {
@@ -43,7 +43,7 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
                         }
                     }
                     for i in (0..Z3_get_app_num_args(z3, app)).rev() {
-                        if program_control::stopping() {
+                        if z3_timeout::check_query().is_err() {
                             return Self { target, comparisons };
                         }
                         pending.push((arg(i), positive));
@@ -95,7 +95,7 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
         let mut seen = HashSet::new();
         let mut rejected = None;
         'comparisons: for comparison in &self.comparisons {
-            if budget == 0 || program_control::stopping() {
+            if budget == 0 || z3_timeout::check_query().is_err() {
                 break;
             }
             let Comparison { value, ref bound, width, strict, positive } = *comparison;
@@ -129,7 +129,7 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
             }
             offsets.extend([0, length, length / 2, old_offset.min(length)]);
             for offset in offsets {
-                if budget == 0 || program_control::stopping() {
+                if budget == 0 || z3_timeout::check_query().is_err() {
                     break 'comparisons;
                 }
                 let desired = lo + offset;
@@ -192,7 +192,7 @@ unsafe fn invert_value<'ctx>(
     'search: while let Some(step) = pending.pop() {
         let (child, inverse) = match step {
             Step::Visit(term, desired) => {
-                if *budget == 0 || program_control::stopping() {
+                if *budget == 0 || z3_timeout::check_query().is_err() {
                     return None;
                 }
                 let Some((app, kind)) = application(z3, term) else { continue };
@@ -256,7 +256,7 @@ unsafe fn invert_value<'ctx>(
                 }
             }
             Step::Operands { app, index, arity, desired, mut operation } => {
-                if *budget == 0 || program_control::stopping() {
+                if *budget == 0 || z3_timeout::check_query().is_err() {
                     return None;
                 }
                 let arg = |index| Z3_get_app_arg(z3, app, index);
@@ -292,7 +292,7 @@ unsafe fn invert_value<'ctx>(
                 (child, inverse)
             }
         };
-        if *budget == 0 || program_control::stopping() {
+        if *budget == 0 || z3_timeout::check_query().is_err() {
             return None;
         }
         let mask = crate::bitvector::bzhi_u128(u128::MAX, rewrite::bitvector_width(z3, child));

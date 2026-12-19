@@ -292,8 +292,7 @@ pub(super) fn concretize_path_sample<B: BV>(
     };
     if let Some(seed) = witness_seed {
         let seed = sample_witness_seed(seed, signature, 0, 0);
-        let mut config = Config::new();
-        config.solver_options = Default::default();
+        let config = Config::for_sample(true);
         let context = Context::new(config);
         let mut representative_solver = Solver::new_for_randomized_witness(&context, seed);
         for event in solver.trace().to_vec().into_iter().rev() {

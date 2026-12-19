@@ -109,11 +109,14 @@ pub(super) struct Whole<'a> {
     pub interrupt: Interrupt,
 }
 
-// 作用域内根断言始终存活。线程只把 Z3 指针作为表键，不解引用，也不调用 Z3。
+// 安全性：根断言在作用域内始终存活。后台线程只读重放数据，Z3 指针只用作表键，
+// 不解引用也不调用 Z3 API。重放会创建独立的 Bitwuzla 会话，不与调用线程共享。
 unsafe impl Send for Whole<'_> {}
 
-// 管理器和求解器由整式线程独占，退出后才移交调用线程恢复模型并释放。
+// 整式重放和可选搜索都通过此类型移交独占会话。
 pub(super) struct Completed(pub Session);
+// 安全性：移交的是整个 Bitwuzla 会话的所有权，发送方和接收方不会并发访问。
+// 后台搜索及释放会话均不解引用 Z3 指针，也不调用 Z3 API。模型恢复只在原线程执行。
 unsafe impl Send for Completed {}
 
 impl Whole<'_> {

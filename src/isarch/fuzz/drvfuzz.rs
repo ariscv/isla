@@ -5,7 +5,8 @@
 //! 2. `apply_sdmodel_mutation`：基于指令类别的 SDModel 敏感数据与异常边界注入；
 //! 3. `ExecutionState` / `StateTransition` / `TransitionTracker`：语义状态标注与相邻有序状态转换反馈。
 
-use isla_lib::executor::samples::{ExpectedStateChecks, Sample};
+use crate::isarch::isa::{FuzzInsnClass, Isa, RegBank};
+use isla_lib::executor::samples::{ExpectedStateChecks, Sample, Terminal};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -106,342 +107,40 @@ pub const SD_FLOAT_BOUNDARIES: &[u64] = &[
 /// DRVFuzz 访存未对齐偏移集合。
 const SD_MISALIGNED_OFFSETS: &[u64] = &[1, 2, 3];
 
-/// DRVFuzz 访存边界与高位非规范地址集合。
-const SD_MEMORY_EDGE_ADDRESSES: &[u64] = &[
-    0x8000_0000,           // RAM 下边界
-    0x8000_0fff,           // 页内上边界（跨页）
-    0x8000_1ff8,           // 相邻页末尾
-    0x8000_3ff8,           // 典型测试区边缘
-    0x87ff_fff8,           // 128MB RAM 上边界
-    0x0000_8000_0000_0000, // Sv48 高位非规范地址
-    0x7fff_ffff_ffff_fff8, // 正地址空间极大值
-    0xffff_7fff_ffff_fff8, // 负高位非规范地址
-    0xffff_ffff_ffff_fff8, // 全 1 附近地址
-];
+/// DRVFuzz 指令语义大类（复用 ISA 能力层 `FuzzInsnClass`）。
+pub type InstructionClass = FuzzInsnClass;
 
-/// DRVFuzz 指令语义大类。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum InstructionClass {
-    MemoryLoad,
-    MemoryStore,
-    Atomic,
-    IntMul,
-    IntDivRem,
-    IntArith,
-    IntShift,
-    IntCompare,
-    BranchJump,
-    FloatOp,
-    FloatMem,
-    CsrSystem,
-    Fence,
-    Nop,
-    Other,
-}
-
-impl InstructionClass {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::MemoryLoad => "load",
-            Self::MemoryStore => "store",
-            Self::Atomic => "atomic",
-            Self::IntMul => "mul",
-            Self::IntDivRem => "div_rem",
-            Self::IntArith => "int_arith",
-            Self::IntShift => "int_shift",
-            Self::IntCompare => "int_cmp",
-            Self::BranchJump => "branch",
-            Self::FloatOp => "fp_op",
-            Self::FloatMem => "fp_mem",
-            Self::CsrSystem => "csr_sys",
-            Self::Fence => "fence",
-            Self::Nop => "nop",
-            Self::Other => "other",
-        }
-    }
-
-    fn is_memory(self) -> bool {
-        matches!(self, Self::MemoryLoad | Self::MemoryStore | Self::Atomic | Self::FloatMem)
-    }
-
-    fn is_float(self) -> bool {
-        matches!(self, Self::FloatOp | Self::FloatMem)
+fn class_as_str(class: InstructionClass) -> &'static str {
+    match class {
+        InstructionClass::MemoryLoad => "load",
+        InstructionClass::MemoryStore => "store",
+        InstructionClass::Atomic => "atomic",
+        InstructionClass::IntMul => "mul",
+        InstructionClass::IntDivRem => "div_rem",
+        InstructionClass::IntArith => "int_arith",
+        InstructionClass::IntShift => "int_shift",
+        InstructionClass::IntCompare => "int_cmp",
+        InstructionClass::BranchJump => "branch",
+        InstructionClass::FloatOp => "fp_op",
+        InstructionClass::FloatMem => "fp_mem",
+        InstructionClass::CsrSystem => "csr_sys",
+        InstructionClass::Fence => "fence",
+        InstructionClass::Other => "other",
     }
 }
 
-/// 从 32 位 RISC-V 编码提取的操作数与类别信息。
-#[derive(Clone, Copy, Debug)]
-struct DecodedInsn {
-    class: InstructionClass,
-    rs1: Option<u8>,
-    rs2: Option<u8>,
-    mem_width: Option<u64>,
-    mem_imm: i64,
-    is_word_op: bool,
-}
-
-fn sign_extend(val: u32, bits: u32) -> i64 {
-    let shift = 64 - bits;
-    ((val as u64 as i64) << shift) >> shift
-}
-
-fn decode_rv32_word(word: u32) -> DecodedInsn {
-    if word == 0x0000_0013 {
-        return DecodedInsn {
-            class: InstructionClass::Nop,
-            rs1: None,
-            rs2: None,
-            mem_width: None,
-            mem_imm: 0,
-            is_word_op: false,
-        };
-    }
-    let opcode = word & 0x7f;
-    let funct3 = (word >> 12) & 0x7;
-    let rs1 = ((word >> 15) & 0x1f) as u8;
-    let rs2 = ((word >> 20) & 0x1f) as u8;
-    let funct7 = (word >> 25) & 0x7f;
-
-    match opcode {
-        // LOAD
-        0x03 => {
-            let width = match funct3 & 0x3 {
-                0 => 1,
-                1 => 2,
-                2 => 4,
-                _ => 8,
-            };
-            let imm = sign_extend(word >> 20, 12);
-            DecodedInsn {
-                class: InstructionClass::MemoryLoad,
-                rs1: Some(rs1),
-                rs2: None,
-                mem_width: Some(width),
-                mem_imm: imm,
-                is_word_op: false,
-            }
-        }
-        // LOAD-FP
-        0x07 => {
-            let width = match funct3 {
-                1 => 2,
-                2 => 4,
-                3 => 8,
-                _ => 4,
-            };
-            let imm = sign_extend(word >> 20, 12);
-            DecodedInsn {
-                class: InstructionClass::FloatMem,
-                rs1: Some(rs1),
-                rs2: None,
-                mem_width: Some(width),
-                mem_imm: imm,
-                is_word_op: false,
-            }
-        }
-        // MISC-MEM (FENCE / FENCE.I)
-        0x0f => DecodedInsn {
-            class: InstructionClass::Fence,
-            rs1: None,
-            rs2: None,
-            mem_width: None,
-            mem_imm: 0,
-            is_word_op: false,
-        },
-        // OP-IMM / OP-IMM-32
-        0x13 | 0x1b => {
-            let class = match funct3 {
-                0x1 | 0x5 => InstructionClass::IntShift,
-                0x2 | 0x3 => InstructionClass::IntCompare,
-                _ => InstructionClass::IntArith,
-            };
-            DecodedInsn { class, rs1: Some(rs1), rs2: None, mem_width: None, mem_imm: 0, is_word_op: opcode == 0x1b }
-        }
-        // STORE
-        0x23 => {
-            let width = match funct3 & 0x3 {
-                0 => 1,
-                1 => 2,
-                2 => 4,
-                _ => 8,
-            };
-            let imm_raw = (((word >> 25) & 0x7f) << 5) | ((word >> 7) & 0x1f);
-            let imm = sign_extend(imm_raw, 12);
-            DecodedInsn {
-                class: InstructionClass::MemoryStore,
-                rs1: Some(rs1),
-                rs2: Some(rs2),
-                mem_width: Some(width),
-                mem_imm: imm,
-                is_word_op: false,
-            }
-        }
-        // STORE-FP
-        0x27 => {
-            let width = match funct3 {
-                1 => 2,
-                2 => 4,
-                3 => 8,
-                _ => 4,
-            };
-            let imm_raw = (((word >> 25) & 0x7f) << 5) | ((word >> 7) & 0x1f);
-            let imm = sign_extend(imm_raw, 12);
-            DecodedInsn {
-                class: InstructionClass::FloatMem,
-                rs1: Some(rs1),
-                rs2: Some(rs2),
-                mem_width: Some(width),
-                mem_imm: imm,
-                is_word_op: false,
-            }
-        }
-        // AMO
-        0x2f => {
-            let width = if funct3 == 3 { 8 } else { 4 };
-            DecodedInsn {
-                class: InstructionClass::Atomic,
-                rs1: Some(rs1),
-                rs2: Some(rs2),
-                mem_width: Some(width),
-                mem_imm: 0,
-                is_word_op: funct3 == 2,
-            }
-        }
-        // OP / OP-32
-        0x33 | 0x3b => {
-            let class = if funct7 == 0x01 {
-                if funct3 < 4 {
-                    InstructionClass::IntMul
-                } else {
-                    InstructionClass::IntDivRem
-                }
-            } else {
-                match funct3 {
-                    0x1 | 0x5 => InstructionClass::IntShift,
-                    0x2 | 0x3 => InstructionClass::IntCompare,
-                    _ => InstructionClass::IntArith,
-                }
-            };
-            DecodedInsn {
-                class,
-                rs1: Some(rs1),
-                rs2: Some(rs2),
-                mem_width: None,
-                mem_imm: 0,
-                is_word_op: opcode == 0x3b,
-            }
-        }
-        // OP-FP & FMADD/FMSUB/FNMSUB/FNMADD
-        0x43 | 0x47 | 0x4b | 0x4f | 0x53 => DecodedInsn {
-            class: InstructionClass::FloatOp,
-            rs1: Some(rs1),
-            rs2: Some(rs2),
-            mem_width: None,
-            mem_imm: 0,
-            is_word_op: false,
-        },
-        // BRANCH
-        0x63 => DecodedInsn {
-            class: InstructionClass::BranchJump,
-            rs1: Some(rs1),
-            rs2: Some(rs2),
-            mem_width: None,
-            mem_imm: 0,
-            is_word_op: false,
-        },
-        // JALR / JAL
-        0x67 | 0x6f => DecodedInsn {
-            class: InstructionClass::BranchJump,
-            rs1: (opcode == 0x67).then_some(rs1),
-            rs2: None,
-            mem_width: None,
-            mem_imm: 0,
-            is_word_op: false,
-        },
-        // SYSTEM (ECALL / EBREAK / CSR / SFENCE.VMA)
-        0x73 => {
-            let class =
-                if funct3 == 0 && (word >> 25) == 0x09 { InstructionClass::Fence } else { InstructionClass::CsrSystem };
-            DecodedInsn {
-                class,
-                rs1: (funct3 != 0).then_some(rs1),
-                rs2: None,
-                mem_width: None,
-                mem_imm: 0,
-                is_word_op: false,
-            }
-        }
-        // LUI / AUIPC
-        0x17 | 0x37 => DecodedInsn {
-            class: InstructionClass::IntArith,
-            rs1: None,
-            rs2: None,
-            mem_width: None,
-            mem_imm: 0,
-            is_word_op: false,
-        },
-        _ => DecodedInsn {
-            class: InstructionClass::Other,
-            rs1: None,
-            rs2: None,
-            mem_width: None,
-            mem_imm: 0,
-            is_word_op: false,
-        },
-    }
-}
-
-fn classify_from_clause(clause_id: &str) -> InstructionClass {
-    let upper = clause_id.trim_start_matches('z').to_ascii_uppercase();
-    if upper.contains("FLOAD") || upper.contains("FSTORE") {
-        InstructionClass::FloatMem
-    } else if upper.starts_with('F') && !upper.contains("FENCE") {
-        InstructionClass::FloatOp
-    } else if upper.contains("FENCE") {
-        InstructionClass::Fence
-    } else if upper.contains("LOAD") {
-        InstructionClass::MemoryLoad
-    } else if upper.contains("STORE") {
-        InstructionClass::MemoryStore
-    } else if upper.contains("AMO") || upper.contains("LR") || upper.contains("SC") {
-        InstructionClass::Atomic
-    } else if upper.contains("DIV") || upper.contains("REM") {
-        InstructionClass::IntDivRem
-    } else if upper.contains("MUL") {
-        InstructionClass::IntMul
-    } else if upper.contains("SHIFT") || upper.contains("SLL") || upper.contains("SRL") || upper.contains("SRA") {
-        InstructionClass::IntShift
-    } else if upper.contains("SLT") {
-        InstructionClass::IntCompare
-    } else if upper.contains("BTYPE") || upper.contains("BRANCH") || upper.contains("JAL") {
-        InstructionClass::BranchJump
-    } else if upper.contains("RTYPE") || upper.contains("ITYPE") || upper.contains("ADD") || upper.contains("SUB") {
-        InstructionClass::IntArith
-    } else if upper.contains("CSR") || upper.contains("ECALL") || upper.contains("EBREAK") || upper.contains("RET") {
-        InstructionClass::CsrSystem
-    } else {
-        InstructionClass::Other
-    }
-}
-
-fn decode_sample_insn(sample: &Sample) -> DecodedInsn {
-    if let Some((bits, width, _)) = sample.pre_registers.get("$encoding").and_then(read_bitvec) {
-        if width == 32 && (bits & 0x3) == 0x3 {
-            let decoded = decode_rv32_word(bits as u32);
-            if decoded.class != InstructionClass::Other {
-                return decoded;
-            }
-        }
-    }
-    let class = classify_from_clause(&sample.clause_id);
-    DecodedInsn {
+fn class_is_memory(class: InstructionClass) -> bool {
+    matches!(
         class,
-        rs1: None,
-        rs2: None,
-        mem_width: class.is_memory().then_some(8),
-        mem_imm: 0,
-        is_word_op: false,
-    }
+        InstructionClass::MemoryLoad
+            | InstructionClass::MemoryStore
+            | InstructionClass::Atomic
+            | InstructionClass::FloatMem
+    )
+}
+
+fn class_is_float(class: InstructionClass) -> bool {
+    matches!(class, InstructionClass::FloatOp | InstructionClass::FloatMem)
 }
 
 fn read_bitvec(val: &Value) -> Option<(u64, usize, bool)> {
@@ -480,14 +179,15 @@ fn set_reg_u64(sample: &mut Sample, name: &str, value: u64) -> bool {
     true
 }
 
-fn mutable_gpr_names(sample: &Sample) -> Vec<String> {
+fn mutable_gpr_names(sample: &Sample, isa: &dyn Isa) -> Vec<String> {
     let mut regs = sample
         .pre_registers
         .iter()
         .filter_map(|(k, v)| {
-            let rest = k.strip_prefix('x')?;
-            let idx = rest.parse::<u8>().ok()?;
-            if (1..=31).contains(&idx) && read_bitvec(v).is_some() {
+            if matches!(isa.classify_register(k), Some((RegBank::Gpr, _)))
+                && !isa.is_zero_register(k)
+                && read_bitvec(v).is_some()
+            {
                 Some(k.clone())
             } else {
                 None
@@ -498,14 +198,12 @@ fn mutable_gpr_names(sample: &Sample) -> Vec<String> {
     regs
 }
 
-fn mutable_fpr_names(sample: &Sample) -> Vec<String> {
+fn mutable_fpr_names(sample: &Sample, isa: &dyn Isa) -> Vec<String> {
     let mut regs = sample
         .pre_registers
         .iter()
         .filter_map(|(k, v)| {
-            let rest = k.strip_prefix('f')?;
-            let idx = rest.parse::<u8>().ok()?;
-            if idx <= 31 && read_bitvec(v).is_some() {
+            if matches!(isa.classify_register(k), Some((RegBank::Fpr, _))) && read_bitvec(v).is_some() {
                 Some(k.clone())
             } else {
                 None
@@ -520,28 +218,25 @@ fn pick_from<'a, T>(slice: &'a [T], rng: &mut impl RngCore) -> &'a T {
     &slice[(rng.next_u64() as usize) % slice.len()]
 }
 
-fn gpr_name_if_nonzero(reg: Option<u8>) -> Option<String> {
-    reg.filter(|&r| r >= 1 && r <= 31).map(|r| format!("x{r}"))
-}
-
-fn fpr_name(reg: Option<u8>) -> Option<String> {
-    reg.filter(|&r| r <= 31).map(|r| format!("f{r}"))
-}
-
 /// 依据 DRVFuzz SDModel 对 `Sample` 的具体寄存器值注入类别敏感边界与异常位模式。
 ///
 /// 当 `switch_hardware_only == true`（`DrvFuzzMode::Only` 或 `Hybrid` 中的 SDModel 旁路）时，
 /// 同步清理 `post_registers`/`checks`/`shadow` 并将结局切换为 `hardware_only`（DUT vs REF 差分）模式。
-pub fn apply_sdmodel_mutation(sample: &mut Sample, rng: &mut impl RngCore, switch_hardware_only: bool) -> Value {
-    let decoded = decode_sample_insn(sample);
-    let gprs = mutable_gpr_names(sample);
-    let fprs = mutable_fpr_names(sample);
+pub fn apply_sdmodel_mutation(
+    sample: &mut Sample,
+    isa: &dyn Isa,
+    rng: &mut impl RngCore,
+    switch_hardware_only: bool,
+) -> Value {
+    let decoded = isa.decode_drvfuzz_insn(sample);
+    let gprs = mutable_gpr_names(sample, isa);
+    let fprs = mutable_fpr_names(sample, isa);
     let mut ops = Vec::new();
 
-    let pick_gpr = |preferred: Option<u8>, fallback: &[String], rng: &mut dyn RngCore| -> Option<String> {
-        if let Some(name) = gpr_name_if_nonzero(preferred) {
-            if fallback.iter().any(|r| r == &name) {
-                return Some(name);
+    let pick_gpr = |preferred: Option<&str>, fallback: &[String], rng: &mut dyn RngCore| -> Option<String> {
+        if let Some(name) = preferred {
+            if fallback.iter().any(|r| r == name) {
+                return Some(name.to_owned());
             }
         }
         if !fallback.is_empty() {
@@ -553,8 +248,8 @@ pub fn apply_sdmodel_mutation(sample: &mut Sample, rng: &mut impl RngCore, switc
 
     match decoded.class {
         InstructionClass::IntDivRem => {
-            let rs1_name = pick_gpr(decoded.rs1, &gprs, rng);
-            let rs2_name = pick_gpr(decoded.rs2, &gprs, rng);
+            let rs1_name = pick_gpr(decoded.rs1.as_deref(), &gprs, rng);
+            let rs2_name = pick_gpr(decoded.rs2.as_deref(), &gprs, rng);
             match rng.next_u64() % 3 {
                 0 => {
                     // 除零角例：rs2 = 0
@@ -595,8 +290,8 @@ pub fn apply_sdmodel_mutation(sample: &mut Sample, rng: &mut impl RngCore, switc
             }
         }
         InstructionClass::IntMul => {
-            let rs1_name = pick_gpr(decoded.rs1, &gprs, rng);
-            let rs2_name = pick_gpr(decoded.rs2, &gprs, rng);
+            let rs1_name = pick_gpr(decoded.rs1.as_deref(), &gprs, rng);
+            let rs2_name = pick_gpr(decoded.rs2.as_deref(), &gprs, rng);
             for reg in [rs1_name, rs2_name].into_iter().flatten() {
                 let val = *pick_from(SD_INT_BOUNDARIES, rng);
                 if set_reg_u64(sample, &reg, val) {
@@ -605,25 +300,30 @@ pub fn apply_sdmodel_mutation(sample: &mut Sample, rng: &mut impl RngCore, switc
             }
         }
         InstructionClass::MemoryLoad | InstructionClass::MemoryStore | InstructionClass::Atomic => {
-            if let Some(base_reg) = pick_gpr(decoded.rs1, &gprs, rng) {
+            let mem_profile = isa.drvfuzz_memory_profile();
+            if let Some(base_reg) = pick_gpr(decoded.rs1.as_deref(), &gprs, rng) {
                 let cur = sample.pre_registers.get(&base_reg).and_then(read_bitvec).map(|(v, _, _)| v);
                 let (addr, op_name) = match rng.next_u64() % 3 {
                     0 => {
-                        // 未对齐偏移 +1/+2/+3
                         let offset = *pick_from(SD_MISALIGNED_OFFSETS, rng);
-                        let anchor = cur.filter(|&v| v >= 0x8000_0000).unwrap_or(0x8000_1000) & !0x7u64;
+                        let anchor =
+                            cur.filter(|&v| v >= mem_profile.ram_base).unwrap_or(mem_profile.default_anchor) & !0x7u64;
                         let target_base = anchor.wrapping_add(offset).wrapping_sub(decoded.mem_imm as u64);
                         (target_base, "mem_misaligned")
                     }
-                    1 => {
-                        // RAM 边界地址
-                        let edge = SD_MEMORY_EDGE_ADDRESSES[(rng.next_u64() as usize) % 5];
+                    1 if !mem_profile.ram_edges.is_empty() => {
+                        let edge = *pick_from(&mem_profile.ram_edges, rng);
                         (edge.wrapping_sub(decoded.mem_imm as u64), "mem_ram_edge")
                     }
-                    _ => {
-                        // 高位非规范地址
-                        let hi = SD_MEMORY_EDGE_ADDRESSES[5 + ((rng.next_u64() as usize) % 4)];
+                    _ if !mem_profile.non_canonical_addrs.is_empty() => {
+                        let hi = *pick_from(&mem_profile.non_canonical_addrs, rng);
                         (hi.wrapping_sub(decoded.mem_imm as u64), "mem_non_canonical")
+                    }
+                    _ => {
+                        let offset = *pick_from(SD_MISALIGNED_OFFSETS, rng);
+                        let target_base =
+                            mem_profile.default_anchor.wrapping_add(offset).wrapping_sub(decoded.mem_imm as u64);
+                        (target_base, "mem_misaligned")
                     }
                 };
                 if set_reg_u64(sample, &base_reg, addr) {
@@ -631,7 +331,7 @@ pub fn apply_sdmodel_mutation(sample: &mut Sample, rng: &mut impl RngCore, switc
                 }
             }
             if matches!(decoded.class, InstructionClass::MemoryStore | InstructionClass::Atomic) {
-                if let Some(data_reg) = pick_gpr(decoded.rs2, &gprs, rng) {
+                if let Some(data_reg) = pick_gpr(decoded.rs2.as_deref(), &gprs, rng) {
                     let val = *pick_from(SD_INT_BOUNDARIES, rng);
                     if set_reg_u64(sample, &data_reg, val) {
                         ops.push(json!({"sd_op": "store_data_boundary", "reg": data_reg, "value": val}));
@@ -641,21 +341,20 @@ pub fn apply_sdmodel_mutation(sample: &mut Sample, rng: &mut impl RngCore, switc
         }
         InstructionClass::FloatOp | InstructionClass::FloatMem => {
             if decoded.class == InstructionClass::FloatMem {
-                if let Some(base_reg) = pick_gpr(decoded.rs1, &gprs, rng) {
+                let mem_profile = isa.drvfuzz_memory_profile();
+                if let Some(base_reg) = pick_gpr(decoded.rs1.as_deref(), &gprs, rng) {
                     let offset = *pick_from(SD_MISALIGNED_OFFSETS, rng);
-                    let addr = 0x8000_1000u64.wrapping_add(offset).wrapping_sub(decoded.mem_imm as u64);
+                    let addr = mem_profile.default_anchor.wrapping_add(offset).wrapping_sub(decoded.mem_imm as u64);
                     if set_reg_u64(sample, &base_reg, addr) {
                         ops.push(json!({"sd_op": "fp_mem_misaligned", "reg": base_reg, "value": addr}));
                     }
                 }
             }
             let mut targets = Vec::new();
-            if let Some(f1) = fpr_name(decoded.rs1) {
-                targets.push(f1);
-            }
-            if let Some(f2) = fpr_name(decoded.rs2) {
-                if !targets.contains(&f2) {
-                    targets.push(f2);
+            for cand in [decoded.rs1.as_deref(), decoded.rs2.as_deref()].into_iter().flatten() {
+                if matches!(isa.classify_register(cand), Some((RegBank::Fpr, _))) && !targets.iter().any(|r| r == cand)
+                {
+                    targets.push(cand.to_owned());
                 }
             }
             if targets.is_empty() && !fprs.is_empty() {
@@ -669,26 +368,25 @@ pub fn apply_sdmodel_mutation(sample: &mut Sample, rng: &mut impl RngCore, switc
             }
         }
         InstructionClass::IntShift => {
-            if let Some(rs1) = pick_gpr(decoded.rs1, &gprs, rng) {
+            if let Some(rs1) = pick_gpr(decoded.rs1.as_deref(), &gprs, rng) {
                 let val = *pick_from(SD_INT_BOUNDARIES, rng);
                 if set_reg_u64(sample, &rs1, val) {
                     ops.push(json!({"sd_op": "shift_lhs_boundary", "reg": rs1, "value": val}));
                 }
             }
-            if let Some(rs2) = gpr_name_if_nonzero(decoded.rs2) {
+            if let Some(rs2) = decoded.rs2.as_deref() {
                 const SHIFT_CORNERS: &[u64] = &[0, 1, 31, 32, 63, 64, u64::MAX];
                 let shamt = *pick_from(SHIFT_CORNERS, rng);
-                if set_reg_u64(sample, &rs2, shamt) {
+                if set_reg_u64(sample, rs2, shamt) {
                     ops.push(json!({"sd_op": "shift_amt_corner", "reg": rs2, "value": shamt}));
                 }
             }
         }
         InstructionClass::BranchJump => {
-            let rs1_name = pick_gpr(decoded.rs1, &gprs, rng);
-            let rs2_name = gpr_name_if_nonzero(decoded.rs2);
+            let rs1_name = pick_gpr(decoded.rs1.as_deref(), &gprs, rng);
+            let rs2_name = decoded.rs2.clone();
             if let (Some(r1), Some(r2)) = (&rs1_name, &rs2_name) {
                 if rng.next_u64() % 2 == 0 {
-                    // 相等边界，翻转分支条件
                     let val = *pick_from(SD_INT_BOUNDARIES, rng);
                     if set_reg_u64(sample, r1, val) {
                         ops.push(json!({"sd_op": "branch_eq_lhs", "reg": r1, "value": val}));
@@ -714,12 +412,11 @@ pub fn apply_sdmodel_mutation(sample: &mut Sample, rng: &mut impl RngCore, switc
             }
         }
         _ => {
-            // 整型算术/比较/CSR/Fence/Other：对源寄存器或可变 GPR 注入 SDModel 整型边界
             let mut targets = Vec::new();
-            if let Some(r1) = gpr_name_if_nonzero(decoded.rs1) {
+            if let Some(r1) = decoded.rs1.clone() {
                 targets.push(r1);
             }
-            if let Some(r2) = gpr_name_if_nonzero(decoded.rs2) {
+            if let Some(r2) = decoded.rs2.clone() {
                 if !targets.contains(&r2) {
                     targets.push(r2);
                 }
@@ -739,7 +436,6 @@ pub fn apply_sdmodel_mutation(sample: &mut Sample, rng: &mut impl RngCore, switc
         }
     }
 
-    // 兜底：若上述操作未改动任何寄存器，随机挑选一个可变 GPR 注入边界值
     if ops.is_empty() && !gprs.is_empty() {
         let reg = pick_from(&gprs, rng).clone();
         let val = *pick_from(SD_INT_BOUNDARIES, rng);
@@ -751,8 +447,9 @@ pub fn apply_sdmodel_mutation(sample: &mut Sample, rng: &mut impl RngCore, switc
     if switch_hardware_only {
         sample.sample_id = 0;
         sample.shadow = None;
-        sample.result = json!({"ctor": "Ext_CSR_Check_Failure", "value": {"unit": true}});
-        sample.ret_val = "Ext_CSR_Check_Failure(())".to_owned();
+        sample.terminal = Terminal::SailException { throw_location: "hardware_only".to_owned() };
+        sample.result = Value::Null;
+        sample.ret_val.clear();
         sample.checks = ExpectedStateChecks::default();
         sample.post_registers.clear();
         for cell in &mut sample.post_memory {
@@ -847,35 +544,31 @@ fn label_float_boundary(predicates: &mut BTreeSet<String>, bits: u64) {
 }
 
 /// 为单个 `Sample` 的主指令构造 `ExecutionState` 语义标注。
-pub fn label_sample_state(sample: &Sample) -> ExecutionState {
-    let decoded = decode_sample_insn(sample);
+pub fn label_sample_state(sample: &Sample, isa: &dyn Isa) -> ExecutionState {
+    let decoded = isa.decode_drvfuzz_insn(sample);
     let mut predicates = BTreeSet::new();
 
-    let read_gpr = |reg: Option<u8>| -> Option<u64> {
-        let name = gpr_name_if_nonzero(reg)?;
-        sample.pre_registers.get(&name).and_then(read_bitvec).map(|(v, _, _)| v)
-    };
-    let read_fpr = |reg: Option<u8>| -> Option<u64> {
-        let name = fpr_name(reg)?;
-        sample.pre_registers.get(&name).and_then(read_bitvec).map(|(v, _, _)| v)
+    let read_reg = |reg: Option<&str>| -> Option<u64> {
+        let name = reg?;
+        sample.pre_registers.get(name).and_then(read_bitvec).map(|(v, _, _)| v)
     };
 
     // 1. 整型源寄存器边界标注
     let mut checked_int = false;
-    for r in [decoded.rs1, decoded.rs2] {
-        if let Some(val) = read_gpr(r) {
-            label_integer_boundary(&mut predicates, val);
-            checked_int = true;
+    for r in [decoded.rs1.as_deref(), decoded.rs2.as_deref()] {
+        if r.is_some_and(|n| matches!(isa.classify_register(n), Some((RegBank::Gpr, _)))) {
+            if let Some(val) = read_reg(r) {
+                label_integer_boundary(&mut predicates, val);
+                checked_int = true;
+            }
         }
     }
-    if !checked_int && !decoded.class.is_float() {
+    if !checked_int && !class_is_float(decoded.class) {
         for (k, v) in &sample.pre_registers {
-            if let Some(rest) = k.strip_prefix('x') {
-                if rest.parse::<u8>().is_ok_and(|idx| (1..=31).contains(&idx)) {
-                    if let Some((val, _, _)) = read_bitvec(v) {
-                        if val != 0 {
-                            label_integer_boundary(&mut predicates, val);
-                        }
+            if matches!(isa.classify_register(k), Some((RegBank::Gpr, _))) && !isa.is_zero_register(k) {
+                if let Some((val, _, _)) = read_bitvec(v) {
+                    if val != 0 {
+                        label_integer_boundary(&mut predicates, val);
                     }
                 }
             }
@@ -884,11 +577,11 @@ pub fn label_sample_state(sample: &Sample) -> ExecutionState {
 
     // 2. 乘除异常触发标注
     if decoded.class == InstructionClass::IntDivRem {
-        if let Some(rs2_val) = read_gpr(decoded.rs2) {
+        if let Some(rs2_val) = read_reg(decoded.rs2.as_deref()) {
             if rs2_val == 0 {
                 predicates.insert("exception_trigger:divide-by-zero".to_owned());
             }
-            if let Some(rs1_val) = read_gpr(decoded.rs1) {
+            if let Some(rs1_val) = read_reg(decoded.rs1.as_deref()) {
                 let is_min = rs1_val == i64::MIN as u64 || rs1_val == 0xffff_ffff_8000_0000;
                 if is_min && rs2_val == u64::MAX {
                     predicates.insert("exception_trigger:signed-div-overflow".to_owned());
@@ -898,28 +591,30 @@ pub fn label_sample_state(sample: &Sample) -> ExecutionState {
     }
 
     // 3. 访存边界与未对齐异常标注
-    if decoded.class.is_memory() {
-        if let Some(base_val) = read_gpr(decoded.rs1) {
+    if class_is_memory(decoded.class) {
+        if let Some(base_val) = read_reg(decoded.rs1.as_deref()) {
             let eff = base_val.wrapping_add(decoded.mem_imm as u64);
             if let Some(width) = decoded.mem_width {
                 if width > 1 && eff % width != 0 {
                     predicates.insert("exception_trigger:misaligned-memory".to_owned());
                 }
             }
-            if eff == 0x8000_0000 || (eff & 0xfff) == 0 || (eff & 0xfff) >= 0xff8 {
+            if isa.is_drvfuzz_memory_edge(eff) {
                 predicates.insert("boundary_value:memory-edge".to_owned());
             }
-            if eff >= 0x0000_8000_0000_0000 {
+            if isa.is_drvfuzz_non_canonical_addr(eff) {
                 predicates.insert("exception_trigger:non-canonical-addr".to_owned());
             }
         }
     }
 
     // 4. 浮点操作数边界标注
-    if decoded.class.is_float() {
-        for r in [decoded.rs1, decoded.rs2] {
-            if let Some(bits) = read_fpr(r) {
-                label_float_boundary(&mut predicates, bits);
+    if class_is_float(decoded.class) {
+        for r in [decoded.rs1.as_deref(), decoded.rs2.as_deref()] {
+            if r.is_some_and(|n| matches!(isa.classify_register(n), Some((RegBank::Fpr, _)))) {
+                if let Some(bits) = read_reg(r) {
+                    label_float_boundary(&mut predicates, bits);
+                }
             }
         }
     }
@@ -934,59 +629,54 @@ pub fn label_sample_state(sample: &Sample) -> ExecutionState {
         }
         _ => {}
     }
-    if sample.result.get("ctor").and_then(Value::as_str) == Some("Trap") {
+    if sample.result.get("ctor").and_then(Value::as_str).is_some_and(|c| !isa.outcome_ctor_can_retire(c)) {
         predicates.insert("exception_trigger:trap".to_owned());
     }
 
     let opcode_class = if decoded.class == InstructionClass::Other && !sample.clause_id.is_empty() {
         sample.clause_id.trim_start_matches('z').to_ascii_lowercase()
     } else {
-        decoded.class.as_str().to_owned()
+        class_as_str(decoded.class).to_owned()
     };
 
     ExecutionState { opcode_class, predicates }
 }
 
-fn label_raw_insn_bytes(bytes: &[u8], tag: &str) -> ExecutionState {
-    let class = if bytes.len() >= 4 {
-        let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        decode_rv32_word(word).class
-    } else {
-        InstructionClass::Other
-    };
+fn label_raw_insn_bytes(bytes: &[u8], tag: &str, isa: &dyn Isa) -> ExecutionState {
+    let class = isa.classify_raw_insn_bytes(bytes);
     let mut predicates = BTreeSet::new();
     predicates.insert(format!("sequence:{tag}"));
-    ExecutionState { opcode_class: class.as_str().to_owned(), predicates }
+    ExecutionState { opcode_class: class_as_str(class).to_owned(), predicates }
 }
 
 /// 提取 `Sample`（含 prelude / shadow 序列或父种子）的有序 `ExecutionState` 序列。
-pub fn label_sample_sequence(sample: &Sample, parent: Option<&Sample>) -> Vec<ExecutionState> {
-    let main_state = label_sample_state(sample);
+pub fn label_sample_sequence(sample: &Sample, parent: Option<&Sample>, isa: &dyn Isa) -> Vec<ExecutionState> {
+    let main_state = label_sample_state(sample, isa);
     if let Some(spec) = &sample.shadow {
         let mut states =
             Vec::with_capacity(spec.prelude.len() + 1 + spec.fallthrough.len() + spec.untaken_target.len());
         for bytes in &spec.prelude {
-            states.push(label_raw_insn_bytes(bytes, "prelude"));
+            states.push(label_raw_insn_bytes(bytes, "prelude", isa));
         }
         states.push(main_state);
         for bytes in &spec.fallthrough {
-            states.push(label_raw_insn_bytes(bytes, "fallthrough"));
+            states.push(label_raw_insn_bytes(bytes, "fallthrough", isa));
         }
         for bytes in &spec.untaken_target {
-            states.push(label_raw_insn_bytes(bytes, "untaken_target"));
+            states.push(label_raw_insn_bytes(bytes, "untaken_target", isa));
         }
         if states.len() >= 2 {
             return states;
         }
         // shadow 字段存在但无额外指令时，回退至父->子边
         if let Some(parent_sample) = parent {
-            return vec![label_sample_state(parent_sample), states.pop().unwrap()];
+            return vec![label_sample_state(parent_sample, isa), states.pop().unwrap()];
         }
         return states;
     }
 
     if let Some(parent_sample) = parent {
-        vec![label_sample_state(parent_sample), main_state]
+        vec![label_sample_state(parent_sample, isa), main_state]
     } else {
         vec![main_state]
     }
@@ -1045,8 +735,8 @@ impl TransitionTracker {
 
     /// 标注 `Sample`（及其 shadow 序列或父种子）并记录新增的唯一状态转换边数。
     #[allow(dead_code)]
-    pub fn record_sample(&mut self, sample: &Sample, parent: Option<&Sample>) -> usize {
-        let states = label_sample_sequence(sample, parent);
+    pub fn record_sample(&mut self, sample: &Sample, parent: Option<&Sample>, isa: &dyn Isa) -> usize {
+        let states = label_sample_sequence(sample, parent, isa);
         self.record_states(&states)
     }
 
@@ -1095,16 +785,19 @@ mod tests {
 
     #[test]
     fn sdmodel_mutation_injects_div_and_memory_boundaries() {
+        let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
         // div x3, x1, x2: funct7=0x01, rs2=2, rs1=1, funct3=4, rd=3, opcode=0x33
         let div_enc: u32 = (0x01 << 25) | (2 << 20) | (1 << 15) | (4 << 12) | (3 << 7) | 0x33;
         let mut rng = ChaCha8Rng::seed_from_u64(7);
         let mut saw_div_zero_or_overflow = false;
         for _ in 0..16 {
             let mut s = sample_with_insn("zDIV", div_enc);
-            let ops = apply_sdmodel_mutation(&mut s, &mut rng, true);
-            assert_eq!(s.result["ctor"], "Ext_CSR_Check_Failure");
+            let ops = apply_sdmodel_mutation(&mut s, &isa, &mut rng, true);
+            assert!(
+                matches!(s.terminal, Terminal::SailException { ref throw_location } if throw_location == "hardware_only")
+            );
             assert!(ops.as_array().is_some_and(|a| !a.is_empty()));
-            let state = label_sample_state(&s);
+            let state = label_sample_state(&s, &isa);
             assert_eq!(state.opcode_class, "div_rem");
             if state.predicates.contains("exception_trigger:divide-by-zero")
                 || state.predicates.contains("exception_trigger:signed-div-overflow")
@@ -1119,8 +812,8 @@ mod tests {
         let mut saw_mem_corner = false;
         for _ in 0..16 {
             let mut s = sample_with_insn("zLOAD", ld_enc);
-            let _ = apply_sdmodel_mutation(&mut s, &mut rng, false);
-            let state = label_sample_state(&s);
+            let _ = apply_sdmodel_mutation(&mut s, &isa, &mut rng, false);
+            let state = label_sample_state(&s, &isa);
             assert_eq!(state.opcode_class, "load");
             if state.predicates.contains("exception_trigger:misaligned-memory")
                 || state.predicates.contains("boundary_value:memory-edge")
@@ -1130,6 +823,10 @@ mod tests {
             }
         }
         assert!(saw_mem_corner, "SDModel 应注入未对齐、RAM 边界或高位非规范访存地址");
+        assert_eq!(
+            crate::isarch::isa::riscv::fuzz_support::classify_riscv_clause("zC_JALR"),
+            FuzzInsnClass::BranchJump
+        );
     }
 
     #[test]

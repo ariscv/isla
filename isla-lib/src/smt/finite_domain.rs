@@ -65,7 +65,7 @@ struct DomainKey {
     unique_only: bool,
 }
 
-// 仅当前重试臂拥有，在保存点结束时随臂丢弃。
+// 穷尽上界只在取得它的重试前缀或保存点内有效。
 pub(super) struct OperandBound {
     sym: Sym,
     site: SourceLoc,
@@ -86,9 +86,7 @@ pub(super) unsafe fn exhausted_by_disequalities(ctx: Z3_context, roots: &[Z3_ast
     let terms = query::flatten_connective(ctx, roots, decl_kind::AND).ok_or(SmtError::ProgramStopped)?;
     let mut excluded = ahash::AHashMap::<Z3_ast, ahash::AHashSet<u128>>::new();
     for &term in &terms {
-        if stopping() {
-            return Err(SmtError::ProgramStopped);
-        }
+        z3_timeout::check_query()?;
         let Some((app, kind)) = rewrite::application(ctx, term) else { continue };
         let comparison = match kind {
             decl_kind::NOT => {
@@ -703,7 +701,10 @@ impl<'ctx> Ast<'ctx> {
         let z3 = self.ctx.z3_ctx;
         // Z3 5.4 的 expr_safe_replace 不检查取消。逐节点代入可及时停止，量词仍由 Z3 处理绑定。
         unsafe {
-            (checks_enabled() || z3_timeout::partition_active() || BOOL_DEADLINE.get().is_some())
+            (checks_enabled()
+                || z3_timeout::partition_active()
+                || BOOL_DEADLINE.get().is_some()
+                || z3_timeout::optional_bool_deadline().is_some())
                 && Z3_is_app(z3, self.z3_ast)
                 && Z3_get_app_num_args(z3, projection::ast_as_app_unchecked(z3, self.z3_ast)) > 0
         }
@@ -978,6 +979,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         arm.operand_bound = Some(Box::new(OperandBound { sym, site, values }));
     }
 
+    /// 普通重试没有专用保存点。余集与新断言同属当前前缀，安装求解模型不改变这个上界。
+    pub(crate) fn set_retry_bound(&mut self, sym: Sym, site: SourceLoc, values: Vec<Exp<Sym>>) {
+        let index = self.finite_prefix.as_mut().expect("有限域重试必须有前缀索引");
+        index.retry_bound = Some(Box::new(OperandBound { sym, site, values }));
+    }
+
     pub(crate) fn operand_bound(&self, sym: Sym) -> Option<FiniteDomain> {
         let bound = self
             .savepoints
@@ -1030,6 +1037,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return answer.clone();
             }
         }
+        #[cfg(test)]
+        DOMAIN_PROJECTIONS.set(DOMAIN_PROJECTIONS.get() + 1);
         let mut answer = self.projected_finite_domain(prefix, sym);
         let mut unique_only = false;
         if matches!(answer, FiniteDomain::Unknown) && !stopping() {
@@ -1125,6 +1134,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         FiniteDomain::Unknown
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_domain_projections() -> usize {
+        DOMAIN_PROJECTIONS.get()
     }
 
     #[cfg(test)]
@@ -1727,6 +1741,7 @@ thread_local! {
     pub(super) static STRUCTURAL_BOOLS: Cell<usize> = const { Cell::new(0) };
     static BOUND_NODE_VISITS: Cell<usize> = const { Cell::new(0) };
     static SPLIT_RECOMPUTATIONS: Cell<usize> = const { Cell::new(0) };
+    static DOMAIN_PROJECTIONS: Cell<usize> = const { Cell::new(0) };
     static NARROW_CALLS: Cell<usize> = const { Cell::new(0) };
     static SUBGRAPH_SUBSTITUTIONS: Cell<usize> = const { Cell::new(0) };
     static SUBGRAPH_REBUILDS: Cell<usize> = const { Cell::new(0) };

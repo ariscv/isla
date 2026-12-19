@@ -15,6 +15,7 @@ use std::{collections::BTreeMap, sync::Arc};
 mod coverage;
 mod cva6;
 pub(crate) use cva6::Cva6Profile;
+pub(crate) mod fuzz_support;
 pub mod pma;
 mod pte;
 pub(crate) mod sample;
@@ -90,6 +91,7 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             paging: Option<PagingIsa>,
             #[serde(default)]
             csr_init: Value,
+            zifencei: Option<bool>,
         }
         let harness: RiscvHarness =
             harness.clone().try_into().map_err(|error| format!("[platform.harness]：{error}"))?;
@@ -187,6 +189,12 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
         if XLEN == 32 && (reserved[1] > 1 << 32 || harness.paging.is_some()) {
             return Err("RV32 回放要求 32 位窗口和 Bare".into());
         }
+        let zifencei = match (harness.zifencei, primops.get("sys_enable_zifencei")) {
+            (Some(flag), _) => flag,
+            (None, Some(toml::Value::Boolean(flag))) => *flag,
+            (None, Some(_)) => return Err("sys_enable_zifencei 必须为布尔值".into()),
+            (None, None) => true,
+        };
         Ok(RiscvReplayConfig {
             xlen: XLEN,
             regions,
@@ -199,6 +207,7 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             mstatus_clear_mask,
             menvcfg_reset_zero: harness.menvcfg_reset_zero,
             misaligned_access,
+            zifencei,
         })
     }
 

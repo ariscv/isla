@@ -178,8 +178,9 @@ fn registered_program_call<T>(context: Z3_context, interrupted: &Cell<bool>, cal
 
 pub(super) fn program_call<T>(context: Z3_context, call: impl FnOnce() -> T) -> Option<T> {
     let clear = ClearCancellation::new(context);
-    if let Some(local) = effective_local_deadline() {
-        // 代入与化简已有整场中断登记，在同一边界加上试探限时，避免嵌套登记。
+    // 化简与代入只登记一次中断，局部试探、软超时和可选证明取较早的截止时间。
+    let proof = optional_bool_deadline();
+    if let Some(local) = effective_local_deadline().into_iter().chain(proof).min_by_key(|d| d.until) {
         return registered_program_call(context, &clear.program, || {
             match watchdog::call_until(context, local.until, local.limit, &clear.query, SmtOperation::CheckSat, call) {
                 Ok(value) => value,
@@ -468,9 +469,8 @@ pub(super) fn timeout_error(
     }
 }
 
-// 一次 6 小时统计中，超过七成的可选布尔证明耗时花在触及 5 秒上限的调用上。
-// 1 秒内已能完成过半调用。子时限只用于可选反证，超时后保留符号值。
-const OPTIONAL_BOOL_PROOF_BUDGET: Duration = Duration::from_secs(1);
+// 仅限制可选布尔反证。到期后保留符号值，强制查询仍使用原有时限。
+const OPTIONAL_BOOL_PROOF_BUDGET: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy)]
 pub(super) struct QueryDeadline {
@@ -564,8 +564,22 @@ pub(super) fn query_deadline() -> Option<QueryDeadline> {
     QUERY_DEADLINE.get()
 }
 
+pub(super) fn optional_bool_deadline() -> Option<QueryDeadline> {
+    query_deadline().filter(|d| d.optional_bool)
+}
+
 pub(super) fn expired_bool_proof() -> Option<SmtError> {
-    query_deadline().filter(|d| d.optional_bool && Instant::now() >= d.until).and_then(QueryDeadline::deferred)
+    optional_bool_deadline().filter(|d| Instant::now() >= d.until).and_then(QueryDeadline::deferred)
+}
+
+pub(super) fn check_query() -> Result<(), SmtError> {
+    if crate::executor::program_control::stopping() {
+        return Err(SmtError::ProgramStopped);
+    }
+    if let Some(error) = expired_bool_proof() {
+        return Err(error);
+    }
+    Ok(())
 }
 
 // 只在当前线程的分区试探内生效。整式仍使用原截止时间。
@@ -619,16 +633,11 @@ impl Drop for ProbeBudget {
 }
 
 pub(super) fn continue_probe() -> Result<bool, SmtError> {
-    if let Some(error) = expired_bool_proof() {
-        return Err(error);
-    }
     continue_probe_at(Instant::now)
 }
 
 fn continue_probe_at(now: impl FnOnce() -> Instant) -> Result<bool, SmtError> {
-    if crate::executor::program_control::stopping() {
-        return Err(SmtError::ProgramStopped);
-    }
+    check_query()?;
     Ok(!probe_canceled() && PROBE_DEADLINE.get().is_none_or(|limit| now() < limit.until))
 }
 
@@ -641,7 +650,7 @@ pub(super) fn partition_active() -> bool {
     PROBE_DEADLINE.get().is_some()
 }
 
-// 分区以外的代入调用方仍将 None 解释为整场停止。
+// 普通代入不受试探取消影响，可选证明仍需遵守子时限。
 pub(super) fn substitution_stopped() -> bool {
     #[cfg(test)]
     if let Some(run) = TEST_ON_SUBSTITUTION.take() {
@@ -650,7 +659,7 @@ pub(super) fn substitution_stopped() -> bool {
     if partition_active() {
         rewrite_stopped()
     } else {
-        crate::executor::program_control::stopping()
+        check_query().is_err()
     }
 }
 
@@ -936,7 +945,7 @@ pub(super) fn preprocess<T>(
         operation,
         source,
         Some(deadline),
-        PROBE_DEADLINE.get().map(|local| (local, None)),
+        effective_local_deadline().filter(|local| local.until < deadline.until).map(|local| (local, None)),
         || Some((terms.len().try_into().unwrap(), 0)),
         || Some(apply()),
     )
@@ -1032,7 +1041,7 @@ pub(super) fn assumption_core(
     }
     let deadline = query_deadline()
         .or_else(|| configured_operation_timeout().map(|limit| QueryDeadline::new(Instant::now(), limit, source)));
-    let local = PROBE_DEADLINE.get().filter(|local| deadline.is_none_or(|outer| local.until < outer.until));
+    let local = effective_local_deadline().filter(|local| deadline.is_none_or(|outer| local.until < outer.until));
     timed_call(
         context,
         SmtOperation::CheckSatAssuming,
@@ -1121,7 +1130,7 @@ pub(super) fn timeout_Z3_model_eval(
         context,
         SmtOperation::ModelEval,
         source,
-        None,
+        query_deadline(),
         None,
         || None,
         || unsafe { model_eval(context, model, ast, completion, result) },
@@ -1173,7 +1182,7 @@ pub(super) unsafe fn verify_model_eval(
     let operation = SmtOperation::ModelEval;
     let source = deadline.source;
     // 分区候选的求解模型补全和验真也属于局部试探。到期只放弃候选。
-    let local = PROBE_DEADLINE.get().map(|limit| (limit, None));
+    let local = effective_local_deadline().filter(|local| local.until < deadline.until).map(|limit| (limit, None));
     match timed_call(context, operation, source, Some(deadline), local, || None, evaluate).0 {
         Ok(evaluated) => Ok(evaluated.flatten()),
         Err(Z3TimeoutError::ProgramStopped) => Err(SmtError::ProgramStopped),
@@ -1212,6 +1221,16 @@ pub(super) unsafe fn verify_model_eval(
             panic!("直接调用的模型核验返回了线程中断，限时 {limit:?}");
         }
     }
+}
+
+#[test]
+fn optional_bool_proof_has_250ms_budget() {
+    let proof = OptionalBoolProof::start(SourceLoc::unknown()).unwrap();
+    let deadline = query_deadline().unwrap();
+    assert_eq!(deadline.limit, Duration::from_millis(250));
+    assert_eq!(deadline.until, deadline.started + Duration::from_millis(250));
+    drop(proof);
+    assert!(query_deadline().is_none());
 }
 
 #[cfg(all(test, not(feature = "smt-thread-interrupt")))]
@@ -1300,14 +1319,6 @@ mod tests {
             drop(window);
             assert!(PROBE_DEADLINE.get().is_none());
         });
-    }
-
-    #[test]
-    fn optional_bool_proof_has_one_second_budget() {
-        let proof = OptionalBoolProof::start(SourceLoc::unknown()).unwrap();
-        assert_eq!(query_deadline().unwrap().limit, Duration::from_secs(1));
-        drop(proof);
-        assert!(query_deadline().is_none());
     }
 
     #[cfg(has_bitwuzla)]

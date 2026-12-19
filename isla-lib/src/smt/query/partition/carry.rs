@@ -56,6 +56,20 @@ pub(super) unsafe fn prepare<'ctx>(
     root: &Ast<'ctx>,
     info: SourceLoc,
 ) -> Result<Option<Grid<'ctx>>, SmtError> {
+    let grid = prepare_group(ctx, fragment, root, info, None, None)?;
+    // 代入和化简中止时也要区分试探取消与整场停止。
+    Ok(if continue_probe()? { grid } else { None })
+}
+
+// 只有取样时加数消失或最低位未固定时才扩展。每个维度至多展开一次。
+unsafe fn prepare_group<'ctx>(
+    ctx: &'ctx Context,
+    fragment: &SatLoweringFragment<'_>,
+    root: &Ast<'ctx>,
+    info: SourceLoc,
+    parity: Option<u64>,
+    sample: Option<&Ast<'ctx>>,
+) -> Result<Option<Grid<'ctx>>, SmtError> {
     let z3 = ctx.z3_ctx;
     let owned = |term| witness_shadow::owned_ast(ctx, term);
     let Some(nodes) = guard_cut::graph(z3, root.z3_ast)? else { return Ok(None) };
@@ -165,7 +179,17 @@ pub(super) unsafe fn prepare<'ctx>(
             outer.push(nodes[i].term);
         }
     }
-    if query.check_probe(SmtOperation::CheckSat, info, &[])? != Z3_L_TRUE {
+    let guard = parity.map(|value| a.extract(0, 0).mk_eq(&Ast::mk_bv_u64(ctx, 1, value)));
+    if let Some(g) = &guard {
+        Z3_solver_assert(z3, query.z3_solver, g.z3_ast);
+        premises.push(g.z3_ast);
+    }
+    // 换样条件只传给本次检查，不加入局部前提或后续反证。
+    let status = match sample {
+        Some(changed) => query.check_probe(SmtOperation::CheckSatAssuming, info, &[changed.z3_ast])?,
+        None => query.check_probe(SmtOperation::CheckSat, info, &[])?,
+    };
+    if status != Z3_L_TRUE || !continue_probe()? {
         return Ok(None);
     }
     let model = query.model();
@@ -212,6 +236,19 @@ pub(super) unsafe fn prepare<'ctx>(
     if !sum.simplify_native() || !continue_probe()? {
         return Ok(None);
     }
+    if sample.is_none() && !inputs.is_empty() && sum.rewrite_kind(BNUM) {
+        let zero = Ast::mk_bv_u64(ctx, width, 0);
+        let mut zeroed = Vec::with_capacity(inputs.len());
+        for &input in &inputs {
+            if !continue_probe()? {
+                return Ok(None);
+            }
+            zeroed.push((owned(input), zero.clone()));
+        }
+        let Some(reference) = a.substitute_bindings(&zeroed) else { return Ok(None) };
+        let changed = a.mk_eq(&reference).mk_not();
+        return prepare_group(ctx, fragment, root, info, parity, Some(&changed));
+    }
     let x = if inputs.contains(&sum.z3_ast) {
         sum.clone()
     } else if sum.rewrite_kind(BADD) {
@@ -227,10 +264,22 @@ pub(super) unsafe fn prepare<'ctx>(
     };
     bindings.push((x, name.mk_bvsub(&rest)));
     Z3_solver_assert(z3, query.z3_solver, definition.z3_ast);
-    if !prove(&query, &mut known, info)? {
+    let proven = prove(&query, &mut known, info)?;
+    let Some((_, odd)) = known.iter().find(|(x, _)| x.z3_ast == bit.z3_ast) else {
+        // 最低位猜测可能是最后一个被反例剔除的等式，此时 prove 也返回 false。
+        if parity.is_some() || !continue_probe()? {
+            return Ok(None);
+        }
+        let Some(mut even) = prepare_group(ctx, fragment, root, info, Some(0), sample)? else { return Ok(None) };
+        let Some(odd) = prepare_group(ctx, fragment, root, info, Some(1), sample)? else { return Ok(None) };
+        assert_eq!(even.field, odd.field);
+        assert_eq!(even.values, odd.values);
+        even.rows.extend(odd.rows);
+        return Ok(Some(even));
+    };
+    if !proven {
         return Ok(None);
     }
-    let Some((_, odd)) = known.iter().find(|(x, _)| x.z3_ast == bit.z3_ast) else { return Ok(None) };
     let mut replacements = Vec::new();
     for (i, n) in nodes.iter().enumerate() {
         if !boundary[i] {
@@ -252,11 +301,15 @@ pub(super) unsafe fn prepare<'ctx>(
     if !prove(&query, &mut replacements, info)? {
         return Ok(None);
     }
+    // 奇偶两组都必须证明全部边界，才能合并行并允许双表放宽。
+    let all_boundaries_proven = replacements.len() == proposed;
+    if parity.is_some() && !all_boundaries_proven {
+        return Ok(None);
+    }
     // 若有未证的边界，原输入仍可能流出。保留前提及定义，避免丢失它与基项的关系。
     let Some(mut body) = owned(sat::conjunction(z3, &outer)).substitute_bindings(&replacements) else {
         return Ok(None);
     };
-    let all_boundaries_proven = replacements.len() == proposed;
     if !all_boundaries_proven {
         body = body.mk_and(&owned(sat::conjunction(z3, &premises))).mk_and(&definition);
     }
@@ -269,8 +322,10 @@ pub(super) unsafe fn prepare<'ctx>(
         known.len(),
         z3_timeout::query_deadline().unwrap().started.elapsed()
     );
-    drop(query);
-    let Some(rows) = split(ctx, fragment, &name, odd, &replacements, &body, info)? else { return Ok(None) };
+    let local_query = parity.map(|_| query);
+    let Some(rows) = split(ctx, fragment, &name, odd, &replacements, &body, info, local_query.as_ref())? else {
+        return Ok(None);
+    };
     // 有限域来自无条件的顶层析取。用实际将代入的值再检查一次，防止遗漏嵌套析取臂。
     let cert = certificate(ctx);
     Z3_solver_assert(z3, cert.z3_solver, clause);
@@ -295,6 +350,7 @@ unsafe fn split<'ctx>(
     replacements: &Bindings<'ctx>,
     body: &Ast<'ctx>,
     info: SourceLoc,
+    local_query: Option<&QuerySolver<'ctx>>,
 ) -> Result<Option<Vec<Ast<'ctx>>>, SmtError> {
     let z3 = ctx.z3_ctx;
     let owned = |term| witness_shadow::owned_ast(ctx, term);
@@ -378,6 +434,18 @@ unsafe fn split<'ctx>(
         let guard = range(&bits);
         let valid = piece.iter().fold(guard.clone(), |ok, (x, y)| ok.mk_and(&x.mk_eq(y)));
         correct = correct.mk_and(&condition.mk_not().mk_or(&valid));
+        // 完整进位证书仍覆盖全部区间。只有局部前提和基项定义排除了整行，才跳过该行。
+        if let Some(query) = local_query {
+            if !continue_probe()? {
+                return Ok(None);
+            }
+            match query.check_probe(SmtOperation::CheckSatAssuming, info, &[condition.z3_ast])? {
+                Z3_L_FALSE => continue,
+                Z3_L_TRUE => (),
+                Z3_L_UNDEF => return Ok(None),
+                _ => unreachable!(),
+            }
+        }
         let Some(row) = body.substitute_bindings(&piece) else { return Ok(None) };
         rows.push(guard.mk_and(&row));
     }

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read};
 use std::os::{fd::AsRawFd, unix::net::UnixStream};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,7 @@ const TIMEOUT: i32 = -1;
 const INTERNAL_ERROR: i32 = -4;
 const RUNNING: i32 = 0;
 static STATE: AtomicI32 = AtomicI32::new(INACTIVE);
+static SOFT_STOP: AtomicBool = AtomicBool::new(false);
 static NOTIFICATION: OnceLock<(UnixStream, UnixStream)> = OnceLock::new();
 static NOTIFY_FD: AtomicI32 = AtomicI32::new(-1);
 type StopCallback = Box<dyn FnOnce() + Send>;
@@ -59,6 +60,46 @@ pub fn active() -> bool {
 
 pub fn cancel_internal() {
     request(INTERNAL_ERROR);
+}
+
+/// 进程内可复位的软停止标志（用于 campaign 正常时间预算截止）：
+/// 中断在途求解与 `stopping()` 检查，但不污染全局进程停止原因或退出码。
+pub fn soft_stop_active() -> bool {
+    SOFT_STOP.load(Ordering::Acquire)
+}
+
+pub fn request_soft_stop() {
+    SOFT_STOP.store(true, Ordering::Release);
+    interrupt_solves();
+}
+
+pub fn clear_soft_stop() {
+    SOFT_STOP.store(false, Ordering::Release);
+}
+
+pub fn interrupt_solves() {
+    crate::smt::interrupt_program_checks();
+}
+
+pub struct SoftStopGuard;
+
+impl SoftStopGuard {
+    pub fn new() -> Self {
+        clear_soft_stop();
+        Self
+    }
+}
+
+impl Default for SoftStopGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for SoftStopGuard {
+    fn drop(&mut self) {
+        clear_soft_stop();
+    }
 }
 
 pub fn reason() -> Option<&'static str> {
@@ -192,7 +233,7 @@ pub(crate) fn checks_enabled() -> bool {
 }
 
 pub fn stopping() -> bool {
-    let stop = checks_enabled() && reason().is_some();
+    let stop = checks_enabled() && (reason().is_some() || soft_stop_active());
     #[cfg(test)]
     let stop = stop
         || TEST_STOP_AFTER.with(|remaining| match remaining.get() {
@@ -253,8 +294,31 @@ impl ProgramControl {
     }
 
     pub fn set_timeout(&mut self, start: Instant, limit: Duration) {
-        let deadline = (!limit.is_zero()).then(|| start + limit);
-        if deadline.is_some_and(|at| at <= Instant::now()) {
+        self.set_timeouts(start, limit, None);
+    }
+
+    /// 按进程累计 CPU 时间片（`CLOCK_PROCESS_CPUTIME_ID`，按并发线程数折算预算）触发程序超时，
+    /// 保留信号中断能力；与墙钟预算可独立并存。
+    pub fn set_cpu_timeout(&mut self, start: Instant, limit: Duration, threads: usize) {
+        self.set_timeouts(start, Duration::ZERO, Some((limit, threads)));
+    }
+
+    /// 同时独立管理墙钟超时、可选 CPU 时间片超时以及信号触发的在途 Z3 中断。
+    /// 即使两种预算均为 0，仍保留轮询线程以确保 SIGINT/SIGTERM 可及时打断在途 Z3 求解。
+    pub fn set_timeouts(&mut self, start: Instant, wall_limit: Duration, cpu_limit: Option<(Duration, usize)>) {
+        if let Some((stop, thread)) = self.timer.take() {
+            drop(stop);
+            thread.join().unwrap();
+        }
+        let wall_deadline = (!wall_limit.is_zero()).then(|| start + wall_limit);
+        let cpu_cfg = cpu_limit.filter(|(limit, _)| !limit.is_zero()).map(|(limit, threads)| {
+            let cpu_start = process_cpu_time();
+            let cpu_budget = limit.saturating_mul(u32::try_from(threads.max(1)).unwrap_or(u32::MAX));
+            let wall_ceiling = start + limit.saturating_mul(6);
+            (cpu_start, cpu_budget, wall_ceiling)
+        });
+        let now = Instant::now();
+        if wall_deadline.is_some_and(|at| at <= now) || cpu_cfg.is_some_and(|(_, _, ceiling)| ceiling <= now) {
             request(TIMEOUT);
         }
         let (stop, receiver) = mpsc::channel();
@@ -264,50 +328,31 @@ impl ProgramControl {
                 // 信号处理器不能调用 Z3。重复通知覆盖登记 Context 到进入 FFI 的短窗口。
                 loop {
                     let now = Instant::now();
-                    if deadline.is_some_and(|at| at <= now) {
+                    let wall_exceeded = wall_deadline.is_some_and(|at| at <= now);
+                    let cpu_exceeded = cpu_cfg.is_some_and(|(cpu_start, cpu_budget, wall_ceiling)| {
+                        let cpu_over = match (cpu_start, process_cpu_time()) {
+                            (Some(t0), Some(t1)) => t1.saturating_sub(t0) >= cpu_budget,
+                            _ => false,
+                        };
+                        cpu_over || wall_ceiling <= now
+                    });
+                    if wall_exceeded || cpu_exceeded {
                         request(TIMEOUT);
                     }
                     if reason().is_some() {
                         crate::smt::interrupt_program_checks();
                     }
                     let tick = Duration::from_millis(20);
-                    let wait = deadline.filter(|at| *at > now).map_or(tick, |at| (at - now).min(tick));
+                    let next_deadline = match (wall_deadline, cpu_cfg.map(|(_, _, ceiling)| ceiling)) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    let wait = next_deadline.filter(|at| *at > now).map_or(tick, |at| (at - now).min(tick));
                     if receiver.recv_timeout(wait) != Err(mpsc::RecvTimeoutError::Timeout) {
                         return;
                     }
-                }
-            }),
-        ));
-    }
-
-    /// 按进程累计 CPU 时间片（`CLOCK_PROCESS_CPUTIME_ID`，按并发线程数折算预算）触发程序超时，
-    /// 避免大规模并行抢核误截断，同时保留 6 倍墙钟上限作为零 CPU 阻塞兜底。
-    pub fn set_cpu_timeout(&mut self, start: Instant, limit: Duration, threads: usize) {
-        let cpu_start = process_cpu_time();
-        let cpu_budget =
-            (!limit.is_zero()).then(|| limit.saturating_mul(u32::try_from(threads.max(1)).unwrap_or(u32::MAX)));
-        let wall_ceiling = (!limit.is_zero()).then(|| start + limit.saturating_mul(6));
-        if wall_ceiling.is_some_and(|at| at <= Instant::now()) {
-            request(TIMEOUT);
-        }
-        let (stop, receiver) = mpsc::channel();
-        self.timer = Some((
-            stop,
-            std::thread::spawn(move || loop {
-                let now = Instant::now();
-                let cpu_exceeded = match (cpu_budget, cpu_start, process_cpu_time()) {
-                    (Some(budget), Some(t0), Some(t1)) => t1.saturating_sub(t0) >= budget,
-                    _ => false,
-                };
-                if cpu_exceeded || wall_ceiling.is_some_and(|at| at <= now) {
-                    request(TIMEOUT);
-                }
-                if reason().is_some() {
-                    crate::smt::interrupt_program_checks();
-                }
-                let tick = Duration::from_millis(20);
-                if receiver.recv_timeout(tick) != Err(mpsc::RecvTimeoutError::Timeout) {
-                    return;
                 }
             }),
         ));

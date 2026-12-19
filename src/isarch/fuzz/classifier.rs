@@ -1,4 +1,4 @@
-//! 从已有检查点恢复一次，认证与快档共用同一批常驻求解器。
+//! 分类最多持有一个求解器。单路径生产批次复用该求解器，多路径扫描按路径释放。
 use super::corpus::{incompatible, validate_input, Directory};
 use super::io::{canonical_coordinates, write_json, write_lines};
 use super::{Executor, Mode, ReplayScheduler, Scheduler, Session};
@@ -8,7 +8,7 @@ use isla_lib::bitvector::BV;
 use isla_lib::error::{ExecError, SmtError};
 use isla_lib::executor::samples::{fast::FastFacts, Sample};
 use isla_lib::ir::SharedState;
-use isla_lib::smt::{Config, Context, Solver};
+use isla_lib::smt::{Config, ManagedContext, Solver};
 use isla_lib::source_loc::SourceLoc;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -200,64 +200,157 @@ impl Classification {
     }
 }
 
-pub(super) fn classify_input<'ctx, B: BV>(
+#[cfg(test)]
+thread_local! {
+    // 分类的当前求解器数、峰值和恢复检查点次数。
+    pub(super) static TEST_SCAN: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+fn with_path_solver<B: BV, R>(
+    context: &mut ManagedContext,
+    path: &ResidentPath<B>,
+    run: impl FnOnce(&mut Solver<B>) -> R,
+) -> R {
+    let result = context.with_solver(&path.checkpoint, |solver| {
+        #[cfg(test)]
+        {
+            let (active, peak, opened) = TEST_SCAN.get();
+            TEST_SCAN.set((active + 1, peak.max(active + 1), opened + 1));
+        }
+        run(solver)
+    });
+    #[cfg(test)]
+    {
+        let (active, peak, opened) = TEST_SCAN.get();
+        TEST_SCAN.set((active - 1, peak, opened));
+    }
+    result
+}
+
+pub(super) type Classify<'a> = dyn FnMut(&Sample, Classification) -> Result<Option<Value>, ExecError> + 'a;
+
+/// 只有整批恰好一条路径时，才能把 with_solver 的借用延长到整批而不增加分类峰值。
+pub(super) fn with_campaign_classifier<B: BV, R>(
+    paths: &[ResidentPath<B>],
+    facts: &[FastFacts],
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+    run: impl FnOnce(&mut Classify<'_>) -> R,
+) -> R {
+    let mut context = ManagedContext::new(Config::for_model());
+    if let [path] = paths {
+        with_path_solver(&mut context, path, |solver| {
+            run(&mut |input, mode| classify_with(input, mode, paths, Solvers::Single(solver), facts, shared, target))
+        })
+    } else {
+        run(&mut |input, mode| classify_input(input, mode, paths, &mut context, facts, shared, target))
+    }
+}
+
+enum Solvers<'a, 'ctx, B: BV> {
+    Single(&'a mut Solver<'ctx, B>),
+    Scan(&'a mut ManagedContext),
+}
+
+pub(super) fn classify_input<B: BV>(
     input: &Sample,
     mode: Classification,
     paths: &[ResidentPath<B>],
-    context: &'ctx Context,
-    solvers: &mut [Option<Solver<'ctx, B>>],
+    context: &mut ManagedContext,
     facts: &[FastFacts],
     shared: &SharedState<B>,
     target: &dyn Target<B>,
 ) -> Result<Option<Value>, ExecError> {
+    classify_with(input, mode, paths, Solvers::Scan(context), facts, shared, target)
+}
+
+fn classify_with<B: BV>(
+    input: &Sample,
+    mode: Classification,
+    paths: &[ResidentPath<B>],
+    mut solvers: Solvers<'_, '_, B>,
+    facts: &[FastFacts],
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+) -> Result<Option<Value>, ExecError> {
+    if let Some(prelude) = input.shadow.as_ref().map(|s| s.prelude.as_slice()).filter(|p| !p.is_empty()) {
+        #[cfg(not(feature = "fuzz-prelude"))]
+        {
+            let _ = prelude;
+            return Err(ExecError::Type(
+                "当前构建未启用 fuzz-prelude，拒绝携带外部前导的样本".into(),
+                SourceLoc::unknown(),
+            ));
+        }
+        #[cfg(feature = "fuzz-prelude")]
+        {
+            let isa = target.sample_isa().ok_or_else(|| {
+                ExecError::Type("当前目标缺少 ISA 前导校验能力，拒绝携带前导的样本".into(), SourceLoc::unknown())
+            })?;
+            isa.validate_prelude(prelude)
+                .map_err(|error| ExecError::Type(format!("样本前导校验失败：{error}"), SourceLoc::unknown()))?;
+        }
+    }
     let mut accepted = None;
-    for ((path, solver_slot), fact) in paths.iter().zip(solvers).zip(facts) {
+    assert_eq!(paths.len(), facts.len());
+    for (path, fact) in paths.iter().zip(facts) {
         if !input.clause_id.is_empty() && input.clause_id != path.clause_id {
             continue;
         }
-        let solver = solver_slot.get_or_insert_with(|| Solver::from_checkpoint(context, path.checkpoint.clone()));
-        let consume = |sample: &mut Sample, model: &mut isla_lib::smt::Model<B>| {
-            sample.clause_id.clone_from(&path.clause_id);
-            sample.shadow.clone_from(&input.shadow);
-            sample.isa_state = crate::isarch::samples::isa_state(target, sample, model, shared)?;
-            Ok(())
-        };
-        let row = if mode != Classification::Fast {
-            path.path.judge(solver, shared, input, &path.records, path.signature, consume)
-        } else {
-            path.path.classify(solver, shared, input, &path.records, path.signature, fact, consume)
-        }?;
-        if let Some(mut row) = row {
-            if accepted.is_some() {
-                return Err(ExecError::Type(format!("输入 {} 被多条路径接纳", input.sample_id), SourceLoc::unknown()));
-            }
-            if mode == Classification::ExternalCorpus {
-                let names = &input.checks.nondeterministic_registers;
-                if *names != row.sample.checks.nondeterministic_registers {
-                    return Err(ExecError::Type("非确定寄存器集合改变".into(), SourceLoc::unknown()));
-                }
-                for name in names {
-                    if !input
-                        .post_registers
-                        .get(name)
-                        .is_some_and(|value| super::corpus::value_shape(value, path.path.post.get(name), shared))
-                    {
-                        return Err(ExecError::Type(format!("非确定寄存器 {name} 缺少合法后态"), SourceLoc::unknown()));
+        let mut visit =
+            |solver: &mut Solver<B>| {
+                let consume = |sample: &mut Sample, model: &mut isla_lib::smt::Model<B>| {
+                    sample.clause_id.clone_from(&path.clause_id);
+                    sample.shadow.clone_from(&input.shadow);
+                    sample.isa_state = crate::isarch::samples::isa_state(target, sample, model, shared)?;
+                    Ok(())
+                };
+                let row = if mode != Classification::Fast {
+                    path.path.judge(solver, shared, input, &path.records, path.signature, consume)
+                } else {
+                    path.path.classify(solver, shared, input, &path.records, path.signature, fact, consume)
+                }?;
+                if let Some(mut row) = row {
+                    if accepted.is_some() {
+                        return Err(ExecError::Type(
+                            format!("输入 {} 被多条路径接纳", input.sample_id),
+                            SourceLoc::unknown(),
+                        ));
                     }
+                    if mode == Classification::ExternalCorpus {
+                        let names = &input.checks.nondeterministic_registers;
+                        if *names != row.sample.checks.nondeterministic_registers {
+                            return Err(ExecError::Type("非确定寄存器集合改变".into(), SourceLoc::unknown()));
+                        }
+                        for name in names {
+                            if !input.post_registers.get(name).is_some_and(|value| {
+                                super::corpus::value_shape(value, path.path.post.get(name), shared)
+                            }) {
+                                return Err(ExecError::Type(
+                                    format!("非确定寄存器 {name} 缺少合法后态"),
+                                    SourceLoc::unknown(),
+                                ));
+                            }
+                        }
+                        if !path.path.check_register_witness(solver, shared, input)? {
+                            return Err(ExecError::Type("非确定寄存器的联合见证不可达".into(), SourceLoc::unknown()));
+                        }
+                        // 原见证已联合验证。保留它供目录严格比较，写守卫等字段仍取自独立认证。
+                        for name in names {
+                            row.sample.post_registers.get_mut(name).unwrap().clone_from(&input.post_registers[name]);
+                        }
+                    }
+                    let mut row = serde_json::to_value(row).unwrap();
+                    row["clause_id"] = json!(path.clause_id);
+                    canonical_coordinates(&mut row);
+                    accepted = Some(row);
                 }
-                if !path.path.check_register_witness(solver, shared, input)? {
-                    return Err(ExecError::Type("非确定寄存器的联合见证不可达".into(), SourceLoc::unknown()));
-                }
-                // 原见证已联合验证。保留它供目录严格比较，写守卫等字段仍取自独立认证。
-                for name in names {
-                    row.sample.post_registers.get_mut(name).unwrap().clone_from(&input.post_registers[name]);
-                }
-            }
-            let mut row = serde_json::to_value(row).unwrap();
-            row["clause_id"] = json!(path.clause_id);
-            canonical_coordinates(&mut row);
-            accepted = Some(row);
-        }
+                Ok::<_, ExecError>(())
+            };
+        match &mut solvers {
+            Solvers::Single(solver) => visit(solver),
+            Solvers::Scan(context) => with_path_solver(context, path, visit),
+        }?;
     }
     Ok(accepted)
 }
@@ -310,7 +403,7 @@ pub fn run<B: BV>(
         limits.path_merge.merge_enumeration.enumeration_threads =
             limits.path_merge.merge_enumeration.enumeration_threads.min(threads);
         limits.path_merge.merge_enumeration.max_output_bytes = None;
-        let context = Context::new(Config::new());
+        let mut context = ManagedContext::new(Config::new());
         let mut enumerations = Vec::new();
         let mut exported = 0;
         let mut stopped_by_class_limit = false;
@@ -345,17 +438,18 @@ pub fn run<B: BV>(
                     limits.path_merge.merge_enumeration.path_cap =
                         Some(per_path_class_limit(remaining, remaining_paths));
                 }
-                let mut solver = Solver::from_checkpoint(&context, resident.checkpoint.clone());
-                let enumeration = match crate::isarch::samples::export_cached_path(
-                    resident,
-                    &mut solver,
-                    shared,
-                    target,
-                    &limits,
-                    Some(&writer),
-                    None,
-                    witness_seed,
-                ) {
+                let enumeration = match context.with_solver(&resident.checkpoint, |solver| {
+                    crate::isarch::samples::export_cached_path(
+                        resident,
+                        solver,
+                        shared,
+                        target,
+                        &limits,
+                        Some(&writer),
+                        None,
+                        witness_seed,
+                    )
+                }) {
                     Ok(Some(enumeration)) => enumeration,
                     Ok(None) => panic!("初始 corpus 必须开启枚举"),
                     Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
@@ -410,9 +504,9 @@ pub fn run<B: BV>(
     let mut cache_timing = cache.loaded.as_mut().map(|loaded| std::mem::take(&mut loaded.timing)).unwrap_or_default();
     cache_timing.paths = paths.len();
     if cache.loaded.is_none() || cache.options.export_dag {
-        let context = Context::new(Config::new());
+        let mut context = ManagedContext::new(Config::new());
         let started = Instant::now();
-        cache_timing.dag_replay_seconds = super::dag::export(&paths, &context, shared, output);
+        cache_timing.dag_replay_seconds = super::dag::export(&paths, &mut context, shared, output);
         cache_timing.dag_seconds = started.elapsed().as_secs_f64() - cache_timing.dag_replay_seconds;
         cache.stages.record("dag", started.elapsed().as_secs_f64(), json!({"paths":paths.len(),"z3_replay_seconds":cache_timing.dag_replay_seconds,"export_seconds":cache_timing.dag_seconds}));
     }
@@ -463,17 +557,18 @@ pub fn run<B: BV>(
     let started = Instant::now();
     let mut corpus_rows = match (|| -> Result<Vec<Option<Value>>, String> {
         // 外部语料的兼容性及认证错误在主线程返回；变异工作线程接收的父本均已认证。
+        #[cfg(feature = "fuzz-ablation")]
+        let allow_prelude = options.ablation.prelude_enabled;
+        #[cfg(not(feature = "fuzz-ablation"))]
+        let allow_prelude = true;
         for sample in &corpus {
             for path in &paths {
                 if sample.clause_id.is_empty() || sample.clause_id == path.clause_id {
-                    validate_input(sample, &path.path.pre, shared, target.sample_isa())?;
+                    validate_input(sample, &path.path.pre, shared, target.sample_isa(), allow_prelude)?;
                 }
             }
         }
-        let mut config = Config::new();
-        config.set_param_value("model", "true");
-        let context = Context::new(config);
-        let mut solvers: Vec<Option<Solver<B>>> = (0..paths.len()).map(|_| None).collect();
+        let mut context = ManagedContext::new(Config::for_model());
         let mut rows = Vec::with_capacity(corpus.len());
         let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
         let mode = if options.corpus.is_some() { Classification::ExternalCorpus } else { Classification::Certified };
@@ -486,7 +581,7 @@ pub fn run<B: BV>(
                     ));
                 }
                 rows.push(
-                    classify_input(input, mode, &paths, &context, &mut solvers, &facts, shared, target)
+                    classify_input(input, mode, &paths, &mut context, &facts, shared, target)
                         .map_err(|error| incompatible(format!("样本 {} 认证失败：{error}", input.sample_id)))?,
                 );
             }
@@ -613,18 +708,14 @@ pub fn run<B: BV>(
             let facts = &facts;
             scope.spawn(move || {
                 let work = catch_unwind(AssertUnwindSafe(|| {
-                    let mut config = Config::new();
-                    config.set_param_value("model", "true");
-                    let context = Context::new(config);
-                    let mut solvers: Vec<Option<Solver<B>>> = (0..paths.len()).map(|_| None).collect();
+                    let mut context = ManagedContext::new(Config::for_model());
                     ready_tx.send(()).unwrap();
                     for (index, input, certified) in input_rx {
                         let accepted = classify_input(
                             &input,
                             Classification::for_mutant(certified),
                             paths,
-                            &context,
-                            &mut solvers,
+                            &mut context,
                             facts,
                             shared,
                             target,

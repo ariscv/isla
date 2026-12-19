@@ -42,6 +42,7 @@ fn prepared_for_reassignment(sample_id: u64) -> Prepared {
         record: json!({"sample_id":sample_id}),
         judged: Some(row.clone()),
         certificate: Some(row),
+        hardware_only: false,
         extraction: Duration::ZERO,
         feature: None,
         parent_entry: None,
@@ -73,6 +74,7 @@ fn test_schedule(pending: usize) -> CampaignSchedule {
         state: Mutex::new(state),
         changed: Condvar::new(),
         producer_stop: ProducerStop::default(),
+        deadline_reached: std::sync::atomic::AtomicBool::new(false),
         campaign_started: Instant::now(),
     }
 }
@@ -481,8 +483,9 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
     let entries = classes.iter().map(|(identity, (_, id))| (*id, identity.clone())).collect();
     let directory = Directory { classes, entries };
     if shared_signature {
+        let mut managed = ManagedContext::new(Config::new());
         for _ in 0..2 {
-            super::super::dag::export(&paths, &context, &shared, &options.output);
+            super::super::dag::export(&paths, &mut managed, &shared, &options.output);
         }
         let manifest: Value =
             serde_json::from_reader(std::fs::File::open(options.output.join("dag-manifest.json")).unwrap()).unwrap();
@@ -601,6 +604,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
         &selection,
         (None, false),
         Instant::now(),
+        false,
     );
     state.pending = samples.len();
     state.rounds.in_flight[0] = samples.len();
@@ -608,6 +612,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
         state: Mutex::new(state),
         changed: Condvar::new(),
         producer_stop: ProducerStop::default(),
+        deadline_reached: std::sync::atomic::AtomicBool::new(false),
         campaign_started: Instant::now(),
     });
     let classes = [identity.clone()];
@@ -619,6 +624,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
             record: json!({"operator":"given","actual_certified":true,"actual_identity":identity}),
             judged: Some(row.clone()),
             certificate: Some(row),
+            hardware_only: false,
             extraction: Duration::ZERO,
             feature: None,
             parent_entry: None,
@@ -1288,6 +1294,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         &options.feedback,
         (None, false),
         Instant::now(),
+        false,
     );
     let initial = state.feedback.snapshot();
     state.pending = 7;
@@ -1296,6 +1303,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         state: Mutex::new(state),
         changed: Condvar::new(),
         producer_stop: ProducerStop::default(),
+        deadline_reached: std::sync::atomic::AtomicBool::new(false),
         campaign_started: Instant::now(),
     });
     let (sender, receiver) = crossbeam::channel::bounded(7);
@@ -1320,6 +1328,7 @@ fn check_stub_campaign(stop_on_round: bool) {
                     record,
                     judged: Some(row.clone()),
                     certificate: Some(row),
+                    hardware_only: false,
                     extraction: Duration::ZERO,
                     feature,
                     parent_entry: Some((0, parent_index)),
@@ -1438,6 +1447,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         &options.feedback,
         session.campaign_history(),
         Instant::now(),
+        false,
     );
     assert_eq!(resumed.keys.len(), 6);
     assert_eq!(samples.iter().map(|sample| sample.sample_id).collect::<Vec<_>>(), [0, 1, 7, 5, 4, 3]);
@@ -1627,6 +1637,7 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
         &options.feedback,
         (None, false),
         Instant::now(),
+        false,
     );
     let initial = state.feedback.snapshot();
     state.pending = cases.len();
@@ -1635,6 +1646,7 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
         state: Mutex::new(state),
         changed: Condvar::new(),
         producer_stop: ProducerStop::default(),
+        deadline_reached: std::sync::atomic::AtomicBool::new(false),
         campaign_started: Instant::now(),
     });
     for (sample, result) in cases {
@@ -1656,6 +1668,7 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
                     record,
                     judged: Some(row.clone()),
                     certificate: Some(row),
+                    hardware_only: false,
                     extraction: Duration::ZERO,
                     feature,
                     parent_entry: Some((0, 0)),
@@ -1722,12 +1735,16 @@ fn sdmodel_hardware_only_entries_are_excluded_from_smt_parent_selection() {
     let mut sd_sample = certified_sample.clone();
     #[cfg(feature = "fuzz-drvfuzz")]
     {
+        let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
         let mut rng = super::super::random_stream(7, "sdmodel-isolation-test", 0);
-        super::super::drvfuzz::apply_sdmodel_mutation(&mut sd_sample, &mut rng, true);
+        super::super::drvfuzz::apply_sdmodel_mutation(&mut sd_sample, &isa, &mut rng, true);
     }
     #[cfg(not(feature = "fuzz-drvfuzz"))]
     {
-        sd_sample.ret_val = "Ext_CSR_Check_Failure(())".to_owned();
+        sd_sample.terminal =
+            isla_lib::executor::samples::Terminal::SailException { throw_location: "hardware_only".to_owned() };
+        sd_sample.result = serde_json::Value::Null;
+        sd_sample.ret_val.clear();
         sd_sample.post_registers.clear();
     }
     assert!(is_hardware_only_sample(&sd_sample));
@@ -1746,18 +1763,61 @@ fn sdmodel_hardware_only_entries_are_excluded_from_smt_parent_selection() {
 
     let targets = [0usize];
     // SMT parent selection MUST pick entry 0 (certified), never entry 1 (SDModel).
-    assert_eq!(state.select_parent_entry(0, &targets, None, true, true, false), Some(0));
+    assert_eq!(state.select_parent_entry(0, &targets, MutationOperator::Smt, None, true, false), Some(0));
     assert!(!state.shadow_eligible(0, 1, true));
 
     // Concrete/SDModel parent selection CAN pick entry 1 (lower selections).
-    assert_eq!(state.select_parent_entry(0, &targets, None, false, false, false), Some(1));
+    #[cfg(feature = "fuzz-drvfuzz")]
+    assert_eq!(state.select_parent_entry(0, &targets, MutationOperator::DrvFuzz, None, false, false), Some(1));
 
     // When all SMT-eligible entries are exhausted, SMT parent selection returns None instead of
     // falling back to the SDModel entry (preventing sample_mutation.rs invariant panics).
-    state.exhausted.insert((0, 0, 0));
-    assert_eq!(state.select_parent_entry(0, &targets, None, true, true, false), None);
-    assert!(!state.has_eligible(0, &targets, None, true, false));
-    assert!(state.has_eligible(0, &targets, None, false, true));
+    state.exhausted.insert((0, 0, 0, MutationOperator::Smt));
+    assert_eq!(state.select_parent_entry(0, &targets, MutationOperator::Smt, None, true, false), None);
+    assert!(!state.has_eligible(0, &targets, None, true, &[MutationOperator::Smt]));
+    #[cfg(feature = "fuzz-drvfuzz")]
+    assert!(state.has_eligible(0, &targets, None, false, &[MutationOperator::DrvFuzz]));
+}
+
+#[test]
+fn campaign_deadline_uses_soft_stop_without_internal_error() {
+    let _guard = program_control::SoftStopGuard::new();
+    let schedule = CampaignSchedule {
+        state: Mutex::new(Schedule::new(
+            vec![Vec::new()],
+            FeedbackState::new(&FeedbackSelection::None),
+            false,
+            Instant::now(),
+        )),
+        changed: Condvar::new(),
+        producer_stop: ProducerStop::default(),
+        deadline_reached: std::sync::atomic::AtomicBool::new(false),
+        campaign_started: Instant::now() - Duration::from_secs(5),
+    };
+    schedule.trigger_deadline();
+    assert!(schedule.producer_stop.requested());
+    assert_eq!(schedule.producer_stop.reason(), Some("time-limit"));
+    assert!(program_control::soft_stop_active());
+    // 正常时间预算截止不得污染全局 program_control::reason()（避免被判为 internal-error / exit 124）。
+    assert_eq!(program_control::reason(), None);
+    assert!(!difftest::cancelled_requested());
+    // 首次停止原因保留：先发生其他停止原因时，后续截止不覆盖。
+    let schedule2 = CampaignSchedule {
+        state: Mutex::new(Schedule::new(
+            vec![Vec::new()],
+            FeedbackState::new(&FeedbackSelection::None),
+            false,
+            Instant::now(),
+        )),
+        changed: Condvar::new(),
+        producer_stop: ProducerStop::default(),
+        deadline_reached: std::sync::atomic::AtomicBool::new(false),
+        campaign_started: Instant::now() - Duration::from_secs(5),
+    };
+    schedule2.stop("stop-on-bugs");
+    schedule2.trigger_deadline();
+    assert_eq!(schedule2.producer_stop.reason(), Some("stop-on-bugs"));
+    assert_eq!(program_control::reason(), None);
 }
 
 #[cfg(feature = "fuzz-drvfuzz")]
@@ -1835,7 +1895,7 @@ fn path_jump_cli_options_parse_and_validate() {
     ] {
         opts.optflag("", flag, "");
     }
-    let base_args = ["--fuzz-mode", "campaign", "--fuzz-scenario", "s", "--fuzz-output", "/tmp/out"];
+    let base_args = ["--fuzz-mode", "campaign", "--fuzz-scenario", "s", "--fuzz-output", "output/fuzz-unit/parse-only"];
     let default_matches = opts.parse(base_args).unwrap();
     let parsed_default = Options::parse(&default_matches).unwrap();
     assert_eq!(parsed_default.path_jump_mode, PathJumpMode::Off);
@@ -1997,7 +2057,7 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
         ]);
         seed.shadow = Some(ShadowSpec {
             topology: "linear_raw".into(),
-            prelude: vec![vec![0x0f, 0x10, 0x00, 0x00]],
+            prelude: if cfg!(feature = "fuzz-prelude") { vec![vec![0x0f, 0x10, 0x00, 0x00]] } else { Vec::new() },
             fallthrough: vec![vec![0x13, 0x05, 0x15, 0x00]],
             untaken_target: Vec::new(),
         });
@@ -2058,6 +2118,19 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
     // and schedules `near_jump` / `far_jump` at ~75% / ~25%!
     let (fb_on, stats_on, mutations_on) = run_fixture(PathJumpMode::Near75Far25, "path-jump-near75-far25");
     assert_eq!(fb_on["path_jump"]["mode"], "near75_far25");
+    // 隔离求解返回的样本经过判定后仍须命中两个没有初始种子的驻留路径。
+    let cross_paths = mutations_on
+        .iter()
+        .filter(|row| {
+            row["actual_identity"]["path_signature"] != 10
+                && row["parent_path_signature"] != row["actual_identity"]["path_signature"]
+        })
+        .map(|row| {
+            assert_eq!(row["target_identity"], row["actual_identity"]);
+            row["actual_identity"]["path_signature"].as_u64().unwrap()
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(cross_paths, BTreeSet::from([20, 30]));
     assert_eq!(fb_on["path_jump"]["total_solved_paths"], 3);
     assert_eq!(fb_on["path_jump"]["initial_seeded_paths"], 1);
     assert_eq!(fb_on["path_jump"]["visited_paths_total"], 3);
@@ -2133,14 +2206,14 @@ fn vector_uarch_schedule_weights_rare_subspaces_without_min8_saturation() {
     p_mmu.children_novel_buckets = 3;
     p_mmu.children_vector_gain[UarchSubspace::MmuPtwPmp as usize] = 3.0;
 
-    let e_c0 = p_exu.clone_for_test();
-    let e_c1 = p_mmu.clone_for_test();
+    let e_c0 = p_exu.clone();
+    let e_c1 = p_mmu.clone();
     let mut state = Schedule::new(vec![vec![p_exu, p_mmu], vec![e_c1]], feedback, true, Instant::now());
     state.class_vector_gain[0] = e_c0.children_vector_gain;
     state.class_vector_gain[1][UarchSubspace::MmuPtwPmp as usize] = 3.0;
 
     // Within class 0, p_mmu (3 rare MMU discoveries, weighted 3.0) dominates p_exu (12 saturated Exu discoveries, weighted ~1.10).
-    assert_eq!(state.select_parent_entry(0, &[0, 1], None, false, true, false), Some(1));
+    assert_eq!(state.select_parent_entry(0, &[0, 1], MutationOperator::Smt, None, false, false), Some(1));
 
     // Across classes, class 1 (3 rare MMU discoveries) scores higher than if we replace it with 12 saturated Exu discoveries.
     let mut state_cmp = Schedule::new(

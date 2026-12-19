@@ -95,12 +95,43 @@ pub(super) fn value_shape<B: BV>(value: &Value, current: Option<&Val<B>>, shared
     }
 }
 
+pub(super) fn validate_sample_prelude(
+    sample: &Sample,
+    #[allow(unused_variables)] isa: Option<&dyn Isa>,
+    #[allow(unused_variables)] allow_prelude: bool,
+) -> Result<(), String> {
+    let Some(prelude) = sample.shadow.as_ref().map(|s| s.prelude.as_slice()).filter(|p| !p.is_empty()) else {
+        return Ok(());
+    };
+    #[cfg(not(feature = "fuzz-prelude"))]
+    {
+        let _ = prelude;
+        return Err(incompatible(format!("样本 {} 携带外部前导，但当前构建未启用 fuzz-prelude", sample.sample_id)));
+    }
+    #[cfg(feature = "fuzz-prelude")]
+    {
+        if !allow_prelude {
+            return Err(incompatible(format!("样本 {} 携带外部前导，但运行时已禁用前导功能", sample.sample_id)));
+        }
+        let Some(isa) = isa else {
+            return Err(incompatible(format!(
+                "样本 {} 携带外部前导，但当前目标缺少 ISA 前导校验能力",
+                sample.sample_id
+            )));
+        };
+        isa.validate_prelude(prelude)
+            .map_err(|error| incompatible(format!("样本 {} 前导校验失败：{error}", sample.sample_id)))
+    }
+}
+
 pub(super) fn validate_input<B: BV>(
     sample: &Sample,
     pre: &BTreeMap<String, Val<B>>,
     shared: &SharedState<B>,
     isa: Option<&dyn Isa>,
+    allow_prelude: bool,
 ) -> Result<(), String> {
+    validate_sample_prelude(sample, isa, allow_prelude)?;
     for name in isa.into_iter().flat_map(|isa| isa.corpus_fixed_lists()) {
         if let Some(Val::List(items)) = pre.get(*name) {
             let count = sample.pre_registers.get(*name).and_then(|value| value["list"].as_array()).map(Vec::len);

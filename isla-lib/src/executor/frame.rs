@@ -200,6 +200,8 @@ impl ArmErrorMemoryGuards {
     }
 }
 
+type RetryRemainder = Option<Box<(Sym, super::SourceLoc, Vec<smtlib::Exp<Sym>>)>>;
+
 /// A `Frame` is an immutable snapshot of the program state while it
 /// is being symbolically executed.
 #[derive(Clone)]
@@ -224,6 +226,7 @@ pub struct Frame<'ir, B> {
     pub(super) arm_error_slice: Option<super::region_merge::loop_control::ControlSlice>,
     pub(super) arm_error_memory_guards: Option<Arc<ArmErrorMemoryGuards>>,
     pub(super) pending_join_branch: Option<Arc<smtlib::Exp<Sym>>>,
+    pub(super) retry_remainder: RetryRemainder,
     pub(super) pending_retry_operand: Option<(usize, Val<B>)>,
     pub(super) pending_loop_split: Option<super::region_merge::loop_control::PendingLoopSplit<B>>,
     pub(super) loop_control_retry: Option<super::region_merge::loop_control::Retry<B>>,
@@ -272,7 +275,7 @@ pub fn unfreeze_frame<'ir, B: BV>(frame: &Frame<'ir, B>) -> LocalFrame<'ir, B> {
         region_merge_records: frame.region_merge_records.clone(),
         region_arrivals: Vec::new(),
         region_arm: None,
-        retry_remainder: None,
+        retry_remainder: frame.retry_remainder.clone(),
         arm_error: frame.arm_error.clone(),
         arm_error_memory_guards: frame.arm_error_memory_guards.clone(),
         pending_join_branch: frame.pending_join_branch.clone(),
@@ -315,8 +318,8 @@ pub struct LocalFrame<'ir, B> {
     /// 未能汇合的已到达片段，仅在活动区域的挂起边界上传递。
     pub(super) region_arrivals: Vec<LocalFrame<'ir, B>>,
     pub(super) region_arm: Option<crate::smt::LogicalArm>,
-    /// 仅随本地挂起的互补片段移动，复制帧或恢复检查点时不继承。
-    pub(super) retry_remainder: Option<Box<(Sym, super::SourceLoc, Vec<smtlib::Exp<Sym>>)>>,
+    /// 余集随互补片段或普通子任务移交，进入重试前交给当前求解器。
+    pub(super) retry_remainder: RetryRemainder,
     pub(super) region_merge_records: super::MergeHistory<B>,
     pub(super) arm_error: Option<(ExecError, bool)>,
     pub(super) arm_error_memory_guards: Option<Arc<ArmErrorMemoryGuards>>,
@@ -381,7 +384,7 @@ impl<'ir, B: Clone> Clone for LocalFrame<'ir, B> {
             region_execution: self.region_execution.clone(),
             region_arrivals: Vec::new(),
             region_arm: self.region_arm,
-            retry_remainder: None,
+            retry_remainder: self.retry_remainder.clone(),
             region_merge_records: self.region_merge_records.clone(),
             arm_error: self.arm_error.clone(),
             arm_error_memory_guards: self.arm_error_memory_guards.clone(),
@@ -434,6 +437,7 @@ pub fn freeze_frame<'ir, B: BV>(frame: &LocalFrame<'ir, B>) -> Frame<'ir, B> {
         arm_error_slice: None,
         arm_error_memory_guards: frame.arm_error_memory_guards.clone(),
         pending_join_branch: frame.pending_join_branch.clone(),
+        retry_remainder: frame.retry_remainder.clone(),
         pending_retry_operand: frame.pending_retry_operand.clone(),
         pending_loop_split: frame.pending_loop_split.clone(),
         loop_control_retry: frame.loop_control_retry.clone(),
@@ -474,6 +478,9 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         self.remap_control_selectors(remap);
         if let Some(guard) = &mut self.pending_join_branch {
             *guard = Arc::new(remap.exp(guard));
+        }
+        if let Some(bound) = &mut self.retry_remainder {
+            bound.0 = remap.get(bound.0);
         }
         if let Some((_, value)) = &mut self.pending_retry_operand {
             *value = value.remap_symbols(remap);
@@ -547,6 +554,9 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
 
     pub fn collect_symbolic_variables(&self, vars: &mut HashSet<Sym, ahash::RandomState>) {
         self.local_state.collect_symbolic_variables(vars);
+        if let Some(bound) = &self.retry_remainder {
+            vars.insert(bound.0);
+        }
         if let Some((_, operand)) = &self.pending_retry_operand {
             operand.collect_symbolic_variables(vars);
         }

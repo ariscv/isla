@@ -17,81 +17,126 @@ fn clock_ticks_per_second() -> u64 {
     })
 }
 
-fn single_process_cpu_ticks(pid: i32) -> Option<(u64, u64)> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+fn single_process_cpu_ticks(pid: i32) -> Result<Option<(u64, u64)>, std::io::Error> {
+    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if is_process_gone(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, format!("解析 /proc/{pid}/stat 失败"));
     // 进程名 comm 可能包含空格或括号，必须从最后一个 ')' 之后解析字段（第 3 项 state 对应索引 0）。
-    let after_comm = stat.rsplit_once(')')?.1;
+    let after_comm = stat.rsplit_once(')').ok_or_else(invalid)?.1;
     let mut fields = after_comm.split_whitespace();
-    let utime = fields.nth(11)?.parse::<u64>().ok()?;
-    let stime = fields.next()?.parse::<u64>().ok()?;
-    let cutime = fields.next()?.parse::<u64>().ok()?;
-    let cstime = fields.next()?.parse::<u64>().ok()?;
+    let utime = fields.nth(11).ok_or_else(invalid)?.parse::<u64>().map_err(|_| invalid())?;
+    let stime = fields.next().ok_or_else(invalid)?.parse::<u64>().map_err(|_| invalid())?;
+    let cutime = fields.next().ok_or_else(invalid)?.parse::<u64>().map_err(|_| invalid())?;
+    let cstime = fields.next().ok_or_else(invalid)?.parse::<u64>().map_err(|_| invalid())?;
     // 第 20 项 num_threads 位于 cstime（第 17 项）之后第 3 个字段（索引跳过 priority/nice）。
-    let num_threads = fields.nth(2)?.parse::<u64>().ok().unwrap_or(1).max(1);
-    Some((utime.saturating_add(stime).saturating_add(cutime).saturating_add(cstime), num_threads))
+    let num_threads = fields.nth(2).ok_or_else(invalid)?.parse::<u64>().map_err(|_| invalid())?.max(1);
+    Ok(Some((utime.saturating_add(stime).saturating_add(cutime).saturating_add(cstime), num_threads)))
 }
 
 /// 统计子进程及其整个后代进程树按峰值活跃线程数折算的 CPU 时间（用户态 + 内核态），
 /// 既避免多线程仿真器（如默认 EMU_THREADS=4）按总核时被提前截断，也避免退出析构回收工作线程时分母回落导致误判超时。
-fn process_tree_cpu_time(root_pid: i32, peak_threads: &mut u64) -> Option<Duration> {
+fn process_tree_cpu_time(root_pid: i32, peak_threads: &mut u64) -> Result<Option<Duration>, std::io::Error> {
     let mut pids = vec![root_pid];
-    descendants(root_pid, &mut pids);
+    descendants(root_pid, &mut pids)?;
     let mut total_ticks = 0u64;
     let mut current_threads = 0u64;
     let mut any = false;
     for pid in pids {
-        if let Some((ticks, threads)) = single_process_cpu_ticks(pid) {
+        if let Some((ticks, threads)) = single_process_cpu_ticks(pid)? {
             total_ticks = total_ticks.saturating_add(ticks);
             current_threads = current_threads.saturating_add(threads);
             any = true;
         }
     }
     if !any {
-        return None;
+        return Ok(None);
     }
     *peak_threads = (*peak_threads).max(current_threads).max(1);
     let clk_tck = u128::from(clock_ticks_per_second());
     let divisor = clk_tck.saturating_mul(u128::from(*peak_threads));
     let nanos = u128::from(total_ticks).saturating_mul(1_000_000_000) / divisor;
-    Some(Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX)))
+    Ok(Some(Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))))
+}
+
+fn is_process_gone(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
 }
 
 // 子进程可能自行 setsid；只杀 worker 所在进程组不能覆盖 emu。
-fn descendants(pid: i32, out: &mut Vec<i32>) {
+// 仅忽略进程/线程消失导致的 NotFound/ESRCH，其余 I/O 错误向上返回。
+fn descendants(pid: i32, out: &mut Vec<i32>) -> Result<(), std::io::Error> {
     let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
         Ok(tasks) => tasks,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH) => {
-            return;
-        }
-        Err(error) => panic!("读取所属进程的线程失败：{error}"),
+        Err(error) if is_process_gone(&error) => return Ok(()),
+        Err(error) => return Err(error),
     };
     for task in tasks {
-        let Ok(task) = task else { continue };
+        let task = match task {
+            Ok(task) => task,
+            Err(error) if is_process_gone(&error) => continue,
+            Err(error) => return Err(error),
+        };
         let path = task.path().join("children");
         match std::fs::read_to_string(path) {
             Ok(children) => {
                 for child in children.split_whitespace() {
-                    let child = child.parse::<i32>().unwrap();
-                    descendants(child, out);
-                    out.push(child);
+                    if let Ok(child) = child.parse::<i32>() {
+                        descendants(child, out)?;
+                        out.push(child);
+                    }
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH) => {
+            Err(error) if is_process_gone(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// RAII 进程组回收守卫：任何错误返回或异常展开时，确保杀死进程组并完成 `wait`。
+struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn as_mut(&mut self) -> &mut Child {
+        self.child.as_mut().expect("子进程句柄已被回收")
+    }
+
+    fn disarm(&mut self) {
+        self.child = None;
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let pid = child.id() as i32;
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+                libc::kill(pid, libc::SIGKILL);
             }
-            Err(error) => panic!("读取所属进程树失败：{error}"),
+            let _ = child.wait();
         }
     }
 }
 
-pub(in crate::isarch::fuzz) fn stop_process(child: &mut std::process::Child) -> ExitStatus {
+pub(in crate::isarch::fuzz) fn stop_process(child: &mut std::process::Child) -> Result<ExitStatus, String> {
     let mut owned = Vec::new();
-    descendants(child.id() as i32, &mut owned);
+    let enum_error = descendants(child.id() as i32, &mut owned).err();
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }
     let grace = Instant::now();
     while grace.elapsed() < Duration::from_millis(500) {
-        if child.try_wait().unwrap().is_some() {
+        if child.try_wait().map_err(|e| format!("查询子进程退出状态失败：{e}"))?.is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -104,7 +149,7 @@ pub(in crate::isarch::fuzz) fn stop_process(child: &mut std::process::Child) -> 
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
-    let status = child.wait().expect("回收差分子进程失败");
+    let status = child.wait().map_err(|e| format!("回收差分子进程失败：{e}"))?;
     let started = Instant::now();
     for pid in owned {
         loop {
@@ -116,7 +161,10 @@ pub(in crate::isarch::fuzz) fn stop_process(child: &mut std::process::Child) -> 
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    status
+    if let Some(error) = enum_error {
+        return Err(format!("停止子进程时枚举后代进程树失败（已完成直接子进程与进程组清理）：{error}"));
+    }
+    Ok(status)
 }
 
 pub(in crate::isarch::fuzz) struct ProcessOutcome {
@@ -164,35 +212,54 @@ pub(in crate::isarch::fuzz) fn run_command(
         return Ok(ProcessOutcome { status: None, cancelled: true, timed_out: false });
     }
     let child = command.spawn().map_err(|e| format!("启动外部进程失败：{e}"))?;
-    Ok(wait_for_child(child, stop, timeout))
+    wait_for_child(child, stop, timeout)
 }
 
-fn wait_for_child(mut child: Child, stop: Option<&AtomicBool>, timeout: Duration) -> ProcessOutcome {
+fn wait_for_child(child: Child, stop: Option<&AtomicBool>, timeout: Duration) -> Result<ProcessOutcome, String> {
+    let use_cpu_timeout = crate::isarch::fuzz::difftest::env_flag_enabled("ISLA_PROCESS_CPU_TIMEOUT");
+    wait_for_child_with_mode(child, stop, timeout, use_cpu_timeout)
+}
+
+fn wait_for_child_with_mode(
+    child: Child,
+    stop: Option<&AtomicBool>,
+    timeout: Duration,
+    use_cpu_timeout: bool,
+) -> Result<ProcessOutcome, String> {
     let started = Instant::now();
-    // 主判据按子进程树累计 CPU 时间（时间片）计，避免大规模并行抢核误杀正常仿真；
-    // 仅保留 6 倍墙钟上限作为零 CPU 死锁/I/O 阻塞兜底。
-    let wall_ceiling = timeout.saturating_mul(6);
+    let wall_limit = if use_cpu_timeout { timeout.saturating_mul(6) } else { timeout };
     let pid = child.id() as i32;
+    let mut guard = ChildGuard::new(child);
     let mut polls = 0u32;
     let mut peak_threads = 1u64;
     loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return ProcessOutcome {
+        if let Some(status) = guard.as_mut().try_wait().map_err(|e| format!("查询子进程状态失败：{e}"))? {
+            guard.disarm();
+            return Ok(ProcessOutcome {
                 status: Some(ProcessOutcome::signed_status(status)),
                 cancelled: false,
                 timed_out: false,
-            };
+            });
         }
         if stop.is_some_and(|stop| stop.load(Ordering::SeqCst) || cancelled_requested()) {
-            let status = ProcessOutcome::signed_status(stop_process(&mut child));
-            return ProcessOutcome { status: Some(status), cancelled: true, timed_out: false };
+            let status = stop_process(guard.as_mut());
+            guard.disarm();
+            let status = ProcessOutcome::signed_status(status?);
+            return Ok(ProcessOutcome { status: Some(status), cancelled: true, timed_out: false });
         }
         polls = polls.wrapping_add(1);
-        let cpu_exceeded =
-            (polls % 5 == 0) && process_tree_cpu_time(pid, &mut peak_threads).is_some_and(|cpu| cpu > timeout);
-        if cpu_exceeded || started.elapsed() > wall_ceiling {
-            let status = ProcessOutcome::signed_status(stop_process(&mut child));
-            return ProcessOutcome { status: Some(status), cancelled: false, timed_out: true };
+        let cpu_exceeded = if use_cpu_timeout && (polls % 5 == 0) {
+            process_tree_cpu_time(pid, &mut peak_threads)
+                .map_err(|e| format!("读取进程树 CPU 时间失败：{e}"))?
+                .is_some_and(|cpu| cpu > timeout)
+        } else {
+            false
+        };
+        if cpu_exceeded || started.elapsed() > wall_limit {
+            let status = stop_process(guard.as_mut());
+            guard.disarm();
+            let status = ProcessOutcome::signed_status(status?);
+            return Ok(ProcessOutcome { status: Some(status), cancelled: false, timed_out: true });
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -218,7 +285,7 @@ mod tests {
         }
         stop.store(true, Ordering::SeqCst);
 
-        let outcome = wait_for_child(child, Some(&stop), Duration::from_secs(30));
+        let outcome = wait_for_child(child, Some(&stop), Duration::from_secs(30)).unwrap();
         assert_eq!(outcome.code(), Some(7));
         assert_eq!(
             outcome.evidence(),
@@ -228,16 +295,21 @@ mod tests {
     }
 
     #[test]
-    fn cpu_time_timeout_tolerates_sleeping_child_and_kills_busy_loop() {
-        // 0% CPU 休眠 250ms 在 120ms CPU 超时下不应被墙钟误杀（墙钟兜底为 6x = 720ms）。
-        let sleeping = Command::new("sh").args(["-c", "sleep 0.25"]).process_group(0).spawn().unwrap();
-        let sleep_outcome = wait_for_child(sleeping, None, Duration::from_millis(120));
-        assert!(!sleep_outcome.timed_out, "零 CPU 休眠子进程不应按墙钟 120ms 误判超时");
+    fn wall_clock_timeout_is_default_and_cpu_timeout_is_explicit_opt_in() {
+        // 默认契约为墙钟超时：休眠 250ms 在 120ms 墙钟超时下必须触发超时。
+        let sleeping_wall = Command::new("sh").args(["-c", "sleep 0.25"]).process_group(0).spawn().unwrap();
+        let wall_outcome = wait_for_child_with_mode(sleeping_wall, None, Duration::from_millis(120), false).unwrap();
+        assert!(wall_outcome.timed_out, "默认墙钟超时必须终止超过 120ms 的休眠子进程");
+
+        // 显式开启 CPU 超时模式时：0% CPU 休眠 250ms 在 120ms CPU 超时下不被误杀（6x 墙钟兜底为 720ms）。
+        let sleeping_cpu = Command::new("sh").args(["-c", "sleep 0.25"]).process_group(0).spawn().unwrap();
+        let sleep_outcome = wait_for_child_with_mode(sleeping_cpu, None, Duration::from_millis(120), true).unwrap();
+        assert!(!sleep_outcome.timed_out, "显式 CPU 超时下零 CPU 休眠子进程不应被误判超时");
         assert_eq!(sleep_outcome.code(), Some(0));
 
-        // 持续占满 CPU 的忙循环应在超过 120ms CPU 时间后被及时终止。
+        // 持续占满 CPU 的忙循环在 CPU 超时下必须被及时终止。
         let busy = Command::new("sh").args(["-c", "while :; do :; done"]).process_group(0).spawn().unwrap();
-        let busy_outcome = wait_for_child(busy, None, Duration::from_millis(120));
+        let busy_outcome = wait_for_child_with_mode(busy, None, Duration::from_millis(120), true).unwrap();
         assert!(busy_outcome.timed_out, "持续消耗 CPU 的忙循环必须触发 CPU 时间超时");
     }
 }

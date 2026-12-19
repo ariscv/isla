@@ -1629,6 +1629,7 @@ fn proven_symbolic_i128_in_scope<B: BV>(
             return Ok(concrete);
         }
         FiniteDomain::Known(_) => return Ok(None),
+        FiniteDomain::Bounded(values) if values.is_empty() => return Ok(None),
         FiniteDomain::Bounded(_) | FiniteDomain::Unknown => (),
     }
     if solver.no_smt() {
@@ -5632,7 +5633,7 @@ mod tests {
         let value = try_concretize_bool_exp(Exp::Var(bit), &mut solver, info).unwrap();
         assert!(matches!(value, Val::Symbolic(_)), "单个见证不能把自由条件具体化");
         let stats = crate::smt::path_smt_stats();
-        assert_eq!(stats.calls, 2, "已有正见证的取值与反向目标的缓存取值各一次");
+        assert_eq!(stats.calls, 4, "正反目标各一次缓存取值，修补见证的两次验真也在证明时限内");
         assert_eq!(stats.solver_checks, 0, "深度零的反向目标可在见证副本上修补");
         assert_eq!(solver.check_sat_with(&Exp::Var(bit), info), SmtResult::Sat);
         assert_eq!(solver.check_sat_with(&Exp::Not(Box::new(Exp::Var(bit))), info), SmtResult::Sat);

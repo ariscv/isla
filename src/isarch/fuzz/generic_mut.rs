@@ -3,7 +3,8 @@
 //! 直接对具体前态寄存器与内存字节做通用黑盒变异（位翻转、字节异或、小步长算术、常见边界值、跨寄存器复制），
 //! 并以 `hardware_only`（DUT vs REF 硬件差分）模式送入相同的执行器与反馈管线。
 
-use isla_lib::executor::samples::{ExpectedStateChecks, Sample};
+use crate::isarch::isa::Isa;
+use isla_lib::executor::samples::{ExpectedStateChecks, Sample, Terminal};
 use rand::RngCore;
 use serde_json::{json, Value};
 
@@ -25,19 +26,10 @@ const GENERIC_BOUNDARIES: &[u64] = &[
     u64::MAX,
 ];
 
-/// 安全可变寄存器集合：排除控制测试桩特权级、PC、入口/出口与异常路由的骨架 CSR。
-fn is_generically_mutable_reg(name: &str) -> bool {
-    if let Some(rest) = name.strip_prefix('x') {
-        if let Ok(idx) = rest.parse::<u32>() {
-            return (1..=31).contains(&idx);
-        }
-    }
-    if let Some(rest) = name.strip_prefix('f') {
-        if let Ok(idx) = rest.parse::<u32>() {
-            return idx <= 31;
-        }
-    }
-    matches!(name, "fcsr" | "vl" | "vstart" | "vtype" | "vcsr" | "vxrm" | "vxsat")
+/// 通用黑盒变异返回状态（用于显式区分可变异与不可变异，避免调度空转）。
+pub enum GenericMutationResult {
+    Mutated(Sample, Value),
+    Unmutable,
 }
 
 fn read_bitvec(val: &Value) -> Option<(u64, usize, bool)> {
@@ -106,34 +98,52 @@ fn mutate_u64(orig: u64, width: usize, peers: &[u64], rng: &mut impl RngCore) ->
 }
 
 /// 对同一初始种子做无 Isla 语义约束的通用黑盒变异，并将样本切换为 `hardware_only` 差分模式。
-pub fn mutate_generic_concrete(parent: &Sample, rng: &mut impl RngCore) -> (Sample, Value) {
+/// 若父样本不包含任何 ISA 允许的安全可变位向量寄存器，则返回 `GenericMutationResult::Unmutable`。
+pub fn mutate_generic_concrete(parent: &Sample, isa: &dyn Isa, rng: &mut impl RngCore) -> GenericMutationResult {
+    let mutable_regs: Vec<(String, u64, usize, bool)> = parent
+        .pre_registers
+        .iter()
+        .filter(|(k, _)| isa.is_generically_mutable_register(k))
+        .filter_map(|(k, v)| read_bitvec(v).map(|(val, w, wrapped)| (k.clone(), val, w, wrapped)))
+        .collect();
+
+    if mutable_regs.is_empty() {
+        return GenericMutationResult::Unmutable;
+    }
+
     let mut candidate = parent.clone();
     candidate.sample_id = 0;
     candidate.shadow = None;
 
-    let mutable_regs: Vec<(String, u64, usize, bool)> = candidate
-        .pre_registers
-        .iter()
-        .filter(|(k, _)| is_generically_mutable_reg(k))
-        .filter_map(|(k, v)| read_bitvec(v).map(|(val, w, wrapped)| (k.clone(), val, w, wrapped)))
-        .collect();
-
     let mut ops = Vec::new();
     let num_edits = 1 + ((rng.next_u64() as usize) % 3);
-    if !mutable_regs.is_empty() {
-        let peer_vals: Vec<u64> = mutable_regs.iter().map(|(_, v, _, _)| *v).collect();
-        for _ in 0..num_edits {
-            let idx = (rng.next_u64() as usize) % mutable_regs.len();
-            let (ref name, orig, width, wrapped) = mutable_regs[idx];
-            let (mutated, op) = mutate_u64(orig, width, &peer_vals, rng);
-            candidate.pre_registers.insert(name.clone(), write_bitvec(mutated, width, wrapped));
-            ops.push(json!({"generic_op": op, "reg": name}));
+    let peer_vals: Vec<u64> = mutable_regs.iter().map(|(_, v, _, _)| *v).collect();
+    let mut changed = false;
+    for _ in 0..num_edits {
+        let idx = (rng.next_u64() as usize) % mutable_regs.len();
+        let (ref name, orig, width, wrapped) = mutable_regs[idx];
+        let (mutated, op) = mutate_u64(orig, width, &peer_vals, rng);
+        if mutated != orig {
+            changed = true;
         }
+        candidate.pre_registers.insert(name.clone(), write_bitvec(mutated, width, wrapped));
+        ops.push(json!({"generic_op": op, "reg": name}));
+    }
+    if !changed {
+        // 至少翻转一个随机位以保证与父输入不同。
+        let idx = (rng.next_u64() as usize) % mutable_regs.len();
+        let (ref name, orig, width, wrapped) = mutable_regs[idx];
+        let bit = (rng.next_u64() as usize) % width;
+        let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+        let mutated = (orig ^ (1u64 << bit)) & mask;
+        candidate.pre_registers.insert(name.clone(), write_bitvec(mutated, width, wrapped));
+        ops.push(json!({"generic_op": "bit_flip_guaranteed", "reg": name}));
     }
 
-    // 同步清理 post_registers 并将结局设为 UnmodeledSailException，触发全部 runner 的 hardware_only DUT-vs-REF 差分。
-    candidate.result = json!({"ctor": "Ext_CSR_Check_Failure", "value": {"unit": true}});
-    candidate.ret_val = "Ext_CSR_Check_Failure(())".to_owned();
+    // 同步清理 post_registers 并将 terminal 设为显式 hardware_only 标记，不依赖具体 Sail 构造子名。
+    candidate.terminal = Terminal::SailException { throw_location: "hardware_only".to_owned() };
+    candidate.result = Value::Null;
+    candidate.ret_val.clear();
     candidate.checks = ExpectedStateChecks::default();
     candidate.post_registers.clear();
     for cell in &mut candidate.post_memory {
@@ -142,17 +152,19 @@ pub fn mutate_generic_concrete(parent: &Sample, rng: &mut impl RngCore) -> (Samp
         }
     }
 
-    (candidate, Value::Array(ops))
+    GenericMutationResult::Mutated(candidate, Value::Array(ops))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::isarch::isa::riscv::Riscv64Isa;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
 
     #[test]
     fn generic_mutator_flips_concrete_registers_and_switches_to_hardware_only() {
+        let isa = Riscv64Isa::new();
         let mut parent = Sample {
             terminal: Default::default(),
             schema_version: 1,
@@ -172,11 +184,19 @@ mod tests {
             ret_val: "Retire_Success(())".into(),
             shadow: None,
         };
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        assert!(matches!(mutate_generic_concrete(&parent, &isa, &mut rng), GenericMutationResult::Unmutable));
+
         parent.pre_registers.insert("x1".into(), write_bitvec(0x8000_1000, 64, false));
         parent.pre_registers.insert("x2".into(), write_bitvec(0x1234, 64, false));
-        let mut rng = ChaCha8Rng::seed_from_u64(42);
-        let (mutated, ops) = mutate_generic_concrete(&parent, &mut rng);
-        assert_eq!(mutated.result["ctor"], "Ext_CSR_Check_Failure");
-        assert!(ops.as_array().is_some_and(|a| !a.is_empty()));
+        match mutate_generic_concrete(&parent, &isa, &mut rng) {
+            GenericMutationResult::Mutated(mutated, ops) => {
+                assert!(
+                    matches!(mutated.terminal, Terminal::SailException { ref throw_location } if throw_location == "hardware_only")
+                );
+                assert!(ops.as_array().is_some_and(|a| !a.is_empty()));
+            }
+            GenericMutationResult::Unmutable => panic!("应成功变异"),
+        }
     }
 }

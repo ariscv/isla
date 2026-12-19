@@ -180,9 +180,11 @@ impl RecordedFinding {
 const JOURNAL_BATCH: usize = 64;
 const JOURNAL: &str = "feedback-state.jsonl";
 const CORPUS: &str = "corpus.jsonl";
+const HW_ONLY_CORPUS: &str = "hardware-only-corpus.jsonl";
 const ADMISSIONS: &str = "corpus-added.jsonl";
 const STREAMS: &[&str] = &[
     CORPUS,
+    HW_ONLY_CORPUS,
     ADMISSIONS,
     "feedback-observations.jsonl",
     "difftest-results.jsonl",
@@ -281,6 +283,7 @@ impl<'a> CampaignOutput<'a> {
         selection: &FeedbackSelection,
         (source_dir, resume): (Option<&Path>, bool),
         campaign_started: Instant,
+        shadow_enabled: bool,
     ) -> (Self, Schedule, Option<u64>) {
         let admissions = source_dir.map(|source| read_lines::<Value>(&source.join(ADMISSIONS)).collect::<Vec<_>>());
         let mut origins = BTreeMap::new();
@@ -315,7 +318,8 @@ impl<'a> CampaignOutput<'a> {
                 || ("initial", format!("initial:{}", sample.sample_id)),
                 |&(origin, input_id)| (origin, input_id.to_owned()),
             );
-            let slots = crate::isarch::fuzz::shadow::flush_slots(sample, replay_isa);
+            let slots =
+                if shadow_enabled { crate::isarch::fuzz::shadow::flush_slots(sample, replay_isa) } else { None };
             let smt_parent_eligible = !super::is_hardware_only_sample(sample);
             entries[index].push(CorpusEntry::new(sample.clone(), input_id, origin, slots, smt_parent_eligible));
         }
@@ -502,15 +506,28 @@ impl<'a> CampaignOutput<'a> {
                     || divefuzz_active
                     || simfuzz_active
                     || path_jump_active));
-        let certified_sample = input
-            .certificate
-            .as_ref()
-            .filter(|_| (static_actual_class.is_some() || path_jump_active) && can_admit && effective)
-            .map(|row| {
-                let sample = serde_json::from_value::<Sample>(row["sample"].clone()).unwrap();
-                let key = corpus::input_key(&sample);
-                (sample, key)
-            });
+        let certified_sample = if input.hardware_only {
+            None
+        } else {
+            input
+                .certificate
+                .as_ref()
+                .filter(|_| (static_actual_class.is_some() || path_jump_active) && can_admit && effective)
+                .map(|row| {
+                    let sample = serde_json::from_value::<Sample>(row["sample"].clone()).unwrap();
+                    let key = corpus::input_key(&sample);
+                    (sample, key)
+                })
+        };
+        let hw_only_sample = (input.hardware_only && static_actual_class.is_some() && can_admit && effective)
+            .then(|| (input.sample.clone(), corpus::input_key(&input.sample)));
+        let admitted_flush_slots = if schedule.state.lock().unwrap().shadow_enabled {
+            certified_sample
+                .as_ref()
+                .and_then(|(sample, _)| crate::isarch::fuzz::shadow::flush_slots(sample, self.replay_isa))
+        } else {
+            None
+        };
 
         let (added, new_coverage, scores) = {
             let mut state = schedule.state.lock().unwrap();
@@ -545,15 +562,17 @@ impl<'a> CampaignOutput<'a> {
             let mut new_coverage = outcome.admission_novelty;
             #[cfg(feature = "fuzz-drvfuzz")]
             if options.drvfuzz_mode.is_enabled() && effective {
-                let states = {
-                    let parent_sample = input
-                        .parent_entry
-                        .and_then(|(p, e)| state.entries.get(p).and_then(|v| v.get(e)))
-                        .map(|entry| &entry.sample);
-                    crate::isarch::fuzz::drvfuzz::label_sample_sequence(&input.sample, parent_sample)
-                };
-                let drv_novel = state.drvfuzz_transitions.record_states(&states);
-                new_coverage = options.drvfuzz_mode.combine_novelty(new_coverage, drv_novel);
+                if let Some(isa) = self.replay_isa {
+                    let states = {
+                        let parent_sample = input
+                            .parent_entry
+                            .and_then(|(p, e)| state.entries.get(p).and_then(|v| v.get(e)))
+                            .map(|entry| &entry.sample);
+                        crate::isarch::fuzz::drvfuzz::label_sample_sequence(&input.sample, parent_sample, isa)
+                    };
+                    let drv_novel = state.drvfuzz_transitions.record_states(&states);
+                    new_coverage = options.drvfuzz_mode.combine_novelty(new_coverage, drv_novel);
+                }
             }
             #[cfg(feature = "fuzz-divefuzz")]
             let divefuzz_novel = if options.divefuzz_mode.is_enabled() && effective {
@@ -575,9 +594,13 @@ impl<'a> CampaignOutput<'a> {
             };
             #[cfg(feature = "fuzz-simfuzz")]
             let simfuzz_novel = if options.simfuzz_mode.is_enabled() && effective {
-                let outcome = state.simfuzz_tracker.observe(&input.sample, actual_class);
-                new_coverage = options.simfuzz_mode.combine_novelty(new_coverage, outcome.novel);
-                outcome.novel
+                if let Some(isa) = self.replay_isa {
+                    let outcome = state.simfuzz_tracker.observe(&input.sample, actual_class, isa);
+                    new_coverage = options.simfuzz_mode.combine_novelty(new_coverage, outcome.novel);
+                    outcome.novel
+                } else {
+                    0
+                }
             } else {
                 0
             };
@@ -622,20 +645,27 @@ impl<'a> CampaignOutput<'a> {
                         && !known
                         && class >= state.initial_classes_len
                         && state.entries[class].is_empty();
-                    (regression || credible || dynamic_unseeded) && effective && certified_sample.is_some()
+                    (regression || credible || dynamic_unseeded)
+                        && effective
+                        && (certified_sample.is_some() || hw_only_sample.is_some())
                 })
                 .and_then(|class| {
-                    let (sample, key) = certified_sample.as_ref().expect("新增语料必须先认证");
+                    let ((sample, key), is_hw_only) = if input.hardware_only {
+                        (hw_only_sample.as_ref().expect("硬件专用样本必须有效"), true)
+                    } else {
+                        (certified_sample.as_ref().expect("新增正式语料必须先认证"), false)
+                    };
                     state.keys.insert(*key).then(|| {
                         let origin = if regression { "known_bug_seed" } else { "novel" };
                         let id = format!("mutant:{index}");
-                        let slots = crate::isarch::fuzz::shadow::flush_slots(sample, self.replay_isa);
+                        let slots = if is_hw_only { None } else { admitted_flush_slots };
                         let parent_smt_eligible = input
                             .parent_entry
                             .and_then(|(p, e)| state.entries.get(p).and_then(|v| v.get(e)))
                             .is_some_and(|entry| entry.smt_parent_eligible);
-                        let smt_parent_eligible = (input.record["actual_certified"] == true
-                            || (input.record["operator"] == "S" && parent_smt_eligible))
+                        let smt_parent_eligible = !is_hw_only
+                            && (input.record["actual_certified"] == true
+                                || (input.record["operator"] == "S" && parent_smt_eligible))
                             && !super::is_hardware_only_sample(sample);
                         let mut new_entry =
                             CorpusEntry::new(sample.clone(), id.clone(), origin, slots, smt_parent_eligible);
@@ -647,7 +677,11 @@ impl<'a> CampaignOutput<'a> {
                         if class >= state.initial_classes_len {
                             state.dynamic_classes_admitted.insert(class);
                         }
-                        state.admitted += 1;
+                        if is_hw_only {
+                            state.hw_only_admitted += 1;
+                        } else {
+                            state.admitted += 1;
+                        }
                         #[cfg(feature = "fuzz-divefuzz")]
                         if divefuzz_novel > 0 {
                             state.divefuzz_cache.record_admitted();
@@ -656,7 +690,7 @@ impl<'a> CampaignOutput<'a> {
                         if simfuzz_novel > 0 {
                             state.simfuzz_tracker.record_admitted();
                         }
-                        (sample, id, origin)
+                        (sample.clone(), id, origin, is_hw_only)
                     })
                 });
             if effective {
@@ -677,16 +711,23 @@ impl<'a> CampaignOutput<'a> {
         };
 
         let mut rows = self.report.rows(&input.sample, &input.record, input.judged.as_ref());
-        if let Some((sample, id, origin)) = added {
-            rows.insert(CORPUS, json!(sample));
-            rows.insert(
-                ADMISSIONS,
-                json!({"sample_id":sample.sample_id,"identity":identity,"input_id":id,
-                "origin":origin,"parent":input.record["parent_corpus_entry"]}),
-            );
+        if let Some((sample, id, origin, is_hw_only)) = added {
+            if is_hw_only {
+                // 硬件专用变异样本仅归档写入独立文件，不参与正式 SMT 恢复，严禁污染 corpus.jsonl。
+                rows.insert(HW_ONLY_CORPUS, json!(sample));
+            } else {
+                rows.insert(CORPUS, json!(sample));
+                rows.insert(
+                    ADMISSIONS,
+                    json!({"sample_id":sample.sample_id,"identity":identity,"input_id":id,
+                    "origin":origin,"parent":input.record["parent_corpus_entry"]}),
+                );
+            }
         }
-        if let Some(certificate) = &input.certificate {
-            rows.insert("certified.jsonl", certificate.clone());
+        if !input.hardware_only {
+            if let Some(certificate) = &input.certificate {
+                rows.insert("certified.jsonl", certificate.clone());
+            }
         }
         let summary = json!({"sample_id":index,"new_coverage":new_coverage,"new_bug":new_bug,
             "novel":new_coverage != 0 || new_bug,"feature":model,"finding":finding,
@@ -739,7 +780,7 @@ impl<'a> CampaignOutput<'a> {
         }
         self.report.accumulate(&rows["ledger.jsonl"]);
         self.attempts += 1;
-        self.certified += usize::from(input.certificate.is_some());
+        self.certified += usize::from(!input.hardware_only && input.certificate.is_some());
         drop(reservation);
         self.stages.update_corpus.record(input.extraction + started.elapsed());
     }

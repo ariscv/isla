@@ -166,13 +166,10 @@ fn extract_execution_observations(
         judged.and_then(|row| row.get("sample")).and_then(|s| serde_json::from_value::<Sample>(s.clone()).ok());
     let s = concrete_sample.as_ref().unwrap_or(sample);
 
-    // 1. Instruction / clause / PC context hash
+    // 1. Instruction / clause context hash (model-agnostic: avoids assuming specific PC register names)
     let clause_h = fnv1a_64(s.clause_id.as_bytes());
     let enc_h = s.pre_registers.get("$encoding").map(fingerprint_reg_value).unwrap_or(0);
-    let pre_pc =
-        s.pre_registers.get("PC").or_else(|| s.pre_registers.get("pc")).map(fingerprint_reg_value).unwrap_or(0);
-    let context_hash =
-        mix64(clause_h ^ s.path_signature.rotate_left(13) ^ enc_h.rotate_left(29) ^ pre_pc.rotate_left(7));
+    let context_hash = mix64(clause_h ^ s.path_signature.rotate_left(13) ^ enc_h.rotate_left(29));
 
     let mut obs: Vec<(u64, u64)> = Vec::new();
 
@@ -253,14 +250,11 @@ fn extract_execution_observations(
     }
 
     // Fallback: if no explicit post-state or hardware writebacks were present (e.g. hardware_only
-    // sample before difftest), fold pre-register operand fingerprint so every execution still yields
-    // a deterministic state hash.
+    // sample before difftest), fold all pre_registers deterministically (model-agnostic).
     if obs.is_empty() {
         for (reg, pre_val) in &s.pre_registers {
-            if reg.starts_with('x') || reg.starts_with('f') || reg == "$encoding" {
-                let tag = mix64(0x0500_0001 ^ fnv1a_64(reg.as_bytes()));
-                obs.push((tag, fingerprint_reg_value(pre_val)));
-            }
+            let tag = mix64(0x0500_0001 ^ fnv1a_64(reg.as_bytes()));
+            obs.push((tag, fingerprint_reg_value(pre_val)));
         }
     }
 

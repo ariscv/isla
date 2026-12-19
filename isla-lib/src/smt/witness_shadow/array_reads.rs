@@ -18,7 +18,7 @@ pub(super) unsafe fn verify_or_complete_array_reads<'ctx>(
 
 pub(super) unsafe fn verify_array_reads(ctx: &Context, source: Z3_model, root: Z3_ast) -> Option<ModelCopy<'_>> {
     match evaluate_bool(ctx, source, root, false) {
-        Some(true) => verify_completed_model(copy_model(ctx, source), root),
+        Some(true) => verify_completed_model(copy_witness_model(ctx, source)?, root),
         Some(false) => None,
         None => verify_unresolved(ctx, source, root),
     }
@@ -30,11 +30,9 @@ pub(super) unsafe fn verify_completed_model(model: ModelCopy<'_>, root: Z3_ast) 
 }
 
 unsafe fn verify_unresolved(ctx: &Context, source: Z3_model, root: Z3_ast) -> Option<ModelCopy<'_>> {
-    if program_control::stopping() {
-        return None;
-    }
+    z3_timeout::check_query().ok()?;
     // 开启模型补全会写入默认解释。保留原模型用于部分求值，以识别真正缺失的数组。
-    if let Some(model) = verify_completed_model(copy_model(ctx, source), root) {
+    if let Some(model) = verify_completed_model(copy_witness_model(ctx, source)?, root) {
         return Some(model);
     }
     complete_array_reads(ctx, source, root)
@@ -50,9 +48,7 @@ unsafe fn find_violated_conjunct(ctx: &Context, source: Z3_model, root: Z3_ast) 
     let mut seen = HashSet::new();
     let mut term = root;
     loop {
-        if program_control::stopping() {
-            return None;
-        }
+        z3_timeout::check_query().ok()?;
         if seen.insert(term) {
             match application(z3, term) {
                 Some((app, kind)) if kind == decl_kind::AND => {
@@ -101,9 +97,7 @@ pub(super) unsafe fn complete_array_reads<'ctx>(
     let mut assignments = HashMap::new();
     let mut cells: Vec<Cell<'ctx>> = Vec::new();
     for part in query::flatten_connective(z3, &[root], decl_kind::AND)?.into_iter().rev() {
-        if program_control::stopping() {
-            return None;
-        }
+        z3_timeout::check_query().ok()?;
         let residual = owned_ast(ctx, evaluate_ast(ctx, source, part, false)?);
         let truth = Z3_get_bool_value(z3, residual.z3_ast);
         if truth == Z3_L_TRUE {
@@ -143,15 +137,13 @@ pub(super) unsafe fn complete_array_reads<'ctx>(
             cell.slices.push((lo, value));
         }
     }
-    if cells.is_empty() || program_control::stopping() {
+    if cells.is_empty() || z3_timeout::check_query().is_err() {
         return None;
     }
 
     let mut arrays = HashMap::new();
     for Cell { decl, select, index, slices } in cells {
-        if program_control::stopping() {
-            return None;
-        }
+        z3_timeout::check_query().ok()?;
         let width = select.bv_width().unwrap();
         let has_interp = Z3_model_has_interp(z3, source, decl);
         let array = arrays.entry(decl).or_insert_with(|| {
@@ -181,7 +173,7 @@ pub(super) unsafe fn complete_array_reads<'ctx>(
             };
         *array = owned_ast(ctx, Z3_mk_store(z3, array.z3_ast, index.z3_ast, value.z3_ast));
     }
-    let model = copy_model(ctx, source);
+    let model = copy_witness_model(ctx, source)?;
     for (decl, array) in arrays {
         Z3_add_const_interp(z3, model.model, decl, array.z3_ast);
     }
@@ -270,7 +262,7 @@ unsafe fn has_read_slice(z3: Z3_context, mut field: Z3_ast) -> bool {
         if kind != decl_kind::EXTRACT {
             break (app, kind);
         }
-        if program_control::stopping() {
+        if z3_timeout::check_query().is_err() {
             return false;
         }
         field = Z3_get_app_arg(z3, app, 0);
@@ -284,7 +276,7 @@ unsafe fn has_read_slice(z3: Z3_context, mut field: Z3_ast) -> bool {
     let mut pending: Vec<_> = (0..Z3_get_app_num_args(z3, app)).map(|i| Z3_get_app_arg(z3, app, i)).collect();
     let mut visited = HashSet::new();
     while let Some(field) = pending.pop() {
-        if program_control::stopping() {
+        if z3_timeout::check_query().is_err() {
             return false;
         }
         if !visited.insert(field) {
@@ -312,9 +304,7 @@ unsafe fn read_slices<'ctx>(
     let mut pending = vec![(field, 0, value)];
     let mut reads = Vec::new();
     while let Some((field, lo, value)) = pending.pop() {
-        if program_control::stopping() {
-            return None;
-        }
+        z3_timeout::check_query().ok()?;
         if let Some((inner, offset, _)) = extract_bitfield(z3, field) {
             pending.push((inner, lo + offset, value));
             continue;

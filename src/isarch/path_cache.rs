@@ -2,6 +2,8 @@
 mod dag_export;
 pub use dag_export::export_cache;
 #[cfg(test)]
+use isla_lib::smt::{Context, Solver};
+#[cfg(test)]
 #[path = "path_cache_memory_write_tests.rs"]
 mod memory_write_tests;
 #[cfg(test)]
@@ -705,7 +707,7 @@ use isla_lib::{
         samples::fast::FastFacts,
     },
     ir::{Name, SharedState},
-    smt::{Config, Context, Solver, Sym},
+    smt::{Config, ManagedContext, Sym},
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1302,19 +1304,18 @@ fn capture_path<B: BV>(path: &ResidentPath<B>, checkpoint: dto::CheckpointData, 
 }
 
 pub fn analyze<B: BV>(paths: &[ResidentPath<B>], timing: &mut Timing) -> Vec<FastFacts> {
-    let mut config = Config::new();
-    config.set_param_value("model", "true");
-    let context = Context::new(config);
+    let mut context = ManagedContext::new(Config::for_model());
     paths
         .iter()
         .map(|path| {
             let started = Instant::now();
-            let mut solver = Solver::from_checkpoint(&context, path.checkpoint.clone());
-            timing.facts_replay_seconds += started.elapsed().as_secs_f64();
-            let started = Instant::now();
-            let facts = FastFacts::analyze(&path.path, &mut solver, &path.records).expect("路径静态事实分析失败");
-            timing.facts_seconds += started.elapsed().as_secs_f64();
-            facts
+            context.with_solver(&path.checkpoint, |solver| {
+                timing.facts_replay_seconds += started.elapsed().as_secs_f64();
+                let started = Instant::now();
+                let facts = FastFacts::analyze(&path.path, solver, &path.records).expect("路径静态事实分析失败");
+                timing.facts_seconds += started.elapsed().as_secs_f64();
+                facts
+            })
         })
         .collect()
 }

@@ -15,10 +15,10 @@ use isla_lib::{
     error::{ExecError, SmtError},
     executor::{
         program_control,
-        samples::{fast::FastFacts, Sample},
+        samples::{fast::FastFacts, mutation::ExhaustionReason, Sample},
     },
     ir::SharedState,
-    smt::{Config, Context, Solver},
+    smt::{Config, Context, ManagedContext, ScopeAction, ScopeBudget},
 };
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -86,7 +86,27 @@ impl FeedbackScheduler {
 }
 
 const SHADOW_EXHAUST_LIMIT: usize = 16;
+#[allow(dead_code)]
+const HW_MUTATION_DUPLICATE_LIMIT: usize = 32;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum MutationOperator {
+    Smt,
+    #[cfg(feature = "fuzz-ablation")]
+    GenericMut,
+    #[cfg(feature = "fuzz-drvfuzz")]
+    DrvFuzz,
+    #[cfg(feature = "fuzz-simfuzz")]
+    SimFuzz,
+}
+
+impl MutationOperator {
+    fn requires_smt_parent(self) -> bool {
+        matches!(self, Self::Smt)
+    }
+}
+
+#[cfg_attr(test, derive(Clone))]
 struct CorpusEntry {
     sample: Sample,
     input_id: String,
@@ -96,7 +116,10 @@ struct CorpusEntry {
     born_from_near: bool,
     last_jump_near: bool,
     stale_near_streak: usize,
+    seed_direct_sent: bool,
     shadow_failures: usize,
+    #[allow(dead_code)]
+    hw_mut_failures: BTreeMap<MutationOperator, usize>,
     selections: usize,
     children_executed: usize,
     children_novel_buckets: usize,
@@ -106,7 +129,11 @@ struct CorpusEntry {
 }
 
 pub(super) fn is_hardware_only_sample(sample: &Sample) -> bool {
-    sample.ret_val == "Ext_CSR_Check_Failure(())" && sample.post_registers.is_empty()
+    matches!(
+        &sample.terminal,
+        isla_lib::executor::samples::Terminal::SailException { throw_location }
+            if throw_location == "hardware_only"
+    )
 }
 
 impl CorpusEntry {
@@ -126,34 +153,15 @@ impl CorpusEntry {
             born_from_near: false,
             last_jump_near: false,
             stale_near_streak: 0,
+            seed_direct_sent: false,
             shadow_failures: 0,
+            hw_mut_failures: BTreeMap::new(),
             selections: 0,
             children_executed: 0,
             children_novel_buckets: 0,
             children_vector_gain: [0.0; CORE_SUBSPACE_COUNT],
             children_known_bugs: 0,
             children_new_disagreements: 0,
-        }
-    }
-
-    #[cfg(test)]
-    fn clone_for_test(&self) -> Self {
-        Self {
-            sample: self.sample.clone(),
-            input_id: self.input_id.clone(),
-            origin: self.origin,
-            flush_slots: self.flush_slots,
-            smt_parent_eligible: self.smt_parent_eligible,
-            born_from_near: self.born_from_near,
-            last_jump_near: self.last_jump_near,
-            stale_near_streak: self.stale_near_streak,
-            shadow_failures: self.shadow_failures,
-            selections: self.selections,
-            children_executed: self.children_executed,
-            children_novel_buckets: self.children_novel_buckets,
-            children_vector_gain: self.children_vector_gain,
-            children_known_bugs: self.children_known_bugs,
-            children_new_disagreements: self.children_new_disagreements,
         }
     }
 }
@@ -215,7 +223,6 @@ pub fn neighbors(parent: &ClassIdentity, classes: &[ClassIdentity], hits: &[usiz
     candidates.into_iter().map(|(_, _, index)| index).collect()
 }
 
-#[cfg(test)]
 fn targets_by_path(classes: &[ClassIdentity]) -> BTreeMap<(&str, u64), Vec<usize>> {
     let mut targets = BTreeMap::<_, Vec<_>>::new();
     for (index, class) in classes.iter().enumerate() {
@@ -316,7 +323,7 @@ impl StopProgress {
     }
 }
 
-type MutationKey = (usize, usize, usize);
+type MutationKey = (usize, usize, usize, MutationOperator);
 
 struct Schedule {
     classes: Vec<ClassIdentity>,
@@ -357,7 +364,10 @@ struct Schedule {
     exhausted: BTreeSet<MutationKey>,
     rounds: RoundProgress,
     progress: StopProgress,
+    /// 正式认证并进入 SMT 语料（corpus.jsonl）的接纳计数。
     admitted: usize,
+    /// 硬件专用归档语料（hardware-only-corpus.jsonl）的接纳计数（不进入正式恢复）。
+    hw_only_admitted: usize,
     shadow_enabled: bool,
     #[cfg(feature = "fuzz-drvfuzz")]
     drvfuzz_mode: super::drvfuzz::DrvFuzzMode,
@@ -419,6 +429,7 @@ impl Schedule {
             rounds: RoundProgress::new(classes),
             progress: StopProgress::new(now),
             admitted: 0,
+            hw_only_admitted: 0,
             shadow_enabled: false,
             #[cfg(feature = "fuzz-drvfuzz")]
             drvfuzz_mode: super::drvfuzz::DrvFuzzMode::Off,
@@ -652,6 +663,7 @@ impl Schedule {
                     };
                     let flush_boost = if !simfuzz_only
                         && !drvfuzz_only
+                        && !divefuzz_only
                         && self.shadow_enabled
                         && self.entries[index].iter().any(|e| e.flush_slots.is_some())
                     {
@@ -690,8 +702,8 @@ impl Schedule {
         }
     }
 
-    fn eligible(&self, parent: usize, entry: usize, target: usize, quota: Option<usize>) -> bool {
-        !self.exhausted.contains(&(parent, entry, target))
+    fn eligible(&self, parent: usize, entry: usize, target: usize, op: MutationOperator, quota: Option<usize>) -> bool {
+        !self.exhausted.contains(&(parent, entry, target, op))
             && (target == parent || quota.is_none_or(|quota| self.hits[target] < quota))
     }
 
@@ -706,11 +718,12 @@ impl Schedule {
         &self,
         parent: usize,
         targets: &[usize],
+        op: MutationOperator,
         quota: Option<usize>,
         shadow_enabled: bool,
-        require_smt_eligible: bool,
         feedback_none: bool,
     ) -> Option<usize> {
+        let require_smt_eligible = op.requires_smt_parent();
         let candidates = (0..self.entries[parent].len()).filter(|&entry| {
             let item = &self.entries[parent][entry];
             if require_smt_eligible && !item.smt_parent_eligible {
@@ -718,7 +731,8 @@ impl Schedule {
             }
             (require_smt_eligible && self.shadow_eligible(parent, entry, shadow_enabled))
                 || targets.iter().any(|&target| {
-                    self.eligible(parent, entry, target, quota) && !self.generating.contains(&(parent, entry, target))
+                    self.eligible(parent, entry, target, op, quota)
+                        && !self.generating.contains(&(parent, entry, target, op))
                 })
         });
         if self.feedback.mode.is_vector() {
@@ -755,13 +769,15 @@ impl Schedule {
         targets: &[usize],
         quota: Option<usize>,
         shadow_enabled: bool,
-        allow_non_smt_parents: bool,
+        enabled_ops: &[MutationOperator],
     ) -> bool {
         (0..self.entries[parent].len()).any(|entry| {
             let smt_ok = self.entries[parent][entry].smt_parent_eligible;
             self.shadow_eligible(parent, entry, shadow_enabled)
-                || ((smt_ok || allow_non_smt_parents)
-                    && targets.iter().any(|&target| self.eligible(parent, entry, target, quota)))
+                || enabled_ops.iter().copied().any(|op| {
+                    (!op.requires_smt_parent() || smt_ok)
+                        && targets.iter().any(|&target| self.eligible(parent, entry, target, op, quota))
+                })
         })
     }
 }
@@ -799,10 +815,43 @@ struct CampaignSchedule {
     state: Mutex<Schedule>,
     changed: Condvar,
     producer_stop: ProducerStop,
+    deadline_reached: std::sync::atomic::AtomicBool,
     campaign_started: Instant,
 }
 
 impl CampaignSchedule {
+    fn deadline_exceeded(&self, options: &Options) -> bool {
+        if self.deadline_reached.load(std::sync::atomic::Ordering::Acquire) {
+            return true;
+        }
+        if options
+            .time_limit_seconds
+            .is_some_and(|limit| self.campaign_started.elapsed() >= Duration::from_secs(limit as u64))
+        {
+            self.trigger_deadline();
+            return true;
+        }
+        false
+    }
+
+    fn trigger_deadline(&self) {
+        if !self.deadline_reached.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.producer_stop.stop(&self.changed, "time-limit");
+            // 通过 campaign 独立软停止与求解中断打断在途 Z3 求解，不调用 cancel_internal() 污染全局停止原因。
+            program_control::request_soft_stop();
+        }
+    }
+
+    fn claim_seed(&self, sample: &Sample, signature: u64, (class, entry): (usize, usize)) -> bool {
+        let key = corpus::input_key_on_path(sample, signature);
+        let mut state = self.state.lock().unwrap();
+        if state.entries[class][entry].seed_direct_sent || !state.candidates.insert(key) {
+            return false;
+        }
+        state.entries[class][entry].seed_direct_sent = true;
+        true
+    }
+
     fn claim_candidate(&self, sample: &Sample, signature: u64) -> bool {
         // 变异器清除了未认证样本的路径签名，键仍须按目标路径隔离。哈希计算留在锁外。
         let key = corpus::input_key_on_path(sample, signature);
@@ -819,12 +868,15 @@ impl CampaignSchedule {
 
     fn stop_if_ready(&self, state: &Schedule, options: &Options, classes: &[ClassIdentity]) {
         let feedback_enabled = options.feedback != FeedbackSelection::None;
-        let reason = if options.budget.is_some_and(|budget| state.progress.completed >= budget) {
-            Some("budget-exhausted")
-        } else if options
+        if options
             .time_limit_seconds
             .is_some_and(|limit| self.campaign_started.elapsed() >= Duration::from_secs(limit as u64))
         {
+            self.trigger_deadline();
+        }
+        let reason = if options.budget.is_some_and(|budget| state.progress.completed >= budget) {
+            Some("budget-exhausted")
+        } else if self.deadline_reached.load(std::sync::atomic::Ordering::Acquire) {
             Some("time-limit")
         } else {
             state
@@ -878,16 +930,15 @@ struct Reservation {
 }
 
 impl Reservation {
-    fn generated(&mut self, exhausted: Option<(Option<usize>, bool, bool, bool)>) {
+    fn generated(&mut self, exhausted: Option<(&[usize], Option<usize>, bool, bool, &[MutationOperator])>) {
         if let Some(key) = self.mutation.take() {
             let mut state = self.schedule.state.lock().unwrap_or_else(|poison| poison.into_inner());
             assert!(state.generating.remove(&key));
-            if let Some((quota, has_control, shadow_enabled, allow_non_smt_parents)) = exhausted {
+            if let Some((targets, quota, has_control, shadow_enabled, enabled_ops)) = exhausted {
                 assert!(state.exhausted.insert(key));
                 let parent = key.0;
-                let targets = state.targets_for_class(parent);
                 state.rounds.active[parent] =
-                    has_control || state.has_eligible(parent, &targets, quota, shadow_enabled, allow_non_smt_parents);
+                    has_control || state.has_eligible(parent, targets, quota, shadow_enabled, enabled_ops);
                 state.rounds.advance();
             }
             self.schedule.changed.notify_all();
@@ -916,6 +967,7 @@ struct Prepared {
     record: Value,
     judged: Option<Value>,
     certificate: Option<Value>,
+    hardware_only: bool,
     feature: Option<Feature>,
     extraction: Duration,
     parent_entry: Option<(usize, usize)>,
@@ -946,6 +998,8 @@ enum Scheduled {
         job: Job,
         parent_entry: (usize, usize),
         target_index: usize,
+        #[allow(dead_code)]
+        operator: MutationOperator,
         #[cfg(feature = "fuzz-mab")]
         mab_arm: Option<super::mab::MutationArm>,
     },
@@ -1036,7 +1090,7 @@ fn consume(
         }
         let mut progressed = false;
         if let Some(hardware) = hardware.as_mut() {
-            if difftest::cancelled_requested() || schedule.producer_stop.reason() == Some("time-limit") {
+            if difftest::cancelled_requested() || schedule.deadline_exceeded(options) {
                 hardware.cancel();
             }
             if let Some((index, result)) = hardware.try_recv() {
@@ -1066,7 +1120,10 @@ fn consume(
                         submission.input.assign_sample_id(index as u64);
                         match (hardware.as_mut(), &submission.input.judged) {
                             (Some(hardware), Some(row)) => {
-                                assert!(submission.input.certificate.is_some(), "上硬件前必须认证");
+                                assert!(
+                                    submission.input.certificate.is_some() || submission.input.hardware_only,
+                                    "正式 SMT 样本上硬件前必须认证"
+                                );
                                 let sample = serde_json::from_value(row["sample"].clone()).unwrap();
                                 let started = Instant::now();
                                 if hardware.submit_one(index, sample) {
@@ -1107,7 +1164,10 @@ fn consume(
         }
         let stall_seconds =
             options.stall_seconds.filter(|_| prepared.is_some() && options.feedback != FeedbackSelection::None);
-        let time_limit = options.time_limit_seconds.filter(|_| prepared.is_some());
+        // 即使其他停止原因（如 stop-on-bugs）先触发并清空 prepared，仍持续执行 --fuzz-time-limit 硬截止检查。
+        let time_limit = options
+            .time_limit_seconds
+            .filter(|_| !schedule.deadline_reached.load(std::sync::atomic::Ordering::Acquire));
         let timeout = match (stall_seconds, time_limit) {
             (Some(s), Some(t)) => {
                 let state = schedule.state.lock().unwrap();
@@ -1201,9 +1261,10 @@ pub(super) fn run<B: BV>(
     if let Some(warning) = budget_warning(options.budget, corpus.len()) {
         eprintln!("{warning}");
     }
-    let isa = options.difftest.as_ref().map(|selection| selection.platform.isa()).or_else(|| target.sample_isa());
     let replay_isa = options.difftest.as_ref().map(|selection| selection.platform.isa());
+    let isa = replay_isa.or_else(|| target.sample_isa());
     let classes = directory.classes.keys().cloned().collect::<Vec<_>>();
+    let targets_by_path = targets_by_path(&classes);
     let dag_catalog = super::path_jump::DagCatalog::from_paths(paths);
     let paths_by_key =
         paths.iter().map(|path| ((path.clause_id.as_str(), path.signature), path)).collect::<BTreeMap<_, _>>();
@@ -1220,13 +1281,22 @@ pub(super) fn run<B: BV>(
     let simfuzz_allow_shadow = !options.simfuzz_mode.is_only();
     #[cfg(not(feature = "fuzz-simfuzz"))]
     let simfuzz_allow_shadow = true;
+    #[cfg(feature = "fuzz-divefuzz")]
+    let divefuzz_allow_shadow = !options.divefuzz_mode.is_only();
+    #[cfg(not(feature = "fuzz-divefuzz"))]
+    let divefuzz_allow_shadow = true;
     let want_shadow = ablation_shadow
         && options.shadow_prob != Some(0)
         && drvfuzz_allow_shadow
         && simfuzz_allow_shadow
-        && options.difftest.is_some();
-    let shadow_catalog =
-        if want_shadow { ShadowCatalog::from_paths(paths, shared, threads) } else { ShadowCatalog::empty() };
+        && divefuzz_allow_shadow
+        && options.difftest.is_some()
+        && isa.is_some();
+    let shadow_catalog = if want_shadow {
+        ShadowCatalog::from_paths(paths, shared, threads, isa.expect("Shadow 需要 ISA 能力实现"))
+    } else {
+        ShadowCatalog::empty()
+    };
     let shadow_enabled = want_shadow && shadow_catalog.has_candidates();
 
     let mut supported = options.difftest.as_ref().map_or_else(Vec::new, Selection::supported_feedback);
@@ -1236,9 +1306,18 @@ pub(super) fn run<B: BV>(
     let selection = options.feedback.supported(&supported);
     let feedback = FeedbackState::with_mode(&selection, options.feedback_mode);
     let difftest_path = options.output.join("difftest");
-    let (mut writer, mut state, history_max) =
-        CampaignOutput::open(options, isa, directory, corpus, &classes, feedback, &selection, history, Instant::now());
-    state.dag_guided_sched = options.path_jump_mode.is_dag_guided();
+    let (mut writer, mut state, history_max) = CampaignOutput::open(
+        options,
+        isa,
+        directory,
+        corpus,
+        &classes,
+        feedback,
+        &selection,
+        history,
+        Instant::now(),
+        shadow_enabled,
+    );
     state.init_dag(&dag_catalog, directory);
     state.shadow_enabled = shadow_enabled;
     let next_id = usize::try_from(super::report::next_sample_id(&options.output, &difftest_path, corpus, history_max))
@@ -1277,7 +1356,7 @@ pub(super) fn run<B: BV>(
     let drvfuzz_only_mode = false;
     #[cfg(feature = "fuzz-drvfuzz")]
     let drvfuzz_hybrid_possible = options.drvfuzz_mode.is_hybrid() && options.difftest.is_some();
-    #[cfg(not(feature = "fuzz-drvfuzz"))]
+    #[cfg(all(feature = "fuzz-simfuzz", not(feature = "fuzz-drvfuzz")))]
     let drvfuzz_hybrid_possible = false;
     #[cfg(feature = "fuzz-divefuzz")]
     let divefuzz_only_mode = options.divefuzz_mode.is_only();
@@ -1289,14 +1368,35 @@ pub(super) fn run<B: BV>(
     let simfuzz_only_mode = false;
     #[cfg(feature = "fuzz-simfuzz")]
     let simfuzz_hybrid_possible = options.simfuzz_mode.is_hybrid() && options.difftest.is_some();
-    #[cfg(not(feature = "fuzz-simfuzz"))]
-    let simfuzz_hybrid_possible = false;
     let external_only = drvfuzz_only_mode || divefuzz_only_mode || simfuzz_only_mode;
-    let allow_non_smt_parents = concrete_only_mode
-        || drvfuzz_only_mode
-        || drvfuzz_hybrid_possible
-        || simfuzz_only_mode
-        || simfuzz_hybrid_possible;
+    let enabled_ops: Vec<MutationOperator> = {
+        let mut ops = Vec::new();
+        #[cfg(feature = "fuzz-ablation")]
+        if concrete_only_mode {
+            ops.push(MutationOperator::GenericMut);
+        }
+        #[cfg(feature = "fuzz-drvfuzz")]
+        if drvfuzz_only_mode {
+            ops.push(MutationOperator::DrvFuzz);
+        }
+        #[cfg(feature = "fuzz-simfuzz")]
+        if simfuzz_only_mode {
+            ops.push(MutationOperator::SimFuzz);
+        }
+        if ops.is_empty() {
+            ops.push(MutationOperator::Smt);
+            #[cfg(feature = "fuzz-drvfuzz")]
+            if drvfuzz_hybrid_possible {
+                ops.push(MutationOperator::DrvFuzz);
+            }
+            #[cfg(feature = "fuzz-simfuzz")]
+            if simfuzz_hybrid_possible {
+                ops.push(MutationOperator::SimFuzz);
+            }
+        }
+        ops
+    };
+    let enabled_ops = &enabled_ops[..];
     let path_jump_active = options.path_jump_mode.is_enabled() && !concrete_only_mode && !external_only;
     let quota = options
         .budget
@@ -1311,7 +1411,7 @@ pub(super) fn run<B: BV>(
                 state.rounds.active[parent] = control_classes.contains(&parent)
                     || (options.control_percent < 100
                         && (has_path_parent
-                            || state.has_eligible(parent, &targets, quota, shadow_enabled, allow_non_smt_parents)));
+                            || state.has_eligible(parent, &targets, quota, shadow_enabled, enabled_ops)));
             }
             state.rounds.needs_refresh = false;
             state.rounds.advance();
@@ -1322,7 +1422,8 @@ pub(super) fn run<B: BV>(
         options.budget.map(|budget| budget - ((budget as u128 * options.control_percent as u128) / 100) as usize);
     let model_cancellation = options.difftest.is_none().then(difftest::CampaignCancellation::new);
     let mut hardware = options.difftest.clone().map(|settings| settings.start(&options.output, selection.clone()));
-    let program_checks = program_control::active();
+    let _soft_stop_guard = program_control::SoftStopGuard::new();
+    let program_checks = program_control::active() || options.time_limit_seconds.is_some();
     let producer_threads =
         options.fuzz_producers.unwrap_or_else(|| threads.max(1).min(options.budget.unwrap_or(threads.max(1)).max(1)));
     let workers = options.difftest.as_ref().map_or(threads, Selection::workers);
@@ -1336,6 +1437,7 @@ pub(super) fn run<B: BV>(
         state: Mutex::new(state),
         changed: Condvar::new(),
         producer_stop: ProducerStop::default(),
+        deadline_reached: std::sync::atomic::AtomicBool::new(false),
         campaign_started: started,
     });
     let stop_listener = program_control::StopListener::new({
@@ -1350,6 +1452,8 @@ pub(super) fn run<B: BV>(
     let (preparation, hardware_seconds, panic) = std::thread::scope(|scope| {
         let classes = &classes;
         let dag_catalog = &dag_catalog;
+        let targets_by_path = &targets_by_path;
+        let paths_by_key = &paths_by_key;
         #[cfg(feature = "fuzz-ablation")]
         let shadow_growth = {
             let mut g = options
@@ -1358,10 +1462,7 @@ pub(super) fn run<B: BV>(
                 .map(|d| super::shadow::ShadowGrowthConfig::from_harness(&d.platform.config().harness))
                 .unwrap_or_default();
             if !options.ablation.auto_grow {
-                g.initial_max_len = 4;
-                g.max_len = 4;
-                g.initial_max_prefix = 2;
-                g.max_prefix = 2;
+                g = g.frozen_initial();
             }
             g
         };
@@ -1380,103 +1481,106 @@ pub(super) fn run<B: BV>(
         let control_classes = &control_classes;
         let refresh_round = &refresh_round;
         let writer = &mut writer;
+        let hw_stop = hardware.as_ref().map(DifftestExecutor::stop_flag);
         let hardware = &mut hardware;
         #[cfg(test)]
         let test_executor = &test_executor;
+        let (watchdog_stop_tx, watchdog_stop_rx) = crossbeam::channel::bounded::<()>(0);
+        let deadline_watchdog = options.time_limit_seconds.map(|limit_secs| {
+            let hw_stop = hw_stop.clone();
+            scope.spawn(move || {
+                let limit = Duration::from_secs(limit_secs as u64);
+                loop {
+                    let remaining = limit.saturating_sub(schedule.campaign_started.elapsed());
+                    if remaining.is_zero() {
+                        schedule.trigger_deadline();
+                        if let Some(stop) = hw_stop.as_ref() {
+                            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        program_control::interrupt_solves();
+                        if watchdog_stop_rx.recv_timeout(Duration::from_millis(20))
+                            != Err(crossbeam::channel::RecvTimeoutError::Timeout)
+                        {
+                            return;
+                        }
+                    } else if watchdog_stop_rx.recv_timeout(remaining)
+                        != Err(crossbeam::channel::RecvTimeoutError::Timeout)
+                    {
+                        return;
+                    }
+                }
+            })
+        });
         let consumer = scope.spawn(move || {
             let guard = CampaignStopGuard::new(schedule, "consumer-panic");
             let result = consume(options, classes, schedule, writer, hardware, prepared_rx, workers, next_id);
             guard.disarm();
             result
         });
-        let mut producers = Vec::with_capacity(producer_threads);
-        for _ in 0..producer_threads {
-            let prepared_tx = prepared_tx.clone();
-            producers.push(scope.spawn(move || {
-                let guard = CampaignStopGuard::new(schedule, "producer-panic");
-                let _checks = program_control::CheckScope::enter(program_checks);
-                let mut preparation = Preparation::default();
-                const MAX_CACHED_MUTATORS: usize = 4;
-                const MAX_CACHED_SOLVERS: usize = 4;
-                const CONTEXT_RECYCLE_OPS: usize = 4;
-                let trim_allocator = || {
-                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-                    unsafe {
-                        extern "C" {
-                            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
-                        }
-                        malloc_trim(0);
+        let produce = move |prepared_tx: Sender<Submission>| {
+            let guard = CampaignStopGuard::new(schedule, "producer-panic");
+            let _checks = program_control::CheckScope::enter(program_checks);
+            let mut preparation = Preparation::default();
+            let mut context = ManagedContext::new(Config::for_model());
+            let mut histories = BTreeMap::new();
+            let mut batch = |ctx: &Context,
+                             budget: &mut ScopeBudget<'_>,
+                             scan: &mut super::classifier::Classify<'_>| {
+                let mut classify = |sample: &Sample, certified| {
+                    #[cfg(test)]
+                    if paths.is_empty() {
+                        let mut executor = test_executor.lock().unwrap();
+                        executor.submit(vec![(sample.sample_id as usize, sample.clone(), certified)]);
+                        return Ok(executor.drain().pop().unwrap().1);
                     }
+                    let mode = super::classifier::Classification::for_mutant(certified);
+                    scan(sample, mode)
                 };
-                'epoch: loop {
-                    if schedule.producer_stop.requested() || difftest::cancelled_requested() {
-                        break 'epoch;
+                let mut mutators = super::mutator::HotMutators::new(&mut histories);
+                let mut completed_job = false;
+                'produce: loop {
+                    // 在领取下一项任务前统一结算，覆盖重复候选、耗尽和提前 continue 的分支。
+                    if completed_job && budget.record_job() {
+                        return ScopeAction::Recycle;
                     }
-                    let mut recycle_context = false;
-                    {
-                        let mut config = Config::new();
-                        config.set_param_value("model", "true");
-                        let context = Context::new(config);
-                        let mut mutators = BTreeMap::new();
-                        let mut solvers: Vec<Option<Solver<B>>> = (0..paths.len()).map(|_| None).collect();
-                        let mut shadow_solvers = shadow_catalog.new_solver_cache();
-                        let mut epoch_ops: usize = 0;
-                        let classify = |solvers: &mut _, sample: &Sample, certified| {
-                            #[cfg(test)]
-                            if paths.is_empty() {
-                                let mut executor = test_executor.lock().unwrap();
-                                executor.submit(vec![(sample.sample_id as usize, sample.clone(), certified)]);
-                                return Ok(executor.drain().pop().unwrap().1);
-                            }
-                            let cached_solvers: &mut Vec<Option<Solver<_>>> = solvers;
-                            if cached_solvers.iter().filter(|s| s.is_some()).count() >= MAX_CACHED_SOLVERS {
-                                for slot in cached_solvers.iter_mut() {
-                                    *slot = None;
-                                }
-                            }
-                            let mode = super::classifier::Classification::for_mutant(certified);
-                            super::classifier::classify_input(
-                                sample,
-                                mode,
-                                paths,
-                                &context,
-                                cached_solvers,
-                                facts,
-                                shared,
-                                target,
-                            )
-                        };
-                        'produce: loop {
-                            if epoch_ops >= CONTEXT_RECYCLE_OPS {
-                                recycle_context = true;
-                                break 'produce;
-                            }
-                            epoch_ops += 1;
+                    completed_job = true;
                     let (scheduled, cluster_id, mut reservation) = {
                         let mut state = schedule.state.lock().unwrap();
                         loop {
-                            if schedule.producer_stop.requested() || difftest::cancelled_requested() { break 'produce; }
+                            if schedule.producer_stop.requested() || difftest::cancelled_requested() {
+                                break 'produce;
+                            }
                             refresh_round(&mut state);
                             if options.max_rounds.is_some_and(|limit| state.rounds.completed >= limit) {
                                 schedule.stop_if_ready(&state, options, classes);
                             }
-                            if schedule.producer_stop.requested() { break 'produce; }
+                            if schedule.producer_stop.requested() {
+                                break 'produce;
+                            }
                             // 最后一圈只等待已经可能结算该圈的在途结果。
                             let awaiting_final_round = options.max_rounds == Some(state.rounds.completed + 1)
                                 && state.pending != 0
                                 && state.rounds.active.iter().enumerate().all(|(class, &active)| {
                                     !active || state.rounds.served[class] || state.rounds.in_flight[class] != 0
                                 });
-                            if awaiting_final_round || options.budget.is_some_and(|budget| state.progress.completed + state.pending >= budget) {
+                            if awaiting_final_round
+                                || options
+                                    .budget
+                                    .is_some_and(|budget| state.progress.completed + state.pending >= budget)
+                            {
                                 state = schedule.changed.wait(state).unwrap();
                                 continue;
                             }
                             let attempt = state.attempts;
                             let mut rng = random_stream(options.random_seed, &options.scenario, attempt);
-                            let use_control = guided_budget.map_or(attempt % 100 >= (100-options.control_percent) as u64,
-                                |guided| state.progress.completed + state.pending >= guided);
+                            let use_control = guided_budget
+                                .map_or(attempt % 100 >= (100 - options.control_percent) as u64, |guided| {
+                                    state.progress.completed + state.pending >= guided
+                                });
                             let order = state.weighted.as_ref().map_or_else(
-                                || state.baseline.next_batch(state.classes.len()), FeedbackScheduler::order);
+                                || state.baseline.next_batch(state.classes.len()),
+                                FeedbackScheduler::order,
+                            );
                             let mut selected = None;
                             if !use_control && options.control_percent < 100 {
                                 let feedback_none = selection == &FeedbackSelection::None && !external_only;
@@ -1487,8 +1591,14 @@ pub(super) fn run<B: BV>(
                                         };
                                         let base = state.classes[parent].clone();
                                         let can_shadow = state.shadow_eligible(parent, entry, shadow_enabled);
-                                        let within_avail = state.eligible(parent, entry, parent, quota)
-                                            && !state.generating.contains(&(parent, entry, parent));
+                                        let within_avail =
+                                            state.eligible(parent, entry, parent, MutationOperator::Smt, quota)
+                                                && !state.generating.contains(&(
+                                                    parent,
+                                                    entry,
+                                                    parent,
+                                                    MutationOperator::Smt,
+                                                ));
                                         let dag_avail = dag_catalog.has_unexhausted_paths(&state.path_exhausted);
                                         let has_path_move = dag_avail || within_avail;
                                         if !can_shadow && !has_path_move {
@@ -1567,7 +1677,7 @@ pub(super) fn run<B: BV>(
                                             continue;
                                         }
                                         let mutation_reservation =
-                                            plan.is_empty().then_some((parent, entry, parent));
+                                            within_avail.then_some((parent, entry, parent, MutationOperator::Smt));
                                         if is_near {
                                             state.near_jump_dispatches += 1;
                                         } else {
@@ -1597,148 +1707,252 @@ pub(super) fn run<B: BV>(
                                         break;
                                     }
                                 } else {
-                                let drvfuzz_hybrid_sdmodel_slot = drvfuzz_hybrid_possible && attempt % 3 == 0;
-                                let simfuzz_slot_rem = if drvfuzz_hybrid_possible { 1 } else { 0 };
-                                let simfuzz_hybrid_block_slot =
-                                    simfuzz_hybrid_possible && attempt % 3 == simfuzz_slot_rem;
-                                for &parent in &order {
-                                    let base = state.classes[parent].clone();
-                                    let targets = state.targets_for_class(parent);
-                                    let is_available = |state: &Schedule, entry, target| {
-                                        state.eligible(parent, entry, target, quota)
-                                            && !state.generating.contains(&(parent, entry, target))
-                                    };
-                                    let neighbor_list = neighbors(&base, &state.classes, &state.hits);
-
-                                    let smt_entry = state.select_parent_entry(
-                                        parent,
-                                        &targets,
-                                        quota,
-                                        shadow_enabled,
-                                        true,
-                                        feedback_none,
-                                    );
-                                    let any_entry = if allow_non_smt_parents {
-                                        state.select_parent_entry(
-                                            parent,
-                                            &targets,
-                                            quota,
-                                            false,
-                                            false,
-                                            feedback_none,
-                                        )
-                                    } else {
-                                        None
-                                    };
-
-                                    #[cfg(feature = "fuzz-mab")]
-                                    let mab_selection = if options.mab_mode.is_enabled() {
-                                        #[cfg(feature = "fuzz-prelude")]
-                                        let allow_prelude = {
-                                            #[cfg(feature = "fuzz-ablation")]
-                                            {
-                                                options.ablation.prelude_enabled
-                                            }
-                                            #[cfg(not(feature = "fuzz-ablation"))]
-                                            {
-                                                true
-                                            }
+                                    #[cfg(feature = "fuzz-drvfuzz")]
+                                    let drvfuzz_hybrid_sdmodel_slot = drvfuzz_hybrid_possible && attempt % 3 == 0;
+                                    #[cfg(feature = "fuzz-simfuzz")]
+                                    let simfuzz_slot_rem = if drvfuzz_hybrid_possible { 1 } else { 0 };
+                                    #[cfg(feature = "fuzz-simfuzz")]
+                                    let simfuzz_hybrid_block_slot =
+                                        simfuzz_hybrid_possible && attempt % 3 == simfuzz_slot_rem;
+                                    for &parent in &order {
+                                        let base = &classes[parent];
+                                        let targets = &targets_by_path[&base.path_key()];
+                                        let is_available = |state: &Schedule, entry, target, op: MutationOperator| {
+                                            state.eligible(parent, entry, target, op, quota)
+                                                && !state.generating.contains(&(parent, entry, target, op))
                                         };
-                                        #[cfg(not(feature = "fuzz-prelude"))]
-                                        let allow_prelude = false;
+                                        let neighbor_list = neighbors(base, classes, &state.hits);
 
-                                        let mut eligible = Vec::with_capacity(super::mab::MutationArm::COUNT);
-                                        if let Some(se) = smt_entry {
-                                            let se_within = is_available(&state, se, parent);
-                                            let se_neighbor =
-                                                neighbor_list.iter().copied().find(|&t| is_available(&state, se, t));
-                                            let se_shadow = state.shadow_eligible(parent, se, shadow_enabled);
-                                            if se_within {
-                                                eligible.push(super::mab::MutationArm::WithinClass);
-                                            }
-                                            if se_neighbor.is_some() {
-                                                eligible.push(super::mab::MutationArm::Neighbor);
-                                            }
-                                            if se_shadow {
-                                                eligible.push(super::mab::MutationArm::Shadow);
-                                            }
-                                            if allow_prelude && options.difftest.is_some() && se_within {
-                                                eligible.push(super::mab::MutationArm::PreludeWithinClass);
-                                            }
-                                        }
-                                        if drvfuzz_hybrid_possible {
-                                            if let Some(ae) = any_entry {
-                                                if is_available(&state, ae, parent)
-                                                    || neighbor_list.iter().any(|&t| is_available(&state, ae, t))
-                                                {
-                                                    eligible.push(super::mab::MutationArm::SdModel);
-                                                }
-                                            }
-                                        }
-                                        if simfuzz_hybrid_possible {
-                                            if let Some(ae) = any_entry {
-                                                if is_available(&state, ae, parent)
-                                                    || neighbor_list.iter().any(|&t| is_available(&state, ae, t))
-                                                {
-                                                    eligible.push(super::mab::MutationArm::SimFuzz);
-                                                }
-                                            }
-                                        }
-                                        if eligible.is_empty() {
+                                        let smt_entry = if enabled_ops.contains(&MutationOperator::Smt) {
+                                            state.select_parent_entry(
+                                                parent,
+                                                targets,
+                                                MutationOperator::Smt,
+                                                quota,
+                                                shadow_enabled,
+                                                feedback_none,
+                                            )
+                                        } else {
                                             None
+                                        };
+                                        #[cfg(feature = "fuzz-ablation")]
+                                        let generic_entry = if concrete_only_mode {
+                                            state.select_parent_entry(
+                                                parent,
+                                                targets,
+                                                MutationOperator::GenericMut,
+                                                quota,
+                                                false,
+                                                feedback_none,
+                                            )
                                         } else {
-                                            let arm = state.mab.select(&eligible);
-                                            let chosen_entry = if matches!(
-                                                arm,
-                                                super::mab::MutationArm::SdModel | super::mab::MutationArm::SimFuzz
-                                            ) {
-                                                any_entry.expect("MAB SdModel/SimFuzz 臂必须有可用父本")
-                                            } else {
-                                                smt_entry.expect("MAB SMT/Shadow 臂必须有 SMT 可用父本")
-                                            };
-                                            Some((chosen_entry, Some(arm)))
-                                        }
-                                    } else {
-                                        None
-                                    };
-
-                                    #[cfg(feature = "fuzz-mab")]
-                                    let picked = if options.mab_mode.is_enabled() {
-                                        mab_selection
-                                    } else if concrete_only_mode || drvfuzz_only_mode || simfuzz_only_mode {
-                                        any_entry.map(|e| (e, None))
-                                    } else if drvfuzz_hybrid_sdmodel_slot || simfuzz_hybrid_block_slot {
-                                        smt_entry.or(any_entry).map(|e| (e, None))
-                                    } else {
-                                        smt_entry.map(|e| (e, None))
-                                    };
-                                    #[cfg(not(feature = "fuzz-mab"))]
-                                    let picked: Option<(usize, Option<()>)> =
-                                        if concrete_only_mode || drvfuzz_only_mode || simfuzz_only_mode {
-                                            any_entry.map(|e| (e, None))
-                                        } else if drvfuzz_hybrid_sdmodel_slot || simfuzz_hybrid_block_slot {
-                                            smt_entry.or(any_entry).map(|e| (e, None))
+                                            None
+                                        };
+                                        #[cfg(feature = "fuzz-drvfuzz")]
+                                        let drv_entry = if drvfuzz_only_mode || drvfuzz_hybrid_possible {
+                                            state.select_parent_entry(
+                                                parent,
+                                                targets,
+                                                MutationOperator::DrvFuzz,
+                                                quota,
+                                                false,
+                                                feedback_none,
+                                            )
                                         } else {
-                                            smt_entry.map(|e| (e, None))
+                                            None
+                                        };
+                                        #[cfg(feature = "fuzz-simfuzz")]
+                                        let sim_entry = if simfuzz_only_mode || simfuzz_hybrid_possible {
+                                            state.select_parent_entry(
+                                                parent,
+                                                targets,
+                                                MutationOperator::SimFuzz,
+                                                quota,
+                                                false,
+                                                feedback_none,
+                                            )
+                                        } else {
+                                            None
                                         };
 
-                                    if let Some((mut entry, mab_chosen)) = picked {
-                                        #[cfg(not(feature = "fuzz-mab"))]
-                                        let _ = mab_chosen;
-                                        let can_shadow = state.shadow_eligible(parent, entry, shadow_enabled);
-                                        let has_smt_target =
-                                            targets.iter().any(|target| is_available(&state, entry, *target));
+                                        #[cfg(feature = "fuzz-mab")]
+                                        let mab_selection = if options.mab_mode.is_enabled() {
+                                            #[cfg(feature = "fuzz-prelude")]
+                                            let allow_prelude = {
+                                                #[cfg(feature = "fuzz-ablation")]
+                                                {
+                                                    options.ablation.prelude_enabled
+                                                }
+                                                #[cfg(not(feature = "fuzz-ablation"))]
+                                                {
+                                                    true
+                                                }
+                                            };
+                                            #[cfg(not(feature = "fuzz-prelude"))]
+                                            let allow_prelude = false;
 
-                                        let pick_shadow = if let Some(prob) = options.shadow_prob {
-                                            can_shadow
-                                                && prob > 0
-                                                && (!has_smt_target || (rng.next_u64() % 100) < u64::from(prob))
+                                            let mut eligible = Vec::with_capacity(super::mab::MutationArm::COUNT);
+                                            if let Some(se) = smt_entry {
+                                                let se_within = is_available(&state, se, parent, MutationOperator::Smt);
+                                                let se_neighbor = neighbor_list
+                                                    .iter()
+                                                    .copied()
+                                                    .find(|&t| is_available(&state, se, t, MutationOperator::Smt));
+                                                let se_shadow = state.shadow_eligible(parent, se, shadow_enabled);
+                                                if se_within {
+                                                    eligible.push(super::mab::MutationArm::WithinClass);
+                                                }
+                                                if se_neighbor.is_some() {
+                                                    eligible.push(super::mab::MutationArm::Neighbor);
+                                                }
+                                                if se_shadow {
+                                                    eligible.push(super::mab::MutationArm::Shadow);
+                                                }
+                                                if allow_prelude && options.difftest.is_some() && se_within {
+                                                    eligible.push(super::mab::MutationArm::PreludeWithinClass);
+                                                }
+                                            }
+                                            #[cfg(feature = "fuzz-drvfuzz")]
+                                            if drvfuzz_hybrid_possible {
+                                                if let Some(ae) = drv_entry {
+                                                    if is_available(&state, ae, parent, MutationOperator::DrvFuzz)
+                                                        || neighbor_list.iter().any(|&t| {
+                                                            is_available(&state, ae, t, MutationOperator::DrvFuzz)
+                                                        })
+                                                    {
+                                                        eligible.push(super::mab::MutationArm::SdModel);
+                                                    }
+                                                }
+                                            }
+                                            #[cfg(feature = "fuzz-simfuzz")]
+                                            if simfuzz_hybrid_possible {
+                                                if let Some(ae) = sim_entry {
+                                                    if is_available(&state, ae, parent, MutationOperator::SimFuzz)
+                                                        || neighbor_list.iter().any(|&t| {
+                                                            is_available(&state, ae, t, MutationOperator::SimFuzz)
+                                                        })
+                                                    {
+                                                        eligible.push(super::mab::MutationArm::SimFuzz);
+                                                    }
+                                                }
+                                            }
+                                            if eligible.is_empty() {
+                                                None
+                                            } else {
+                                                let arm = state.mab.select(&eligible);
+                                                let (chosen_entry, chosen_op) = match arm {
+                                                    #[cfg(feature = "fuzz-drvfuzz")]
+                                                    super::mab::MutationArm::SdModel => (
+                                                        drv_entry.expect("MAB SdModel 臂必须有可用父本"),
+                                                        MutationOperator::DrvFuzz,
+                                                    ),
+                                                    #[cfg(feature = "fuzz-simfuzz")]
+                                                    super::mab::MutationArm::SimFuzz => (
+                                                        sim_entry.expect("MAB SimFuzz 臂必须有可用父本"),
+                                                        MutationOperator::SimFuzz,
+                                                    ),
+                                                    _ => (
+                                                        smt_entry.expect("MAB SMT/Shadow 臂必须有 SMT 可用父本"),
+                                                        MutationOperator::Smt,
+                                                    ),
+                                                };
+                                                Some((chosen_entry, chosen_op, Some(arm)))
+                                            }
                                         } else {
-                                            #[cfg(feature = "fuzz-mab")]
-                                            {
-                                                if let Some(arm) = mab_chosen {
-                                                    arm == super::mab::MutationArm::Shadow
-                                                } else {
+                                            None
+                                        };
+
+                                        let non_mab_pick = || -> Option<(usize, MutationOperator)> {
+                                            #[cfg(feature = "fuzz-ablation")]
+                                            if concrete_only_mode {
+                                                return generic_entry.map(|e| (e, MutationOperator::GenericMut));
+                                            }
+                                            #[cfg(feature = "fuzz-drvfuzz")]
+                                            if drvfuzz_only_mode {
+                                                return drv_entry.map(|e| (e, MutationOperator::DrvFuzz));
+                                            }
+                                            #[cfg(feature = "fuzz-simfuzz")]
+                                            if simfuzz_only_mode {
+                                                return sim_entry.map(|e| (e, MutationOperator::SimFuzz));
+                                            }
+                                            #[cfg(feature = "fuzz-drvfuzz")]
+                                            if drvfuzz_hybrid_sdmodel_slot {
+                                                if let Some(e) = drv_entry {
+                                                    return Some((e, MutationOperator::DrvFuzz));
+                                                }
+                                            }
+                                            #[cfg(feature = "fuzz-simfuzz")]
+                                            if simfuzz_hybrid_block_slot {
+                                                if let Some(e) = sim_entry {
+                                                    return Some((e, MutationOperator::SimFuzz));
+                                                }
+                                            }
+                                            if let Some(e) = smt_entry {
+                                                return Some((e, MutationOperator::Smt));
+                                            }
+                                            #[cfg(feature = "fuzz-drvfuzz")]
+                                            if drvfuzz_hybrid_possible {
+                                                if let Some(e) = drv_entry {
+                                                    return Some((e, MutationOperator::DrvFuzz));
+                                                }
+                                            }
+                                            #[cfg(feature = "fuzz-simfuzz")]
+                                            if simfuzz_hybrid_possible {
+                                                if let Some(e) = sim_entry {
+                                                    return Some((e, MutationOperator::SimFuzz));
+                                                }
+                                            }
+                                            None
+                                        };
+
+                                        #[cfg(feature = "fuzz-mab")]
+                                        let picked = if options.mab_mode.is_enabled() {
+                                            mab_selection
+                                        } else {
+                                            non_mab_pick().map(|(e, op)| (e, op, None))
+                                        };
+                                        #[cfg(not(feature = "fuzz-mab"))]
+                                        let picked: Option<(
+                                            usize,
+                                            MutationOperator,
+                                            Option<()>,
+                                        )> = non_mab_pick().map(|(e, op)| (e, op, None));
+
+                                        if let Some((entry, operator, mab_chosen)) = picked {
+                                            #[cfg(not(feature = "fuzz-mab"))]
+                                            let _ = mab_chosen;
+                                            let can_shadow = operator == MutationOperator::Smt
+                                                && state.shadow_eligible(parent, entry, shadow_enabled);
+                                            let has_smt_target = operator == MutationOperator::Smt
+                                                && targets.iter().any(|target| {
+                                                    is_available(&state, entry, *target, MutationOperator::Smt)
+                                                });
+
+                                            let pick_shadow = if let Some(prob) = options.shadow_prob {
+                                                can_shadow
+                                                    && prob > 0
+                                                    && (!has_smt_target || (rng.next_u64() % 100) < u64::from(prob))
+                                            } else {
+                                                #[cfg(feature = "fuzz-mab")]
+                                                {
+                                                    if let Some(arm) = mab_chosen {
+                                                        arm == super::mab::MutationArm::Shadow
+                                                    } else {
+                                                        let entry_ref = &state.entries[parent][entry];
+                                                        let shadow_boosted = entry_ref.sample.shadow.is_some()
+                                                            || entry_ref.children_novel_buckets > 0
+                                                            || entry_ref.children_new_disagreements > 0;
+                                                        can_shadow
+                                                            && (!has_smt_target
+                                                                || if shadow_boosted {
+                                                                    rng.next_u64() % 4 != 0
+                                                                } else {
+                                                                    rng.next_u64() % 3 != 0
+                                                                })
+                                                    }
+                                                }
+                                                #[cfg(not(feature = "fuzz-mab"))]
+                                                {
                                                     let entry_ref = &state.entries[parent][entry];
                                                     let shadow_boosted = entry_ref.sample.shadow.is_some()
                                                         || entry_ref.children_novel_buckets > 0
@@ -1751,148 +1965,126 @@ pub(super) fn run<B: BV>(
                                                                 rng.next_u64() % 3 != 0
                                                             })
                                                 }
-                                            }
-                                            #[cfg(not(feature = "fuzz-mab"))]
-                                            {
-                                                let entry_ref = &state.entries[parent][entry];
-                                                let shadow_boosted = entry_ref.sample.shadow.is_some()
-                                                    || entry_ref.children_novel_buckets > 0
-                                                    || entry_ref.children_new_disagreements > 0;
-                                                can_shadow
-                                                    && (!has_smt_target
-                                                        || if shadow_boosted {
-                                                            rng.next_u64() % 4 != 0
-                                                        } else {
-                                                            rng.next_u64() % 3 != 0
-                                                        })
-                                            }
-                                        };
-                                        if pick_shadow {
-                                            let vec_credit = state.feedback.mode.is_vector().then(|| {
-                                                let w = state.feedback.dim_weights();
-                                                let e_ref = &state.entries[parent][entry];
-                                                let vec_e: f64 = w
-                                                    .iter()
-                                                    .zip(&e_ref.children_vector_gain)
-                                                    .map(|(wd, gd)| wd * gd)
-                                                    .sum();
-                                                vec_e.round() as usize
-                                            });
-                                            let item = &mut state.entries[parent][entry];
-                                            item.selections += 1;
-                                            let slots = item.flush_slots.expect("可调度阴影算子必须具备冲刷槽位");
-                                            let novelty_credit = vec_credit.unwrap_or(item.children_novel_buckets)
-                                                + item.children_new_disagreements
-                                                + usize::from(item.sample.shadow.is_some());
-                                            let sample = &item.sample;
-                                            #[allow(unused_mut)]
-                                            let mut record = json!({"sample_id":attempt,"operator":"S","form":"shadow_within_class",
+                                            };
+                                            if pick_shadow {
+                                                let vec_credit = state.feedback.mode.is_vector().then(|| {
+                                                    let w = state.feedback.dim_weights();
+                                                    let e_ref = &state.entries[parent][entry];
+                                                    let vec_e: f64 = w
+                                                        .iter()
+                                                        .zip(&e_ref.children_vector_gain)
+                                                        .map(|(wd, gd)| wd * gd)
+                                                        .sum();
+                                                    vec_e.round() as usize
+                                                });
+                                                let item = &mut state.entries[parent][entry];
+                                                item.selections += 1;
+                                                let slots = item.flush_slots.expect("可调度阴影算子必须具备冲刷槽位");
+                                                let novelty_credit = vec_credit.unwrap_or(item.children_novel_buckets)
+                                                    + item.children_new_disagreements
+                                                    + usize::from(item.sample.shadow.is_some());
+                                                let sample = &item.sample;
+                                                #[allow(unused_mut)]
+                                                let mut record = json!({"sample_id":attempt,"operator":"S","form":"shadow_within_class",
                                                 "parent_sample_id":sample.sample_id,"parent_clause_id":base.clause_id,
                                                 "parent_path_signature":base.path_signature,"parent_class_id":sample.class_id,
                                                 "parent_corpus_entry":{"identity":base,"input_id":item.input_id},
                                                 "target_identity":base});
+                                                #[cfg(feature = "fuzz-mab")]
+                                                if let Some(arm) = mab_chosen {
+                                                    record["mab_arm"] = json!(arm.as_str());
+                                                }
+                                                let job = Job { parent: sample.clone(), record, rng: rng.clone() };
+                                                selected = Some((
+                                                    Scheduled::Shadow {
+                                                        job,
+                                                        slots,
+                                                        novelty_credit,
+                                                        parent_entry: (parent, entry),
+                                                        identity: base.clone(),
+                                                        #[cfg(feature = "fuzz-mab")]
+                                                        mab_arm: mab_chosen,
+                                                    },
+                                                    parent,
+                                                    None,
+                                                ));
+                                                break;
+                                            }
+                                            let within = is_available(&state, entry, parent, operator);
+                                            let neighbor = neighbor_list
+                                                .into_iter()
+                                                .find(|&target| is_available(&state, entry, target, operator));
+                                            let target = {
+                                                #[cfg(feature = "fuzz-mab")]
+                                                {
+                                                    match mab_chosen {
+                                                        Some(super::mab::MutationArm::WithinClass)
+                                                        | Some(super::mab::MutationArm::PreludeWithinClass) => parent,
+                                                        Some(super::mab::MutationArm::Neighbor) => {
+                                                            neighbor.expect("MAB 选中邻近臂时必须存在可用邻近目标")
+                                                        }
+                                                        Some(super::mab::MutationArm::SdModel)
+                                                        | Some(super::mab::MutationArm::SimFuzz) => {
+                                                            if within {
+                                                                parent
+                                                            } else {
+                                                                neighbor.expect("选中的父本必须有可调度目标")
+                                                            }
+                                                        }
+                                                        _ => {
+                                                            if within && (neighbor.is_none() || rng.next_u64() & 1 == 0)
+                                                            {
+                                                                parent
+                                                            } else {
+                                                                neighbor.expect("选中的父本必须有可调度目标")
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                #[cfg(not(feature = "fuzz-mab"))]
+                                                {
+                                                    if within && (neighbor.is_none() || rng.next_u64() & 1 == 0) {
+                                                        parent
+                                                    } else {
+                                                        neighbor.expect("选中的父本必须有可调度目标")
+                                                    }
+                                                }
+                                            };
+                                            let target_id = state.classes[target].clone();
+                                            let item = &mut state.entries[parent][entry];
+                                            item.selections += 1;
+                                            let sample = &item.sample;
+                                            let mutation = if target == parent {
+                                                ("A", "within_class")
+                                            } else {
+                                                ("B", "neighbor")
+                                            };
+                                            #[allow(unused_mut)]
+                                            let mut record = json!({"sample_id":attempt,"operator":mutation.0,"form":mutation.1,
+                                            "parent_sample_id":sample.sample_id,"parent_clause_id":base.clause_id,
+                                            "parent_path_signature":base.path_signature,"parent_class_id":sample.class_id,
+                                            "parent_corpus_entry":{"identity":base,"input_id":item.input_id},
+                                            "target_identity":target_id});
                                             #[cfg(feature = "fuzz-mab")]
                                             if let Some(arm) = mab_chosen {
                                                 record["mab_arm"] = json!(arm.as_str());
                                             }
                                             let job = Job { parent: sample.clone(), record, rng: rng.clone() };
                                             selected = Some((
-                                                Scheduled::Shadow {
+                                                Scheduled::Mutation {
                                                     job,
-                                                    slots,
-                                                    novelty_credit,
                                                     parent_entry: (parent, entry),
-                                                    identity: base.clone(),
+                                                    target_index: target,
+                                                    operator,
                                                     #[cfg(feature = "fuzz-mab")]
                                                     mab_arm: mab_chosen,
                                                 },
                                                 parent,
-                                                None,
+                                                Some((parent, entry, target, operator)),
                                             ));
                                             break;
                                         }
-                                        // In non-MAB hybrid SDModel/SimFuzz slot, once Shadow is not chosen, we can
-                                        // select from `any_entry` (including hardware-only mutated corpus entries).
-                                        #[cfg(feature = "fuzz-mab")]
-                                        let non_mab_concrete_slot = !options.mab_mode.is_enabled()
-                                            && (drvfuzz_hybrid_sdmodel_slot || simfuzz_hybrid_block_slot);
-                                        #[cfg(not(feature = "fuzz-mab"))]
-                                        let non_mab_concrete_slot =
-                                            drvfuzz_hybrid_sdmodel_slot || simfuzz_hybrid_block_slot;
-                                        if non_mab_concrete_slot {
-                                            if let Some(ae) = any_entry {
-                                                entry = ae;
-                                            }
-                                        }
-                                        let within = is_available(&state, entry, parent);
-                                        let neighbor = neighbor_list
-                                            .into_iter()
-                                            .find(|&target| is_available(&state, entry, target));
-                                        let target = {
-                                            #[cfg(feature = "fuzz-mab")]
-                                            {
-                                                match mab_chosen {
-                                                    Some(super::mab::MutationArm::WithinClass)
-                                                    | Some(super::mab::MutationArm::PreludeWithinClass) => parent,
-                                                    Some(super::mab::MutationArm::Neighbor) => {
-                                                        neighbor.expect("MAB 选中邻近臂时必须存在可用邻近目标")
-                                                    }
-                                                    Some(super::mab::MutationArm::SdModel)
-                                                    | Some(super::mab::MutationArm::SimFuzz) => {
-                                                        if within {
-                                                            parent
-                                                        } else {
-                                                            neighbor.expect("选中的父本必须有可调度目标")
-                                                        }
-                                                    }
-                                                    _ => {
-                                                        if within && (neighbor.is_none() || rng.next_u64() & 1 == 0) {
-                                                            parent
-                                                        } else {
-                                                            neighbor.expect("选中的父本必须有可调度目标")
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            #[cfg(not(feature = "fuzz-mab"))]
-                                            {
-                                                if within && (neighbor.is_none() || rng.next_u64() & 1 == 0) {
-                                                    parent
-                                                } else {
-                                                    neighbor.expect("选中的父本必须有可调度目标")
-                                                }
-                                            }
-                                        };
-                                        let target_id = state.classes[target].clone();
-                                        let item = &mut state.entries[parent][entry];
-                                        item.selections += 1;
-                                        let sample = &item.sample;
-                                        let mutation = if target == parent { ("A", "within_class") } else { ("B", "neighbor") };
-                                        #[allow(unused_mut)]
-                                        let mut record = json!({"sample_id":attempt,"operator":mutation.0,"form":mutation.1,
-                                            "parent_sample_id":sample.sample_id,"parent_clause_id":base.clause_id,
-                                            "parent_path_signature":base.path_signature,"parent_class_id":sample.class_id,
-                                            "parent_corpus_entry":{"identity":base,"input_id":item.input_id},
-                                            "target_identity":target_id});
-                                        #[cfg(feature = "fuzz-mab")]
-                                        if let Some(arm) = mab_chosen {
-                                            record["mab_arm"] = json!(arm.as_str());
-                                        }
-                                        let job = Job { parent: sample.clone(), record, rng: rng.clone() };
-                                        selected = Some((
-                                            Scheduled::Mutation {
-                                                job,
-                                                parent_entry: (parent, entry),
-                                                target_index: target,
-                                                #[cfg(feature = "fuzz-mab")]
-                                                mab_arm: mab_chosen,
-                                            },
-                                            parent,
-                                            Some((parent, entry, target)),
-                                        ));
-                                        break;
                                     }
-                                }
                                 }
                             }
                             if selected.is_none() && !controls.is_empty() {
@@ -1906,17 +2098,26 @@ pub(super) fn run<B: BV>(
                                 let (parent, entry) = control_parents[index];
                                 let item = &mut state.entries[parent][entry];
                                 item.selections += 1;
-                                record["parent_corpus_entry"] = json!({"identity":classes[parent],"input_id":item.input_id});
+                                record["parent_corpus_entry"] =
+                                    json!({"identity":classes[parent],"input_id":item.input_id});
                                 selected = Some((Scheduled::Control(sample, record, (parent, entry)), parent, None));
                             }
                             if let Some((scheduled, parent, mutation)) = selected {
-                                if let Some(key) = mutation { assert!(state.generating.insert(key)); }
-                                if let Some(weighted) = &mut state.weighted { weighted.scheduled(parent); }
+                                if let Some(key) = mutation {
+                                    assert!(state.generating.insert(key));
+                                }
+                                if let Some(weighted) = &mut state.weighted {
+                                    weighted.scheduled(parent);
+                                }
                                 state.baseline.advance_round_robin(parent);
                                 state.attempts += 1;
                                 state.pending += 1;
                                 state.rounds.in_flight[parent] += 1;
-                                break (scheduled, parent, Reservation { schedule: schedule.clone(), class: parent, mutation });
+                                break (
+                                    scheduled,
+                                    parent,
+                                    Reservation { schedule: schedule.clone(), class: parent, mutation },
+                                );
                             }
                             if state.pending == 0 {
                                 schedule.producer_stop.stop(&schedule.changed, "candidates-exhausted");
@@ -1945,20 +2146,20 @@ pub(super) fn run<B: BV>(
                                     slots,
                                     novelty_credit,
                                     shadow_growth,
+                                    isa.expect("Shadow 需要 ISA 能力实现"),
                                     &mut job.rng,
                                     paths,
-                                    &context,
-                                    &mut shadow_solvers,
+                                    &mut context,
                                 ),
                                 super::options::ShadowMode::Random => shadow_catalog.synthesize_random(
                                     &job.parent,
                                     slots,
                                     novelty_credit,
                                     shadow_growth,
+                                    isa.expect("Shadow 需要 ISA 能力实现"),
                                     &mut job.rng,
                                     paths,
-                                    &context,
-                                    &mut shadow_solvers,
+                                    &mut context,
                                 ),
                             };
                             #[cfg(not(feature = "fuzz-ablation"))]
@@ -1967,10 +2168,10 @@ pub(super) fn run<B: BV>(
                                 slots,
                                 novelty_credit,
                                 shadow_growth,
+                                isa.expect("Shadow 需要 ISA 能力实现"),
                                 &mut job.rng,
                                 paths,
-                                &context,
-                                &mut shadow_solvers,
+                                &mut context,
                             );
                             let Some((mut candidate, spec, rematerialized)) = synthesized else {
                                 break;
@@ -1990,13 +2191,7 @@ pub(super) fn run<B: BV>(
                                 if state.entries[p_idx][e_idx].shadow_failures >= SHADOW_EXHAUST_LIMIT {
                                     let targets = state.targets_for_class(p_idx);
                                     state.rounds.active[p_idx] = control_classes.contains(&p_idx)
-                                        || state.has_eligible(
-                                            p_idx,
-                                            &targets,
-                                            quota,
-                                            shadow_enabled,
-                                            allow_non_smt_parents,
-                                        );
+                                        || state.has_eligible(p_idx, &targets, quota, shadow_enabled, enabled_ops);
                                     state.rounds.advance();
                                 }
                             }
@@ -2009,7 +2204,7 @@ pub(super) fn run<B: BV>(
                         }
                         let (actual_identity, row) = if rematerialized {
                             let certify_started = Instant::now();
-                            let judged = until_program_stop(classify(&mut solvers, &candidate, true), "早陷入重求解认证失败");
+                            let judged = until_program_stop(classify(&candidate, true), "早陷入重求解认证失败");
                             preparation.certify.record(certify_started.elapsed());
                             let Some(Some(mut row)) = judged else {
                                 preparation.duplicates += 1;
@@ -2053,6 +2248,7 @@ pub(super) fn run<B: BV>(
                             record: job.record,
                             judged: Some(row.clone()),
                             certificate: Some(row),
+                            hardware_only: false,
                             feature,
                             extraction,
                             parent_entry: Some(parent_entry),
@@ -2065,24 +2261,62 @@ pub(super) fn run<B: BV>(
                         continue;
                     }
                     #[cfg(feature = "fuzz-ablation")]
-                    if options.ablation.generic_mut {
+                    if matches!(scheduled, Scheduled::Mutation { operator: MutationOperator::GenericMut, .. }) {
                         if let Scheduled::Mutation {
                             mut job,
                             parent_entry,
                             target_index,
+                            operator,
                             #[cfg(feature = "fuzz-mab")]
-                            mab_arm,
+                                mab_arm: _,
                         } = scheduled
                         {
+                            let targets = targets_by_path[&classes[parent_entry.0].path_key()].as_slice();
+                            let has_control = control_classes.contains(&parent_entry.0);
                             let generate_started = Instant::now();
-                            let (mut candidate, changes) =
-                                super::generic_mut::mutate_generic_concrete(&job.parent, &mut job.rng);
+                            let outcome = super::generic_mut::mutate_generic_concrete(
+                                &job.parent,
+                                isa.expect("通用黑盒变异需要 ISA 能力实现"),
+                                &mut job.rng,
+                            );
                             preparation.mutate.record(generate_started.elapsed());
-                            reservation.generated(None);
+                            let (mut candidate, changes) = match outcome {
+                                super::generic_mut::GenericMutationResult::Mutated(c, ops) => (c, ops),
+                                super::generic_mut::GenericMutationResult::Unmutable => {
+                                    reservation.generated(Some((
+                                        targets,
+                                        quota,
+                                        has_control,
+                                        shadow_enabled,
+                                        enabled_ops,
+                                    )));
+                                    preparation.exhausted += 1;
+                                    continue;
+                                }
+                            };
                             if !schedule.claim_candidate(&candidate, classes[target_index].path_signature) {
+                                let exhausted_now = {
+                                    let mut state = schedule.state.lock().unwrap();
+                                    let e = &mut state.entries[parent_entry.0][parent_entry.1];
+                                    let count = e.hw_mut_failures.entry(operator).or_insert(0);
+                                    *count += 1;
+                                    *count >= HW_MUTATION_DUPLICATE_LIMIT
+                                };
+                                reservation.generated(exhausted_now.then_some((
+                                    targets,
+                                    quota,
+                                    has_control,
+                                    shadow_enabled,
+                                    enabled_ops,
+                                )));
                                 preparation.duplicates += 1;
                                 continue;
                             }
+                            {
+                                let mut state = schedule.state.lock().unwrap();
+                                state.entries[parent_entry.0][parent_entry.1].hw_mut_failures.insert(operator, 0);
+                            }
+                            reservation.generated(None);
                             let identity = classes[target_index].clone();
                             candidate.class_id = directory.classes.get(&identity).map(|(id, _)| *id);
                             let mut row = serde_json::to_value(isla_lib::executor::samples::JudgedSample {
@@ -2092,26 +2326,30 @@ pub(super) fn run<B: BV>(
                                 guard_order: Vec::new(),
                                 guard_vector: identity.guard_vector.clone(),
                                 guard_assignment: BTreeMap::new(),
-                                guard_unique: true,
-                                post_unique: true,
+                                guard_unique: false,
+                                post_unique: false,
                                 sample: candidate.clone(),
                             })
                             .unwrap();
                             row["clause_id"] = json!(identity.clause_id);
                             super::io::canonical_coordinates(&mut row);
                             job.record["changes"] = changes;
-                            job.record["actual_identity"] = json!(&identity);
+                            job.record["target_identity"] = json!(&identity);
+                            job.record["actual_identity"] = Value::Null;
+                            job.record["proven_identity"] = Value::Null;
                             job.record["actual_certified"] = json!(false);
+                            job.record["sample_provenance"] = json!("hardware_only");
                             let input = Prepared {
                                 sample: candidate,
                                 record: job.record,
-                                judged: Some(row.clone()),
-                                certificate: Some(row),
+                                judged: Some(row),
+                                certificate: None,
+                                hardware_only: true,
                                 feature: None,
                                 extraction: std::time::Duration::ZERO,
                                 parent_entry: Some(parent_entry),
                                 #[cfg(feature = "fuzz-mab")]
-                                mab_arm,
+                                mab_arm: None,
                             };
                             if !send_prepared(&prepared_tx, Submission { input, cluster_id, reservation }, schedule) {
                                 break;
@@ -2120,207 +2358,210 @@ pub(super) fn run<B: BV>(
                         }
                     }
                     #[cfg(feature = "fuzz-drvfuzz")]
-                    {
-                        let use_drvfuzz_sdmodel = options.drvfuzz_mode.is_only()
-                            || (options.drvfuzz_mode.is_hybrid()
-                                && options.difftest.is_some()
-                                && {
-                                    #[cfg(feature = "fuzz-mab")]
-                                    {
-                                        if options.mab_mode.is_enabled() {
-                                            matches!(
-                                                &scheduled,
-                                                Scheduled::Mutation {
-                                                    mab_arm: Some(super::mab::MutationArm::SdModel),
-                                                    ..
-                                                }
-                                            )
-                                        } else {
-                                            matches!(
-                                                &scheduled,
-                                                Scheduled::Mutation { job, .. }
-                                                    if job.record["sample_id"].as_u64().unwrap_or(0) % 3 == 0
-                                            )
-                                        }
-                                    }
-                                    #[cfg(not(feature = "fuzz-mab"))]
-                                    {
-                                        matches!(
-                                            &scheduled,
-                                            Scheduled::Mutation { job, .. }
-                                                if job.record["sample_id"].as_u64().unwrap_or(0) % 3 == 0
-                                        )
-                                    }
-                                });
-                        if use_drvfuzz_sdmodel {
-                            if let Scheduled::Mutation {
-                                mut job,
-                                parent_entry,
-                                target_index,
-                                #[cfg(feature = "fuzz-mab")]
-                                mab_arm,
-                            } = scheduled
-                            {
-                                let generate_started = Instant::now();
-                                let mut claimed = None;
-                                for _ in 0..4 {
-                                    let mut candidate = job.parent.clone();
-                                    let changes =
-                                        super::drvfuzz::apply_sdmodel_mutation(&mut candidate, &mut job.rng, true);
-                                    if schedule.claim_candidate(&candidate, classes[target_index].path_signature) {
-                                        claimed = Some((candidate, changes));
-                                        break;
-                                    }
+                    if matches!(scheduled, Scheduled::Mutation { operator: MutationOperator::DrvFuzz, .. }) {
+                        if let Scheduled::Mutation {
+                            mut job,
+                            parent_entry,
+                            target_index,
+                            operator,
+                            #[cfg(feature = "fuzz-mab")]
+                            mab_arm,
+                        } = scheduled
+                        {
+                            let targets = targets_by_path[&classes[parent_entry.0].path_key()].as_slice();
+                            let has_control = control_classes.contains(&parent_entry.0);
+                            let generate_started = Instant::now();
+                            let mut claimed = None;
+                            let mut unmutable = true;
+                            for _ in 0..4 {
+                                let mut candidate = job.parent.clone();
+                                let changes = super::drvfuzz::apply_sdmodel_mutation(
+                                    &mut candidate,
+                                    isa.expect("DRVFuzz 需要 ISA 能力实现"),
+                                    &mut job.rng,
+                                    true,
+                                );
+                                if changes.as_array().is_some_and(|a| !a.is_empty()) {
+                                    unmutable = false;
                                 }
-                                preparation.mutate.record(generate_started.elapsed());
-                                reservation.generated(None);
-                                let Some((mut candidate, changes)) = claimed else {
-                                    preparation.duplicates += 1;
-                                    continue;
-                                };
-                                let identity = classes[target_index].clone();
-                                candidate.class_id = directory.classes.get(&identity).map(|(id, _)| *id);
-                                let mut row = serde_json::to_value(isla_lib::executor::samples::JudgedSample {
-                                    schema_version: 1,
-                                    sample_id: candidate.sample_id,
-                                    path_signature: identity.path_signature,
-                                    guard_order: Vec::new(),
-                                    guard_vector: identity.guard_vector.clone(),
-                                    guard_assignment: BTreeMap::new(),
-                                    guard_unique: true,
-                                    post_unique: true,
-                                    sample: candidate.clone(),
-                                })
-                                .unwrap();
-                                row["clause_id"] = json!(identity.clause_id);
-                                super::io::canonical_coordinates(&mut row);
-                                job.record["changes"] = changes;
-                                job.record["actual_identity"] = json!(&identity);
-                                job.record["actual_certified"] = json!(false);
-                                let input = Prepared {
-                                    sample: candidate,
-                                    record: job.record,
-                                    judged: Some(row.clone()),
-                                    certificate: Some(row),
-                                    feature: None,
-                                    extraction: std::time::Duration::ZERO,
-                                    parent_entry: Some(parent_entry),
-                                    #[cfg(feature = "fuzz-mab")]
-                                    mab_arm,
-                                };
-                                if !send_prepared(&prepared_tx, Submission { input, cluster_id, reservation }, schedule)
-                                {
+                                if schedule.claim_candidate(&candidate, classes[target_index].path_signature) {
+                                    claimed = Some((candidate, changes));
                                     break;
                                 }
-                                continue;
                             }
+                            preparation.mutate.record(generate_started.elapsed());
+                            let Some((mut candidate, changes)) = claimed else {
+                                let exhausted_now = unmutable || {
+                                    let mut state = schedule.state.lock().unwrap();
+                                    let e = &mut state.entries[parent_entry.0][parent_entry.1];
+                                    let count = e.hw_mut_failures.entry(operator).or_insert(0);
+                                    *count += 1;
+                                    *count >= HW_MUTATION_DUPLICATE_LIMIT
+                                };
+                                reservation.generated(exhausted_now.then_some((
+                                    targets,
+                                    quota,
+                                    has_control,
+                                    shadow_enabled,
+                                    enabled_ops,
+                                )));
+                                if unmutable {
+                                    preparation.exhausted += 1;
+                                } else {
+                                    preparation.duplicates += 1;
+                                }
+                                continue;
+                            };
+                            {
+                                let mut state = schedule.state.lock().unwrap();
+                                state.entries[parent_entry.0][parent_entry.1].hw_mut_failures.insert(operator, 0);
+                            }
+                            reservation.generated(None);
+                            let identity = classes[target_index].clone();
+                            candidate.class_id = directory.classes.get(&identity).map(|(id, _)| *id);
+                            let mut row = serde_json::to_value(isla_lib::executor::samples::JudgedSample {
+                                schema_version: 1,
+                                sample_id: candidate.sample_id,
+                                path_signature: identity.path_signature,
+                                guard_order: Vec::new(),
+                                guard_vector: identity.guard_vector.clone(),
+                                guard_assignment: BTreeMap::new(),
+                                guard_unique: false,
+                                post_unique: false,
+                                sample: candidate.clone(),
+                            })
+                            .unwrap();
+                            row["clause_id"] = json!(identity.clause_id);
+                            super::io::canonical_coordinates(&mut row);
+                            job.record["changes"] = changes;
+                            job.record["target_identity"] = json!(&identity);
+                            job.record["actual_identity"] = Value::Null;
+                            job.record["proven_identity"] = Value::Null;
+                            job.record["actual_certified"] = json!(false);
+                            job.record["sample_provenance"] = json!("hardware_only");
+                            #[cfg(feature = "fuzz-mab")]
+                            let attributed_arm = mab_arm.filter(|&a| a == super::mab::MutationArm::SdModel);
+                            let input = Prepared {
+                                sample: candidate,
+                                record: job.record,
+                                judged: Some(row),
+                                certificate: None,
+                                hardware_only: true,
+                                feature: None,
+                                extraction: std::time::Duration::ZERO,
+                                parent_entry: Some(parent_entry),
+                                #[cfg(feature = "fuzz-mab")]
+                                mab_arm: attributed_arm,
+                            };
+                            if !send_prepared(&prepared_tx, Submission { input, cluster_id, reservation }, schedule) {
+                                break;
+                            }
+                            continue;
                         }
                     }
                     #[cfg(feature = "fuzz-simfuzz")]
-                    {
-                        let simfuzz_slot_rem = if drvfuzz_hybrid_possible { 1 } else { 0 };
-                        let use_simfuzz_block_mut = options.simfuzz_mode.is_only()
-                            || (options.simfuzz_mode.is_hybrid()
-                                && options.difftest.is_some()
-                                && {
-                                    #[cfg(feature = "fuzz-mab")]
-                                    {
-                                        if options.mab_mode.is_enabled() {
-                                            matches!(
-                                                &scheduled,
-                                                Scheduled::Mutation {
-                                                    mab_arm: Some(super::mab::MutationArm::SimFuzz),
-                                                    ..
-                                                }
-                                            )
-                                        } else {
-                                            matches!(
-                                                &scheduled,
-                                                Scheduled::Mutation { job, .. }
-                                                    if job.record["sample_id"].as_u64().unwrap_or(0) % 3 == simfuzz_slot_rem
-                                            )
-                                        }
-                                    }
-                                    #[cfg(not(feature = "fuzz-mab"))]
-                                    {
-                                        matches!(
-                                            &scheduled,
-                                            Scheduled::Mutation { job, .. }
-                                                if job.record["sample_id"].as_u64().unwrap_or(0) % 3 == simfuzz_slot_rem
-                                        )
-                                    }
-                                });
-                        if use_simfuzz_block_mut {
-                            if let Scheduled::Mutation {
-                                mut job,
-                                parent_entry,
-                                target_index,
-                                #[cfg(feature = "fuzz-mab")]
-                                mab_arm,
-                            } = scheduled
-                            {
-                                let generate_started = Instant::now();
-                                let mut claimed = None;
-                                for _ in 0..4 {
-                                    let mut candidate = job.parent.clone();
-                                    let (changes, mut_stats) = super::simfuzz::apply_simfuzz_block_mutation(
-                                        &mut candidate,
-                                        &mut job.rng,
-                                        super::simfuzz::DEFAULT_SIMILARITY_THRESHOLD,
-                                        super::simfuzz::DEFAULT_BLOCK_RETRIES,
-                                        true,
-                                    );
-                                    if schedule.claim_candidate(&candidate, classes[target_index].path_signature) {
-                                        claimed = Some((candidate, changes, mut_stats));
-                                        break;
-                                    }
+                    if matches!(scheduled, Scheduled::Mutation { operator: MutationOperator::SimFuzz, .. }) {
+                        if let Scheduled::Mutation {
+                            mut job,
+                            parent_entry,
+                            target_index,
+                            operator,
+                            #[cfg(feature = "fuzz-mab")]
+                            mab_arm,
+                        } = scheduled
+                        {
+                            let targets = targets_by_path[&classes[parent_entry.0].path_key()].as_slice();
+                            let has_control = control_classes.contains(&parent_entry.0);
+                            let generate_started = Instant::now();
+                            let mut claimed = None;
+                            let mut unmutable = true;
+                            for _ in 0..4 {
+                                let mut candidate = job.parent.clone();
+                                let (changes, mut_stats) = super::simfuzz::apply_simfuzz_block_mutation(
+                                    &mut candidate,
+                                    isa.expect("SimFuzz 需要 ISA 能力实现"),
+                                    &mut job.rng,
+                                    super::simfuzz::DEFAULT_SIMILARITY_THRESHOLD,
+                                    super::simfuzz::DEFAULT_BLOCK_RETRIES,
+                                    true,
+                                );
+                                if changes.as_array().is_some_and(|a| !a.is_empty()) || mut_stats.blocks_mutated > 0 {
+                                    unmutable = false;
                                 }
-                                preparation.mutate.record(generate_started.elapsed());
-                                reservation.generated(None);
-                                let Some((mut candidate, changes, mut_stats)) = claimed else {
-                                    preparation.duplicates += 1;
-                                    continue;
-                                };
-                                {
-                                    let mut state = schedule.state.lock().unwrap();
-                                    state.simfuzz_tracker.record_mutation_stats(mut_stats);
-                                }
-                                let identity = classes[target_index].clone();
-                                candidate.class_id = directory.classes.get(&identity).map(|(id, _)| *id);
-                                let mut row = serde_json::to_value(isla_lib::executor::samples::JudgedSample {
-                                    schema_version: 1,
-                                    sample_id: candidate.sample_id,
-                                    path_signature: identity.path_signature,
-                                    guard_order: Vec::new(),
-                                    guard_vector: identity.guard_vector.clone(),
-                                    guard_assignment: BTreeMap::new(),
-                                    guard_unique: true,
-                                    post_unique: true,
-                                    sample: candidate.clone(),
-                                })
-                                .unwrap();
-                                row["clause_id"] = json!(identity.clause_id);
-                                super::io::canonical_coordinates(&mut row);
-                                job.record["changes"] = changes;
-                                job.record["actual_identity"] = json!(&identity);
-                                job.record["actual_certified"] = json!(false);
-                                let input = Prepared {
-                                    sample: candidate,
-                                    record: job.record,
-                                    judged: Some(row.clone()),
-                                    certificate: Some(row),
-                                    feature: None,
-                                    extraction: std::time::Duration::ZERO,
-                                    parent_entry: Some(parent_entry),
-                                    #[cfg(feature = "fuzz-mab")]
-                                    mab_arm,
-                                };
-                                if !send_prepared(&prepared_tx, Submission { input, cluster_id, reservation }, schedule)
-                                {
+                                if schedule.claim_candidate(&candidate, classes[target_index].path_signature) {
+                                    claimed = Some((candidate, changes, mut_stats));
                                     break;
                                 }
-                                continue;
                             }
+                            preparation.mutate.record(generate_started.elapsed());
+                            let Some((mut candidate, changes, mut_stats)) = claimed else {
+                                let exhausted_now = unmutable || {
+                                    let mut state = schedule.state.lock().unwrap();
+                                    let e = &mut state.entries[parent_entry.0][parent_entry.1];
+                                    let count = e.hw_mut_failures.entry(operator).or_insert(0);
+                                    *count += 1;
+                                    *count >= HW_MUTATION_DUPLICATE_LIMIT
+                                };
+                                reservation.generated(exhausted_now.then_some((
+                                    targets,
+                                    quota,
+                                    has_control,
+                                    shadow_enabled,
+                                    enabled_ops,
+                                )));
+                                if unmutable {
+                                    preparation.exhausted += 1;
+                                } else {
+                                    preparation.duplicates += 1;
+                                }
+                                continue;
+                            };
+                            {
+                                let mut state = schedule.state.lock().unwrap();
+                                state.entries[parent_entry.0][parent_entry.1].hw_mut_failures.insert(operator, 0);
+                                state.simfuzz_tracker.record_mutation_stats(mut_stats);
+                            }
+                            reservation.generated(None);
+                            let identity = classes[target_index].clone();
+                            candidate.class_id = directory.classes.get(&identity).map(|(id, _)| *id);
+                            let mut row = serde_json::to_value(isla_lib::executor::samples::JudgedSample {
+                                schema_version: 1,
+                                sample_id: candidate.sample_id,
+                                path_signature: identity.path_signature,
+                                guard_order: Vec::new(),
+                                guard_vector: identity.guard_vector.clone(),
+                                guard_assignment: BTreeMap::new(),
+                                guard_unique: false,
+                                post_unique: false,
+                                sample: candidate.clone(),
+                            })
+                            .unwrap();
+                            row["clause_id"] = json!(identity.clause_id);
+                            super::io::canonical_coordinates(&mut row);
+                            job.record["changes"] = changes;
+                            job.record["target_identity"] = json!(&identity);
+                            job.record["actual_identity"] = Value::Null;
+                            job.record["proven_identity"] = Value::Null;
+                            job.record["actual_certified"] = json!(false);
+                            job.record["sample_provenance"] = json!("hardware_only");
+                            #[cfg(feature = "fuzz-mab")]
+                            let attributed_arm = mab_arm.filter(|&a| a == super::mab::MutationArm::SimFuzz);
+                            let input = Prepared {
+                                sample: candidate,
+                                record: job.record,
+                                judged: Some(row),
+                                certificate: None,
+                                hardware_only: true,
+                                feature: None,
+                                extraction: std::time::Duration::ZERO,
+                                parent_entry: Some(parent_entry),
+                                #[cfg(feature = "fuzz-mab")]
+                                mab_arm: attributed_arm,
+                            };
+                            if !send_prepared(&prepared_tx, Submission { input, cluster_id, reservation }, schedule) {
+                                break;
+                            }
+                            continue;
                         }
                     }
                     #[cfg(feature = "fuzz-mab")]
@@ -2328,24 +2569,17 @@ pub(super) fn run<B: BV>(
                     let (sample, mut record, parent_entry) = match scheduled {
                         Scheduled::Shadow { .. } => unreachable!("Shadow 分支已提前处理"),
                         Scheduled::Control(sample, record, parent_entry) => (sample, record, Some(parent_entry)),
-                        Scheduled::PathJump {
-                            mut job,
-                            plan,
-                            fallback_within,
-                            parent_entry,
-                        } => {
+                        Scheduled::PathJump { mut job, plan, fallback_within, parent_entry } => {
                             use isla_lib::executor::samples::mutation::GuardTarget;
-                            assert!(
-                                !is_hardware_only_sample(&job.parent),
-                                "非 SMT 认证样本不得进入 Isla SMT 路径变异"
-                            );
+                            assert!(!is_hardware_only_sample(&job.parent), "非 SMT 认证样本不得进入 Isla SMT 路径变异");
                             let parent_gv = job.record["parent_corpus_entry"]["identity"]["guard_vector"]
                                 .as_str()
-                                .unwrap_or_default()
+                                .expect("路径跳转需要父本守卫向量")
                                 .to_owned();
-                            let sample_id_hint = job.record["sample_id"].as_u64().unwrap_or(0);
+                            let sample_id_hint = job.record["sample_id"].as_u64().unwrap();
                             let generate_started = Instant::now();
-                            let mut jumped: Option<(Sample, ClassIdentity)> = None;
+                            let mut jumped = None;
+                            let smt_timeout = Duration::from_secs(options.mut_smt_timeout_secs.unwrap_or(3));
                             let mut stopped = false;
 
                             'plan: for step in &plan {
@@ -2356,27 +2590,6 @@ pub(super) fn run<B: BV>(
                                 let pidx = step.path_index();
                                 let resident = &paths[pidx];
                                 let key = (resident.clause_id.as_str(), resident.signature);
-                                epoch_ops += 1;
-                                struct TrimOnDrop(bool);
-                                impl Drop for TrimOnDrop {
-                                    fn drop(&mut self) {
-                                        if self.0 {
-                                            #[cfg(all(target_os = "linux", target_env = "gnu"))]
-                                            unsafe {
-                                                extern "C" {
-                                                    fn malloc_trim(pad: libc::size_t) -> libc::c_int;
-                                                }
-                                                malloc_trim(0);
-                                            }
-                                        }
-                                    }
-                                }
-                                // Ephemeral Context for CrossResidentPath so failed/cold path solves
-                                // immediately release 100% of Z3 C++ heap on step exit.
-                                let is_cross =
-                                    matches!(step, super::path_jump::PathJumpStep::CrossResidentPath { .. });
-                                // Declared before ephemeral_ctx so Drop runs AFTER ephemeral_ctx is dropped.
-                                let _trim_ephemeral = TrimOnDrop(is_cross);
                                 let avoid_gvs = {
                                     let state = schedule.state.lock().unwrap();
                                     state
@@ -2404,29 +2617,14 @@ pub(super) fn run<B: BV>(
                                                 GuardTarget::Any { avoid: &avoid_gvs }
                                             }
                                         };
-                                        let mut_smt_timeout = options
-                                            .mut_smt_timeout_secs
-                                            .or_else(|| options.path_jump_mode.is_enabled().then_some(3))
-                                            .map(Duration::from_secs);
-                                        let cross_res = match mutator.generate_cross_path(
+                                        let cross_res = mutator.generate_cross_path(
                                             &job.parent,
                                             &options.scenario,
                                             sample_id_hint,
                                             guard_target,
-                                            mut_smt_timeout,
+                                            smt_timeout,
                                             &mut job.rng,
-                                        ) {
-                                            Err(
-                                                isla_lib::error::ExecError::Unproven(_)
-                                                | isla_lib::error::ExecError::Smt(
-                                                    isla_lib::error::SmtError::Z3Timeout(_)
-                                                    | isla_lib::error::SmtError::DeferredQuery { .. }
-                                                    | isla_lib::error::SmtError::Z3ResourceExhausted(_)
-                                                    | isla_lib::error::SmtError::Z3Unknown(_),
-                                                ),
-                                            ) => Ok(None),
-                                            other => other,
-                                        };
+                                        );
                                         let res = until_program_stop(cross_res, "跨路径语义求解变异失败");
                                         let Some(res) = res else {
                                             stopped = true;
@@ -2457,7 +2655,9 @@ pub(super) fn run<B: BV>(
                                                         state
                                                             .unvisited_near_exhausted
                                                             .insert((path_index, parent_gv.clone()));
-                                                        state.all_near_exhausted.insert((path_index, parent_gv.clone()));
+                                                        state
+                                                            .all_near_exhausted
+                                                            .insert((path_index, parent_gv.clone()));
                                                     }
                                                     super::path_jump::PathJumpStep::CrossResidentPath {
                                                         path_index,
@@ -2487,6 +2687,7 @@ pub(super) fn run<B: BV>(
                                                     {
                                                         super::prelude::attach_serialization_prelude(
                                                             &mut sample,
+                                                            isa.expect("前导指令需要 ISA 能力实现"),
                                                             &mut job.rng,
                                                         );
                                                     }
@@ -2499,7 +2700,7 @@ pub(super) fn run<B: BV>(
                                                     job.record["jump_kind"] = json!(step.kind());
                                                     job.record["inherited_shadow"] = json!(inherited_shadow);
                                                     job.record["changes"] = json!(*mutator.changes.borrow());
-                                                    jumped = Some((sample, realized_identity));
+                                                    jumped = Some(sample);
                                                     return true;
                                                 }
                                             }
@@ -2507,20 +2708,24 @@ pub(super) fn run<B: BV>(
                                     }
                                     false
                                 };
-                                let done = if is_cross {
-                                    let mut cfg = Config::new();
-                                    cfg.set_param_value("model", "true");
-                                    let step_ctx = Context::new(cfg);
-                                    let m = super::mutator::SolverMutator::new(resident, &step_ctx, shared, target);
-                                    #[cfg(feature = "fuzz-ablation")]
-                                    m.set_structured_bitvec(options.ablation.structured_mut);
-                                    run_step(&m)
+                                let done = if matches!(step, super::path_jump::PathJumpStep::CrossResidentPath { .. }) {
+                                    // 冷路径的两次候选共用一次隔离求解，跨步去重由调度器负责。
+                                    context.with_ephemeral_context(|isolated| {
+                                        let mutator = super::mutator::SolverMutator::new(
+                                            resident,
+                                            isolated,
+                                            Default::default(),
+                                            shared,
+                                            target,
+                                        );
+                                        #[cfg(feature = "fuzz-ablation")]
+                                        mutator.set_structured_bitvec(options.ablation.structured_mut);
+                                        run_step(&mutator)
+                                    })
                                 } else {
-                                    if !mutators.contains_key(&key) && mutators.len() >= MAX_CACHED_MUTATORS {
-                                        mutators.clear();
-                                    }
-                                    let mutator = mutators.entry(key).or_insert_with(|| {
-                                        let m = super::mutator::SolverMutator::new(resident, &context, shared, target);
+                                    let mutator = mutators.get_or_insert_with(key, |history| {
+                                        let m =
+                                            super::mutator::SolverMutator::new(resident, ctx, history, shared, target);
                                         #[cfg(feature = "fuzz-ablation")]
                                         m.set_structured_bitvec(options.ablation.structured_mut);
                                         m
@@ -2537,7 +2742,7 @@ pub(super) fn run<B: BV>(
                                 break 'produce;
                             }
 
-                            if let Some((sample, _)) = jumped {
+                            if let Some(sample) = jumped {
                                 preparation.mutate.record(generate_started.elapsed());
                                 reservation.generated(None);
                                 (sample, job.record, Some(parent_entry))
@@ -2547,16 +2752,8 @@ pub(super) fn run<B: BV>(
                                     .expect("回退类路径必须存在");
                                 let resident = &paths[pidx];
                                 let key = (resident.clause_id.as_str(), resident.signature);
-                                if !mutators.contains_key(&key) && mutators.len() >= MAX_CACHED_MUTATORS {
-                                    mutators.clear();
-                                }
-                                let mutator = mutators.entry(key).or_insert_with(|| {
-                                    let m = super::mutator::SolverMutator::new(
-                                        resident,
-                                        &context,
-                                        shared,
-                                        target,
-                                    );
+                                let mutator = mutators.get_or_insert_with(key, |history| {
+                                    let m = super::mutator::SolverMutator::new(resident, ctx, history, shared, target);
                                     #[cfg(feature = "fuzz-ablation")]
                                     m.set_structured_bitvec(options.ablation.structured_mut);
                                     m
@@ -2568,38 +2765,32 @@ pub(super) fn run<B: BV>(
                                     "operator": "A",
                                     "target_identity": &within_id,
                                 });
-                                let within_res = match mutator.generate(&job.parent, &within_record, &mut job.rng) {
-                                    Err(
-                                        isla_lib::error::ExecError::Unproven(_)
-                                        | isla_lib::error::ExecError::Smt(
-                                            isla_lib::error::SmtError::Z3Timeout(_)
-                                            | isla_lib::error::SmtError::Z3ResourceExhausted(_)
-                                            | isla_lib::error::SmtError::Z3Unknown(_),
-                                        ),
-                                    ) => Ok(None),
-                                    other => other,
-                                };
-                                let candidate = until_program_stop(within_res, "回退类内变异失败");
+                                let candidate = until_program_stop(
+                                    isla_lib::smt::with_interruptible_query(smt_timeout, || {
+                                        mutator
+                                            .generate_with_reason(&job.parent, &within_record, &mut job.rng)
+                                            .map(Some)
+                                    }),
+                                    "回退类内变异失败",
+                                );
                                 preparation.mutate.record(generate_started.elapsed());
-                                let Some(candidate) = candidate else { break 'produce; };
-                                if candidate.is_none() {
+                                let Some(candidate) = candidate else {
+                                    break 'produce;
+                                };
+                                let exhausted = !matches!(candidate, Some(Ok(_)));
+                                if exhausted {
                                     let mut state = schedule.state.lock().unwrap();
-                                    state.exhausted.insert((parent_entry.0, parent_entry.1, parent_entry.0));
-                                    if let Some(pidx) =
-                                        dag_catalog.path_index(&within_id.clause_id, within_id.path_signature)
-                                    {
-                                        state.path_exhausted[pidx] = true;
-                                    }
+                                    state.path_exhausted[pidx] = true;
                                     state.rounds.needs_refresh = true;
                                 }
-                                let exhausted = candidate.is_none().then_some((
+                                reservation.generated(exhausted.then_some((
+                                    &[parent_entry.0],
                                     quota,
                                     control_classes.contains(&cluster_id),
                                     shadow_enabled,
-                                    allow_non_smt_parents,
-                                ));
-                                reservation.generated(exhausted);
-                                if let Some(mut sample) = candidate {
+                                    enabled_ops,
+                                )));
+                                if let Some(Ok(mut sample)) = candidate {
                                     let inherited_shadow = super::path_jump::inherit_compatible_shadow(
                                         &job.parent,
                                         &mut sample,
@@ -2616,13 +2807,9 @@ pub(super) fn run<B: BV>(
                                     job.record["changes"] = json!(*mutator.changes.borrow());
                                     (sample, job.record, Some(parent_entry))
                                 } else {
-                                    let direct_seed = options.difftest.is_some() && {
-                                        let seed_key =
-                                            corpus::input_key_on_path(&job.parent, within_id.path_signature);
-                                        let mut state = schedule.state.lock().unwrap();
-                                        state.entries[parent_entry.0][parent_entry.1].selections == 1
-                                            && state.candidates.insert(seed_key)
-                                    };
+                                    let direct_seed = options.difftest.is_some()
+                                        && matches!(candidate, Some(Err(ExhaustionReason::ZeroDegreesOfFreedom)))
+                                        && schedule.claim_seed(&job.parent, within_id.path_signature, parent_entry);
                                     if direct_seed {
                                         let mut direct = job.parent.clone();
                                         direct.sample_id = 0;
@@ -2644,6 +2831,7 @@ pub(super) fn run<B: BV>(
                             mut job,
                             parent_entry,
                             target_index,
+                            operator: _,
                             #[cfg(feature = "fuzz-mab")]
                             mab_arm,
                         } => {
@@ -2652,111 +2840,127 @@ pub(super) fn run<B: BV>(
                                 chosen_mab_arm = mab_arm;
                             }
                             let generate_started = Instant::now();
-                            let target_identity = {
-                                let state = schedule.state.lock().unwrap();
-                                state.classes[target_index].clone()
-                            };
-                            let pidx = dag_catalog
-                                .path_index(&target_identity.clause_id, target_identity.path_signature)
-                                .expect("目标类路径必须存在");
-                            let resident = &paths[pidx];
-                            let key = (resident.clause_id.as_str(), resident.signature);
-                            if !mutators.contains_key(&key) && mutators.len() >= MAX_CACHED_MUTATORS {
-                                mutators.clear();
-                            }
-                            let mutator = mutators.entry(key).or_insert_with(|| {
-                                let m = super::mutator::SolverMutator::new(resident, &context, shared, target);
+                            let key = classes[target_index].path_key();
+                            let mutator = mutators.get_or_insert_with(key, |history| {
+                                let mutator = super::mutator::SolverMutator::new(
+                                    paths_by_key[&key],
+                                    ctx,
+                                    history,
+                                    shared,
+                                    target,
+                                );
                                 #[cfg(feature = "fuzz-ablation")]
-                                m.set_structured_bitvec(options.ablation.structured_mut);
-                                m
+                                mutator.set_structured_bitvec(options.ablation.structured_mut);
+                                mutator
                             });
-                            assert!(
-                                !is_hardware_only_sample(&job.parent),
-                                "非 SMT 认证样本不得进入 Isla SMT 路径变异"
+                            assert!(!is_hardware_only_sample(&job.parent), "非 SMT 认证样本不得进入 Isla SMT 路径变异");
+                            let candidate = until_program_stop(
+                                mutator.generate_with_reason(&job.parent, &job.record, &mut job.rng),
+                                "求解器变异失败",
                             );
-                            let candidate = until_program_stop(mutator.generate(&job.parent, &job.record, &mut job.rng), "求解器变异失败");
                             preparation.mutate.record(generate_started.elapsed());
-                            let Some(candidate) = candidate else { break 'produce; };
-                            let exhausted = candidate.is_none().then(|| {
-                                (quota, control_classes.contains(&cluster_id), shadow_enabled, allow_non_smt_parents)
+                            let Some(candidate) = candidate else {
+                                break 'produce;
+                            };
+                            let exhausted = candidate.is_err().then(|| {
+                                let targets = targets_by_path[&classes[cluster_id].path_key()].as_slice();
+                                (targets, quota, control_classes.contains(&cluster_id), shadow_enabled, enabled_ops)
                             });
                             reservation.generated(exhausted);
                             #[allow(unused_mut)]
-                            if let Some(mut sample) = candidate {
-                                #[cfg(feature = "fuzz-prelude")]
-                                {
-                                    #[cfg(feature = "fuzz-ablation")]
-                                    let allow_prelude = options.ablation.prelude_enabled;
-                                    #[cfg(not(feature = "fuzz-ablation"))]
-                                    let allow_prelude = true;
-                                    #[cfg(feature = "fuzz-mab")]
-                                    let attach_prelude = if options.mab_mode.is_enabled() {
-                                        allow_prelude
-                                            && options.difftest.is_some()
-                                            && mab_arm == Some(super::mab::MutationArm::PreludeWithinClass)
-                                    } else {
-                                        allow_prelude && options.difftest.is_some() && job.rng.next_u64() % 5 == 0
-                                    };
-                                    #[cfg(not(feature = "fuzz-mab"))]
-                                    let attach_prelude =
-                                        allow_prelude && options.difftest.is_some() && job.rng.next_u64() % 5 == 0;
-                                    if attach_prelude {
-                                        super::prelude::attach_serialization_prelude(&mut sample, &mut job.rng);
+                            match candidate {
+                                Ok(mut sample) => {
+                                    #[cfg(feature = "fuzz-prelude")]
+                                    {
+                                        #[cfg(feature = "fuzz-ablation")]
+                                        let allow_prelude = options.ablation.prelude_enabled;
+                                        #[cfg(not(feature = "fuzz-ablation"))]
+                                        let allow_prelude = true;
+                                        #[cfg(feature = "fuzz-mab")]
+                                        let attach_prelude = if options.mab_mode.is_enabled() {
+                                            allow_prelude
+                                                && options.difftest.is_some()
+                                                && mab_arm == Some(super::mab::MutationArm::PreludeWithinClass)
+                                        } else {
+                                            allow_prelude && options.difftest.is_some() && job.rng.next_u64() % 5 == 0
+                                        };
+                                        #[cfg(not(feature = "fuzz-mab"))]
+                                        let attach_prelude =
+                                            allow_prelude && options.difftest.is_some() && job.rng.next_u64() % 5 == 0;
+                                        if attach_prelude {
+                                            if let Some(prelude_isa) = isa {
+                                                super::prelude::attach_serialization_prelude(
+                                                    &mut sample,
+                                                    prelude_isa,
+                                                    &mut job.rng,
+                                                );
+                                            }
+                                        }
                                     }
+                                    if !schedule.claim_candidate(&sample, classes[target_index].path_signature) {
+                                        preparation.duplicates += 1;
+                                        continue;
+                                    }
+                                    job.record["changes"] = json!(*mutator.changes.borrow());
+                                    (sample, job.record, Some(parent_entry))
                                 }
-                                if !schedule.claim_candidate(&sample, target_identity.path_signature) {
-                                    preparation.duplicates += 1;
-                                    continue;
-                                }
-                                job.record["changes"] = json!(*mutator.changes.borrow());
-                                (sample, job.record, Some(parent_entry))
-                            } else {
-                                // 零自由度类（如 FENCE.I / EBREAK）无替代 SMT 模型可变异，但仍需将初始种子送入硬件对拍一次，避免遗漏执行。
-                                let direct_seed = options.difftest.is_some() && {
-                                    let seed_key = corpus::input_key_on_path(&job.parent, target_identity.path_signature);
-                                    let mut state = schedule.state.lock().unwrap();
-                                    state.entries[parent_entry.0][parent_entry.1].selections == 1
-                                        && state.candidates.insert(seed_key)
-                                };
-                                if direct_seed {
-                                    let mut direct = job.parent.clone();
-                                    direct.sample_id = 0;
-                                    job.record["changes"] = json!([{"seed_direct": true}]);
-                                    (direct, job.record, Some(parent_entry))
-                                } else {
-                                    preparation.exhausted += 1;
-                                    continue;
+                                Err(exhaustion_reason) => {
+                                    // 仅在求解器证明类内无替代输入（ZeroDegreesOfFreedom，如 FENCE.I / EBREAK）时
+                                    // 才允许通过独立一次性状态送入硬件对拍一次；历史耗尽（HistoryExhausted）绝不直送。
+                                    let is_zero_dof = exhaustion_reason == ExhaustionReason::ZeroDegreesOfFreedom;
+                                    let direct_seed = is_zero_dof
+                                        && options.difftest.is_some()
+                                        && target_index == parent_entry.0
+                                        && schedule.claim_seed(
+                                            &job.parent,
+                                            classes[target_index].path_signature,
+                                            parent_entry,
+                                        );
+                                    if direct_seed {
+                                        let mut direct = job.parent.clone();
+                                        direct.sample_id = 0;
+                                        job.record["changes"] = json!([{"seed_direct": true}]);
+                                        (direct, job.record, Some(parent_entry))
+                                    } else {
+                                        preparation.exhausted += 1;
+                                        continue;
+                                    }
                                 }
                             }
                         }
                     };
-                    if schedule.producer_stop.requested() || difftest::cancelled_requested() { break; }
+                    if schedule.producer_stop.requested() || difftest::cancelled_requested() {
+                        break;
+                    }
                     let direct_certified = options.difftest.is_some() && !options.certify_all;
                     let classification_started = Instant::now();
-                    let judged = until_program_stop(classify(&mut solvers, &sample, direct_certified), "fuzz 判定失败");
-                    if direct_certified { preparation.certify.record(classification_started.elapsed()); }
-                    else { preparation.fast_seconds += classification_started.elapsed().as_secs_f64(); }
-                    let Some(mut judged) = judged else { break; };
+                    let judged = until_program_stop(classify(&sample, direct_certified), "fuzz 判定失败");
+                    if direct_certified {
+                        preparation.certify.record(classification_started.elapsed());
+                    } else {
+                        preparation.fast_seconds += classification_started.elapsed().as_secs_f64();
+                    }
+                    let Some(mut judged) = judged else {
+                        break;
+                    };
                     let actual = judged.as_ref().map(|row| directory.identity(&options.scenario, row));
                     record["actual_identity"] = json!(actual);
-                    if !record["target_identity"].is_null() && record["target_identity"] != json!(actual) {
-                        eprintln!(
-                            "[FUZZ_WARNING] 求解器 mutant 未命中目标类，跳过该样本: target={} actual={}",
-                            record["target_identity"],
-                            json!(actual)
-                        );
-                        preparation.duplicates += 1;
-                        continue;
+                    if !record["target_identity"].is_null() {
+                        assert_eq!(record["target_identity"], json!(actual), "求解器 mutant 未命中目标类");
                     }
                     let extraction = Instant::now();
                     let feature = actual.as_ref().filter(|_| selection.enabled("model_semantic")).map(|identity| {
                         let concrete = serde_json::from_value(judged.as_ref().unwrap()["sample"].clone()).unwrap();
                         super::feedback::extract(&concrete, identity, isa.expect("模型覆盖需要指令集实现"))
                     });
-                    let novel = feature.as_ref().is_some_and(|feature| {
-                        schedule.state.lock().unwrap().feedback.is_model_novel(feature)
-                    });
+                    let novel = feature
+                        .as_ref()
+                        .is_some_and(|feature| schedule.state.lock().unwrap().feedback.is_model_novel(feature));
                     let extraction = extraction.elapsed();
+                    #[cfg(feature = "fuzz-drvfuzz")]
+                    let drvfuzz_needs_cert = options.drvfuzz_mode.is_enabled();
+                    #[cfg(not(feature = "fuzz-drvfuzz"))]
+                    let drvfuzz_needs_cert = false;
                     #[cfg(feature = "fuzz-divefuzz")]
                     let divefuzz_needs_cert = options.divefuzz_mode.is_enabled();
                     #[cfg(not(feature = "fuzz-divefuzz"))]
@@ -2774,23 +2978,33 @@ pub(super) fn run<B: BV>(
                             || options.difftest.is_some()
                             || novel
                             || is_new_dynamic_class
+                            || drvfuzz_needs_cert
                             || divefuzz_needs_cert
                             || simfuzz_needs_cert);
                     let mut certificate = if needs_certificate {
-                        let certified = if direct_certified { judged.clone() } else {
+                        let certified = if direct_certified {
+                            judged.clone()
+                        } else {
                             let started = Instant::now();
-                            let certified = until_program_stop(classify(&mut solvers, &sample, true), "fuzz 认证判定失败");
+                            let certified = until_program_stop(classify(&sample, true), "fuzz 认证判定失败");
                             preparation.certify.record(started.elapsed());
-                            let Some(certified) = certified else { break; };
+                            let Some(certified) = certified else {
+                                break;
+                            };
                             if let (Some(fast), Some(proof)) = (&mut judged, &certified) {
-                                assert!(corpus::align_nondeterministic_registers(&mut fast["sample"], &proof["sample"]), "快档与认证档结果不同");
+                                assert!(
+                                    corpus::align_nondeterministic_registers(&mut fast["sample"], &proof["sample"]),
+                                    "快档与认证档结果不同"
+                                );
                             }
                             assert_eq!(judged, certified, "快档与认证档结果不同");
                             certified
                         };
                         record["actual_certified"] = json!(true);
                         certified
-                    } else { None };
+                    } else {
+                        None
+                    };
                     if let Some(identity) = &actual {
                         let class_id = directory.classes.get(identity).map(|(id, _)| id);
                         for row in [&mut judged, &mut certificate].into_iter().flatten() {
@@ -2802,23 +3016,32 @@ pub(super) fn run<B: BV>(
                         record,
                         judged,
                         certificate,
+                        hardware_only: false,
                         feature,
                         extraction,
                         parent_entry,
                         #[cfg(feature = "fuzz-mab")]
                         mab_arm: chosen_mab_arm,
                     };
-                    if !send_prepared(&prepared_tx, Submission { input, cluster_id, reservation }, schedule) { break; }
-                        }
-                    }
-                    trim_allocator();
-                    if !recycle_context {
-                        break 'epoch;
+                    if !send_prepared(&prepared_tx, Submission { input, cluster_id, reservation }, schedule) {
+                        break;
                     }
                 }
-                guard.disarm();
-                preparation
-            }));
+                ScopeAction::Done(())
+            };
+            let mut managed = ManagedContext::new(Config::for_model());
+            managed.run_scopes(|ctx, budget| {
+                super::classifier::with_campaign_classifier(paths, facts, shared, target, |scan| {
+                    batch(ctx, budget, scan)
+                })
+            });
+            guard.disarm();
+            preparation
+        };
+        let mut producers = Vec::with_capacity(producer_threads);
+        for _ in 0..producer_threads {
+            let prepared_tx = prepared_tx.clone();
+            producers.push(scope.spawn(move || produce(prepared_tx)));
         }
         drop(prepared_tx);
         let mut preparation = Preparation::default();
@@ -2849,6 +3072,12 @@ pub(super) fn run<B: BV>(
                 0.0
             }
         };
+        drop(watchdog_stop_tx);
+        if let Some(watchdog) = deadline_watchdog {
+            if let Err(payload) = watchdog.join() {
+                panic.get_or_insert(payload);
+            }
+        }
         (preparation, hardware_seconds, panic)
     });
     drop(stop_listener);
@@ -2884,7 +3113,8 @@ pub(super) fn run<B: BV>(
         "fast_seconds":preparation.fast_seconds,"hardware_seconds":hardware_seconds,
         "certify_seconds":preparation.certify.total.as_secs_f64(),"solver_attempts":preparation.mutate.count,
         "duplicate_candidates":preparation.duplicates,"exhausted_requests":preparation.exhausted,
-        "certified":writer.certified,"corpus_added":state.admitted,"completed_samples":state.progress.completed,
+        "certified":writer.certified,"corpus_added":state.admitted,"hardware_only_corpus_added":state.hw_only_admitted,
+        "completed_samples":state.progress.completed,
         "stalled":state.progress.stalled,"consecutive_invalid":state.progress.consecutive_invalid,
         "attempts":writer.attempts,"rounds":state.rounds.completed,"mutants":writer.attempts,
         "cancelled":cancelled.is_some(),"stop_reason":stop_reason,"stop_signal":stop_signal,"panic":panic_message

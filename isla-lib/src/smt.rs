@@ -338,6 +338,8 @@ mod tactic;
 pub use tactic::{Tactic, Z3Backend};
 mod dedup;
 mod deferred_assertions;
+mod managed;
+pub use managed::{ManagedContext, ScopeAction, ScopeBudget};
 pub(crate) mod memory_reclaim;
 pub(crate) use deferred_assertions::DeferredArmAssertions;
 #[cfg(test)]
@@ -1465,6 +1467,21 @@ impl Default for Config {
 }
 
 impl Config {
+    /// 随机见证与独立认证使用缺省求解选项，同时继承进程的内存策略。
+    pub fn for_sample(require_independent_smt: bool) -> Self {
+        let mut config = Self::new();
+        if require_independent_smt {
+            config.solver_options = SolverOptions { memory: config.solver_options.memory, ..SolverOptions::default() };
+        }
+        config
+    }
+
+    pub fn for_model() -> Self {
+        let mut config = Self::new();
+        config.set_param_value("model", "true");
+        config
+    }
+
     pub fn set_param_value(&mut self, id: &str, value: &str) {
         match id {
             _ if id.eq_ignore_ascii_case("rlimit") => {
@@ -1516,6 +1533,7 @@ pub fn global_set_param_value(id: &str, value: &str) {
 /// Context is a wrapper around `Z3_context`.
 pub struct Context {
     config: Rc<Config>,
+    peak_bytes: Option<Cell<u64>>,
     z3_ctx: Z3_context,
     enum_cache: RefCell<HashMap<EnumSortKey, Enum>>,
     join_selectors: RefCell<HashMap<Z3_ast, usize>>,
@@ -1573,6 +1591,7 @@ impl Context {
             Z3_set_error_handler(z3_ctx, Some(z3_error_handler));
             Context {
                 config,
+                peak_bytes: None,
                 z3_ctx,
                 enum_cache: RefCell::new(HashMap::new()),
                 join_selectors: RefCell::default(),
@@ -1603,7 +1622,7 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        let native_bytes = memory_reclaim::estimated_bytes();
+        let native_bytes = memory_reclaim::estimated_bytes().max(self.peak_bytes.as_ref().map_or(0, Cell::get));
         for (_, enumeration) in self.enum_cache.get_mut().drain() {
             enumeration.dec_refs(self.z3_ctx);
         }
@@ -2705,6 +2724,10 @@ enum ReplayMode {
 
 impl<B> Drop for Solver<'_, B> {
     fn drop(&mut self) {
+        // 也覆盖 with_context 内由调用方构造的求解器。释放原生引用后可能已看不到压力。
+        if let Some(peak) = &self.ctx.peak_bytes {
+            peak.set(peak.get().max(memory_reclaim::estimated_bytes()));
+        }
         unsafe {
             Z3_solver_dec_ref(self.ctx.z3_ctx, self.z3_solver);
             if let Some(model) = self.stashed_model.take() {
@@ -4904,7 +4927,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if self.no_smt() {
             return Error(self.no_smt_cannot_continue("mandatory_query", info));
         }
-        let deferred_boolean = self.deferred_region_queries && matches!(purpose, query::QueryPurpose::BooleanProof);
+        let boolean_proof = matches!(purpose, query::QueryPurpose::BooleanProof);
+        let deferred_boolean = self.deferred_region_queries && boolean_proof;
         let deferred = || Unproven(SmtError::DeferredQuery { source_loc: info, purpose: purpose.label() });
         // 反证到期和没有有限上界都可能返回 None。到期后不能继续联合投影或发起原生检查。
         let finite_bool = |solver: &mut Self| {
@@ -4941,6 +4965,41 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
         self.performance_info.start();
 
+        let original_condition = match purpose {
+            query::QueryPurpose::EntryBranchFeasibility(original) => original,
+            _ => None,
+        };
+        // 已有见证满足当前全部已发布及缓冲断言。仅在同一见证把新增条件
+        // 求值为 true 时复用 Sat；false 或非具体结果仍走完整求解，绝不据此判 Unsat。
+        let cached_result = |solver: &mut Self| {
+            let cached = solver.cached_bool_value(exp).and_then(|value| match (value, original_condition) {
+                (Some(true), Some(original)) => solver.cached_bool_value(original),
+                _ => Ok(value),
+            });
+            match cached {
+                Ok(Some(true)) => {
+                    solver.last_check_sat = true;
+                    solver.asserts_since_check = 0;
+                    solver.performance_info.assign_cost(exp);
+                    Some(Sat)
+                }
+                Ok(_) => None,
+                Err(ExecError::ProgramStopped) => Some(Error(SmtError::ProgramStopped)),
+                Err(ExecError::Smt(error)) => Some(Error(error)),
+                Err(error) => panic!("布尔条件模型求值失败: {error}"),
+            }
+        };
+        if boolean_proof {
+            if let Some(result) = cached_result(self) {
+                return result;
+            }
+            // 只让已有见证的快速求值沿用外层时限。翻译、化简、见证修补和推导共用一次预算。
+            start_bool_proof();
+            if let Err(error) = z3_timeout::check_query() {
+                return Error(error);
+            }
+        }
+
         // 先做无上下文的等价化简，恒假目标不必反复求解整个路径。
         // 恒真目标仍检查当前断言集，不能把不可满足的路径当作 Sat。
         let translation = WorkTimer::start(WorkKind::TargetTranslate);
@@ -4962,7 +5021,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
                 || !purpose.requests_snapshot(self, &original_target)
             {
-                start_bool_proof();
                 return match finite_bool(self) {
                     Ok(truth) => finite_proof(self, truth),
                     Err(result) => result,
@@ -4971,7 +5029,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let mut ast = original_target.clone();
         if !ast.simplify() {
-            return SmtResult::Error(SmtError::ProgramStopped);
+            return Error(z3_timeout::expired_bool_proof().unwrap_or(SmtError::ProgramStopped));
         }
         drop(translation);
         let prefix_arithmetic =
@@ -4982,18 +5040,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             None
         };
         let unsimplified_target = (original_target.z3_ast != ast.z3_ast).then_some(&original_target);
-        let original_condition = match purpose {
-            query::QueryPurpose::EntryBranchFeasibility(original) => original,
-            _ => None,
-        };
         // 投影恒真时仍须核验投影前的构造子条件。
         if let Some(value) = ast.get_bool_value().filter(|&value| !value || original_condition.is_none()) {
             let result = if value && deferred_boolean {
                 deferred()
             } else if value {
-                if matches!(purpose, query::QueryPurpose::BooleanProof) {
-                    start_bool_proof();
-                }
                 self.check_sat_for_exit(info, false, None, unsimplified_target)
             } else {
                 self.last_check_sat = false;
@@ -5015,30 +5066,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return Unsat;
         }
 
-        // 已有见证满足当前全部已发布及缓冲断言。仅在同一见证把新增条件
-        // 求值为 true 时复用 Sat；false 或非具体结果仍走完整求解，绝不据此判 Unsat。
-        {
-            let cached = self.cached_bool_value(exp).and_then(|value| match (value, original_condition) {
-                (Some(true), Some(original)) => self.cached_bool_value(original),
-                _ => Ok(value),
-            });
-            match cached {
-                Ok(Some(true)) => {
-                    self.last_check_sat = true;
-                    self.asserts_since_check = 0;
-                    self.performance_info.assign_cost(exp);
-                    return Sat;
-                }
-                Ok(_) => (),
-                Err(ExecError::ProgramStopped) => return Error(SmtError::ProgramStopped),
-                Err(ExecError::Smt(error)) => return Error(error),
-                Err(error) => panic!("布尔条件模型求值失败: {error}"),
+        if !boolean_proof {
+            if let Some(result) = cached_result(self) {
+                return result;
             }
         }
 
         let pending = self.transaction_assertions();
-        if crate::executor::program_control::stopping() {
-            return Error(SmtError::ProgramStopped);
+        if let Err(error) = z3_timeout::check_query() {
+            return Error(error);
         }
         let mut assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
         let current_targets = [ast.z3_ast, original_target.z3_ast];
@@ -5120,8 +5156,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 self.performance_info.assign_cost(exp);
                 return Sat;
             }
-            if crate::executor::program_control::stopping() {
-                return Error(SmtError::ProgramStopped);
+            if let Err(error) = z3_timeout::check_query() {
+                return Error(error);
             }
         }
         // 入口只使用反证，维持后续投影求解的原假设集。
@@ -5146,7 +5182,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     return Unsat;
                 }
                 finite_domain::singleton::SingletonOutcome::Stopped => {
-                    return Error(SmtError::ProgramStopped);
+                    return Error(z3_timeout::expired_bool_proof().unwrap_or(SmtError::ProgramStopped));
                 }
             }
         } else {
@@ -5198,9 +5234,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             assumptions.swap_remove(assumptions.len() - 2);
         }
 
-        if matches!(purpose, query::QueryPurpose::BooleanProof) {
-            start_bool_proof();
-        }
         let snapshot_requested = deferred_boolean || purpose.requests_snapshot(self, &ast);
         let flat_mode = purpose.flat_query_mode(self, snapshot_requested, &assumptions[..pending.len()]);
         // 单个比较对象的有限域可以直接反证。不要为大目标展开多输入联合投影。
@@ -5587,14 +5620,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         let target = original_target.map(|target| target.z3_ast);
-        let flat_query = match self.flat_query(
-            &assumptions,
-            pending.len(),
-            &[],
-            original_target,
-            info,
-            query::FlatQueryMode::AllowSlices,
-        ) {
+        // 可选目标化简为恒真后仍须检查完整路径，并沿用布尔证明的原生搜索准入和截止时间。
+        let purpose = if z3_timeout::optional_bool_deadline().is_some() {
+            query::QueryPurpose::BooleanProof
+        } else {
+            query::QueryPurpose::General
+        };
+        let mode = purpose.flat_query_mode(self, true, &assumptions).expect("完整路径检查必须有扁平查询模式");
+        let flat_query = match self.flat_query(&assumptions, pending.len(), &[], original_target, info, mode) {
             Ok(Some(query::FlatQuery::ProvenUnsat)) => return Unsat,
             Ok(Some(query::FlatQuery::VerifiedSat)) => return Sat,
             Ok(Some(query::FlatQuery::Complete(query))) => Some(query),

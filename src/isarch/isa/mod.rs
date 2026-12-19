@@ -31,8 +31,230 @@ pub trait FeedbackExtractor {
     fn extract_coverage(&self, sample: &Sample) -> ValueCoverage;
 }
 
-pub trait Isa: SampleCodec + FeedbackExtractor + Send + Sync {}
-impl<T: SampleCodec + FeedbackExtractor + Send + Sync> Isa for T {}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RegBank {
+    Gpr,
+    Fpr,
+    Vr,
+}
+
+#[cfg(feature = "fuzz-drvfuzz")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FuzzInsnClass {
+    IntArith,
+    IntShift,
+    IntCompare,
+    IntMul,
+    IntDivRem,
+    MemoryLoad,
+    MemoryStore,
+    Atomic,
+    BranchJump,
+    CsrSystem,
+    Fence,
+    FloatOp,
+    FloatMem,
+    Other,
+}
+
+#[cfg(feature = "fuzz-drvfuzz")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedFuzzInsn {
+    pub class: FuzzInsnClass,
+    pub rs1: Option<String>,
+    pub rs2: Option<String>,
+    pub mem_width: Option<u64>,
+    pub mem_imm: i64,
+    pub is_word_op: bool,
+}
+
+#[cfg(feature = "fuzz-drvfuzz")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrvFuzzMemoryProfile {
+    pub ram_base: u64,
+    pub default_anchor: u64,
+    pub ram_edges: Vec<u64>,
+    pub non_canonical_addrs: Vec<u64>,
+}
+
+#[cfg(feature = "fuzz-simfuzz")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SimInsnField {
+    pub value: u32,
+    pub bits: u8,
+    pub weight_milli: u16,
+}
+
+#[cfg(feature = "fuzz-simfuzz")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedSimInsn {
+    pub raw: u32,
+    pub opcode: u8,
+    pub format_id: u8,
+    pub format_field_mask: u8,
+    pub category_id: u8,
+    pub unit_id: u8,
+    pub sub_op_id: u8,
+    pub is_word_or_single: bool,
+    pub is_cti: bool,
+    pub fields: Vec<SimInsnField>,
+}
+
+/// 供通用 fuzz 引擎（Shadow / Prelude / 外部基线策略）按能力接口查询的 ISA 语义。
+/// 通用层禁止直接假设具体架构寄存器名、指令格式或编码位布局。
+pub trait FuzzIsa {
+    fn classify_register(&self, _name: &str) -> Option<(RegBank, u8)> {
+        None
+    }
+
+    fn zero_register_name(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn is_zero_register(&self, name: &str) -> bool {
+        self.zero_register_name() == Some(name)
+    }
+
+    /// 给定寄存器库、槽位编码位宽及已观测映射域，返回该槽位是否应补齐硬连线零寄存器映射。
+    /// 压缩寄存器域（例如仅寻址子集寄存器的窄编码域）必须返回 `None`，避免将零编码误判为零寄存器。
+    fn zero_register_encoding(
+        &self,
+        _bank: RegBank,
+        _field_width: u32,
+        _domain: &BTreeMap<String, String>,
+    ) -> Option<(&'static str, String)> {
+        None
+    }
+
+    /// 向量多寄存器分组上界（如 RVV LMUL 上界为 8；不支持分组的架构返回 1）。
+    fn vector_register_group_max(&self) -> u8 {
+        1
+    }
+
+    /// 判定寄存器名是否为架构程序计数器类控制寄存器（如 PC / nextPC）。
+    fn is_program_counter_register(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// 判定给定编码位宽是否为当前架构合法的阴影指令编码宽度。
+    fn is_valid_shadow_encoding_width(&self, width: u32) -> bool {
+        width > 0 && width <= 64 && width % 8 == 0
+    }
+
+    /// 判定给定编码位宽是否为当前架构的压缩指令宽度。
+    fn is_compressed_encoding_width(&self, _width: u32) -> bool {
+        false
+    }
+
+    /// 将小端指令机器码字节序列转为 `$encoding` 使用的 MSB-first 二进制位串。
+    fn encoding_le_bytes_to_bitstring(&self, bytes: &[u8]) -> Option<String> {
+        let width = u32::try_from(bytes.len().checked_mul(8)?).ok()?;
+        if !self.is_valid_shadow_encoding_width(width) {
+            return None;
+        }
+        let mut out = String::with_capacity(width as usize);
+        for &byte in bytes.iter().rev() {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{byte:08b}");
+        }
+        Some(out)
+    }
+
+    fn is_generically_mutable_register(&self, _name: &str) -> bool {
+        false
+    }
+
+    fn outcome_ctor_can_retire(&self, _ctor: &str) -> bool {
+        true
+    }
+
+    /// 返回 `(allow_compressed, allow_float, allow_vector)`。
+    fn shadow_bank_enablement(&self, _sample: &Sample) -> (bool, bool, bool) {
+        (true, false, false)
+    }
+
+    /// 返回 `(fallthrough, untaken_target, is_sync_trap)`。
+    fn flush_slots_for_case(&self, case: &GeneratedCase) -> (bool, bool, bool) {
+        let is_sync_trap = matches!(case.expected, ExpectedOutcome::SyncTrap { .. });
+        (is_sync_trap, false, is_sync_trap)
+    }
+
+    fn encoding_word_to_le_bytes(&self, word: u64, width: u32) -> Option<Vec<u8>> {
+        match width {
+            16 => Some((word as u16).to_le_bytes().to_vec()),
+            32 => Some((word as u32).to_le_bytes().to_vec()),
+            _ => None,
+        }
+    }
+
+    fn serialization_prelude_candidates(&self, _sample: &Sample) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
+    /// 在正式认证前校验样本携带的前导指令序列是否均为架构透明序列化屏障。
+    fn validate_prelude(&self, prelude: &[Vec<u8>]) -> Result<(), String> {
+        if prelude.is_empty() {
+            Ok(())
+        } else {
+            Err("当前架构未定义前导序列化屏障校验".into())
+        }
+    }
+
+    #[cfg(feature = "fuzz-drvfuzz")]
+    fn decode_drvfuzz_insn(&self, _sample: &Sample) -> DecodedFuzzInsn {
+        DecodedFuzzInsn {
+            class: FuzzInsnClass::Other,
+            rs1: None,
+            rs2: None,
+            mem_width: None,
+            mem_imm: 0,
+            is_word_op: false,
+        }
+    }
+
+    #[cfg(feature = "fuzz-drvfuzz")]
+    fn classify_raw_insn_bytes(&self, _bytes: &[u8]) -> FuzzInsnClass {
+        FuzzInsnClass::Other
+    }
+
+    #[cfg(feature = "fuzz-drvfuzz")]
+    fn drvfuzz_memory_profile(&self) -> DrvFuzzMemoryProfile {
+        DrvFuzzMemoryProfile {
+            ram_base: 0,
+            default_anchor: 0x1000,
+            ram_edges: vec![0, 0x0fff, 0x1ff8],
+            non_canonical_addrs: vec![u64::MAX - 7],
+        }
+    }
+
+    #[cfg(feature = "fuzz-drvfuzz")]
+    fn is_drvfuzz_memory_edge(&self, _addr: u64) -> bool {
+        false
+    }
+
+    #[cfg(feature = "fuzz-drvfuzz")]
+    fn is_drvfuzz_non_canonical_addr(&self, _addr: u64) -> bool {
+        false
+    }
+
+    #[cfg(feature = "fuzz-simfuzz")]
+    fn simfuzz_insn_width_bits(&self) -> u32 {
+        32
+    }
+
+    #[cfg(feature = "fuzz-simfuzz")]
+    fn decode_simfuzz_word(&self, _word: u32) -> Option<DecodedSimInsn> {
+        None
+    }
+
+    #[cfg(feature = "fuzz-simfuzz")]
+    fn mutate_simfuzz_word(&self, word: u32, _rng_a: u64, _rng_b: u64, _rng_c: u64) -> u32 {
+        word
+    }
+}
+
+pub trait Isa: SampleCodec + FeedbackExtractor + FuzzIsa + Send + Sync {}
+impl<T: SampleCodec + FeedbackExtractor + FuzzIsa + Send + Sync> Isa for T {}
 
 pub type RegInit = BTreeMap<String, u64>;
 

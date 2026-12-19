@@ -2336,6 +2336,97 @@ fn scalar_unique_width_stops_before_building_the_graph() {
 }
 
 #[test]
+fn scalar_exclusions_follow_assertions_guards_and_checkpoints() {
+    if !resolver_test("scalar_exclusions_follow_assertions_guards_and_checkpoints") {
+        return;
+    }
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let site = SourceLoc::unknown();
+    let input = solver.declare_bitvector(8, site);
+    let width = solver.define_const(ZeroExtend(120, Box::new(Var(input))), site);
+    let flag = solver.declare_const(Ty::Bool, site);
+    let literal = |v| bits64(v, 128);
+    let exclude = |v| Neq(Box::new(Var(width)), Box::new(literal(v)));
+    let reversed = |v| not(Eq(Box::new(literal(v)), Box::new(Var(width))));
+    let all = [4, 16, 8, 2, 1].map(literal).to_vec();
+    solver.assert(exclude(4));
+    solver.assert(Or(Box::new(Var(flag)), Box::new(exclude(2))));
+    let point = checkpoint(&mut solver);
+    for s in [&mut solver, &mut Solver::<B64>::from_checkpoint(&ctx, point)] {
+        s.with_deferred_region_queries(|s| {
+            let check = |s: &mut Solver<B64>, expected: &[u64]| {
+                s.set_operand_bound(width, site, all.clone());
+                let domain = FiniteDomain::Bounded(expected.iter().copied().map(literal).collect());
+                assert_eq!(s.resolve_scalar(width, site), domain);
+                assert_eq!(s.resolve_unique_scalar(width, site, true), domain);
+            };
+            let root = s.start_transaction();
+            check(s, &[16, 8, 2, 1]);
+            let outer = s.start_transaction_with_guard(Some(reversed(16)));
+            check(s, &[8, 2, 1]);
+            let inner = s.start_transaction_with_guard(Some(And(Box::new(exclude(16)), Box::new(reversed(8)))));
+            s.assert(exclude(4));
+            s.assert(Neq(Box::new(literal(2)), Box::new(Var(width))));
+            check(s, &[1]);
+            // 冻结活动事务后，守卫作为普通前提重放。回到父前缀时不得残留子臂排除。
+            let mut replay = ArmReplay::new(&ctx);
+            let (child, _) = replay.restore(s.checkpoint_snapshot());
+            child.with_deferred_region_queries(|child| {
+                let tx = child.start_transaction();
+                check(child, &[1]);
+                child.rollback_transaction(tx);
+            });
+            replay.finish();
+            s.assert(exclude(1));
+            check(s, &[]);
+            s.rollback_transaction(inner);
+            check(s, &[8, 2, 1]);
+            let (parent, _) = replay.restore(s.checkpoint_snapshot());
+            parent.with_deferred_region_queries(|parent| {
+                let tx = parent.start_transaction();
+                check(parent, &[8, 2, 1]);
+                parent.rollback_transaction(tx);
+            });
+            replay.finish();
+            s.rollback_transaction(outer);
+            check(s, &[16, 8, 2, 1]);
+            s.start_transaction_with_guard(Some(Var(flag)));
+            s.assert(exclude(8));
+            check(s, &[16, 2, 1]);
+            s.commit_transaction();
+            check(s, &[16, 8, 2, 1]);
+            let rebound = s.start_transaction();
+            s.add(Def::DefineConst(width, literal(4)));
+            assert_eq!(s.resolve_scalar(width, site), FiniteDomain::Unknown);
+            s.rollback_transaction(rebound);
+            check(s, &[16, 8, 2, 1]);
+            s.rollback_transaction(root);
+        });
+    }
+}
+
+#[test]
+fn scalar_exclusions_filter_cached_domains_without_promoting_bounds() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let site = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, site);
+    solver.assert(not(equal(x, 3)));
+    let prefix = PathConditions::new(&solver).unwrap();
+    for domain in [FiniteDomain::Known, FiniteDomain::Bounded] {
+        prefix.index.domains.borrow_mut().insert(solver.domain_key(x), domain(vec![bits64(3, 8), bits64(0, 8)]));
+        assert_eq!(solver.resolve_scalar(x, site), domain(vec![bits64(0, 8)]));
+    }
+    solver.assert(equal(x, 3));
+    assert_eq!(solver.resolve_scalar(x, site), FiniteDomain::Bounded(vec![]));
+    assert_eq!(crate::primop::proven_symbolic_i128(x, &mut solver, site).unwrap(), None);
+}
+
+#[test]
 fn scalar_resolver_arm_scope() {
     if !resolver_test("scalar_resolver_arm_scope") {
         return;

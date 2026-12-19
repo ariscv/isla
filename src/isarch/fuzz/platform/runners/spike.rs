@@ -149,11 +149,11 @@ pub(super) fn prepare_case(case: &GeneratedCase, mut harness: riscv::Harness, ex
             (words - 1) * 8
         )
         .unwrap();
-        if rv32 {
+        if rv32 || tsi {
+            let text_bytes = if tsi && !rv32 && hardware_only { words * 20 + 16 } else { words * 16 + 16 };
             writeln!(
                 harness.snapshot,
-                "evidence_write: .dword 64, 1, 0, 0, 0, 0, 0, 0\nevidence_text: .zero {}",
-                words * 16 + 2
+                ".balign 8\nevidence_write: .dword 64, 1, 0, 0, 0, 0, 0, 0\nevidence_text: .zero {text_bytes}"
             )
             .unwrap();
         }
@@ -307,7 +307,9 @@ pub(super) fn finish_pair(
         let outcome = match dut_failure.unwrap() {
             Failure::CycleLimit => ObservedSideOutcome::Hang,
             Failure::Assertion => ObservedSideOutcome::AssertionCrash {
-                reason: dut_evidence["log"].as_str().unwrap_or("assertion").into(),
+                reason: extract_assertion_line(dut_evidence["log"].as_str().unwrap_or(""))
+                    .unwrap_or("assertion")
+                    .into(),
             },
             _ => unreachable!(),
         };
@@ -651,8 +653,8 @@ impl<D: Dut> PlatformRunner for SpikeRunner<D> {
                 let mut dut = Command::new(&self.config.dut.executable);
                 self.dut.prepare(&mut dut, &dut_dir, stop)?;
                 if let Some(variable) = D::COVERAGE_ENV {
-                    let always_dump =
-                        self.config.dut.verilator_coverage && std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some();
+                    let always_dump = self.config.dut.verilator_coverage
+                        && crate::isarch::fuzz::difftest::env_flag_enabled("ISLA_ALWAYS_DUMP_COV");
                     if verilator_cov || always_dump {
                         let path = dut_dir.join("coverage.dat");
                         dut.env(variable, &path);
@@ -703,11 +705,31 @@ pub(super) const EVIDENCE_PREFIX: &str = "49534c4133363700";
 pub(super) fn parse_hardware_evidence(log: &str) -> Option<Vec<u64>> {
     let mut records = log.lines().filter_map(|line| line.strip_prefix(EVIDENCE_PREFIX));
     let record = records.next()?;
-    if records.next().is_some()
-        || record.is_empty()
-        || record.len() % 16 != 0
-        || !record.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    if records.next().is_some() || record.is_empty() {
+        return None;
+    }
+    if let Some(sparse) = record.strip_prefix('S') {
+        if sparse.len() < 4 || (sparse.len() - 4) % 20 != 0 || !sparse.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let count = usize::from_str_radix(&sparse[..4], 16).ok()?;
+        if count == 0 {
+            return None;
+        }
+        let mut words = vec![0u64; count];
+        let mut prev_idx: Option<usize> = None;
+        for entry in sparse.as_bytes()[4..].chunks_exact(20) {
+            let idx = usize::from_str_radix(std::str::from_utf8(&entry[..4]).unwrap(), 16).ok()?;
+            let val = u64::from_str_radix(std::str::from_utf8(&entry[4..]).unwrap(), 16).ok()?;
+            if idx >= count || prev_idx.is_some_and(|prev| idx <= prev) {
+                return None;
+            }
+            prev_idx = Some(idx);
+            words[idx] = val;
+        }
+        return Some(words);
+    }
+    if record.len() % 16 != 0 || !record.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     record
@@ -831,6 +853,152 @@ evidence_print:",
 evidence_done:
 ",
         );
+        return;
+    }
+    if tsi {
+        // Chipyard SimTSI 每次逐字节 HTIF putchar 约耗时 ~1000 周期；改为单次 HTIF SYS_write(1, buf, len)
+        // 批量写出，并在 hardware_only 模式下采用无损稀疏十六进制编码跳过零字，消除 27x 吞吐瓶颈。
+        if hardware_only {
+            exits.push_str(
+                r"
+    la s7, evidence_text
+    li t1, 10
+    sb t1, 0(s7)
+    addi s7, s7, 1
+    ld s11, 0(s4)
+    li s10, 60
+1:  srl t1, s11, s10
+    andi t1, t1, 15
+    sltiu t2, t1, 10
+    bnez t2, 2f
+    addi t1, t1, 39
+2:  addi t1, t1, 48
+    sb t1, 0(s7)
+    addi s7, s7, 1
+    addi s10, s10, -4
+    bgez s10, 1b
+    addi s4, s4, 8
+    addi s5, s5, -1
+    li t1, 83
+    sb t1, 0(s7)
+    addi s7, s7, 1
+    li s10, 12
+3:  srl t1, s5, s10
+    andi t1, t1, 15
+    sltiu t2, t1, 10
+    bnez t2, 4f
+    addi t1, t1, 39
+4:  addi t1, t1, 48
+    sb t1, 0(s7)
+    addi s7, s7, 1
+    addi s10, s10, -4
+    bgez s10, 3b
+    li t4, 0
+5:  bgeu t4, s5, 9f
+    ld s11, 0(s4)
+    beqz s11, 8f
+    li s10, 12
+6:  srl t1, t4, s10
+    andi t1, t1, 15
+    sltiu t2, t1, 10
+    bnez t2, 7f
+    addi t1, t1, 39
+7:  addi t1, t1, 48
+    sb t1, 0(s7)
+    addi s7, s7, 1
+    addi s10, s10, -4
+    bgez s10, 6b
+    li s10, 60
+61: srl t1, s11, s10
+    andi t1, t1, 15
+    sltiu t2, t1, 10
+    bnez t2, 71f
+    addi t1, t1, 39
+71: addi t1, t1, 48
+    sb t1, 0(s7)
+    addi s7, s7, 1
+    addi s10, s10, -4
+    bgez s10, 61b
+8:  addi s4, s4, 8
+    addi t4, t4, 1
+    j 5b
+9:  li t1, 10
+    sb t1, 0(s7)
+    addi s7, s7, 1
+    la t5, evidence_text
+    sub t6, s7, t5
+    la t1, evidence_write
+    la t0, tohost
+90: li t3, 64
+    sd t3, 0(t1)
+    sd t5, 16(t1)
+    sd t6, 24(t1)
+    fence rw, rw
+    sd t1, 0(t0)
+91: ld t3, 8(t0)
+    beqz t3, 91b
+    sd zero, 8(t0)
+    ld t3, 0(t1)
+    blez t3, 92f
+    bgtu t3, t6, 92f
+    add t5, t5, t3
+    sub t6, t6, t3
+    bnez t6, 90b
+    j evidence_done
+92: li a0, 0x7fff
+evidence_done:
+",
+            );
+        } else {
+            exits.push_str(
+                r"
+    la s7, evidence_text
+    li t1, 10
+    sb t1, 0(s7)
+    addi s7, s7, 1
+1:  ld s11, 0(s4)
+    li s10, 60
+2:  srl t1, s11, s10
+    andi t1, t1, 15
+    sltiu t2, t1, 10
+    bnez t2, 3f
+    addi t1, t1, 39
+3:  addi t1, t1, 48
+    sb t1, 0(s7)
+    addi s7, s7, 1
+    addi s10, s10, -4
+    bgez s10, 2b
+    addi s4, s4, 8
+    addi s5, s5, -1
+    bnez s5, 1b
+    li t1, 10
+    sb t1, 0(s7)
+    addi s7, s7, 1
+    la t5, evidence_text
+    sub t6, s7, t5
+    la t1, evidence_write
+    la t0, tohost
+40: li t3, 64
+    sd t3, 0(t1)
+    sd t5, 16(t1)
+    sd t6, 24(t1)
+    fence rw, rw
+    sd t1, 0(t0)
+4:  ld t3, 8(t0)
+    beqz t3, 4b
+    sd zero, 8(t0)
+    ld t3, 0(t1)
+    blez t3, 42f
+    bgtu t3, t6, 42f
+    add t5, t5, t3
+    sub t6, t6, t3
+    bnez t6, 40b
+    j evidence_done
+42: li a0, 0x7fff
+evidence_done:
+",
+            );
+        }
         return;
     }
     exits.push_str(
@@ -1110,6 +1278,20 @@ pub(super) fn run_side(
     Ok((observed, evidence, counters))
 }
 
+fn assertion_regex() -> &'static Regex {
+    static ASSERTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?m)^[ \t]*(?:\[[0-9]+\][ \t]+)?(?:%Error(?:-[A-Z][A-Z0-9_]*)?:[^\r\n]*Assertion failed[^\r\n]*|Assertion failed(?::| in )[^\r\n]+)",
+        )
+        .unwrap()
+    });
+    &ASSERTION
+}
+
+fn extract_assertion_line(log: &str) -> Option<&str> {
+    assertion_regex().find(log).map(|m| m.as_str().trim())
+}
+
 pub(super) fn decode_exit(log: &str, stderr: &str, status: i64, backend: Backend, serial: Option<&str>) -> Outcome {
     static ARA_EXIT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)Core Test \*\*\* (SUCCESS|FAILED) \*\*\* \(tohost =\s*(\d+)\)\r?$").unwrap());
@@ -1119,10 +1301,9 @@ pub(super) fn decode_exit(log: &str, stderr: &str, status: i64, backend: Backend
     });
     static SPIKE_EXIT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)^\*\*\* (FAILED) \*\*\* \(tohost = (\d+)\)\r?$").unwrap());
-    static ASSERTION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)^[ \t]*(?:\[[0-9]+\][ \t]+)?(?:%Error(?:-[A-Z][A-Z0-9_]*)?:|Assertion failed(?::| in |\r?$))")
-            .unwrap()
-    });
+    let assertion = assertion_regex();
+    static RUNTIME_ERROR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^[ \t]*(?:\[[0-9]+\][ \t]+)?%Error(?:-[A-Z][A-Z0-9_]*)?:").unwrap());
     if matches!(backend, Backend::Ara)
         && log.lines().any(|line| {
             line.starts_with("Simulation timeout of ") && line.ends_with(" cycles reached, shutting down simulation.")
@@ -1155,8 +1336,11 @@ pub(super) fn decode_exit(log: &str, stderr: &str, status: i64, backend: Backend
     });
     let stop = if matches!(backend, Backend::Tsi { .. }) && status == 255 { TSI_STOP.find(log) } else { None };
     let log = stop.as_ref().map_or(log, |suffix| &log[..suffix.start()]);
-    if ASSERTION.is_match(log) || ASSERTION.is_match(stderr) {
+    if assertion.is_match(log) || assertion.is_match(stderr) {
         return Outcome::Unobserved(Failure::Assertion);
+    }
+    if RUNTIME_ERROR.is_match(log) || RUNTIME_ERROR.is_match(stderr) {
+        return Outcome::Unobserved(Failure::InvalidExit);
     }
     if status < 0 {
         return Outcome::Unobserved(Failure::Signal);
