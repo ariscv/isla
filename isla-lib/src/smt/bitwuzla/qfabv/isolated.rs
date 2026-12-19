@@ -1,6 +1,8 @@
 //! cmd_context 的 set-option 会改写库级 gparams，SIGINT 处理器也只读库级 ctrl_c。
 //! Bitwuzla 后端只在 Linux/glibc 上构建。并发反证各自独占一个链接命名空间，
 //! 只有 SMT-LIB2 文本跨库，所有句柄均由创建它的库操作。
+use crate::log;
+use crate::smt::memory_reclaim::process_rss_bytes;
 use std::ffi::{CStr, CString};
 use std::sync::Mutex;
 use z3_sys::*;
@@ -14,6 +16,7 @@ struct Api {
     del_config: unsafe extern "C" fn(Z3_config),
     mk_context: unsafe extern "C" fn(Z3_config) -> Z3_context,
     del_context: unsafe extern "C" fn(Z3_context),
+    malloc_trim: unsafe extern "C" fn(libc::size_t) -> libc::c_int,
     set_error_handler: unsafe extern "C" fn(Z3_context, Z3_error_handler),
     error: unsafe extern "C" fn(Z3_context) -> ErrorCode,
     eval: unsafe extern "C" fn(Z3_context, Z3_string) -> Z3_string,
@@ -39,6 +42,8 @@ impl Api {
             del_config: load!(Z3_del_config),
             mk_context: load!(Z3_mk_context_rc),
             del_context: load!(Z3_del_context),
+            // 从隔离库的依赖链解析，宿主的分配器无法收缩这个命名空间的堆。
+            malloc_trim: load!(malloc_trim),
             set_error_handler: load!(Z3_set_error_handler),
             error: load!(Z3_get_error_code),
             eval: load!(Z3_eval_smtlib2_string),
@@ -93,7 +98,23 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        unsafe { (self.api.del_context)(self.raw) }
+        unsafe { (self.api.del_context)(self.raw) };
+        let mut before = None;
+        crate::if_logging!(log::MEMORY, {
+            before = Some(process_rss_bytes());
+        });
+        let result = unsafe { (self.api.malloc_trim)(0) };
+        if let Some(rss_before) = before {
+            crate::log!(
+                log::MEMORY,
+                format_args!(
+                    "隔离 Z3 堆回收 namespace={:p} rss_before_bytes={rss_before} \
+                     rss_after_bytes={} malloc_trim={result}",
+                    self.api.malloc_trim as *const (),
+                    process_rss_bytes(),
+                )
+            );
+        }
         AVAILABLE.lock().unwrap().push(self.api);
     }
 }
@@ -105,5 +126,36 @@ unsafe impl Send for Interrupt<'_> {}
 impl Interrupt<'_> {
     pub(super) fn interrupt(&self) {
         unsafe { (self.0.api.interrupt)(self.0.raw) }
+    }
+}
+
+#[test]
+fn isolated_heap_is_trimmed_before_reuse() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::isolated_heap_is_trimmed_before_reuse")) {
+        return;
+    }
+    log::set_flags(log::MEMORY);
+    // 只在这个子进程中代理函数指针，转发给隔离库后记录实际参数。
+    static TRIM: std::sync::OnceLock<unsafe extern "C" fn(usize) -> i32> = std::sync::OnceLock::new();
+    static CALLS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    unsafe extern "C" fn observe_trim(pad: usize) -> i32 {
+        let result = TRIM.get().unwrap()(pad);
+        CALLS.lock().unwrap().push(pad);
+        result
+    }
+    for (value, expected) in [("false", Z3_L_FALSE), ("true", Z3_L_TRUE), ("false", Z3_L_FALSE)] {
+        let mut ctx = Context::new();
+        assert!(AVAILABLE.lock().unwrap().is_empty());
+        let trim = ctx.api.malloc_trim as *const ();
+        assert_ne!(trim, libc::malloc_trim as *const ());
+        assert_eq!(*TRIM.get_or_init(|| ctx.api.malloc_trim) as *const (), trim);
+        ctx.api.malloc_trim = observe_trim;
+        assert_eq!(ctx.eval(&format!("(assert {value})(check-sat)")), expected);
+        drop(ctx);
+        assert_eq!(std::mem::take(&mut *CALLS.lock().unwrap()), [0]);
+        let mut pool = AVAILABLE.lock().unwrap();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].malloc_trim as *const (), observe_trim as *const ());
+        pool[0].malloc_trim = *TRIM.get().unwrap();
     }
 }
