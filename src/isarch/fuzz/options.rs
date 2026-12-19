@@ -387,6 +387,10 @@ impl Options {
                 if options.drvfuzz_mode.is_hybrid() {
                     return Err(format!("{only_mode} 不得与 --fuzz-drvfuzz-mode hybrid 同时启用"));
                 }
+                #[cfg(feature = "fuzz-divefuzz")]
+                if options.divefuzz_mode.is_hybrid() {
+                    return Err(format!("{only_mode} 不得与 --fuzz-divefuzz-mode hybrid 同时启用"));
+                }
                 #[cfg(feature = "fuzz-simfuzz")]
                 if options.simfuzz_mode.is_hybrid() {
                     return Err(format!("{only_mode} 不得与 --fuzz-simfuzz-mode hybrid 同时启用"));
@@ -402,6 +406,10 @@ impl Options {
             #[cfg(feature = "fuzz-drvfuzz")]
             if options.drvfuzz_mode.is_only() {
                 return Err("--fuzz-mab 不得与 --fuzz-drvfuzz-mode only 同时启用".into());
+            }
+            #[cfg(feature = "fuzz-divefuzz")]
+            if options.divefuzz_mode.is_only() {
+                return Err("--fuzz-mab 不得与 --fuzz-divefuzz-mode only 同时启用".into());
             }
             #[cfg(feature = "fuzz-simfuzz")]
             if options.simfuzz_mode.is_only() {

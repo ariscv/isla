@@ -107,7 +107,7 @@ impl FromStr for SimFuzzMode {
 }
 
 /// Returns true iff `word` is a Control Transfer Instruction (CTI) according to `isa`.
-pub fn is_cti(word: u32, isa: &dyn Isa) -> bool {
+pub fn is_cti(word: u64, isa: &dyn Isa) -> bool {
     isa.decode_simfuzz_word(word).is_some_and(|d| d.is_cti)
 }
 
@@ -152,17 +152,17 @@ fn sub_semantic_similarity(a: &DecodedSimInsn, b: &DecodedSimInsn) -> f64 {
 
 /// Normalized Hamming similarity $1 - H(x, y) = 1 - \text{HammingDist}(x, y) / \text{bits}$.
 #[inline]
-fn norm_hamming_sim(x: u32, y: u32, bits: u32) -> f64 {
-    debug_assert!(bits > 0 && bits <= 32);
-    let mask = if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 };
+fn norm_hamming_sim(x: u64, y: u64, bits: u32) -> f64 {
+    debug_assert!(bits > 0 && bits <= 64);
+    let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
     let dist = ((x ^ y) & mask).count_ones();
     1.0 - (dist as f64 / bits as f64)
 }
 
 /// Field-level similarity $S_F(I_a, I_b)$ (SimFuzz Eq. 2), computed over ISA-provided field descriptors.
-fn field_similarity(a: &DecodedSimInsn, b: &DecodedSimInsn) -> f64 {
+fn field_similarity(a: &DecodedSimInsn, b: &DecodedSimInsn, fallback_bits: u32) -> f64 {
     if a.fields.is_empty() || a.fields.len() != b.fields.len() {
-        return norm_hamming_sim(a.raw, b.raw, 32);
+        return norm_hamming_sim(a.raw, b.raw, fallback_bits);
     }
     let mut weight_sum = 0u32;
     let mut weighted_sim = 0.0;
@@ -173,30 +173,31 @@ fn field_similarity(a: &DecodedSimInsn, b: &DecodedSimInsn) -> f64 {
         weighted_sim += (w as f64) * norm_hamming_sim(fa.value, fb.value, bits);
     }
     if weight_sum == 0 {
-        norm_hamming_sim(a.raw, b.raw, 32)
+        norm_hamming_sim(a.raw, b.raw, fallback_bits)
     } else {
         weighted_sim / (weight_sum as f64)
     }
 }
 
 /// 4-component instruction similarity $S(I_a, I_b) \in [0.0, 1.0]$ (SimFuzz Eq. 1).
-pub fn instruction_similarity(a: u32, b: u32, isa: &dyn Isa) -> f64 {
+pub fn instruction_similarity(a: u64, b: u64, isa: &dyn Isa) -> f64 {
     if a == b {
         return 1.0;
     }
+    let fallback_bits = isa.simfuzz_insn_width_bits().unwrap_or(64).clamp(1, 64);
     let (Some(da), Some(db)) = (isa.decode_simfuzz_word(a), isa.decode_simfuzz_word(b)) else {
-        return norm_hamming_sim(a, b, 32);
+        return norm_hamming_sim(a, b, fallback_bits);
     };
     let sim = W_TYPE * type_similarity(&da, &db)
         + W_OPCODE * opcode_similarity(&da, &db)
         + W_SUBSEM * sub_semantic_similarity(&da, &db)
-        + W_FIELD * field_similarity(&da, &db);
+        + W_FIELD * field_similarity(&da, &db, fallback_bits);
     sim.clamp(0.0, 1.0)
 }
 
 /// Segments an instruction stream into basic blocks terminated by Control Transfer
 /// Instructions (CTIs), per SimFuzz Sec. III-B-1.
-pub fn segment_into_blocks(insns: &[u32], isa: &dyn Isa) -> Vec<Vec<u32>> {
+pub fn segment_into_blocks(insns: &[u64], isa: &dyn Isa) -> Vec<Vec<u64>> {
     let mut blocks = Vec::new();
     let mut current = Vec::new();
     for &word in insns {
@@ -212,7 +213,7 @@ pub fn segment_into_blocks(insns: &[u32], isa: &dyn Isa) -> Vec<Vec<u32>> {
 }
 
 /// Block-level mutation similarity `BlockSimilarity(B_1, B_2)` (SimFuzz Alg. 1 & Fig. 1).
-pub fn block_similarity(b1: &[u32], b2: &[u32], isa: &dyn Isa) -> f64 {
+pub fn block_similarity(b1: &[u64], b2: &[u64], isa: &dyn Isa) -> f64 {
     let size = b1.len().min(b2.len());
     if size == 0 {
         return 0.0;
@@ -237,7 +238,7 @@ pub fn block_similarity(b1: &[u32], b2: &[u32], isa: &dyn Isa) -> f64 {
 }
 
 /// Full-block similarity between two arbitrary corpus blocks (for `SimFuzzTracker` novelty).
-pub fn corpus_block_similarity(b1: &[u32], b2: &[u32], isa: &dyn Isa) -> f64 {
+pub fn corpus_block_similarity(b1: &[u64], b2: &[u64], isa: &dyn Isa) -> f64 {
     let max_len = b1.len().max(b2.len());
     if max_len == 0 {
         return 1.0;
@@ -250,8 +251,8 @@ pub fn corpus_block_similarity(b1: &[u32], b2: &[u32], isa: &dyn Isa) -> f64 {
     (sim_sum / max_len as f64).clamp(0.0, 1.0)
 }
 
-/// Mutates a single non-CTI 32-bit instruction via `isa`, guaranteeing the result is non-CTI.
-fn mutate_non_cti_word(word: u32, isa: &dyn Isa, rng: &mut impl RngCore) -> u32 {
+/// Mutates a single non-CTI instruction word via `isa`, guaranteeing the result is non-CTI.
+fn mutate_non_cti_word(word: u64, isa: &dyn Isa, rng: &mut impl RngCore) -> u64 {
     isa.mutate_simfuzz_word(word, rng.next_u64(), rng.next_u64(), rng.next_u64())
 }
 
@@ -270,12 +271,12 @@ pub struct SimFuzzMutationStats {
 /// preserves all CTIs, mutates non-CTI instructions up to `retries` attempts, and accepts
 /// the first mutant achieving `block_similarity(block, cand) < threshold`.
 pub fn mutate_block_similarity_guided(
-    block: &[u32],
+    block: &[u64],
     isa: &dyn Isa,
     rng: &mut impl RngCore,
     threshold: f64,
     retries: usize,
-) -> (Vec<u32>, f64, bool) {
+) -> (Vec<u64>, f64, bool) {
     let non_cti_positions: Vec<usize> =
         block.iter().enumerate().filter_map(|(i, &w)| (!is_cti(w, isa)).then_some(i)).collect();
     if non_cti_positions.is_empty() {
@@ -334,35 +335,33 @@ fn write_bitvec(val: u64, width: usize, wrapped_struct: bool) -> Value {
     }
 }
 
-fn decode_le_word(bytes: &[u8], expected_bytes: usize) -> Option<u32> {
-    (bytes.len() == expected_bytes && expected_bytes <= 4).then(|| {
-        let mut buf = [0u8; 4];
-        buf[..expected_bytes].copy_from_slice(bytes);
-        u32::from_le_bytes(buf)
-    })
-}
-
 /// Extracts the ordered instruction stream from a `Sample` using the ISA's SimFuzz word width
 /// (primary `$encoding` + `shadow.fallthrough` + `shadow.untaken_target`).
 /// `shadow.prelude` is intentionally excluded so SimFuzz never mutates validated prelude barriers.
-pub fn extract_sample_insns(sample: &Sample, isa: &dyn Isa) -> Vec<u32> {
-    let target_bits = isa.simfuzz_insn_width_bits();
+pub fn extract_sample_insns(sample: &Sample, isa: &dyn Isa) -> Vec<u64> {
+    let Some(target_bits) = isa.simfuzz_insn_width_bits() else {
+        return Vec::new();
+    };
     let target_bytes = (target_bits / 8) as usize;
     let mut insns = Vec::new();
     if let Some((bits, width, _)) = sample.pre_registers.get("$encoding").and_then(read_bitvec) {
         if width == target_bits as usize {
-            insns.push(bits as u32);
+            insns.push(bits);
         }
     }
     if let Some(spec) = &sample.shadow {
         for bytes in &spec.fallthrough {
-            if let Some(w) = decode_le_word(bytes, target_bytes) {
-                insns.push(w);
+            if bytes.len() == target_bytes {
+                if let Some(w) = isa.encoding_le_bytes_to_word(bytes) {
+                    insns.push(w);
+                }
             }
         }
         for bytes in &spec.untaken_target {
-            if let Some(w) = decode_le_word(bytes, target_bytes) {
-                insns.push(w);
+            if bytes.len() == target_bytes {
+                if let Some(w) = isa.encoding_le_bytes_to_word(bytes) {
+                    insns.push(w);
+                }
             }
         }
     }
@@ -416,12 +415,13 @@ pub fn apply_simfuzz_block_mutation(
     switch_hardware_only: bool,
 ) -> (Value, SimFuzzMutationStats) {
     let target_bits = isa.simfuzz_insn_width_bits();
-    let target_bytes = (target_bits / 8) as usize;
     let orig_insns = extract_sample_insns(sample, isa);
     let mut stats = SimFuzzMutationStats::default();
     let mut ops = Vec::new();
 
-    if !orig_insns.is_empty() {
+    if let (Some(target_bits), false) = (target_bits, orig_insns.is_empty()) {
+        let target_bytes = (target_bits / 8) as usize;
+        let hex_width = (target_bits as usize).div_ceil(4);
         let blocks = segment_into_blocks(&orig_insns, isa);
         stats.blocks_total = blocks.len();
         let mut mutated_stream = Vec::with_capacity(orig_insns.len());
@@ -450,12 +450,12 @@ pub fn apply_simfuzz_block_mutation(
             if width == target_bits as usize && cursor < mutated_stream.len() {
                 let new_word = mutated_stream[cursor];
                 cursor += 1;
-                if new_word as u64 != old_bits {
-                    sample.pre_registers.insert("$encoding".to_owned(), write_bitvec(new_word as u64, width, wrapped));
+                if new_word != old_bits {
+                    sample.pre_registers.insert("$encoding".to_owned(), write_bitvec(new_word, width, wrapped));
                     ops.push(json!({
                         "simfuzz_encoding": true,
-                        "old": format!("0x{:08x}", old_bits as u32),
-                        "new": format!("0x{:08x}", new_word),
+                        "old": format!("0x{:0hex_width$x}", old_bits),
+                        "new": format!("0x{:0hex_width$x}", new_word),
                         "mean_block_sim": stats.mean_block_similarity,
                     }));
                 }
@@ -463,16 +463,20 @@ pub fn apply_simfuzz_block_mutation(
         }
         if let Some(spec) = sample.shadow.as_mut() {
             for bytes in &mut spec.fallthrough {
-                if bytes.len() == target_bytes && target_bytes <= 4 && cursor < mutated_stream.len() {
+                if bytes.len() == target_bytes && cursor < mutated_stream.len() {
                     let w = mutated_stream[cursor];
-                    bytes.copy_from_slice(&w.to_le_bytes()[..target_bytes]);
+                    if let Some(encoded) = isa.encoding_word_to_le_bytes(w, target_bits) {
+                        *bytes = encoded;
+                    }
                     cursor += 1;
                 }
             }
             for bytes in &mut spec.untaken_target {
-                if bytes.len() == target_bytes && target_bytes <= 4 && cursor < mutated_stream.len() {
+                if bytes.len() == target_bytes && cursor < mutated_stream.len() {
                     let w = mutated_stream[cursor];
-                    bytes.copy_from_slice(&w.to_le_bytes()[..target_bytes]);
+                    if let Some(encoded) = isa.encoding_word_to_le_bytes(w, target_bits) {
+                        *bytes = encoded;
+                    }
                     cursor += 1;
                 }
             }
@@ -512,7 +516,7 @@ pub struct SimFuzzOutcome {
 
 #[derive(Clone, Debug, Default)]
 struct ClassSimStats {
-    anchors: VecDeque<Vec<u32>>,
+    anchors: VecDeque<Vec<u64>>,
     executions: usize,
     novel_expansions: usize,
     sum_dissimilarity: f64,
@@ -526,7 +530,7 @@ struct ClassSimStats {
 #[derive(Clone, Debug)]
 pub struct SimFuzzTracker {
     threshold: f64,
-    global_anchors: VecDeque<Vec<u32>>,
+    global_anchors: VecDeque<Vec<u64>>,
     per_class: BTreeMap<usize, ClassSimStats>,
     evaluated: usize,
     novel_expansions: usize,
@@ -745,12 +749,12 @@ mod tests {
     #[test]
     fn instruction_similarity_is_symmetric_bounded_and_semantically_ordered() {
         let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
-        let add_x1_x2_x3: u32 = 0x0031_00b3;
-        let add_x1_x2_x4: u32 = 0x0041_00b3;
-        let sub_x1_x2_x3: u32 = 0x4031_00b3;
-        let mul_x1_x2_x3: u32 = 0x0231_00b3;
-        let ld_x5_x6: u32 = 0x0083_3283;
-        let fadd_d: u32 = 0x0241_80d3;
+        let add_x1_x2_x3: u64 = 0x0031_00b3;
+        let add_x1_x2_x4: u64 = 0x0041_00b3;
+        let sub_x1_x2_x3: u64 = 0x4031_00b3;
+        let mul_x1_x2_x3: u64 = 0x0231_00b3;
+        let ld_x5_x6: u64 = 0x0083_3283;
+        let fadd_d: u64 = 0x0241_80d3;
 
         assert_eq!(instruction_similarity(add_x1_x2_x3, add_x1_x2_x3, &isa), 1.0);
         let s_near = instruction_similarity(add_x1_x2_x3, add_x1_x2_x4, &isa);
@@ -818,8 +822,8 @@ mod tests {
         assert_eq!(sample.shadow.as_ref().unwrap().prelude, vec![fence_i.to_le_bytes().to_vec()]);
         let after = extract_sample_insns(&sample, &isa);
         assert_eq!(after.len(), 2);
-        assert_eq!(after[1], jalr, "CTI instruction must never be mutated");
-        assert_ne!(after[0], addi, "non-CTI primary instruction must mutate");
+        assert_eq!(after[1], u64::from(jalr), "CTI instruction must never be mutated");
+        assert_ne!(after[0], u64::from(addi), "non-CTI primary instruction must mutate");
 
         assert!(
             matches!(sample.terminal, Terminal::SailException { ref throw_location } if throw_location == "hardware_only")

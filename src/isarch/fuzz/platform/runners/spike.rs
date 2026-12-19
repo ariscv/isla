@@ -178,8 +178,13 @@ pub(super) fn prepare_case(case: &GeneratedCase, mut harness: riscv::Harness, ex
             (0, linker_name)
         }
         ExitProtocol::Tsi => {
-            writeln!(exits, "    la t0, tohost\n    li a1, {}\n    sd a1, 0(t0)\n1:  j 1b", (TSI_COMPLETION << 1) | 1)
-                .unwrap();
+            writeln!(
+                exits,
+                "    la t0, tohost\n    li a1, {}\n    sd a1, 0(t0)\n1:  j 1b\nevidence_write_fail:\n    la t0, tohost\n    li a1, {}\n    sd a1, 0(t0)\n2:  j 2b",
+                (TSI_COMPLETION << 1) | 1,
+                (0x7fffu64 << 1) | 1,
+            )
+            .unwrap();
             (0, "chipyard.ld")
         }
     };
@@ -307,9 +312,7 @@ pub(super) fn finish_pair(
         let outcome = match dut_failure.unwrap() {
             Failure::CycleLimit => ObservedSideOutcome::Hang,
             Failure::Assertion => ObservedSideOutcome::AssertionCrash {
-                reason: extract_assertion_line(dut_evidence["log"].as_str().unwrap_or(""))
-                    .unwrap_or("assertion")
-                    .into(),
+                reason: dut_evidence["assertion_line"].as_str().unwrap_or("assertion").into(),
             },
             _ => unreachable!(),
         };
@@ -709,16 +712,21 @@ pub(super) fn parse_hardware_evidence(log: &str) -> Option<Vec<u64>> {
         return None;
     }
     if let Some(sparse) = record.strip_prefix('S') {
-        if sparse.len() < 4 || (sparse.len() - 4) % 20 != 0 || !sparse.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if sparse.len() < 8 || (sparse.len() - 8) % 20 != 0 || !sparse.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
         let count = usize::from_str_radix(&sparse[..4], 16).ok()?;
-        if count == 0 {
+        let expected_entries = usize::from_str_radix(&sparse[4..8], 16).ok()?;
+        if count == 0 || expected_entries > count {
+            return None;
+        }
+        let actual_entries = (sparse.len() - 8) / 20;
+        if actual_entries != expected_entries {
             return None;
         }
         let mut words = vec![0u64; count];
         let mut prev_idx: Option<usize> = None;
-        for entry in sparse.as_bytes()[4..].chunks_exact(20) {
+        for entry in sparse.as_bytes()[8..].chunks_exact(20) {
             let idx = usize::from_str_radix(std::str::from_utf8(&entry[..4]).unwrap(), 16).ok()?;
             let val = u64::from_str_radix(std::str::from_utf8(&entry[4..]).unwrap(), 16).ok()?;
             if idx >= count || prev_idx.is_some_and(|prev| idx <= prev) {
@@ -893,10 +901,14 @@ evidence_done:
     addi s7, s7, 1
     addi s10, s10, -4
     bgez s10, 3b
+    mv s8, s7
+    addi s7, s7, 4
+    li s9, 0
     li t4, 0
 5:  bgeu t4, s5, 9f
     ld s11, 0(s4)
     beqz s11, 8f
+    addi s9, s9, 1
     li s10, 12
 6:  srl t1, t4, s10
     andi t1, t1, 15
@@ -922,7 +934,18 @@ evidence_done:
 8:  addi s4, s4, 8
     addi t4, t4, 1
     j 5b
-9:  li t1, 10
+9:  li s10, 12
+93: srl t1, s9, s10
+    andi t1, t1, 15
+    sltiu t2, t1, 10
+    bnez t2, 94f
+    addi t1, t1, 39
+94: addi t1, t1, 48
+    sb t1, 0(s8)
+    addi s8, s8, 1
+    addi s10, s10, -4
+    bgez s10, 93b
+    li t1, 10
     sb t1, 0(s7)
     addi s7, s7, 1
     la t5, evidence_text
@@ -945,7 +968,7 @@ evidence_done:
     sub t6, t6, t3
     bnez t6, 90b
     j evidence_done
-92: li a0, 0x7fff
+92: j evidence_write_fail
 evidence_done:
 ",
             );
@@ -994,7 +1017,7 @@ evidence_done:
     sub t6, t6, t3
     bnez t6, 40b
     j evidence_done
-42: li a0, 0x7fff
+42: j evidence_write_fail
 evidence_done:
 ",
             );
@@ -1253,10 +1276,17 @@ pub(super) fn run_side(
         Some(file) => file.as_deref().ok().and_then(parse_hardware_evidence),
         None => parse_hardware_evidence(&log),
     };
+    let assertion_detail = extract_assertion_line(&stderr)
+        .map(|line| (line.to_owned(), "stderr"))
+        .or_else(|| extract_assertion_line(&log).map(|line| (line.to_owned(), "stdout")));
     let mut evidence = json!({
         "command":arguments,"log":log_path,"process":process,"elapsed":elapsed,
         "reason":observed.reason(),"hardware_evidence":hardware_evidence,"perf_gauges":gauges
     });
+    if let Some((line, source)) = assertion_detail {
+        evidence["assertion_line"] = json!(line);
+        evidence["assertion_source"] = json!(source);
+    }
     if let Some(path) = stderr_path {
         evidence["stderr_log"] = json!(path);
     }

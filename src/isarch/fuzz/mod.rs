@@ -54,6 +54,14 @@ mod shadow {
             self
         }
     }
+    #[allow(dead_code)]
+    pub enum ShadowSynthesizeOutcome {
+        Synthesized(Sample, ShadowSpec, bool),
+        NoCandidate,
+        Cancelled,
+        Unknown,
+        SolverError(String),
+    }
     pub struct ShadowCatalog<B: BV>(std::marker::PhantomData<B>);
     impl<B: BV> ShadowCatalog<B> {
         pub fn empty() -> Self {
@@ -81,8 +89,8 @@ mod shadow {
             _: &mut impl RngCore,
             _: &[ResidentPath<B>],
             _: &mut ManagedContext,
-        ) -> Option<(Sample, ShadowSpec, bool)> {
-            None
+        ) -> ShadowSynthesizeOutcome {
+            ShadowSynthesizeOutcome::NoCandidate
         }
         #[cfg(feature = "fuzz-ablation")]
         #[allow(clippy::too_many_arguments)]
@@ -96,8 +104,8 @@ mod shadow {
             _: &mut impl RngCore,
             _: &[ResidentPath<B>],
             _: &mut ManagedContext,
-        ) -> Option<(Sample, ShadowSpec, bool)> {
-            None
+        ) -> ShadowSynthesizeOutcome {
+            ShadowSynthesizeOutcome::NoCandidate
         }
     }
 }

@@ -951,23 +951,8 @@ pub(super) fn generate_case(
         if !seq.is_empty() {
             return Err("当前构建未启用 fuzz-prelude，拒绝携带外部前导的样本".into());
         }
-        super::fuzz_support::validate_riscv_prelude_instructions(seq).map_err(CaseGenerationError::from)?;
-        for insn in seq {
-            let word = u32::from_le_bytes([insn[0], insn[1], insn[2], insn[3]]);
-            let is_fence_i = word == 0x0000_100f;
-            let is_sfence_vma = word == 0x1200_0073;
-            if is_fence_i && !platform.zifencei {
-                return Err("当前平台未启用 Zifencei 扩展，禁止使用 fence.i 前导".into());
-            }
-            if is_sfence_vma {
-                let s_mode_ok = platform.paging.is_some()
-                    && (privilege == Privilege::Machine
-                        || (privilege == Privilege::Supervisor && (status & (1 << 20)) == 0));
-                if !s_mode_ok {
-                    return Err("当前特权级或分页扩展配置下不允许 sfence.vma 前导".into());
-                }
-            }
-        }
+        super::fuzz_support::validate_riscv_prelude_with_state(sample, seq, xlen, Some(platform))
+            .map_err(CaseGenerationError::from)?;
         Ok(seq.to_vec())
     };
     let next_seq_pc = pc.wrapping_add(instruction_bytes.len() as u64);

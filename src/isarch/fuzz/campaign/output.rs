@@ -451,8 +451,11 @@ impl<'a> CampaignOutput<'a> {
         let PreparedFields { model, points, perf, observed, finding, new_bug, cancelled } =
             self.feedback_inputs(&input, result);
         let index = input.sample.sample_id as usize;
-        let identity = input.judged.as_ref().map(|row| self.directory.identity(&options.scenario, row));
+        let certified_row = (!input.hardware_only).then_some(input.judged.as_ref()).flatten();
+        let identity = certified_row.map(|row| self.directory.identity(&options.scenario, row));
         let actual_class = identity.as_ref().and_then(|class| classes.binary_search(class).ok());
+        #[cfg(any(feature = "fuzz-divefuzz", feature = "fuzz-simfuzz"))]
+        let tracker_class = actual_class.or_else(|| input.parent_entry.map(|(p, _)| p));
         let regression = finding.as_ref().is_some_and(|finding| {
             finding["mismatch_category"] == "known_bug" && finding["known_bug_policy"] == "seed"
         });
@@ -487,7 +490,8 @@ impl<'a> CampaignOutput<'a> {
                 (sample, key)
             })
         };
-        let hw_only_sample = (input.hardware_only && actual_class.is_some() && can_admit && effective)
+        let hw_only_class = input.hardware_only.then(|| input.parent_entry.map(|(p, _)| p)).flatten();
+        let hw_only_sample = (input.hardware_only && hw_only_class.is_some() && can_admit && effective)
             .then(|| (input.sample.clone(), corpus::input_key(&input.sample)));
         let admitted_flush_slots = if schedule.state.lock().unwrap().shadow_enabled {
             certified_sample
@@ -519,9 +523,9 @@ impl<'a> CampaignOutput<'a> {
             let divefuzz_novel = if options.divefuzz_mode.is_enabled() && effective {
                 let outcome = state.divefuzz_cache.observe(
                     &input.sample,
-                    input.judged.as_ref(),
+                    certified_row,
                     observed.as_ref(),
-                    actual_class,
+                    tracker_class,
                     input.parent_entry,
                 );
                 if options.divefuzz_mode.is_only() {
@@ -536,7 +540,7 @@ impl<'a> CampaignOutput<'a> {
             #[cfg(feature = "fuzz-simfuzz")]
             let simfuzz_novel = if options.simfuzz_mode.is_enabled() && effective {
                 if let Some(isa) = self.replay_isa {
-                    let outcome = state.simfuzz_tracker.observe(&input.sample, actual_class, isa);
+                    let outcome = state.simfuzz_tracker.observe(&input.sample, tracker_class, isa);
                     new_coverage = options.simfuzz_mode.combine_novelty(new_coverage, outcome.novel);
                     outcome.novel
                 } else {
@@ -561,7 +565,9 @@ impl<'a> CampaignOutput<'a> {
                 }
                 update_class_findings(&mut state.findings[class], finding.as_ref());
             }
-            if let Some((parent, entry)) = input.parent_entry.filter(|_| input.judged.is_some() && effective) {
+            if let Some((parent, entry)) =
+                input.parent_entry.filter(|_| (certified_row.is_some() || input.hardware_only) && effective)
+            {
                 let entry = &mut state.entries[parent][entry];
                 entry.children_executed += 1;
                 entry.children_novel_buckets += new_coverage;
@@ -569,7 +575,8 @@ impl<'a> CampaignOutput<'a> {
                 entry.children_new_disagreements += usize::from(new_bug);
             }
             let credible = !known && (new_coverage != 0 || finding_reward);
-            let added = actual_class.filter(|_| (regression || credible) && effective).and_then(|class| {
+            let admit_class = if input.hardware_only { hw_only_class } else { actual_class };
+            let added = admit_class.filter(|_| (regression || credible) && effective).and_then(|class| {
                 let ((sample, key), is_hw_only) = if input.hardware_only {
                     (hw_only_sample.as_ref().expect("硬件专用样本必须有效"), true)
                 } else {
@@ -623,7 +630,7 @@ impl<'a> CampaignOutput<'a> {
             (added, new_coverage, scores)
         };
 
-        let mut rows = self.report.rows(&input.sample, &input.record, input.judged.as_ref());
+        let mut rows = self.report.rows(&input.sample, &input.record, certified_row);
         if let Some((sample, id, origin, is_hw_only)) = added {
             if is_hw_only {
                 // 硬件专用变异样本仅归档写入独立文件，不参与正式 SMT 恢复，严禁污染 corpus.jsonl。
@@ -654,7 +661,9 @@ impl<'a> CampaignOutput<'a> {
         let campaign_elapsed = (self.campaign_started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
         if let Some(observed) = &observed {
             let mut row = observed.clone();
-            row["sample"] = input.judged.as_ref().unwrap()["sample"].clone();
+            row["sample"] = certified_row
+                .map(|j| j["sample"].clone())
+                .unwrap_or_else(|| json!(&input.sample));
             row["campaign_elapsed_seconds"] = json!(campaign_elapsed);
             rows.insert("difftest-results.jsonl", row);
             rows.insert(
@@ -705,7 +714,7 @@ impl<'a> CampaignOutput<'a> {
         let points = result.read_coverage();
         let cancelled = result.observation.status == RunStatus::Cancelled;
         let completed = result.observation.status == RunStatus::Completed;
-        assert!(input.judged.is_some(), "差分执行必须有模型认证结果");
+        assert!(input.judged.is_some() || input.hardware_only, "非硬件专用差分执行必须有模型认证结果");
         let (observed, finding, new_bug) =
             self.hardware.classify(&result.observation, &input.record["actual_identity"], result.submit_index);
         let model = input.feature.clone().filter(|_| {

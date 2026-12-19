@@ -103,8 +103,10 @@ impl History {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExhaustionReason {
-    /// 目标类相对父本在未排除任何历史样本前即无可变自由度（例如唯一模型类）。
+    /// 目标类相对父本在结构上无可变输入，或完整替代输入条件已由求解器证明 UNSAT。
     ZeroDegreesOfFreedom,
+    /// 单字段/单字节局部候选耗尽，但目标类仍存在耦合多字段等可行替代输入（不得误判为零自由度）。
+    LocalCandidatesExhausted,
     /// 目标类曾存在合法变异，但已生成集合耗尽了剩余候选。
     HistoryExhausted,
 }
@@ -901,7 +903,32 @@ impl<B: BV> PathMutator<B> {
             return Ok(MutationOutcome::Mutated(Mutation { sample, changes }));
         }
         let reason = if !neighbor && history.generated == 0 {
-            ExhaustionReason::ZeroDegreesOfFreedom
+            let mutable_diffs: Vec<Exp<Sym>> = self
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(i, f)| active[*i] && f.mutable)
+                .map(|(i, f)| {
+                    Exp::And(
+                        Box::new(f.active.clone()),
+                        Box::new(different(f.expression.clone(), baseline[i].clone())),
+                    )
+                })
+                .collect();
+            if mutable_diffs.is_empty() {
+                ExhaustionReason::ZeroDegreesOfFreedom
+            } else {
+                let any_alt = mutable_diffs
+                    .into_iter()
+                    .reduce(|acc, e| Exp::Or(Box::new(acc), Box::new(e)))
+                    .unwrap();
+                let full_alt = conjunction([Exp::Var(history.remaining), any_alt]);
+                if query(solver, &full_alt)? {
+                    ExhaustionReason::LocalCandidatesExhausted
+                } else {
+                    ExhaustionReason::ZeroDegreesOfFreedom
+                }
+            }
         } else {
             ExhaustionReason::HistoryExhausted
         };

@@ -134,28 +134,38 @@ fn hardware_only_skips_console_for_interrupts_and_failures() {
 
 #[test]
 fn parse_hardware_evidence_supports_sparse_encoding() {
-    let sparse = format!("{EVIDENCE_PREFIX}S00040000000000000000004000020000000080001004\n");
+    // Format: S<4-hex total_words><4-hex nonzero_entries>(<4-hex idx><16-hex val>)*
+    let sparse = format!("{EVIDENCE_PREFIX}S000400020000000000000000004000020000000080001004\n");
     assert_eq!(parse_hardware_evidence(&sparse), Some(vec![0x40, 0, 0x8000_1004, 0]));
     // Zero-only sparse payload (all words 0)
-    let all_zero = format!("{EVIDENCE_PREFIX}S0003\n");
+    let all_zero = format!("{EVIDENCE_PREFIX}S00030000\n");
     assert_eq!(parse_hardware_evidence(&all_zero), Some(vec![0, 0, 0]));
     // Out-of-bounds index or malformed length rejected
-    assert_eq!(parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S000200020000000000000001\n")), None);
-    assert_eq!(parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S0000\n")), None);
-    assert_eq!(parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S00021234\n")), None);
+    assert_eq!(parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S0002000100020000000000000001\n")), None);
+    assert_eq!(parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S00000000\n")), None);
+    assert_eq!(parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S000200011234\n")), None);
     // Duplicate index rejected
     assert_eq!(
-        parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S0004000100000000000000aa000100000000000000bb\n")),
+        parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S00040002000100000000000000aa000100000000000000bb\n")),
         None
     );
     // Reverse / non-increasing index rejected
     assert_eq!(
-        parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S0004000200000000000000aa000100000000000000bb\n")),
+        parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S00040002000200000000000000aa000100000000000000bb\n")),
         None
     );
     // Truncated entry rejected (19 hex chars instead of 20)
-    assert_eq!(parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S00040000000000000000004\n")), None);
+    assert_eq!(parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S000400010000000000000000004\n")), None);
+    // Whole-entry truncation rejected: [0x82, 0xff] declares 2 non-zero entries, dropping the 2nd must return None
+    assert_eq!(
+        parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S0002000200000000000000000082000100000000000000ff\n")),
+        Some(vec![0x82, 0xff])
+    );
+    assert_eq!(
+        parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S0002000200000000000000000082\n")),
+        None
+    );
     // Highest bit (MSB=1) preserved losslessly
-    let msb = format!("{EVIDENCE_PREFIX}S0003000080000000000000000002ffffffffffffffff\n");
+    let msb = format!("{EVIDENCE_PREFIX}S00030002000080000000000000000002ffffffffffffffff\n");
     assert_eq!(parse_hardware_evidence(&msb), Some(vec![0x8000_0000_0000_0000, 0, u64::MAX]));
 }
