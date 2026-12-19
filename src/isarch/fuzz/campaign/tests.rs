@@ -3977,3 +3977,323 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
 
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_all_unsat() {
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_all_unsat"
+    )) {
+        return;
+    }
+    use super::super::{
+        difftest::Selection,
+        golden_regression::certify_fixture,
+        platform::{
+            observation::{ObservedSideOutcome, RunStatus},
+            runners::{BuiltArtifact, ExecutionRequest, ExecutionResult, PreparedCase},
+            DifftestObservation, Platform, PlatformConfig, PlatformRunner, SideObservation,
+        },
+    };
+    use crate::isarch::isa::{
+        riscv::Riscv64Isa, CaseGenerationError, ExpectedOutcome, FeedbackExtractor, FuzzIsa, GeneratedCase,
+        SampleCodec, ValueCoverage,
+    };
+    use isla_lib::{
+        executor::samples::{fast::FastFacts, SamplePath},
+        ir::{SharedState, Symtab, Val},
+        smt::{checkpoint, Config, ManagedContext},
+        source_loc::SourceLoc,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct MockRetryIsa {
+        inner: Riscv64Isa,
+        fixture: Sample,
+        seen_x: Arc<Mutex<Vec<Value>>>,
+    }
+    impl SampleCodec for MockRetryIsa {
+        fn generate_case(&self, sample: &Sample) -> Result<GeneratedCase, CaseGenerationError> {
+            let mut seen = self.seen_x.lock().unwrap();
+            let val = sample.pre_registers.get("x").cloned().unwrap_or(Value::Null);
+            seen.push(val);
+            if seen.len() == 1 {
+                return Err(CaseGenerationError::OutsideCommonRam(0x800));
+            }
+            self.inner.generate_case(&self.fixture)
+        }
+        fn expected_outcome(&self, _sample: &Sample) -> Result<ExpectedOutcome, CaseGenerationError> {
+            self.inner.expected_outcome(&self.fixture)
+        }
+        fn replay_fill_words(&self) -> &[u64] {
+            self.inner.replay_fill_words()
+        }
+        fn align_replay_registers(
+            &self,
+            pre: &mut BTreeMap<String, Value>,
+            isa_state: &mut BTreeMap<String, String>,
+            parent: &Sample,
+        ) -> bool {
+            self.inner.align_replay_registers(pre, isa_state, parent)
+        }
+        fn replay_patch_counter(&self) -> &'static str {
+            self.inner.replay_patch_counter()
+        }
+    }
+    impl FeedbackExtractor for MockRetryIsa {
+        fn extract_coverage(&self, sample: &Sample) -> ValueCoverage {
+            self.inner.extract_coverage(sample)
+        }
+    }
+    impl FuzzIsa for MockRetryIsa {
+        fn shadow_encoding_allowed(&self, sample: &Sample, bytes: &[u8]) -> bool {
+            self.inner.shadow_encoding_allowed(sample, bytes)
+        }
+    }
+
+    struct MockAgreeRunner;
+    impl PlatformRunner for MockAgreeRunner {
+        fn emit_case(&self, _: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {
+            Ok(PreparedCase {
+                assembly: ".text\n.globl _start\n_start: nop\n".into(),
+                linker: "ENTRY(_start)\nSECTIONS { .text 0x80000000 : { *(.text) } }\n".into(),
+                linker_name: "test.ld",
+                gcc_flags: &[],
+            })
+        }
+        fn verify_elf(&self, _: &BuiltArtifact, _: &GeneratedCase) -> Result<(), String> {
+            Ok(())
+        }
+        fn execute(
+            &self,
+            sample: &Sample,
+            case: &GeneratedCase,
+            _: &BuiltArtifact,
+            _: &Path,
+            request: ExecutionRequest<'_>,
+        ) -> ExecutionResult {
+            let side = |name| {
+                SideObservation::new(
+                    name,
+                    ObservedSideOutcome::SyncTrap {
+                        cause: 13,
+                        tval: Some(0x2000_0000),
+                        trap_priv: None,
+                        source_priv: None,
+                    },
+                )
+            };
+            let observation = DifftestObservation::from_sides(
+                sample.sample_id,
+                "agree".into(),
+                Some(&case.expected),
+                side("DUT"),
+                side("REF"),
+                RunStatus::Completed,
+            );
+            ExecutionResult::new(request.submit_index, observation)
+        }
+    }
+
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("isla-lazy-prestate-retry-{nonce}"));
+    let retry_dir = root.join("retry");
+    let unsat_dir = root.join("all_unsat");
+    std::fs::create_dir_all(&retry_dir).unwrap();
+    std::fs::create_dir_all(&unsat_dir).unwrap();
+
+    let fixture_json: Value =
+        serde_json::from_str(include_str!("../../../../tests/difftest_fixtures/000.json")).unwrap();
+    let mut fixture: Sample = serde_json::from_value(fixture_json["sample"].clone()).unwrap();
+    for region in fixture.pre_registers.get_mut("pma_regions").unwrap()["list"].as_array_mut().unwrap() {
+        region["struct"]["attributes"]["struct"]["atomic_support"] = json!({"enum":"AMONone"});
+    }
+    certify_fixture(&mut fixture, 0x0000b103);
+
+    let config_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml");
+    let mut config = PlatformConfig::load(&config_path, None).unwrap().unwrap();
+    config.rules = Default::default();
+    let config = Arc::new(config);
+    let replay = Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap();
+    let seen_x = Arc::new(Mutex::new(Vec::new()));
+    let mock_isa = Arc::new(MockRetryIsa { inner: Riscv64Isa::with_replay(replay), fixture, seen_x: seen_x.clone() });
+    let platform = Platform::new(config, mock_isa, Arc::new(MockAgreeRunner)).unwrap();
+
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let mut managed = ManagedContext::new(Config::for_model());
+
+    // 1. 单条 SAT 路径（16 位自由位向量 x）：首例被 difftest 判 unreplayable 后，
+    //    lazy_prestate 重新入队并以新随机种子产出不同模型，第 2 次成功入库。
+    let sat_paths: Vec<ResidentPath<B64>> = managed.with_context(|ctx| {
+        let mut solver = isla_lib::smt::Solver::<B64>::new(ctx);
+        let x = solver.declare_bitvector(16, SourceLoc::unknown());
+        let y = solver.declare_bitvector(16, SourceLoc::unknown());
+        solver.assert(isla_lib::smt::smtlib::Exp::Bvugt(
+            Box::new(isla_lib::smt::smtlib::Exp::Var(x)),
+            Box::new(isla_lib::smt::smtlib::bits64(0, 16)),
+        ));
+        solver.assert(isla_lib::smt::smtlib::Exp::Bvugt(
+            Box::new(isla_lib::smt::smtlib::Exp::Var(y)),
+            Box::new(isla_lib::smt::smtlib::bits64(0, 16)),
+        ));
+        solver.assert_eq(
+            isla_lib::smt::smtlib::Exp::Bvadd(
+                Box::new(isla_lib::smt::smtlib::Exp::Var(x)),
+                Box::new(isla_lib::smt::smtlib::Exp::Var(y)),
+            ),
+            isla_lib::smt::smtlib::bits64(0x1234, 16),
+        );
+        let point = checkpoint(&mut solver);
+        vec![ResidentPath {
+            coverage: Default::default(),
+            clause_id: "clause_retry".into(),
+            signature: 701,
+            checkpoint: point,
+            path: SamplePath {
+                terminal: isla_lib::executor::samples::Terminal::Normal,
+                pre: [("x".into(), Val::Symbolic(x)), ("y".into(), Val::Symbolic(y))].into(),
+                post: Default::default(),
+                result: Val::Symbolic(x),
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        }]
+    });
+    let sat_facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&sat_paths, &mut Default::default());
+    let sat_seeds = super::super::classifier::order_lazy_seed_paths(&sat_paths, None);
+    assert_eq!(sat_seeds, vec![0]);
+
+    let directory = Directory::reconfirm("lazy-retry", &[], &[], &retry_dir, None).unwrap();
+    let options = Options {
+        mode: Mode::Campaign,
+        scenario: "lazy-retry".into(),
+        corpus: None,
+        inputs: None,
+        mutations: None,
+        output: retry_dir.clone(),
+        random_seed: 29,
+        budget: Some(1),
+        fuzz_producers: Some(1),
+        class_limit: None,
+        control_percent: 0,
+        certify_all: false,
+        #[cfg(feature = "fuzz-ablation")]
+        ablation: Default::default(),
+        #[cfg(feature = "fuzz-drvfuzz")]
+        drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
+        #[cfg(feature = "fuzz-simfuzz")]
+        simfuzz_mode: Default::default(),
+        path_jump_mode: crate::isarch::fuzz::PathJumpMode::Off,
+        prior_table_mode: Default::default(),
+        shadow_prob: None,
+        mut_smt_timeout_secs: Some(5),
+        feedback: FeedbackSelection::None,
+        feedback_mode: Default::default(),
+        max_rounds: None,
+        stop_on_bugs: None,
+        stall_samples: None,
+        stall_seconds: None,
+        time_limit_seconds: None,
+        known_bug_policy: KnownBugPolicy::Filter,
+        difftest: Some(Selection { platform: Arc::new(platform), workers: 1 }),
+    };
+
+    let timing = run(
+        &options,
+        (None, false),
+        &[],
+        &[],
+        &directory,
+        &sat_paths,
+        &sat_facts,
+        &shared,
+        &target,
+        &sat_seeds,
+        &mut NoModel,
+        1,
+        Duration::ZERO,
+    );
+
+    assert_eq!(timing["stop_reason"], "budget-exhausted");
+    assert_eq!(timing["completed_samples"], 1);
+    assert_eq!(timing["corpus_added"], 1);
+    assert_eq!(timing["lazy_prestate"]["attempts"], 2);
+    assert_eq!(timing["lazy_prestate"]["succeeded"], 2);
+    assert_eq!(timing["lazy_prestate"]["unsat"], 0);
+    let seen = seen_x.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_ne!(seen[0], seen[1], "重采样应使用新随机种子产出不同模型");
+
+    // 2. 全部路径均为 ProvenExhausted (UNSAT) 时，立即以 candidates-exhausted 退出，绝不死循环。
+    let unsat_paths: Vec<ResidentPath<B64>> = managed.with_context(|ctx| {
+        [("clause_u1", 801u64), ("clause_u2", 802u64)]
+            .into_iter()
+            .map(|(clause, sig)| {
+                let mut solver = isla_lib::smt::Solver::<B64>::new(ctx);
+                let x = solver.declare_bitvector(8, SourceLoc::unknown());
+                solver.assert_eq(isla_lib::smt::smtlib::Exp::Var(x), isla_lib::smt::smtlib::bits64(0, 8));
+                solver.assert_eq(isla_lib::smt::smtlib::Exp::Var(x), isla_lib::smt::smtlib::bits64(1, 8));
+                let point = checkpoint(&mut solver);
+                ResidentPath {
+                    coverage: Default::default(),
+                    clause_id: clause.into(),
+                    signature: sig,
+                    checkpoint: point,
+                    path: SamplePath {
+                        terminal: isla_lib::executor::samples::Terminal::Normal,
+                        pre: [("x".into(), Val::Symbolic(x))].into(),
+                        post: Default::default(),
+                        result: Val::Symbolic(x),
+                        memory: Vec::new(),
+                        memory_guards: Default::default(),
+                        register_write_guards: Default::default(),
+                    },
+                    records: Vec::new().into(),
+                    pure_definitions: Vec::new(),
+                }
+            })
+            .collect()
+    });
+    let unsat_facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&unsat_paths, &mut Default::default());
+    let unsat_seeds = super::super::classifier::order_lazy_seed_paths(&unsat_paths, None);
+    assert_eq!(unsat_seeds, vec![0, 1]);
+
+    let unsat_directory = Directory::reconfirm("lazy-all-unsat", &[], &[], &unsat_dir, None).unwrap();
+    let mut unsat_options = options;
+    unsat_options.scenario = "lazy-all-unsat".into();
+    unsat_options.output = unsat_dir.clone();
+    unsat_options.difftest = None;
+    let unsat_timing = run(
+        &unsat_options,
+        (None, false),
+        &[],
+        &[],
+        &unsat_directory,
+        &unsat_paths,
+        &unsat_facts,
+        &shared,
+        &target,
+        &unsat_seeds,
+        &mut NoModel,
+        1,
+        Duration::ZERO,
+    );
+
+    assert_eq!(unsat_timing["stop_reason"], "candidates-exhausted");
+    assert_eq!(unsat_timing["completed_samples"], 0);
+    assert_eq!(unsat_timing["corpus_added"], 0);
+    assert_eq!(unsat_timing["lazy_prestate"]["attempts"], 2);
+    assert_eq!(unsat_timing["lazy_prestate"]["succeeded"], 0);
+    assert_eq!(unsat_timing["lazy_prestate"]["unsat"], 2);
+
+    std::fs::remove_dir_all(root).unwrap();
+}

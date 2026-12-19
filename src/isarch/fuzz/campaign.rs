@@ -530,6 +530,7 @@ struct Schedule {
     lazy_prestate: bool,
     lazy_seed_queue: VecDeque<usize>,
     lazy_in_flight: usize,
+    lazy_round_progressed: bool,
     path_priors: Vec<SemanticPriorClass>,
     class_priors: Vec<SemanticPriorClass>,
     prior_tracker: SemanticPriorTracker,
@@ -605,6 +606,7 @@ impl Schedule {
             lazy_prestate: false,
             lazy_seed_queue: VecDeque::new(),
             lazy_in_flight: 0,
+            lazy_round_progressed: true,
             path_priors: Vec::new(),
             class_priors: vec![SemanticPriorClass::PlainAlu; classes],
             prior_tracker: SemanticPriorTracker::new(false),
@@ -2552,6 +2554,26 @@ pub(super) fn run<B: BV>(
                                 );
                             }
                             if state.pending == 0 {
+                                if state.lazy_prestate
+                                    && options.control_percent < 100
+                                    && state.entries.iter().all(Vec::is_empty)
+                                    && state.lazy_round_progressed
+                                {
+                                    let refill: Vec<usize> = lazy_seed_paths
+                                        .iter()
+                                        .copied()
+                                        .filter(|&pidx| {
+                                            state.path_hits.get(pidx).copied().unwrap_or(0) == 0
+                                                && !state.path_exhausted.get(pidx).copied().unwrap_or(false)
+                                        })
+                                        .collect();
+                                    if !refill.is_empty() {
+                                        state.lazy_round_progressed = false;
+                                        state.lazy_seed_queue.extend(refill);
+                                        schedule.changed.notify_all();
+                                        continue;
+                                    }
+                                }
                                 schedule.producer_stop.stop(&schedule.changed, "candidates-exhausted");
                                 break 'produce;
                             }
@@ -3051,11 +3073,20 @@ pub(super) fn run<B: BV>(
                         Scheduled::LazyPrestate { path_index, sample_id_hint } => {
                             let resident = &paths[path_index];
                             let smt_timeout = Duration::from_secs(options.mut_smt_timeout_secs.unwrap_or(5));
+                            let witness_seed = isla_lib::smt::sample_witness_seed(
+                                options.random_seed,
+                                resident.signature,
+                                0,
+                                sample_id_hint as usize,
+                            );
                             let solve_started = Instant::now();
                             let attempt = context.with_ephemeral_context(|isolated| {
                                 solve_attempt(smt_timeout, || {
-                                    let mut solver =
-                                        isla_lib::smt::Solver::from_checkpoint(isolated, resident.checkpoint.clone());
+                                    let mut solver = isla_lib::smt::Solver::from_randomized_witness_checkpoint(
+                                        isolated,
+                                        resident.checkpoint.clone(),
+                                        witness_seed,
+                                    );
                                     if !solver.check_sat(isla_lib::source_loc::SourceLoc::unknown()).is_sat()? {
                                         return Ok(Err(()));
                                     }
@@ -3111,6 +3142,7 @@ pub(super) fn run<B: BV>(
                                 Attempt::Deferred => {
                                     // 超时/未知不放回队尾，避免高难路径反复入队造成活锁。
                                     preparation.lazy_prestate.deferred += 1;
+                                    schedule.state.lock().unwrap().lazy_round_progressed = true;
                                     continue;
                                 }
                                 Attempt::ProvenExhausted(()) => {
@@ -3129,6 +3161,7 @@ pub(super) fn run<B: BV>(
                                         preparation.duplicates += 1;
                                         continue;
                                     }
+                                    schedule.state.lock().unwrap().lazy_round_progressed = true;
                                     preparation.lazy_prestate.succeeded += 1;
                                     already_certified = certified_row.is_some();
                                     let record = json!({

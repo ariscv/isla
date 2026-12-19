@@ -1084,6 +1084,107 @@ mod tests {
         model.set_complete_model(true);
         assert_eq!(model.get_var(pc_sym).unwrap().unwrap_exp(), Exp::Bits64(B64::new(0x8000_1000, 64)));
     }
+
+    #[test]
+    fn adapt_paths_injects_symbolic_register_pin_constraints() {
+        use isla_lib::{
+            config::SymbolicRegisterConfig,
+            executor::samples::{SamplePath, Terminal},
+            ir::{SharedState, Val},
+            smt::{
+                checkpoint,
+                smtlib::{bits64, Exp, Ty},
+                Config, Model,
+            },
+            source_loc::SourceLoc,
+        };
+        use std::collections::BTreeMap;
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+
+        let bits_enc = isla_lib::zencode::encode("bits");
+        let mut symtab = Symtab::new();
+        let bits_field = symtab.intern(&bits_enc);
+        let shared = SharedState::<B64>::empty(symtab);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let full_sym = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let partial_sym = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let ckpt = checkpoint(&mut solver);
+
+        let full_val: u64 = 0x8000_0000_0034_112f;
+        let partial_mask: u64 = 0x00ff_00ff_0000_000fu64;
+        let partial_val: u64 = 0x00a5_005a_0000_0009u64;
+
+        let resident = ResidentPath {
+            clause_id: "zLOAD".into(),
+            signature: 11,
+            checkpoint: ckpt,
+            path: SamplePath {
+                pre: BTreeMap::from([
+                    // 单字段 struct 寄存器（与 Sail 包装 CSR 结构一致）
+                    ("wrapped_reg".into(), Val::Struct([(bits_field, Val::Symbolic(full_sym))].into_iter().collect())),
+                    // 顶层位向量符号寄存器
+                    ("plain_reg".into(), Val::Symbolic(partial_sym)),
+                ]),
+                post: BTreeMap::new(),
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::new(),
+                result: Val::Unit,
+                terminal: Terminal::Normal,
+            },
+            records: Default::default(),
+            pure_definitions: Vec::new(),
+            coverage: Default::default(),
+        };
+
+        let target = AdaptTestTarget {
+            payload_addr: None,
+            csrs: vec![
+                SymbolicRegisterConfig {
+                    name: "wrapped_reg".into(),
+                    pin_mask: u64::MAX.into(),
+                    pin_value: full_val.into(),
+                    nonzero_groups: Vec::new(),
+                    derive_bit: None,
+                    allowed: None,
+                },
+                SymbolicRegisterConfig {
+                    name: "plain_reg".into(),
+                    pin_mask: partial_mask.into(),
+                    pin_value: partial_val.into(),
+                    nonzero_groups: Vec::new(),
+                    derive_bit: None,
+                    allowed: None,
+                },
+            ],
+            pre: Default::default(),
+        };
+
+        let mut paths = vec![resident];
+        adapt_paths_to_target(&mut paths, &shared, &target);
+
+        let mut replayed = Solver::<B64>::from_checkpoint(&ctx, paths[0].checkpoint.clone());
+        assert!(replayed.check_sat(SourceLoc::unknown()).is_sat().unwrap());
+        {
+            let mut model = Model::new(&replayed);
+            model.set_complete_model(true);
+            assert_eq!(model.get_var(full_sym).unwrap().unwrap_exp(), Exp::Bits64(B64::new(full_val, 64)));
+            let Exp::Bits64(plain_bits) = model.get_var(partial_sym).unwrap().unwrap_exp() else {
+                panic!("plain_reg 应为 64 位位向量");
+            };
+            assert_eq!(plain_bits.lower_u64() & partial_mask, partial_val);
+        }
+
+        // 进一步证明反例不可满足：任何模型都不可能违反固定位约束。
+        let violate_full = Exp::Neq(Box::new(Exp::Var(full_sym)), Box::new(bits64(full_val, 64)));
+        assert!(replayed.check_sat_with(&violate_full, SourceLoc::unknown()).is_unsat().unwrap());
+        let violate_partial = Exp::Neq(
+            Box::new(Exp::Bvand(Box::new(Exp::Var(partial_sym)), Box::new(bits64(partial_mask, 64)))),
+            Box::new(bits64(partial_val, 64)),
+        );
+        assert!(replayed.check_sat_with(&violate_partial, SourceLoc::unknown()).is_unsat().unwrap());
+    }
 }
 
 use super::{resident::ResidentPath, target::Target};
@@ -1916,61 +2017,114 @@ pub fn restore_target<B: BV>(manifest: &Manifest<B>, target: &mut dyn Target<B>)
     target.restore_model_bindings(&bindings).expect("缓存模型绑定与当前 target 配置不匹配");
 }
 
-/// 将从通用缓存读回的路径按当前目标配置的 `payload_addr` 完成入口 PC 重定位或符号 PC 约束注入。
+/// 将从通用缓存读回的路径按当前目标配置的 `payload_addr` 完成入口 PC 重定位或符号 PC 约束注入，
+/// 并为当前目标 `[symbolic_registers]` 中带有 `pin_mask != 0` 的符号寄存器注入位级固定约束。
 /// 完全基于通用 IR/事件流数据流无关性，不硬编码任何 ISA 指令名或寄存器名。
 pub fn adapt_paths_to_target<B: BV>(paths: &mut [ResidentPath<B>], shared: &SharedState<B>, target: &dyn Target<B>) {
     use isla_lib::{ir::Val, smt::smtlib::Exp};
-    let Some(entry) = target.instruction_entry_registers() else { return };
-    let Some(target_pc) = entry.payload_addr else { return };
-    let pc_id = shared.symtab.get(&isla_lib::zencode::encode(entry.pc));
-    let next_pc_id = shared.symtab.get(&isla_lib::zencode::encode(entry.next_pc));
-    let can_trace_pc = matches!(
-        (pc_id, next_pc_id),
-        (Some(p), Some(n))
-            if !shared.untraced_registers.contains(&p) && !shared.untraced_registers.contains(&n)
-    );
+    let pc_entry = target.instruction_entry_registers().and_then(|entry| entry.payload_addr.map(|pc| (entry, pc)));
+    let pinned_csrs: Vec<&isla_lib::config::SymbolicRegisterConfig> =
+        target.symbolic_csrs().iter().filter(|csr| csr.pin_mask.bits() != 0).collect();
+    if pc_entry.is_none() && pinned_csrs.is_empty() {
+        return;
+    }
+
+    let (pc_id, next_pc_id, can_trace_pc) = if let Some((ref entry, _)) = pc_entry {
+        let pc_id = shared.symtab.get(&isla_lib::zencode::encode(entry.pc));
+        let next_pc_id = shared.symtab.get(&isla_lib::zencode::encode(entry.next_pc));
+        let can_trace_pc = matches!(
+            (pc_id, next_pc_id),
+            (Some(p), Some(n))
+                if !shared.untraced_registers.contains(&p) && !shared.untraced_registers.contains(&n)
+        );
+        (pc_id, next_pc_id, can_trace_pc)
+    } else {
+        (None, None, false)
+    };
     let mut relocated_concrete_pc = 0usize;
     let mut constrained_symbolic_pc = 0usize;
+    let mut constrained_symbolic_registers = 0usize;
 
     for resident in paths.iter_mut() {
         let mut concrete_pc_candidate: Option<(u64, u32)> = None;
         let mut symbolic_pc: Option<Sym> = None;
 
-        match resident.path.pre.get(entry.pc) {
-            Some(Val::Symbolic(sym)) => {
-                symbolic_pc = Some(*sym);
-            }
-            Some(Val::Bits(old_pc)) if old_pc.lower_u64() != target_pc => {
-                if let Some(Val::Bits(old_next)) = resident.path.pre.get(entry.next_pc) {
-                    let width = old_pc.len();
-                    let post_pc_unchanged =
-                        resident.path.post.get(entry.pc).is_none_or(|v| matches!(v, Val::Bits(b) if *b == *old_pc))
-                            && resident.path.register_write_guards.get(entry.pc).is_none_or(|g| *g == Exp::Bool(false));
-                    let post_next_unchanged = resident
-                        .path
-                        .post
-                        .get(entry.next_pc)
-                        .is_none_or(|v| matches!(v, Val::Bits(b) if *b == *old_next))
-                        && resident
+        if let Some((ref entry, target_pc)) = pc_entry {
+            match resident.path.pre.get(entry.pc) {
+                Some(Val::Symbolic(sym)) => {
+                    symbolic_pc = Some(*sym);
+                }
+                Some(Val::Bits(old_pc)) if old_pc.lower_u64() != target_pc => {
+                    if let Some(Val::Bits(old_next)) = resident.path.pre.get(entry.next_pc) {
+                        let width = old_pc.len();
+                        let post_pc_unchanged = resident
                             .path
-                            .register_write_guards
+                            .post
+                            .get(entry.pc)
+                            .is_none_or(|v| matches!(v, Val::Bits(b) if *b == *old_pc))
+                            && resident.path.register_write_guards.get(entry.pc).is_none_or(|g| *g == Exp::Bool(false));
+                        let post_next_unchanged = resident
+                            .path
+                            .post
                             .get(entry.next_pc)
-                            .is_none_or(|g| *g == Exp::Bool(false));
-                    if old_next.len() == width && post_pc_unchanged && post_next_unchanged {
-                        let step = old_next.lower_u64().wrapping_sub(old_pc.lower_u64());
-                        concrete_pc_candidate = Some((step, width));
+                            .is_none_or(|v| matches!(v, Val::Bits(b) if *b == *old_next))
+                            && resident
+                                .path
+                                .register_write_guards
+                                .get(entry.next_pc)
+                                .is_none_or(|g| *g == Exp::Bool(false));
+                        if old_next.len() == width && post_pc_unchanged && post_next_unchanged {
+                            let step = old_next.lower_u64().wrapping_sub(old_pc.lower_u64());
+                            concrete_pc_candidate = Some((step, width));
+                        }
                     }
                 }
+                _ => (),
             }
-            _ => (),
         }
 
-        if concrete_pc_candidate.is_none() && symbolic_pc.is_none() {
+        let mut pinned_targets: Vec<(&isla_lib::config::SymbolicRegisterConfig, Sym)> = Vec::new();
+        for &csr in &pinned_csrs {
+            let Some(mut current) = resident.path.pre.get(csr.register_name()) else {
+                continue;
+            };
+            if csr.name.contains('.') {
+                let mut resolved = true;
+                for field_text in csr.name.split('.').skip(1) {
+                    let Some(field) = shared.symtab.get(&isla_lib::zencode::encode(field_text)) else {
+                        resolved = false;
+                        break;
+                    };
+                    let Val::Struct(fields) = current else {
+                        resolved = false;
+                        break;
+                    };
+                    let Some(next) = fields.get(&field) else {
+                        resolved = false;
+                        break;
+                    };
+                    current = next;
+                }
+                if !resolved {
+                    continue;
+                }
+            } else if let Val::Struct(fields) = current {
+                if fields.len() == 1 {
+                    current = fields.values().next().unwrap();
+                }
+            }
+            if let Val::Symbolic(sym) = current {
+                pinned_targets.push((csr, *sym));
+            }
+        }
+
+        if concrete_pc_candidate.is_none() && symbolic_pc.is_none() && pinned_targets.is_empty() {
             continue;
         }
 
         let mut pc_touched_in_body = concrete_pc_candidate.is_some() && !can_trace_pc;
         let mut symbolic_pc_width: Option<u32> = None;
+        let mut pinned_widths: Vec<Option<u32>> = vec![None; pinned_targets.len()];
         if let Some(trace) = resident.checkpoint.trace() {
             let events = trace.to_vec();
             let entry_events = resident.coverage.entry_events;
@@ -1992,14 +2146,17 @@ pub fn adapt_paths_to_target<B: BV>(paths: &mut [ResidentPath<B>], shared: &Shar
                         }
                     }
                 }
-                if let Some(pc_sym) = symbolic_pc {
-                    if let isla_lib::smt::Event::Smt(
-                        isla_lib::smt::smtlib::Def::DeclareConst(sym, isla_lib::smt::smtlib::Ty::BitVec(w)),
-                        ..,
-                    ) = event
-                    {
-                        if *sym == pc_sym {
-                            symbolic_pc_width = Some(*w);
+                if let isla_lib::smt::Event::Smt(
+                    isla_lib::smt::smtlib::Def::DeclareConst(sym, isla_lib::smt::smtlib::Ty::BitVec(w)),
+                    ..,
+                ) = event
+                {
+                    if symbolic_pc == Some(*sym) {
+                        symbolic_pc_width = Some(*w);
+                    }
+                    for ((_, target_sym), width_slot) in pinned_targets.iter().zip(pinned_widths.iter_mut()) {
+                        if *sym == *target_sym {
+                            *width_slot = Some(*w);
                         }
                     }
                 }
@@ -2008,9 +2165,9 @@ pub fn adapt_paths_to_target<B: BV>(paths: &mut [ResidentPath<B>], shared: &Shar
             pc_touched_in_body = true;
         }
 
-        if let Some((step, width)) = concrete_pc_candidate {
+        if let (Some((ref entry, target_pc)), Some((step, width))) = (&pc_entry, concrete_pc_candidate) {
             if !pc_touched_in_body {
-                let new_pc = Val::Bits(B::new(target_pc, width));
+                let new_pc = Val::Bits(B::new(*target_pc, width));
                 let new_next = Val::Bits(B::new(target_pc.wrapping_add(step), width));
                 resident.path.pre.insert(entry.pc.into(), new_pc.clone());
                 resident.path.pre.insert(entry.next_pc.into(), new_next.clone());
@@ -2024,21 +2181,42 @@ pub fn adapt_paths_to_target<B: BV>(paths: &mut [ResidentPath<B>], shared: &Shar
             }
         }
 
-        if let (Some(pc_sym), Some(width)) = (symbolic_pc, symbolic_pc_width) {
-            let assert_pc =
-                Exp::Eq(Box::new(Exp::Var(pc_sym)), Box::new(isla_lib::smt::smtlib::bits64(target_pc, width)));
-            resident.checkpoint = resident.checkpoint.with_extra_assertions(vec![assert_pc]);
+        let mut extra_assertions: Vec<Exp<Sym>> = Vec::new();
+        if let (Some((_, target_pc)), Some(pc_sym), Some(width)) = (&pc_entry, symbolic_pc, symbolic_pc_width) {
+            extra_assertions
+                .push(Exp::Eq(Box::new(Exp::Var(pc_sym)), Box::new(isla_lib::smt::smtlib::bits64(*target_pc, width))));
             constrained_symbolic_pc += 1;
+        }
+        for ((csr, sym), width_opt) in pinned_targets.into_iter().zip(pinned_widths.into_iter()) {
+            let Some(width) = width_opt else {
+                continue;
+            };
+            let (mask_exp, value_exp) = csr.pin_expressions(width);
+            let full_mask = (0..u64::from(width)).all(|bit| csr.pin_mask.bit(bit));
+            let assertion = if full_mask {
+                Exp::Eq(Box::new(Exp::Var(sym)), Box::new(value_exp))
+            } else {
+                Exp::Eq(
+                    Box::new(Exp::Bvand(Box::new(Exp::Var(sym)), Box::new(mask_exp.clone()))),
+                    Box::new(Exp::Bvand(Box::new(value_exp), Box::new(mask_exp))),
+                )
+            };
+            extra_assertions.push(assertion);
+            constrained_symbolic_registers += 1;
+        }
+        if !extra_assertions.is_empty() {
+            resident.checkpoint = resident.checkpoint.with_extra_assertions(extra_assertions);
         }
     }
 
-    if relocated_concrete_pc > 0 || constrained_symbolic_pc > 0 {
+    if relocated_concrete_pc > 0 || constrained_symbolic_pc > 0 || constrained_symbolic_registers > 0 {
         eprintln!(
             "[PATH_CACHE_ADAPT] {}",
             json!({
                 "paths": paths.len(),
                 "relocated_concrete_pc": relocated_concrete_pc,
                 "constrained_symbolic_pc": constrained_symbolic_pc,
+                "constrained_symbolic_registers": constrained_symbolic_registers,
             })
         );
     }
