@@ -1429,7 +1429,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         assertions: &[Z3_ast],
         arm: Option<Z3_ast>,
     ) -> Result<QuerySolver<'ctx>, SmtError> {
-        Ok(self.build_sat_lowering_probe(fragment, lowering, assertions, arm)?.expect("独立查询不能被竞速取消"))
+        match self.build_sat_lowering_probe(fragment, lowering, assertions, arm)? {
+            Some(query) => Ok(query),
+            None if z3_timeout::soft_deadline_expired() => {
+                Err(SmtError::DeferredQuery { source_loc: SourceLoc::unknown(), purpose: "interruptible_timeout" })
+            }
+            None => panic!("独立查询不能被竞速取消"),
+        }
     }
 
     unsafe fn build_sat_lowering_probe(
@@ -1439,7 +1445,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         assertions: &[Z3_ast],
         arm: Option<Z3_ast>,
     ) -> Result<Option<QuerySolver<'ctx>>, SmtError> {
-        if !z3_timeout::continue_probe()? {
+        if !z3_timeout::continue_probe()? || z3_timeout::soft_deadline_expired() {
             return Ok(None);
         }
         let config = SMT_CONFIG.get().unwrap();
@@ -2463,6 +2469,28 @@ pub(super) mod tests {
         let mut query = solver.build_sat_lowering_query(&fragment, &lowering, &assertions, None).unwrap();
         query.sat_model = Some(SatLoweringModel { enums: lowering.model, array_indices: fragment.array_indices });
         query
+    }
+
+    #[test]
+    fn interruptible_timeout_expiry_in_build_sat_lowering_query_returns_deferred_without_panic() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let solver = Solver::<B64>::new(&ctx);
+        let assertion = unsafe { parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= x #x01))") };
+        let assertions = [assertion.z3_ast];
+        unsafe {
+            let fragment = sat_lowering_fragment(solver.ctx, &assertions, true).unwrap().unwrap();
+            let lowering = EnumLowering::new(solver.ctx, &assertions, &fragment, &[]).unwrap();
+            let res = z3_timeout::with_interruptible_timeout(Duration::from_nanos(1), || {
+                std::thread::sleep(Duration::from_millis(2));
+                assert!(!z3_timeout::partition_active(), "soft timeout must not activate partition_active()");
+                solver.build_sat_lowering_query(&fragment, &lowering, &assertions, None)
+            });
+            assert!(
+                matches!(res, Err(SmtError::DeferredQuery { purpose: "interruptible_timeout", .. })),
+                "expired interruptible timeout in build_sat_lowering_query must return DeferredQuery instead of panicking"
+            );
+        }
     }
 
     #[test]

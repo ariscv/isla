@@ -835,7 +835,10 @@ impl<B: BV> PathMutator<B> {
         let started = Instant::now();
         let result = match self.generate_cross_path_inner(path, solver, shared, parent, target, random) {
             Ok(v) => Ok(v),
-            Err(ExecError::Unproven(_) | ExecError::Smt(crate::error::SmtError::Z3Timeout(_))) => Ok(None),
+            Err(
+                ExecError::Unproven(_)
+                | ExecError::Smt(crate::error::SmtError::Z3Timeout(_) | crate::error::SmtError::DeferredQuery { .. }),
+            ) => Ok(None),
             Err(e) => Err(e),
         };
         self.profile = QUERY_PROFILE.with(|p| p.borrow().clone());

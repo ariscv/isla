@@ -2365,6 +2365,7 @@ pub(super) fn run<B: BV>(
                                             isla_lib::error::ExecError::Unproven(_)
                                             | isla_lib::error::ExecError::Smt(
                                                 isla_lib::error::SmtError::Z3Timeout(_)
+                                                | isla_lib::error::SmtError::DeferredQuery { .. }
                                                 | isla_lib::error::SmtError::Z3ResourceExhausted(_)
                                                 | isla_lib::error::SmtError::Z3Unknown(_),
                                             ),
