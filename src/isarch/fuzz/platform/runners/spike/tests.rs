@@ -161,10 +161,7 @@ fn parse_hardware_evidence_supports_sparse_encoding() {
         parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S0002000200000000000000000082000100000000000000ff\n")),
         Some(vec![0x82, 0xff])
     );
-    assert_eq!(
-        parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S0002000200000000000000000082\n")),
-        None
-    );
+    assert_eq!(parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S0002000200000000000000000082\n")), None);
     // Highest bit (MSB=1) preserved losslessly
     let msb = format!("{EVIDENCE_PREFIX}S00030002000080000000000000000002ffffffffffffffff\n");
     assert_eq!(parse_hardware_evidence(&msb), Some(vec![0x8000_0000_0000_0000, 0, u64::MAX]));

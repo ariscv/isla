@@ -1271,7 +1271,16 @@ pub(super) fn run_side(
         }
         Err(error) => (Outcome::Unobserved(Failure::Spawn), json!({"spawn_error":error})),
     };
-    let (counters, gauges) = capture_perf.then(|| parse_perf(&log)).unwrap_or_default();
+    let (counters, gauges) = if capture_perf {
+        if stderr.is_empty() {
+            parse_perf(&log)
+        } else {
+            let combined = format!("{log}\n{stderr}");
+            parse_perf(&combined)
+        }
+    } else {
+        Default::default()
+    };
     let hardware_evidence = match &serial {
         Some(file) => file.as_deref().ok().and_then(parse_hardware_evidence),
         None => parse_hardware_evidence(&log),

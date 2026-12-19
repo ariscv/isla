@@ -60,13 +60,174 @@ fn parse_register_u64(val: &Value) -> Option<u64> {
     }
 }
 
-pub(crate) fn shadow_bank_enablement(sample: &Sample) -> (bool, bool, bool) {
-    let misa = sample.pre_registers.get("misa").and_then(parse_register_u64);
-    let allow_compressed = misa.map_or(true, |v| (v & (1 << 2)) != 0);
-    let mstatus = sample.pre_registers.get("mstatus").and_then(parse_register_u64).unwrap_or(0);
-    let allow_float = ((mstatus >> 13) & 0x3) != 0;
-    let allow_vector = ((mstatus >> 9) & 0x3) != 0;
-    (allow_compressed, allow_float, allow_vector)
+pub(crate) fn uses_float(bytes: &[u8], csr: Option<(u16, bool)>, xlen: usize) -> bool {
+    match bytes {
+        [_, b] => (matches!(b >> 5, 1 | 5) || xlen == 32 && matches!(b >> 5, 3 | 7)) && matches!(bytes[0] & 3, 0 | 2),
+        [a, b, ..] => {
+            matches!(a & 127, 0x43 | 0x47 | 0x4b | 0x4f | 0x53)
+                || (matches!(a & 127, 0x07 | 0x27) && matches!((b >> 4) & 7, 1..=3))
+                || (a & 127 == 0x57 && matches!((b >> 4) & 7, 1 | 5))
+                || csr.is_some_and(|(csr, _)| matches!(csr, 1..=3))
+        }
+        _ => unreachable!("机器码宽度必须已通过认证"),
+    }
+}
+
+pub(crate) const fn misa_extension(letter: u8) -> u64 {
+    1 << (letter - b'A')
+}
+
+// 固定位必须同时受两侧支持。可写位按测试桩实际恢复的样本值判定。
+// 样本没有 misa 时只接受平台明确给出的复位能力。
+fn shadow_misa(sample: &Sample, replay: Option<&RiscvReplayConfig>) -> u64 {
+    let requested = sample.pre_registers.get("misa").map(|v| parse_register_u64(v).unwrap_or(0));
+    let Some(config) = replay else { return requested.unwrap_or(0) };
+    let Some(init) = config.csr_init.get("misa") else { return 0 };
+    let platform = if init.is_object() {
+        ["dut", "reference"]
+            .into_iter()
+            .fold(u64::MAX, |bits, side| bits & super::sample::integer(&init[side]).unwrap_or(0))
+    } else {
+        super::sample::integer(init).unwrap_or(0)
+    };
+    requested.map_or(platform, |bits| bits & (platform | config.writable_misa_mask))
+}
+
+fn shadow_bank_enablement(sample: &Sample, misa: u64, replay: Option<&RiscvReplayConfig>) -> (bool, bool, bool) {
+    let status = sample.pre_registers.get("mstatus").and_then(parse_register_u64).unwrap_or(0)
+        & !replay.map_or(0, |config| config.mstatus_clear_mask);
+    (
+        misa & misa_extension(b'C') != 0,
+        misa & misa_extension(b'F') != 0 && status & (3 << 13) != 0,
+        misa & misa_extension(b'V') != 0 && status & (3 << 9) != 0,
+    )
+}
+
+fn shadow_privilege(sample: &Sample) -> Option<crate::isarch::isa::Privilege> {
+    sample.pre_registers.get("cur_privilege").and_then(|value| super::sample::privilege(value).ok())
+}
+
+fn system_encoding_allowed(word: u32, privilege: Option<crate::isarch::isa::Privilege>, mstatus: u64) -> bool {
+    use crate::isarch::isa::Privilege;
+
+    let funct3 = (word >> 12) & 7;
+    match funct3 {
+        0 => match word {
+            0x0000_0073 | 0x0010_0073 => true, // ECALL / EBREAK
+            0x1050_0073 => matches!(privilege, Some(Privilege::Machine | Privilege::Supervisor)), // WFI
+            0x1020_0073 => {
+                matches!(privilege, Some(Privilege::Machine))
+                    || matches!(privilege, Some(Privilege::Supervisor)) && mstatus & (1 << 22) == 0
+            } // SRET / TSR
+            0x3020_0073 => matches!(privilege, Some(Privilege::Machine)), // MRET
+            _ if word & 0xfe00_7fff == 0x1200_0073 => {
+                matches!(privilege, Some(Privilege::Machine))
+                    || matches!(privilege, Some(Privilege::Supervisor)) && mstatus & (1 << 20) == 0
+                // SFENCE.VMA / TVM
+            }
+            _ => false,
+        },
+        1..=3 | 5..=7 => true, // CSR 指令的 CSR 可访问性由 Sail/执行路径判定。
+        _ => false,
+    }
+}
+
+fn integer_immediate_encoding_allowed(word: u32, xlen: usize) -> bool {
+    let funct3 = (word >> 12) & 7;
+    match funct3 {
+        0 | 2 | 3 | 4 | 6 | 7 => true,
+        1 => {
+            if xlen == 32 {
+                word >> 25 == 0
+            } else {
+                word >> 26 == 0
+            }
+        }
+        5 => {
+            if xlen == 32 {
+                matches!(word >> 25, 0 | 0x20)
+            } else {
+                matches!(word >> 26, 0 | 0x10)
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Sail encdec 和退休路径负责指令语法，具体化后按实际机器码复查宽度和样本可用扩展。
+pub(super) fn shadow_encoding_allowed(
+    sample: &Sample,
+    bytes: &[u8],
+    xlen: usize,
+    replay: Option<&RiscvReplayConfig>,
+) -> bool {
+    let word = match bytes {
+        [a, b] => u32::from(u16::from_le_bytes([*a, *b])),
+        [a, b, c, d] => u32::from_le_bytes([*a, *b, *c, *d]),
+        _ => return false,
+    };
+    if encoding_word_to_le_bytes(u64::from(word), (bytes.len() * 8) as u32).is_none() {
+        return false;
+    }
+    let misa = shadow_misa(sample, replay);
+    let (compressed, float, vector) = shadow_bank_enablement(sample, misa, replay);
+    let csr = super::sample::instruction_csr(bytes);
+    let fp = uses_float(bytes, csr, xlen);
+    if fp && !float
+        || (super::vector::uses_vector(bytes) || matches!(csr, Some((0x008..=0x00f | 0xc20..=0xc22, _)))) && !vector
+    {
+        return false;
+    }
+    if super::vector::requires_vector_configuration(bytes) && !super::vector::has_valid_prestate(&sample.pre_registers)
+    {
+        return false;
+    }
+    let double = misa & misa_extension(b'D') != 0;
+    if bytes.len() == 2 {
+        // C.ADDI4SPN 的非零立即数、栈加载目的寄存器和 RV32 保留位。
+        let reserved = match (word & 3, word >> 13) {
+            (0, 0) => word & 0x1fe0 == 0,
+            (0, 4) => true,
+            (1, 1) => xlen != 64 || word & 0x0f80 == 0, // C.ADDIW rd = x0 保留。
+            (1, 3) => word & 0x107c == 0,
+            (1, 4) if word & 0x1c00 == 0x1c00 => xlen == 32 || word & 0x60 >= 0x40,
+            (2, 0) => xlen == 32 && word & 0x1000 != 0,
+            (2, 2) => word & 0xf80 == 0,
+            (2, 3) => xlen == 64 && word & 0xf80 == 0,
+            (2, 4) => word == 0x8002,
+            _ => false,
+        };
+        return compressed && !reserved && (!fp || !matches!(word >> 13, 1 | 5) || double);
+    }
+    let funct3 = (word >> 12) & 7;
+    match word & 0x7f {
+        0x03 => funct3 != 7 && (xlen == 64 || !matches!(funct3, 3 | 6)),
+        0x23 => funct3 < 3 || (xlen == 64 && funct3 == 3),
+        0x2f => misa & misa_extension(b'A') != 0 && (funct3 == 2 || xlen == 64 && funct3 == 3),
+        0x33 | 0x3b if word >> 25 == 1 => misa & misa_extension(b'M') != 0 && (xlen == 64 || word & 0x7f == 0x33),
+        0x07 | 0x27 if fp => funct3 == 2 || (funct3 == 3 && double),
+        0x43 | 0x47 | 0x4b | 0x4f | 0x53 => {
+            let fmt = (word >> 25) & 3;
+            // FCVT.S.D 的源格式在 rs2，而目的格式为单精度。
+            let convert = word & 0xf800_007f == 0x4000_0053;
+            let source = (word >> 20) & 31;
+            (fmt == 0 || fmt == 1 && double) && (!convert || source == 0 || source == 1 && double)
+        }
+        0x0f if funct3 == 1 => replay.is_some_and(|cfg| cfg.zifencei),
+        0x13 => integer_immediate_encoding_allowed(word, xlen),
+        0x1b => xlen == 64 && integer_immediate_encoding_allowed(word, 32),
+        0x3b => xlen == 64,
+        0x63 => !matches!(funct3, 2 | 3),
+        0x67 | 0x0f => funct3 == 0,
+        0x07 | 0x27 => matches!(funct3, 0 | 5..=7),
+        0x17 | 0x33 | 0x37 | 0x57 | 0x6f => true,
+        0x73 => system_encoding_allowed(
+            word,
+            shadow_privilege(sample),
+            sample.pre_registers.get("mstatus").and_then(parse_register_u64).unwrap_or(0),
+        ),
+        _ => false,
+    }
 }
 
 pub(crate) fn flush_slots_for_case(case: &GeneratedCase) -> (bool, bool, bool) {
@@ -137,9 +298,7 @@ pub(crate) fn validate_riscv_prelude_with_state(
         .pre_registers
         .get("mstatus")
         .and_then(|v| {
-            super::sample::bits(&v["struct"]["bits"], xlen)
-                .ok()
-                .or_else(|| super::sample::bits(v, xlen).ok())
+            super::sample::bits(&v["struct"]["bits"], xlen).ok().or_else(|| super::sample::bits(v, xlen).ok())
         })
         .unwrap_or(0);
     for insn in seq {
@@ -172,9 +331,7 @@ fn active_satp_va_bits(sample: &Sample, xlen: usize) -> Option<usize> {
         let status = pre
             .get("mstatus")
             .and_then(|v| {
-                super::sample::bits(&v["struct"]["bits"], 64)
-                    .ok()
-                    .or_else(|| super::sample::bits(v, 64).ok())
+                super::sample::bits(&v["struct"]["bits"], 64).ok().or_else(|| super::sample::bits(v, 64).ok())
             })
             .unwrap_or(0);
         if super::sample::effective_data_privilege(cur_priv, status) == crate::isarch::isa::Privilege::Machine {
@@ -812,7 +969,11 @@ impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
     }
 
     fn shadow_bank_enablement(&self, sample: &Sample) -> (bool, bool, bool) {
-        shadow_bank_enablement(sample)
+        shadow_bank_enablement(sample, shadow_misa(sample, self.replay.as_deref()), self.replay.as_deref())
+    }
+
+    fn shadow_encoding_allowed(&self, sample: &Sample, bytes: &[u8]) -> bool {
+        shadow_encoding_allowed(sample, bytes, XLEN, self.replay.as_deref())
     }
 
     fn flush_slots_for_case(&self, case: &GeneratedCase) -> (bool, bool, bool) {

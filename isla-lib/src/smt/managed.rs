@@ -102,14 +102,17 @@ impl ManagedContext {
         self.with_context(|context| run(&mut Solver::from_checkpoint(context, point.clone())))
     }
 
+    /// 单次冷路径任务独占上下文。回调可以自行从检查点构造持有求解器的变异器。
+    pub fn with_ephemeral_context<R>(&self, run: impl for<'ctx> FnOnce(&'ctx Context) -> R) -> R {
+        run(&Self::fresh(&self.config))
+    }
+
     pub fn with_isolated_solver<B: BV, R>(
         &self,
         point: &Checkpoint<B>,
         run: impl for<'ctx> FnOnce(&mut Solver<'ctx, B>) -> R,
     ) -> R {
-        let context = Self::fresh(&self.config);
-        let mut solver = Solver::from_checkpoint(&context, point.clone());
-        run(&mut solver)
+        self.with_ephemeral_context(|context| run(&mut Solver::from_checkpoint(context, point.clone())))
     }
 }
 
@@ -127,6 +130,38 @@ mod tests {
         config.solver_options.memory.budget_mb = 256;
         config.solver_options.memory.cache_jobs = jobs;
         ManagedContext::new(config)
+    }
+
+    #[test]
+    fn 托管软超时只跳过本次查询且可轮换继续求解() {
+        use crate::error::SmtError;
+        use crate::smt::{with_interruptible_query, z3_timeout};
+        use crate::source_loc::SourceLoc;
+        let mut managed = session(1);
+        let mut rounds = 0;
+        let result = managed.run_scopes(|ctx, budget| {
+            rounds += 1;
+            if rounds == 1 {
+                let skipped = with_interruptible_query(std::time::Duration::ZERO, || {
+                    assert!(!z3_timeout::partition_active());
+                    let value = z3_timeout::program_call(ctx.z3_ctx, || 7)
+                        .ok_or(crate::error::ExecError::Smt(SmtError::ProgramStopped))?;
+                    Ok(Some(value))
+                })
+                .unwrap();
+                assert_eq!(skipped, None);
+                assert!(!program_control::stopping());
+                assert_eq!(program_control::reason(), None);
+                assert!(budget.record_job());
+                return ScopeAction::Recycle;
+            }
+            assert!(!z3_timeout::soft_deadline_expired());
+            let mut solver = Solver::<B64>::new(ctx);
+            ScopeAction::Done(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap())
+        });
+        assert_eq!(result, Some(true));
+        assert_eq!(rounds, 2);
+        assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (2, 2));
     }
 
     #[test]

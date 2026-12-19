@@ -14,7 +14,6 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    os::unix::fs::FileExt,
     path::Path,
     time::Instant,
 };
@@ -127,13 +126,28 @@ impl DifftestResults {
     }
 }
 
+mod journal;
+pub(in crate::isarch::fuzz) use journal::recover_history;
+use journal::{Journal, PointTable, JOURNAL};
+
 #[derive(Default, Deserialize, Serialize)]
 struct FeedbackRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     sample_id: Option<u64>,
-    // 从每份输出的原始字节位置重放，重复启动不会追加重复行。
+    // 仅旧提交保存完整输出行和覆盖点名称。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     rows: BTreeMap<String, (u64, String)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    stream_ends: BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rows_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    point_baseline: Vec<(u32, u64)>,
+    // Some([]) 表示确实有覆盖观测且没有新增或变更，None 表示没有观测或本条建立基线。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    point_set: Option<Vec<(u32, u64)>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    point_drop: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<Feature>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -177,8 +191,6 @@ impl RecordedFinding {
     }
 }
 
-const JOURNAL_BATCH: usize = 64;
-const JOURNAL: &str = "feedback-state.jsonl";
 const CORPUS: &str = "corpus.jsonl";
 const HW_ONLY_CORPUS: &str = "hardware-only-corpus.jsonl";
 const ADMISSIONS: &str = "corpus-added.jsonl";
@@ -193,77 +205,12 @@ const STREAMS: &[&str] = &[
     "schedule-scores.jsonl",
 ];
 
-pub(in crate::isarch::fuzz) fn recover_history(source: &Path) {
-    let journal = source.join(JOURNAL);
-    io::repair_jsonl(&journal, true);
-    for name in STREAMS.iter().chain(report::STREAMS) {
-        io::repair_jsonl(&source.join(name), false);
-    }
-    let mut committed = BTreeSet::new();
-    let mut streams = BTreeMap::new();
-    for record in read_lines::<FeedbackRecord>(&journal) {
-        if let Some(id) = record.sample_id {
-            assert!(committed.insert(id), "提交日志重复记录样本 {id}");
-        } else {
-            assert!(record.rows.is_empty(), "提交日志缺少样本编号");
-        }
-        for (name, (offset, row)) in record.rows {
-            assert!(
-                STREAMS.contains(&name.as_str()) || report::STREAMS.contains(&name.as_str()),
-                "未知样本输出：{name}"
-            );
-            let path = source.join(&name);
-            let (reader, original_len, expected, writer) = streams.entry(name).or_insert_with(|| {
-                let reader = match File::open(&path) {
-                    Ok(file) => Some(file),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(error) => panic!("打开 {} 失败：{error}", path.display()),
-                };
-                let len = reader.as_ref().map_or(0, |file| file.metadata().unwrap().len());
-                assert!(offset <= len, "{} 缺少提交前的历史数据", path.display());
-                (reader, len, offset, None::<JsonLines>)
-            });
-            assert_eq!(*expected, offset, "{} 提交位置不连续", path.display());
-            let end = offset + row.len() as u64 + 1;
-            if offset < *original_len {
-                let mut bytes = vec![0; row.len() + 1];
-                reader
-                    .as_ref()
-                    .unwrap()
-                    .read_exact_at(&mut bytes, offset)
-                    .unwrap_or_else(|error| panic!("{} 提交位置 {offset} 读取失败：{error}", path.display()));
-                assert!(
-                    bytes.last() == Some(&b'\n') && &bytes[..row.len()] == row.as_bytes(),
-                    "{} 提交位置 {offset} 与日志不符",
-                    path.display()
-                );
-            } else {
-                assert!(
-                    !row.contains('\n') && serde_json::from_str::<Value>(&row).is_ok(),
-                    "{} 提交位置 {offset} 的行损坏",
-                    path.display()
-                );
-                let writer = writer.get_or_insert_with(|| JsonLines::open(&path, true));
-                assert_eq!(writer.len(), offset, "{} 恢复位置不连续", path.display());
-                writer.record_text(&row);
-            }
-            *expected = end;
-        }
-    }
-    for (name, (_, original_len, expected, writer)) in streams {
-        assert!(original_len <= expected, "{name} 存在未记录的完整行");
-        if let Some(writer) = writer {
-            writer.sync();
-        }
-    }
-}
-
 pub(super) struct CampaignOutput<'a> {
     directory: &'a Directory,
     replay_isa: Option<&'a dyn Isa>,
+    selection: FeedbackSelection,
     report: ReportWriter<'a>,
-    feedback: JsonLines,
-    streams: BTreeMap<&'static str, JsonLines>,
+    journal: Journal,
     hardware: DifftestResults,
     pub(super) stages: super::timing::Stages,
     pub(super) campaign_started: Instant,
@@ -303,9 +250,15 @@ impl<'a> CampaignOutput<'a> {
         for sample in corpus {
             let identity = directory.entry_identity(sample.sample_id);
             let index = classes.binary_search(identity).unwrap();
-            if let Some(model) = feedback.model.as_mut() {
-                use feedback::FeedbackSource;
-                model.record(&feedback::extract(sample, identity, isa.expect("模型覆盖需要指令集实现")));
+            if feedback.model.is_some() {
+                let feat = feedback::extract(sample, identity, isa.expect("模型覆盖需要指令集实现"));
+                if let Some(model) = feedback.model.as_mut() {
+                    use feedback::FeedbackSource;
+                    model.record(&feat);
+                }
+                if let Some(fcov) = feedback.fcov_isa.as_mut() {
+                    let _ = fcov.record_feature(&feat);
+                }
             }
             let (origin, input_id) = origins.get(&sample.sample_id).map_or_else(
                 || ("initial", format!("initial:{}", sample.sample_id)),
@@ -331,9 +284,15 @@ impl<'a> CampaignOutput<'a> {
         let mut state = Schedule::new(
             entries,
             feedback,
-            selection != &FeedbackSelection::None || drvfuzz_weighted || divefuzz_weighted || simfuzz_weighted,
+            selection != &FeedbackSelection::None
+                || drvfuzz_weighted
+                || divefuzz_weighted
+                || simfuzz_weighted
+                || options.effective_path_jump_mode().is_dag_guided(),
             Instant::now(),
         );
+        state.dag_guided_sched = options.effective_path_jump_mode().is_dag_guided();
+        state.init_classes(classes, directory);
         #[cfg(feature = "fuzz-drvfuzz")]
         {
             state.drvfuzz_mode = options.drvfuzz_mode;
@@ -353,14 +312,9 @@ impl<'a> CampaignOutput<'a> {
         let mut output = Self {
             directory,
             replay_isa,
+            selection: selection.clone(),
             report: ReportWriter::new(options, isa, directory, resume),
-            feedback: JsonLines::open(&options.output.join(JOURNAL), resume),
-            streams: STREAMS
-                .iter()
-                .chain(report::STREAMS)
-                .filter(|&&name| resume || name != CORPUS)
-                .map(|&name| (name, JsonLines::open(&options.output.join(name), resume)))
-                .collect(),
+            journal: Journal::open(&options.output, resume),
             hardware: DifftestResults {
                 rules: options
                     .difftest
@@ -377,18 +331,35 @@ impl<'a> CampaignOutput<'a> {
             certified: 0,
         };
 
+        let mut checkpoint = false;
         let mut journal_max = None;
         let mut history_max = None;
         if let Some(source) = source_dir {
             if !resume {
                 for row in admissions.as_ref().unwrap() {
-                    output.streams.get_mut(ADMISSIONS).unwrap().record(row);
+                    output.journal.streams.get_mut(ADMISSIONS).unwrap().record(row);
                 }
                 history_max = report::recorded_max_sample_id(source, &source.join("difftest"));
             }
+            let mut table = PointTable::load(source);
             for mut record in read_lines::<FeedbackRecord>(&source.join(JOURNAL)) {
+                if record.is_checkpoint() {
+                    checkpoint = true;
+                    continue;
+                }
+                let points = table.decode(&mut record);
                 journal_max = journal_max.max(record.sample_id);
-                state.feedback.record(record.model.as_ref(), record.points.as_ref(), Some(&record.perf));
+                let saved_path = record
+                    .difftest
+                    .as_ref()
+                    .and_then(|saved| serde_json::from_value::<ClassIdentity>(saved.identity.clone()).ok());
+                let saved_path_key = saved_path.as_ref().map(ClassIdentity::path_key);
+                state.feedback.record_observation(
+                    record.model.as_ref(),
+                    saved_path_key,
+                    points.as_ref(),
+                    Some(&record.perf),
+                );
                 if let Some(saved) = &record.difftest {
                     journal_max = journal_max.max(Some(saved.index as u64));
                     let (observation, finding) = saved.restore();
@@ -403,23 +374,33 @@ impl<'a> CampaignOutput<'a> {
                 if !resume {
                     // 新目录导入语料和反馈状态，样本输出位置属于原目录。
                     record.rows.clear();
-                    output.feedback.record(&record);
+                    record.stream_ends.clear();
+                    record.rows_sha256 = None;
+                    output.journal.import(record, points.as_ref());
                 }
+            }
+            if resume {
+                output.journal.table = table;
             }
         }
         if !resume {
             if history_max > journal_max {
-                output.feedback.record(&FeedbackRecord { sample_id: history_max, ..FeedbackRecord::default() });
+                output.journal.import(FeedbackRecord { sample_id: history_max, ..FeedbackRecord::default() }, None);
             }
-            output.feedback.sync();
-            output.streams[ADMISSIONS].sync();
+            output.journal.streams[ADMISSIONS].sync();
             let path = options.output.join(CORPUS);
             let pending = io::temporary_path(&path);
             io::write_lines(&pending, corpus);
-            File::open(&pending).unwrap().sync_data().unwrap();
+            let file = File::open(&pending).unwrap();
+            file.sync_data().unwrap();
+            output.journal.checkpoint(&options.output);
             std::fs::rename(pending, &path).expect("发布初始语料失败");
             File::open(&options.output).unwrap().sync_all().unwrap();
-            output.streams.insert(CORPUS, JsonLines::open(&path, true));
+            output.journal.streams.insert(CORPUS, JsonLines::open(&path, true));
+        } else if !checkpoint {
+            // 旧目录升级时也要保护首条新提交之前的语料和未参与过提交的流。
+            output.journal.checkpoint(&options.output);
+            File::open(&options.output).unwrap().sync_all().unwrap();
         }
         // 历史记录恢复属于启动阶段，停滞计时从恢复完成后开始。
         state.progress.last_progress = Instant::now();
@@ -439,7 +420,7 @@ impl<'a> CampaignOutput<'a> {
         result: Option<super::ExecutionResult>,
     ) {
         let started = Instant::now();
-        let Submission { input, cluster_id, reservation } = submission;
+        let Submission { mut input, cluster_id, reservation } = submission;
         // 纯模型模式按模型试验计数。差分模式只接受取得完整观测的结果。
         let effective = match &result {
             Some(result) => {
@@ -451,11 +432,12 @@ impl<'a> CampaignOutput<'a> {
         let PreparedFields { model, points, perf, observed, finding, new_bug, cancelled } =
             self.feedback_inputs(&input, result);
         let index = input.sample.sample_id as usize;
-        let certified_row = (!input.hardware_only).then_some(input.judged.as_ref()).flatten();
-        let identity = certified_row.map(|row| self.directory.identity(&options.scenario, row));
-        let actual_class = identity.as_ref().and_then(|class| classes.binary_search(class).ok());
-        #[cfg(any(feature = "fuzz-divefuzz", feature = "fuzz-simfuzz"))]
-        let tracker_class = actual_class.or_else(|| input.parent_entry.map(|(p, _)| p));
+        let identity = input
+            .judged
+            .as_ref()
+            .filter(|_| !input.hardware_only)
+            .map(|row| self.directory.identity(&options.scenario, row));
+        let static_actual_class = identity.as_ref().and_then(|class| classes.binary_search(class).ok());
         let regression = finding.as_ref().is_some_and(|finding| {
             finding["mismatch_category"] == "known_bug" && finding["known_bug_policy"] == "seed"
         });
@@ -473,25 +455,33 @@ impl<'a> CampaignOutput<'a> {
         let simfuzz_active = options.simfuzz_mode.is_enabled();
         #[cfg(not(feature = "fuzz-simfuzz"))]
         let simfuzz_active = false;
+        let path_jump_active = options.effective_path_jump_mode().is_enabled();
+        let dut_perf_ready = self.selection.enabled("dut_native_perf") && !perf.is_empty();
         let can_admit = regression
             || (!known
                 && (model.is_some()
                     || points.is_some()
+                    || dut_perf_ready
                     || finding_reward
                     || drvfuzz_active
                     || divefuzz_active
-                    || simfuzz_active));
-        let certified_sample = if input.hardware_only {
+                    || simfuzz_active
+                    || path_jump_active));
+        let mut certified_sample = if input.hardware_only {
             None
         } else {
-            input.certificate.as_ref().filter(|_| actual_class.is_some() && can_admit && effective).map(|row| {
-                let sample = serde_json::from_value::<Sample>(row["sample"].clone()).unwrap();
-                let key = corpus::input_key(&sample);
-                (sample, key)
-            })
+            input
+                .certificate
+                .as_ref()
+                .filter(|_| (static_actual_class.is_some() || path_jump_active) && can_admit && effective)
+                .map(|row| {
+                    let sample = serde_json::from_value::<Sample>(row["sample"].clone()).unwrap();
+                    let key = corpus::input_key(&sample);
+                    (sample, key)
+                })
         };
-        let hw_only_class = input.hardware_only.then(|| input.parent_entry.map(|(p, _)| p)).flatten();
-        let hw_only_sample = (input.hardware_only && hw_only_class.is_some() && can_admit && effective)
+        let hw_only_class = input.parent_entry.filter(|_| input.hardware_only).map(|(p, _)| p);
+        let hw_only_sample = (hw_only_class.is_some() && can_admit && effective)
             .then(|| (input.sample.clone(), corpus::input_key(&input.sample)));
         let admitted_flush_slots = if schedule.state.lock().unwrap().shadow_enabled {
             certified_sample
@@ -503,8 +493,48 @@ impl<'a> CampaignOutput<'a> {
 
         let (added, new_coverage, scores) = {
             let mut state = schedule.state.lock().unwrap();
+            let mut was_new_dynamic_class = false;
+            let actual_class = if path_jump_active {
+                identity.as_ref().and_then(|id| {
+                    if effective {
+                        let (idx, newly_registered) = state.ensure_class(id);
+                        was_new_dynamic_class = newly_registered;
+                        Some(idx)
+                    } else {
+                        state.class_index.get(id).copied()
+                    }
+                })
+            } else {
+                static_actual_class
+            };
+            if let Some(class) = actual_class.filter(|_| path_jump_active && !input.hardware_only) {
+                let id = state.class_ids[class];
+                input.sample.class_id = Some(id);
+                for row in [&mut input.judged, &mut input.certificate].into_iter().flatten() {
+                    row["sample"]["class_id"] = json!(id);
+                }
+                if let Some((sample, _)) = &mut certified_sample {
+                    sample.class_id = Some(id);
+                }
+            }
+            let certified_row = input.judged.as_ref().filter(|_| !input.hardware_only);
+            #[cfg(any(feature = "fuzz-divefuzz", feature = "fuzz-simfuzz"))]
+            let tracker_class = actual_class.or(hw_only_class);
+            if effective {
+                if let Some(id) = &identity {
+                    if let Some(&pidx) = state.path_key_to_idx.get(&(id.clause_id.clone(), id.path_signature)) {
+                        state.path_hits[pidx] += 1;
+                        state.path_mutant_hits[pidx] += 1;
+                    }
+                }
+            }
+            let path_key = identity
+                .as_ref()
+                .map(ClassIdentity::path_key)
+                .or_else(|| model.as_ref().map(|m| m.identity.path_key()));
+            let outcome = state.feedback.record_observation(model.as_ref(), path_key, points.as_ref(), Some(&perf));
             #[allow(unused_mut)]
-            let mut new_coverage = state.feedback.record(model.as_ref(), points.as_ref(), Some(&perf));
+            let mut new_coverage = outcome.admission_novelty;
             #[cfg(feature = "fuzz-drvfuzz")]
             if options.drvfuzz_mode.is_enabled() && effective {
                 if let Some(isa) = self.replay_isa {
@@ -557,6 +587,9 @@ impl<'a> CampaignOutput<'a> {
             }
             if let Some(class) = actual_class {
                 state.hits[class] += usize::from(effective);
+                if effective {
+                    state.record_class_vector_gain(class, &outcome.vector_gain, new_bug);
+                }
                 if effective
                     && state.weighted.is_none()
                     && options.budget.is_some_and(|budget| state.hits[class] == budget.div_ceil(classes.len()))
@@ -571,48 +604,74 @@ impl<'a> CampaignOutput<'a> {
                 let entry = &mut state.entries[parent][entry];
                 entry.children_executed += 1;
                 entry.children_novel_buckets += new_coverage;
+                for (dst, &gain) in entry.children_vector_gain.iter_mut().zip(&outcome.vector_gain) {
+                    *dst += gain;
+                }
                 entry.children_known_bugs += usize::from(known);
                 entry.children_new_disagreements += usize::from(new_bug);
+                if new_coverage != 0 || new_bug || was_new_dynamic_class {
+                    entry.stale_near_streak = 0;
+                } else if input.record["operator"] == "near_jump" {
+                    entry.stale_near_streak = entry.stale_near_streak.saturating_add(1);
+                }
             }
             let credible = !known && (new_coverage != 0 || finding_reward);
-            let admit_class = if input.hardware_only { hw_only_class } else { actual_class };
-            let added = admit_class.filter(|_| (regression || credible) && effective).and_then(|class| {
-                let ((sample, key), is_hw_only) = if input.hardware_only {
-                    (hw_only_sample.as_ref().expect("硬件专用样本必须有效"), true)
-                } else {
-                    (certified_sample.as_ref().expect("新增正式语料必须先认证"), false)
-                };
-                state.keys.insert(*key).then(|| {
-                    let origin = if regression { "known_bug_seed" } else { "novel" };
-                    let id = format!("mutant:{index}");
-                    let slots = if is_hw_only { None } else { admitted_flush_slots };
-                    let smt_parent_eligible = !is_hw_only && input.record["actual_certified"] == true;
-                    state.entries[class].push(CorpusEntry::new(
-                        sample.clone(),
-                        id.clone(),
-                        origin,
-                        slots,
-                        smt_parent_eligible,
-                    ));
-                    if options.control_percent < 100 {
-                        state.rounds.active[class] = true;
-                    }
-                    if is_hw_only {
-                        state.hw_only_admitted += 1;
-                    } else {
-                        state.admitted += 1;
-                    }
-                    #[cfg(feature = "fuzz-divefuzz")]
-                    if divefuzz_novel > 0 {
-                        state.divefuzz_cache.record_admitted();
-                    }
-                    #[cfg(feature = "fuzz-simfuzz")]
-                    if simfuzz_novel > 0 {
-                        state.simfuzz_tracker.record_admitted();
-                    }
-                    (sample.clone(), id, origin, is_hw_only)
+            let added = actual_class
+                .or(hw_only_class)
+                .filter(|&class| {
+                    let dynamic_unseeded = !input.hardware_only
+                        && path_jump_active
+                        && !known
+                        && class >= state.initial_classes_len
+                        && state.entries[class].is_empty();
+                    (regression || credible || dynamic_unseeded)
+                        && effective
+                        && (certified_sample.is_some() || hw_only_sample.is_some())
                 })
-            });
+                .and_then(|class| {
+                    let ((sample, key), is_hw_only) = if input.hardware_only {
+                        (hw_only_sample.as_ref().expect("硬件专用样本必须有效"), true)
+                    } else {
+                        (certified_sample.as_ref().expect("新增正式语料必须先认证"), false)
+                    };
+                    state.keys.insert(*key).then(|| {
+                        let origin = if regression { "known_bug_seed" } else { "novel" };
+                        let id = format!("mutant:{index}");
+                        let slots = if is_hw_only { None } else { admitted_flush_slots };
+                        let parent_smt_eligible = input
+                            .parent_entry
+                            .and_then(|(p, e)| state.entries.get(p).and_then(|v| v.get(e)))
+                            .is_some_and(|entry| entry.smt_parent_eligible);
+                        let smt_parent_eligible = !is_hw_only
+                            && (input.record["actual_certified"] == true
+                                || (input.record["operator"] == "S" && parent_smt_eligible))
+                            && !super::is_hardware_only_sample(sample);
+                        let mut new_entry =
+                            CorpusEntry::new(sample.clone(), id.clone(), origin, slots, smt_parent_eligible);
+                        new_entry.born_from_near = input.record["operator"] == "near_jump";
+                        state.entries[class].push(new_entry);
+                        if options.control_percent < 100 {
+                            state.rounds.active[class] = true;
+                        }
+                        if !is_hw_only && class >= state.initial_classes_len {
+                            state.dynamic_classes_admitted.insert(class);
+                        }
+                        if is_hw_only {
+                            state.hw_only_admitted += 1;
+                        } else {
+                            state.admitted += 1;
+                        }
+                        #[cfg(feature = "fuzz-divefuzz")]
+                        if divefuzz_novel > 0 {
+                            state.divefuzz_cache.record_admitted();
+                        }
+                        #[cfg(feature = "fuzz-simfuzz")]
+                        if simfuzz_novel > 0 {
+                            state.simfuzz_tracker.record_admitted();
+                        }
+                        (sample.clone(), id, origin, is_hw_only)
+                    })
+                });
             if effective {
                 state.rounds.complete(cluster_id);
                 state.progress.record(new_coverage != 0, new_bug, Instant::now());
@@ -630,6 +689,7 @@ impl<'a> CampaignOutput<'a> {
             (added, new_coverage, scores)
         };
 
+        let certified_row = input.judged.as_ref().filter(|_| !input.hardware_only);
         let mut rows = self.report.rows(&input.sample, &input.record, certified_row);
         if let Some((sample, id, origin, is_hw_only)) = added {
             if is_hw_only {
@@ -661,9 +721,7 @@ impl<'a> CampaignOutput<'a> {
         let campaign_elapsed = (self.campaign_started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
         if let Some(observed) = &observed {
             let mut row = observed.clone();
-            row["sample"] = certified_row
-                .map(|j| j["sample"].clone())
-                .unwrap_or_else(|| json!(&input.sample));
+            row["sample"] = certified_row.map(|j| j["sample"].clone()).unwrap_or_else(|| json!(&input.sample));
             row["campaign_elapsed_seconds"] = json!(campaign_elapsed);
             rows.insert("difftest-results.jsonl", row);
             rows.insert(
@@ -679,7 +737,6 @@ impl<'a> CampaignOutput<'a> {
         let record = FeedbackRecord {
             sample_id: Some(input.sample.sample_id),
             model,
-            points,
             perf,
             difftest: observed.map(|observation| RecordedFinding {
                 index,
@@ -687,19 +744,9 @@ impl<'a> CampaignOutput<'a> {
                 finding,
                 identity: input.record["actual_identity"].clone(),
             }),
-            rows: rows
-                .iter()
-                .map(|(&name, row)| (name.to_owned(), (self.streams[name].len(), serde_json::to_string(row).unwrap())))
-                .collect(),
+            ..FeedbackRecord::default()
         };
-        self.feedback.record(&record);
-        // JSONL 逐条刷新，确保在线读者可见。每 64 条同步提交日志，收尾补齐最后一批。
-        if (self.attempts + 1) % JOURNAL_BATCH == 0 {
-            self.feedback.sync();
-        }
-        for (name, (_, row)) in &record.rows {
-            self.streams.get_mut(name.as_str()).unwrap().record_text(row);
-        }
+        self.journal.commit(record, points.as_ref(), &rows);
         self.report.accumulate(&rows["ledger.jsonl"]);
         self.attempts += 1;
         self.certified += usize::from(!input.hardware_only && input.certificate.is_some());
@@ -739,9 +786,9 @@ impl<'a> CampaignOutput<'a> {
         initial: &Value,
         state: &Schedule,
     ) -> Value {
-        if self.attempts % JOURNAL_BATCH != 0 {
+        if self.attempts != 0 {
             let started = Instant::now();
-            self.feedback.sync();
+            self.journal.sync();
             self.stages.update_corpus.total += started.elapsed();
         }
         let stages = self.stages.snapshot();
@@ -749,7 +796,7 @@ impl<'a> CampaignOutput<'a> {
         self.hardware.write_summary(&options.output);
         #[allow(unused_mut)]
         let mut feedback_summary = json!({
-            "selection":options.feedback,"enabled":selection,"initial":initial,"final":state.feedback.snapshot(),
+            "selection":options.feedback,"feedback_mode":options.feedback_mode,"enabled":selection,"initial":initial,"final":state.feedback.snapshot(),
             "corpus_added":state.admitted,"rounds":state.rounds.completed,
             "stages":stages,"attempts":self.attempts,"completed_samples":state.progress.completed,"stalled":state.progress.stalled,
         });
@@ -782,6 +829,27 @@ impl<'a> CampaignOutput<'a> {
                     obj.extend(map);
                 }
             }
+        }
+        if options.effective_path_jump_mode().is_enabled() || state.total_solved_paths > 0 {
+            let visited_paths = state.path_hits.iter().filter(|&&h| h > 0).count();
+            let mutant_visited_paths = state.path_mutant_hits.iter().filter(|&&h| h > 0).count();
+            feedback_summary["path_jump"] = json!({
+                "mode": options.effective_path_jump_mode().as_str(),
+                "shadow_prob": options.shadow_prob,
+                "total_solved_paths": state.total_solved_paths,
+                "initial_seeded_paths": state.seeded_paths_count,
+                "visited_paths_total": visited_paths,
+                "visited_paths_by_mutants": mutant_visited_paths,
+                "newly_discovered_paths": visited_paths.saturating_sub(state.seeded_paths_count),
+                "initial_semantic_classes": state.initial_classes_len,
+                "total_discovered_semantic_classes": state.classes.len(),
+                "dynamically_registered_classes": state.classes.len().saturating_sub(state.initial_classes_len),
+                "dynamically_admitted_classes": state.dynamic_classes_admitted.len(),
+                "near_jump_dispatches": state.near_jump_dispatches,
+                "far_jump_dispatches": state.far_jump_dispatches,
+                "hscheduler_throttled_pulls": state.hscheduler_throttled_pulls,
+                "shadow_inherits": state.shadow_inherits,
+            });
         }
         write_json(&options.output.join("feedback-summary.json"), &feedback_summary);
         stages

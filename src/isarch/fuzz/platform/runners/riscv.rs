@@ -2,6 +2,7 @@
 pub(super) use crate::isarch::isa::riscv::sample::instruction_csr;
 use crate::isarch::isa::{
     riscv::{
+        fuzz_support::{misa_extension, uses_float},
         sample::{
             bits, check_harness_controls, csr_value, effective_data_privilege, integer, is_canonical,
             leaf_physical_address, pmp_allows_m_harness_fetch, pmp_allows_m_instruction_fetch, pmp_allows_s_access,
@@ -115,20 +116,18 @@ pub(in crate::isarch) fn untaken_branch_target(case: &GeneratedCase) -> Option<u
     };
     let target = super::elf::direct_target(sys.pc, word, width).ok().flatten()?;
     let masked = target & (u64::MAX >> (64 - sys.replay.xlen));
-    (masked != seq_next && masked & 1 == 0).then_some(masked)
-}
-
-fn uses_float(bytes: &[u8], csr: Option<(u16, bool)>, xlen: usize) -> bool {
-    match bytes {
-        [_, b] => (matches!(b >> 5, 1 | 5) || xlen == 32 && matches!(b >> 5, 3 | 7)) && matches!(bytes[0] & 3, 0 | 2),
-        [a, b, ..] => {
-            matches!(a & 127, 0x43 | 0x47 | 0x4b | 0x4f | 0x53)
-                || (matches!(a & 127, 0x07 | 0x27) && matches!((b >> 4) & 7, 1..=3))
-                || (a & 127 == 0x57 && matches!((b >> 4) & 7, 1 | 5))
-                || csr.is_some_and(|(csr, _)| matches!(csr, 1..=3))
+    let misa = sys.csrs.get("misa").copied().unwrap_or_else(|| {
+        let init = sys.replay.csr_init.get("misa").expect("回放平台必须提供 misa 初值");
+        if init.is_object() {
+            ["dut", "reference"]
+                .into_iter()
+                .fold(u64::MAX, |bits, side| bits & integer(&init[side]).expect("misa 初值必须可具体化"))
+        } else {
+            integer(init).expect("misa 初值必须可具体化")
         }
-        _ => unreachable!("机器码宽度必须已通过认证"),
-    }
+    });
+    let alignment = if misa & misa_extension(b'C') != 0 { 2 } else { 4 };
+    (masked != seq_next && masked % alignment == 0).then_some(masked)
 }
 
 pub(super) fn hardware_float(case: &GeneratedCase) -> bool {
@@ -136,10 +135,6 @@ pub(super) fn hardware_float(case: &GeneratedCase) -> bool {
     sys.replay.xlen == 64
         && sys.status & 0x6000 != 0
         && matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. })
-}
-
-const fn misa_extension(letter: u8) -> u64 {
-    1 << (letter - b'A')
 }
 
 fn trap_source(privilege: Privilege) -> u64 {
@@ -293,7 +288,7 @@ pub(super) fn landing_write(case: &GeneratedCase, mode: EntryMode) -> Result<Opt
     })
 }
 
-pub(super) fn untaken_shadow_write(
+pub(in crate::isarch) fn untaken_shadow_write(
     case: &GeneratedCase,
     mode: EntryMode,
 ) -> Result<Option<(u64, Vec<u8>)>, CaseGenerationError> {
@@ -378,7 +373,9 @@ fn untaken_shadow_landing(case: &GeneratedCase, writes: &[MemoryWrite], pmp: Opt
     let reserved = sys.replay.harness.reserved;
     let outside_reserved = end <= reserved[0] || physical_address >= reserved[1];
     // 未分页近分支目标若落在 .text.init 之后、payload_ins 之前的固定空洞内亦可装载，随后由 elf::verify 严格排除与任何 ELF 节重叠。
-    let in_pre_payload_gap = physical_address >= reserved[0].saturating_add(0x700) && end <= sys.pc;
+    let prelude_bytes = case.prelude.iter().map(|insn| insn.len() as u64).sum();
+    let in_pre_payload_gap =
+        physical_address >= reserved[0].saturating_add(0x700) && end <= sys.pc.saturating_sub(prelude_bytes);
     if (!outside_reserved && !in_pre_payload_gap)
         || writes.iter().any(|word| physical_address < word.address + 8 && end > word.address)
     {
@@ -1426,6 +1423,34 @@ mod tests {
     use serde_json::json;
     use std::collections::BTreeMap;
     use std::path::Path;
+
+    #[test]
+    fn 未跳目标含末尾断点必须止于前导起点() {
+        // bne x0, x0, -12 的未跳落点，阴影和 ebreak 各占 4 字节。
+        let mut case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0xfe00_1ae3u32.to_le_bytes());
+        case.target_shadow = vec![0x13u32.to_le_bytes().to_vec()];
+        case.prelude = vec![0x0330_000fu32.to_le_bytes().to_vec()];
+        assert_eq!(
+            untaken_shadow_write(&case, EntryMode::Mprv).unwrap(),
+            Some((0x8000_0ff4, vec![0x13, 0, 0, 0, 0x73, 0, 0x10, 0]))
+        );
+        case.prelude.push(0x0000_100fu32.to_le_bytes().to_vec());
+        assert_eq!(untaken_shadow_write(&case, EntryMode::Mprv).unwrap(), None);
+    }
+
+    #[test]
+    fn 未跳目标按生效压缩扩展要求取指对齐() {
+        let mut case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0xfe00_1be3u32.to_le_bytes());
+        case.expected = ExpectedOutcome::Retired {
+            next_pc: 0x8000_1004,
+            post_privilege: Privilege::Machine,
+            checks: Default::default(),
+        };
+        case.riscv_mut().csrs.insert("misa".into(), misa_extension(b'C'));
+        assert_eq!(untaken_branch_target(&case), Some(0x8000_0ff6));
+        case.riscv_mut().csrs.insert("misa".into(), 0);
+        assert_eq!(untaken_branch_target(&case), None);
+    }
 
     #[test]
     fn non_memory_user_mode_uses_mret_permissive_pmp_and_skips_synthetic_preserved_regs() {

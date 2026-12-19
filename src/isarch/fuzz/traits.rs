@@ -47,6 +47,13 @@ impl ReplayScheduler {
         let classes = self.classes.expect("需要轮询调度");
         self.position = (class + 1) % classes;
     }
+
+    pub(super) fn grow_round_robin(&mut self, total_classes: usize) {
+        if let Some(classes) = &mut self.classes {
+            assert!(total_classes >= *classes);
+            *classes = total_classes;
+        }
+    }
 }
 
 impl Scheduler for ReplayScheduler {

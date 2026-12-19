@@ -609,7 +609,31 @@ fn isla_main() -> i32 {
         "SimFuzz (DATE'26) 无覆盖相似度引导块级变异：off（默认）、only（纯相似度变异与调度）、hybrid（IsArchFuzz+SimFuzz 协同）",
         "<off|only|hybrid>",
     );
+    opts.optopt(
+        "",
+        "fuzz-path-jump-mode",
+        "主动语义路径跳转模式：off（默认）、near75_far25 或 near75_far25_guided（附加 DAG 稀有度/邻域加权与历史节流）",
+        "<off|near75_far25|near75_far25_guided>",
+    );
+    opts.optopt(
+        "",
+        "fuzz-shadow-prob",
+        "投机冲刷阴影算子在具备冲刷槽位父本上的触发概率百分比（0..=100，缺省沿用既有权重）",
+        "<0..100>",
+    );
+    opts.optopt(
+        "",
+        "fuzz-mut-smt-timeout",
+        "跨路径 SMT 变异单次可中断看门超时（秒；启用 path-jump 时默认 3 秒）",
+        "<secs>",
+    );
     opts.optopt("", "fuzz-feedback", "campaign 反馈：all（默认）、none 或以逗号分隔的通道名", "<mode>");
+    opts.optopt(
+        "",
+        "fuzz-feedback-mode",
+        "反馈聚合与微架构解掩蔽模式：scalar（默认）、vector_uarch 或 fcov_isa",
+        "<scalar|vector_uarch|fcov_isa>",
+    );
     opts.optopt("", "judge-resident", "", "<mutants.jsonl>");
     opts.optopt("", "judge-resident-out", "", "<judged.jsonl>");
     opts.optflag("", "judge-resident-fast", "");

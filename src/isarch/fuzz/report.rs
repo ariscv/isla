@@ -191,7 +191,7 @@ impl<'a> ReportWriter<'a> {
             "parent_class_id":record["parent_class_id"],
             "actual_path":actual.as_ref().map(|k|k.path_signature),
             "actual_path_alias":actual.as_ref().and_then(|k|self.aliases.get(&k.path_key())),
-            "actual_class_id":actual.as_ref().and_then(|k|self.directory.classes.get(k).map(|(c,_)|c)),
+            "actual_class_id":row.and_then(|r| r["sample"]["class_id"].as_u64()).or_else(||actual.as_ref().and_then(|k|self.directory.classes.get(k).map(|(c,_)|*c as u64))),
             "guard_vector":actual.as_ref().map(|k|&k.guard_vector),"status":status,"result":result,
             "judge_cause":cause,"parent_identity":parent,"actual_identity":actual});
 
@@ -225,9 +225,9 @@ impl<'a> ReportWriter<'a> {
             .map(|((op, parent, actual), count)| {
                 json!({
             "scene":self.scene,"operator":op,"parent_clause_id":parent.clause_id,"parent_path":parent.path_signature,
-            "parent_path_alias":self.aliases[&parent.path_key()],"parent_class_id":self.directory.classes[parent].0,
+            "parent_path_alias":self.aliases.get(&parent.path_key()),"parent_class_id":self.directory.classes.get(parent).map(|(c, _)| *c),
             "actual_clause_id":actual.clause_id,"actual_path":actual.path_signature,
-            "actual_path_alias":self.aliases[&actual.path_key()],"actual_class_id":self.directory.classes[actual].0,
+            "actual_path_alias":self.aliases.get(&actual.path_key()),"actual_class_id":self.directory.classes.get(actual).map(|(c, _)| *c),
             "count":count})
             })
             .collect::<Vec<_>>();

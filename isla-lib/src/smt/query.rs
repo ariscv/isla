@@ -1399,7 +1399,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         assertions: &[Z3_ast],
         arm: Option<Z3_ast>,
     ) -> Result<QuerySolver<'ctx>, SmtError> {
-        Ok(self.build_sat_lowering_probe(fragment, lowering, assertions, arm)?.expect("独立查询不能被竞速取消"))
+        match self.build_sat_lowering_probe(fragment, lowering, assertions, arm)? {
+            Some(query) => Ok(query),
+            None if crate::executor::program_control::stopping() => Err(SmtError::ProgramStopped),
+            None if z3_timeout::soft_deadline_expired() => {
+                Err(SmtError::DeferredQuery { source_loc: SourceLoc::unknown(), purpose: "interruptible_timeout" })
+            }
+            None => panic!("独立查询不能被竞速取消"),
+        }
     }
 
     unsafe fn build_sat_lowering_probe(
@@ -1409,7 +1416,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         assertions: &[Z3_ast],
         arm: Option<Z3_ast>,
     ) -> Result<Option<QuerySolver<'ctx>>, SmtError> {
-        if !z3_timeout::continue_probe()? {
+        if !z3_timeout::continue_probe()? || z3_timeout::soft_deadline_expired() {
             return Ok(None);
         }
         let config = SMT_CONFIG.get().unwrap();
@@ -2418,6 +2425,72 @@ pub(super) mod tests {
         let mut query = solver.build_sat_lowering_query(&fragment, &lowering, &assertions, None).unwrap();
         query.sat_model = Some(SatLoweringModel { enums: lowering.model, array_indices: fragment.array_indices });
         query
+    }
+
+    #[test]
+    fn interruptible_timeout_expiry_in_build_sat_lowering_query_returns_deferred_without_panic() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let solver = Solver::<B64>::new(&ctx);
+        let assertion = unsafe { parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= x #x01))") };
+        let assertions = [assertion.z3_ast];
+        unsafe {
+            let fragment = sat_lowering_fragment(solver.ctx, &assertions, true).unwrap().unwrap();
+            let lowering = EnumLowering::new(solver.ctx, &assertions, &fragment, &[]).unwrap();
+            let res = z3_timeout::with_interruptible_timeout(Duration::from_nanos(1), || {
+                std::thread::sleep(Duration::from_millis(2));
+                assert!(!z3_timeout::partition_active(), "soft timeout must not activate partition_active()");
+                solver.build_sat_lowering_query(&fragment, &lowering, &assertions, None)
+            });
+            assert!(
+                matches!(res, Err(SmtError::DeferredQuery { purpose: "interruptible_timeout", .. })),
+                "expired interruptible timeout in build_sat_lowering_query must return DeferredQuery instead of panicking"
+            );
+        }
+    }
+
+    #[test]
+    fn interruptible_全局停止优先于软截止和未知结果() {
+        use crate::{error::ExecError, executor::program_control::stop_after_checks};
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let x = solver.declare_bitvector(8, SourceLoc::unknown());
+        assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
+        let mut model = Model::new(&solver);
+        model.set_complete_model(true);
+        let eval = z3_timeout::with_interruptible_timeout(Duration::ZERO, || {
+            z3_timeout::with_interruptible_timeout(Duration::from_secs(60), || model.get_exp(&Exp::Var(x)))
+        });
+        assert!(matches!(eval, Err(ExecError::Smt(SmtError::DeferredQuery { .. }))));
+        stop_after_checks(0, || {
+            let eval = z3_timeout::with_interruptible_timeout(Duration::ZERO, || model.get_exp(&Exp::Var(x)));
+            assert!(matches!(eval, Err(ExecError::ProgramStopped)));
+            let result = z3_timeout::with_interruptible_query::<()>(Duration::ZERO, || {
+                Err(ExecError::Unproven(SmtError::DeferredQuery { source_loc: SourceLoc::unknown(), purpose: "test" }))
+            });
+            assert!(matches!(result, Err(ExecError::ProgramStopped)));
+        });
+        assert!(model.get_exp(&Exp::Var(x)).is_ok());
+        drop(model);
+        stop_after_checks(0, || {
+            let result =
+                z3_timeout::with_interruptible_timeout(Duration::ZERO, || solver.check_sat(SourceLoc::unknown()));
+            assert_eq!(result, SmtResult::Error(SmtError::ProgramStopped));
+            // 绕过上面的模型缓存，直接验证原生查询入口。
+            let native = z3_timeout::with_interruptible_timeout(Duration::ZERO, || {
+                z3_timeout::timeout_Z3_solver_check(ctx.z3_ctx, solver.z3_solver, &[], SourceLoc::unknown())
+            });
+            assert_eq!(native, Err(z3_timeout::Z3TimeoutError::ProgramStopped));
+        });
+    }
+
+    #[test]
+    fn interruptible_query_converts_soft_program_stopped_into_ok_none() {
+        let res = z3_timeout::with_interruptible_query::<()>(Duration::from_millis(5), || {
+            Err(crate::error::ExecError::Smt(SmtError::ProgramStopped))
+        });
+        assert!(matches!(res, Ok(None)), "soft-timeout ProgramStopped must map to Ok(None), got {res:?}");
     }
 
     #[test]

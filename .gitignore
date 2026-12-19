@@ -27,6 +27,7 @@ z3_problems
 sail_smt_cache
 
 output*/
+exp-out/
 .*/
 .sisyphus/
 __pycache__/codex-out/

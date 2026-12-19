@@ -178,9 +178,9 @@ fn registered_program_call<T>(context: Z3_context, interrupted: &Cell<bool>, cal
 
 pub(super) fn program_call<T>(context: Z3_context, call: impl FnOnce() -> T) -> Option<T> {
     let clear = ClearCancellation::new(context);
-    // 化简与代入只登记一次中断，局部试探和可选证明取较早的截止时间。
+    // 化简与代入只登记一次中断，局部试探、软超时和可选证明取较早的截止时间。
     let proof = optional_bool_deadline();
-    if let Some(local) = PROBE_DEADLINE.get().into_iter().chain(proof).min_by_key(|d| d.until) {
+    if let Some(local) = effective_local_deadline().into_iter().chain(proof).min_by_key(|d| d.until) {
         return registered_program_call(context, &clear.program, || {
             match watchdog::call_until(context, local.until, local.limit, &clear.query, SmtOperation::CheckSat, call) {
                 Ok(value) => value,
@@ -497,8 +497,67 @@ impl QueryDeadline {
 
 thread_local! {
     static PROBE_DEADLINE: Cell<Option<QueryDeadline>> = const { Cell::new(None) };
+    static SOFT_QUERY_DEADLINE: Cell<Option<QueryDeadline>> = const { Cell::new(None) };
     static QUERY_DEADLINE: Cell<Option<QueryDeadline>> = const { Cell::new(None) };
     static VERIFICATION_ERROR: RefCell<Option<SmtError>> = const { RefCell::new(None) };
+}
+
+/// Run `f` under a thread-local interruptible Z3 deadline (`Z3_interrupt` watchdog)
+/// without modifying Z3 global/config `timeout` parameters (preserving `has_unbounded_rewriting()`)
+/// and without setting `PROBE_DEADLINE` (so `partition_active()` stays untouched).
+/// When the deadline expires, active solver checks return `Z3_L_UNDEF` (`SmtResult::Unproven`)
+/// and context cancellation is cleared automatically.
+pub fn with_interruptible_timeout<T>(limit: Duration, f: impl FnOnce() -> T) -> T {
+    let deadline = QueryDeadline::new(Instant::now(), limit, SourceLoc::unknown());
+    let prev = SOFT_QUERY_DEADLINE.get();
+    SOFT_QUERY_DEADLINE.set(Some(prev.filter(|outer| outer.until <= deadline.until).unwrap_or(deadline)));
+    struct Reset(Option<QueryDeadline>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SOFT_QUERY_DEADLINE.set(self.0);
+        }
+    }
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Same as `with_interruptible_timeout`, but converts soft-timeout interruptions
+/// (including `ProgramStopped` emitted by internal `program_call` helpers when
+/// `!program_control::stopping()`, `DeferredQuery`, `Unproven`, and `Z3Timeout`)
+/// into `Ok(None)` so callers never mistake a per-query soft timeout for a
+/// global campaign stop.
+pub fn with_interruptible_query<T>(
+    limit: Duration,
+    f: impl FnOnce() -> Result<Option<T>, crate::error::ExecError>,
+) -> Result<Option<T>, crate::error::ExecError> {
+    with_interruptible_timeout(limit, || match f() {
+        _ if crate::executor::program_control::stopping() => Err(crate::error::ExecError::ProgramStopped),
+        Ok(v) => Ok(v),
+        Err(crate::error::ExecError::ProgramStopped | crate::error::ExecError::Smt(SmtError::ProgramStopped)) => {
+            Ok(None)
+        }
+        Err(
+            crate::error::ExecError::Unproven(_)
+            | crate::error::ExecError::Smt(
+                SmtError::Z3Timeout(_)
+                | SmtError::DeferredQuery { .. }
+                | SmtError::Z3ResourceExhausted(_)
+                | SmtError::Z3Unknown(_),
+            ),
+        ) => Ok(None),
+        Err(e) => Err(e),
+    })
+}
+
+pub(super) fn soft_deadline_expired() -> bool {
+    SOFT_QUERY_DEADLINE.get().is_some_and(|d| Instant::now() >= d.until)
+}
+
+fn effective_local_deadline() -> Option<QueryDeadline> {
+    match (PROBE_DEADLINE.get(), SOFT_QUERY_DEADLINE.get()) {
+        (Some(a), Some(b)) => Some(if a.until <= b.until { a } else { b }),
+        (a, b) => a.or(b),
+    }
 }
 
 pub(super) fn query_deadline() -> Option<QueryDeadline> {
@@ -744,10 +803,16 @@ fn checked_solver_call(
     complete: bool,
 ) -> (Result<Z3_lbool, Z3TimeoutError>, Duration) {
     let count = assumptions.len().try_into().expect("Z3 查询假设数量超出上限");
+    if crate::executor::program_control::stopping() {
+        return (Err(Z3TimeoutError::ProgramStopped), Duration::ZERO);
+    }
+    if soft_deadline_expired() {
+        return (Ok(z3_sys::Z3_L_UNDEF), Duration::ZERO);
+    }
     let started = Instant::now();
     let deadline =
         deadline.or_else(|| configured_operation_timeout().map(|limit| QueryDeadline::new(started, limit, source)));
-    let probe = PROBE_DEADLINE.get();
+    let probe = effective_local_deadline();
     let local = if let Some(query) = lowering {
         let global = super::z3_global_timeout_ms();
         let global = (global != u32::MAX).then(|| Duration::from_millis(global.into()));
@@ -780,6 +845,9 @@ fn checked_solver_call(
         if local.is_some() && result == Ok(Some(z3_sys::Z3_L_UNDEF)) && query.reason.get() == "unknown" {
             query.reason.set("timeout");
         }
+    }
+    if crate::executor::program_control::stopping() {
+        return (Err(Z3TimeoutError::ProgramStopped), elapsed);
     }
     (result.map(|answer| answer.unwrap_or(z3_sys::Z3_L_UNDEF)), elapsed)
 }
@@ -870,7 +938,11 @@ pub(super) fn preprocess<T>(
 ) -> Result<Option<T>, SmtError> {
     let context = ctx.z3_ctx;
     let Some(deadline) = query_deadline() else {
-        return program_call(context, apply).map(Some).ok_or(SmtError::ProgramStopped);
+        return match program_call(context, apply) {
+            Some(value) => Ok(Some(value)),
+            None if !crate::executor::program_control::stopping() && effective_local_deadline().is_some() => Ok(None),
+            None => Err(SmtError::ProgramStopped),
+        };
     };
     let operation = SmtOperation::CheckSat;
     let source = deadline.source;
@@ -879,7 +951,7 @@ pub(super) fn preprocess<T>(
         operation,
         source,
         Some(deadline),
-        PROBE_DEADLINE.get().map(|local| (local, None)),
+        effective_local_deadline().filter(|local| local.until < deadline.until).map(|local| (local, None)),
         || Some((terms.len().try_into().unwrap(), 0)),
         || Some(apply()),
     )
@@ -975,7 +1047,7 @@ pub(super) fn assumption_core(
     }
     let deadline = query_deadline()
         .or_else(|| configured_operation_timeout().map(|limit| QueryDeadline::new(Instant::now(), limit, source)));
-    let local = PROBE_DEADLINE.get().filter(|local| deadline.is_none_or(|outer| local.until < outer.until));
+    let local = effective_local_deadline().filter(|local| deadline.is_none_or(|outer| local.until < outer.until));
     timed_call(
         context,
         SmtOperation::CheckSatAssuming,
@@ -1059,18 +1131,24 @@ pub(super) fn timeout_Z3_model_eval(
     completion: bool,
     result: &mut Z3_ast,
     source: SourceLoc,
-) -> Result<bool, Z3TimeoutError> {
-    timed_call(
+) -> Result<Option<bool>, Z3TimeoutError> {
+    let deadline = query_deadline()
+        .or_else(|| configured_operation_timeout().map(|limit| QueryDeadline::new(Instant::now(), limit, source)));
+    let local = effective_local_deadline().filter(|local| deadline.is_none_or(|outer| local.until < outer.until));
+    let evaluated = timed_call(
         context,
         SmtOperation::ModelEval,
         source,
-        query_deadline(),
-        None,
+        deadline,
+        local.map(|limit| (limit, None)),
         || None,
-        || unsafe { model_eval(context, model, ast, completion, result) },
+        || Some(unsafe { model_eval(context, model, ast, completion, result) }),
     )
-    .0
-    .map(|evaluated| evaluated.expect("直接模型求值不能参与整式竞速"))
+    .0;
+    if matches!(evaluated, Ok(Some(None))) && crate::executor::program_control::stopping() {
+        return Err(Z3TimeoutError::ProgramStopped);
+    }
+    evaluated.map(|value| value.expect("直接模型求值不能参与整式竞速"))
 }
 
 pub(super) enum ModelEvalMode {
@@ -1104,7 +1182,11 @@ pub(super) unsafe fn verify_model_eval(
         Some(result)
     };
     let Some(deadline) = query_deadline() else {
-        return program_call(context, evaluate).ok_or(SmtError::ProgramStopped);
+        return match program_call(context, evaluate) {
+            Some(value) => Ok(value),
+            None if !crate::executor::program_control::stopping() && effective_local_deadline().is_some() => Ok(None),
+            None => Err(SmtError::ProgramStopped),
+        };
     };
     if let Some(error) = verification_error() {
         return Err(error);
@@ -1112,7 +1194,7 @@ pub(super) unsafe fn verify_model_eval(
     let operation = SmtOperation::ModelEval;
     let source = deadline.source;
     // 分区候选的求解模型补全和验真也属于局部试探。到期只放弃候选。
-    let local = PROBE_DEADLINE.get().map(|limit| (limit, None));
+    let local = effective_local_deadline().filter(|local| local.until < deadline.until).map(|limit| (limit, None));
     match timed_call(context, operation, source, Some(deadline), local, || None, evaluate).0 {
         Ok(evaluated) => Ok(evaluated.flatten()),
         Err(Z3TimeoutError::ProgramStopped) => Err(SmtError::ProgramStopped),

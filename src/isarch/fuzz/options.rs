@@ -1,6 +1,9 @@
 //! 公共命令选项与模式约束。
 use super::platform::{CliOverrides, Platform, PlatformConfig};
-use super::{difftest::Selection, feedback::FeedbackSelection};
+use super::{
+    difftest::Selection,
+    feedback::{FeedbackMode, FeedbackSelection},
+};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -120,7 +123,11 @@ pub struct Options {
     pub mab_mode: super::mab::MabMode,
     #[cfg(feature = "fuzz-simfuzz")]
     pub simfuzz_mode: super::simfuzz::SimFuzzMode,
+    pub path_jump_mode: super::path_jump::PathJumpMode,
+    pub shadow_prob: Option<u8>,
+    pub mut_smt_timeout_secs: Option<u64>,
     pub feedback: FeedbackSelection,
+    pub feedback_mode: FeedbackMode,
     pub max_rounds: Option<usize>,
     pub stop_on_bugs: Option<usize>,
     pub stall_samples: Option<usize>,
@@ -130,6 +137,30 @@ pub struct Options {
     pub difftest: Option<Selection>,
 }
 impl Options {
+    pub(super) fn effective_path_jump_mode(&self) -> super::path_jump::PathJumpMode {
+        use super::path_jump::PathJumpMode;
+        if !matches!(self.mode, Mode::Campaign) || self.control_percent == 100 {
+            return PathJumpMode::Off;
+        }
+        #[cfg(feature = "fuzz-ablation")]
+        if self.ablation.generic_mut {
+            return PathJumpMode::Off;
+        }
+        #[cfg(feature = "fuzz-drvfuzz")]
+        if self.drvfuzz_mode.is_only() {
+            return PathJumpMode::Off;
+        }
+        #[cfg(feature = "fuzz-divefuzz")]
+        if self.divefuzz_mode.is_only() {
+            return PathJumpMode::Off;
+        }
+        #[cfg(feature = "fuzz-simfuzz")]
+        if self.simfuzz_mode.is_only() {
+            return PathJumpMode::Off;
+        }
+        self.path_jump_mode
+    }
+
     pub fn parse(matches: &getopts::Matches) -> Result<Self, String> {
         let mode = match matches.opt_str("fuzz-mode").as_deref() {
             Some("judge-only") => Mode::JudgeOnly,
@@ -244,7 +275,29 @@ impl Options {
                 None => super::simfuzz::SimFuzzMode::Off,
                 Some(value) => value.parse::<super::simfuzz::SimFuzzMode>()?,
             },
+            path_jump_mode: option("fuzz-path-jump-mode").map(|mode| mode.parse()).transpose()?.unwrap_or_default(),
+            shadow_prob: match option("fuzz-shadow-prob") {
+                None => None,
+                Some(value) => {
+                    let pct = value.parse::<u8>().map_err(|_| "--fuzz-shadow-prob 必须在 0 到 100 之间".to_owned())?;
+                    if pct > 100 {
+                        return Err("--fuzz-shadow-prob 必须在 0 到 100 之间".into());
+                    }
+                    Some(pct)
+                }
+            },
+            mut_smt_timeout_secs: match option("fuzz-mut-smt-timeout") {
+                None => None,
+                Some(value) => {
+                    let secs = value.parse::<u64>().map_err(|_| "--fuzz-mut-smt-timeout 必须是正整数秒".to_owned())?;
+                    if secs == 0 {
+                        return Err("--fuzz-mut-smt-timeout 必须大于零".into());
+                    }
+                    Some(secs)
+                }
+            },
             feedback: option("fuzz-feedback").map_or(Ok(FeedbackSelection::All), |value| value.parse())?,
+            feedback_mode: option("fuzz-feedback-mode").map_or(Ok(FeedbackMode::Scalar), |value| value.parse())?,
             max_rounds: threshold("fuzz-max-rounds")?,
             stop_on_bugs: threshold("fuzz-stop-on-bugs")?,
             stall_samples: threshold("fuzz-stall-samples")?,
@@ -317,6 +370,9 @@ impl Options {
                 _ => return Err("--executor 必须为 model 或 difftest".into()),
             },
         };
+        if options.path_jump_mode != options.effective_path_jump_mode() {
+            return Err("--fuzz-path-jump-mode 仅用于允许 SMT 变异的 campaign，不能与纯对照、通用具体变异或外部算子 only 模式同时启用".into());
+        }
         // 直接求解的 campaign 要等探索结束后才能确定是否需要初始 corpus。
         if !matches!(options.mode, Mode::Campaign)
             && options.corpus.is_none()

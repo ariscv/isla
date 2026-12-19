@@ -173,6 +173,9 @@ pub trait FuzzIsa {
         (true, false, false)
     }
 
+    /// 复查死路径机器码的架构编码及当前样本、回放平台可用的扩展。
+    fn shadow_encoding_allowed(&self, sample: &Sample, bytes: &[u8]) -> bool;
+
     /// 返回 `(fallthrough, untaken_target, is_sync_trap)`。
     fn flush_slots_for_case(&self, case: &GeneratedCase) -> (bool, bool, bool) {
         let is_sync_trap = matches!(case.expected, ExpectedOutcome::SyncTrap { .. });
@@ -229,12 +232,7 @@ pub trait FuzzIsa {
 
     #[cfg(feature = "fuzz-drvfuzz")]
     fn drvfuzz_memory_profile(&self, _sample: &Sample) -> DrvFuzzMemoryProfile {
-        DrvFuzzMemoryProfile {
-            ram_base: 0,
-            default_anchor: 0,
-            ram_edges: Vec::new(),
-            non_canonical_addrs: Vec::new(),
-        }
+        DrvFuzzMemoryProfile { ram_base: 0, default_anchor: 0, ram_edges: Vec::new(), non_canonical_addrs: Vec::new() }
     }
 
     #[cfg(feature = "fuzz-drvfuzz")]

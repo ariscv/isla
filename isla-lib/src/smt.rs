@@ -365,6 +365,7 @@ pub(crate) use timeout_report::set_smt_timeout_trace_path;
 pub(crate) use timeout_report::silent_smt_timeout_enabled;
 pub use timeout_report::{SmtTimeoutAction, SmtTimeoutDumpConfig, SMT_TIMEOUT_PANIC_PREFIX};
 mod z3_timeout;
+pub use z3_timeout::{with_interruptible_query, with_interruptible_timeout};
 mod z3_version;
 use dump::{timeout_dump_from_checkpoint, SmtDumpRequest, Z3SymbolNamer};
 use smtlib::*;
@@ -2862,7 +2863,11 @@ impl<'ctx, B: BV> Model<'ctx, B> {
         let evaluated =
             timeout_Z3_model_eval(self.ctx.z3_ctx, self.z3_model, ast, model_completion, result, SourceLoc::unknown());
         match evaluated {
-            Ok(evaluated) => Ok(evaluated),
+            Ok(Some(evaluated)) => Ok(evaluated),
+            Ok(None) => Err(ExecError::Smt(SmtError::DeferredQuery {
+                source_loc: SourceLoc::unknown(),
+                purpose: "interruptible_timeout",
+            })),
             Err(Z3TimeoutError::ProgramStopped) => Err(ExecError::ProgramStopped),
             Err(Z3TimeoutError::Interrupted(limit)) => {
                 let wall = timeout_context.started.elapsed();
@@ -5591,6 +5596,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return Unproven(SmtError::DeferredQuery { source_loc: info, purpose: "model_or_general" });
         }
         let query_scope = crate::executor::stats::region_progress::QueryScope::fallback("arm_close_or_general");
+        if crate::executor::program_control::stopping() {
+            return Error(SmtError::ProgramStopped);
+        }
         // 模型缓存由新增断言、臂条件及提交/回滚统一维护，仍有效即有 Sat 见证。
         if self.has_stashed_model() {
             self.last_check_sat = true;
@@ -5598,9 +5606,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return Sat;
         }
         let pending = self.transaction_assertions();
-        if crate::executor::program_control::stopping() {
-            return Error(SmtError::ProgramStopped);
-        }
         let assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
         if self.witness_fast_sat(&assumptions, false, info, SmtOperation::CheckSat) {
             return Sat;

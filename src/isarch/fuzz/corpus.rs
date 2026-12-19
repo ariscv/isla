@@ -267,12 +267,17 @@ impl Directory {
         let mut classes = BTreeMap::new();
         let mut path = None;
         let mut rank = 0;
-        for (identity, (_, sample_id)) in &imported_classes {
+        // 按路径和源类号恢复注册顺序。完整语料保留类号，导入子集时仍压紧空缺。
+        for identity in source_classes.values() {
+            if classes.contains_key(identity) {
+                continue;
+            }
+            let sample_id = imported_classes[identity].1;
             if path != Some(identity.path_key()) {
                 path = Some(identity.path_key());
                 rank = 0;
             }
-            classes.insert(identity.clone(), (rank, *sample_id));
+            classes.insert(identity.clone(), (rank, sample_id));
             rank += 1;
         }
         for (identity, source_class_id, row) in &mut rows {

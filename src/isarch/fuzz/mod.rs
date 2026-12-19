@@ -18,6 +18,7 @@ pub(crate) mod mab;
 mod mutator;
 mod options;
 mod oracle;
+pub mod path_jump;
 pub mod platform;
 #[cfg(feature = "fuzz-prelude")]
 pub mod prelude;
@@ -56,7 +57,7 @@ mod shadow {
     }
     #[allow(dead_code)]
     pub enum ShadowSynthesizeOutcome {
-        Synthesized(Sample, ShadowSpec, bool),
+        Synthesized(Sample, ShadowSpec, bool, serde_json::Value),
         NoCandidate,
         Cancelled,
         Unknown,
@@ -116,13 +117,14 @@ mod traits;
 pub use divefuzz::DiveFuzzMode;
 #[cfg(feature = "fuzz-drvfuzz")]
 pub use drvfuzz::DrvFuzzMode;
-pub use feedback::FeedbackSelection;
+pub use feedback::{FeedbackMode, FeedbackSelection, UarchSubspace, CORE_SUBSPACE_COUNT};
 use isla_lib::executor::samples::{Sample, SampleChecker};
 #[cfg(feature = "fuzz-mab")]
 pub use mab::MabMode;
 #[cfg(feature = "fuzz-ablation")]
 pub use options::{AblationOptions, ShadowMode};
 pub use options::{KnownBugPolicy, Mode, Options};
+pub use path_jump::PathJumpMode;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use sha2::{Digest, Sha256};

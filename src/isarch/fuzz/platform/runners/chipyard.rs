@@ -83,11 +83,11 @@ impl RegisteredRunner for ChipyardRunner {
 
 impl PlatformRunner for ChipyardRunner {
     fn supported_feedback(&self) -> Vec<&'static str> {
+        let mut channels = vec!["dut_native_perf"];
         if self.config.dut.verilator_coverage {
-            vec!["verilator_cov"]
-        } else {
-            Vec::new()
+            channels.push("verilator_cov");
         }
+        channels
     }
 
     fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {
@@ -123,6 +123,7 @@ impl PlatformRunner for ChipyardRunner {
         request: ExecutionRequest<'_>,
     ) -> ExecutionResult {
         let hardware_only = matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. });
+        let capture_perf = request.feedback.enabled("dut_native_perf");
         let verilator_cov = self.config.dut.verilator_coverage && request.feedback.enabled("verilator_cov");
         let always_dump = self.config.dut.verilator_coverage
             && crate::isarch::fuzz::difftest::env_flag_enabled("ISLA_ALWAYS_DUMP_COV");
@@ -135,7 +136,7 @@ impl PlatformRunner for ChipyardRunner {
             self.timeout,
             Backend::Tsi { hardware_only },
             Backend::TsiSpike { hardware_only },
-            false,
+            capture_perf,
             || {
                 let directory = directory.canonicalize().map_err(|e| e.to_string())?;
                 let dut_dir = directory.join("chipyard");

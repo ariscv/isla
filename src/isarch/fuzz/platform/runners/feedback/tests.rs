@@ -35,3 +35,17 @@ fn perf_preserves_repeated_names_and_metric_kinds() {
         ])
     );
 }
+
+#[test]
+fn perf_parses_chipyard_spike_and_vexiiriscv_cycle_summaries() {
+    for (log, key, expected) in [
+        ("mcycle = 512\n", "hardware_cycles", 512),
+        ("Completed after 1,024 cycles\n", "hardware_cycles", 1024),
+        ("*** PASSED *** Completed after 2,048 cycles\n", "hardware_cycles", 2048),
+        ("[VEXIIRISCV] exit=0x40 cycles=962\n", "hardware_cycles", 962),
+        ("*** FAILED *** (timeout) after 5000 simulation cycles\n", "simulation_cycles", 5000),
+    ] {
+        let (counters, _) = parse_perf(log);
+        assert_eq!(counters.get(key), Some(&expected), "log={log:?}");
+    }
+}
