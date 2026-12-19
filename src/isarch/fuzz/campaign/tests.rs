@@ -2328,7 +2328,7 @@ fn shadow_born_entry_stays_smt_eligible_and_passes_shadow_spec_across_path_jump(
 
     let mut shadow_parent = super::super::tests::example_sample();
     shadow_parent.shadow = Some(ShadowSpec {
-        topology: "fallthrough".into(),
+        topology: "linear_raw".into(),
         prelude: vec![0x0000_000fu32.to_le_bytes().to_vec()],
         fallthrough: vec![0x0000_0013u32.to_le_bytes().to_vec()],
         untaken_target: Vec::new(),
@@ -2343,6 +2343,7 @@ fn shadow_born_entry_stays_smt_eligible_and_passes_shadow_spec_across_path_jump(
     let inherited = super::super::path_jump::inherit_compatible_shadow(&entry.sample, &mut jumped_child, None);
     assert!(inherited, "Shadow-born SMT-eligible parent must pass ShadowSpec across PathJump");
     let spec = jumped_child.shadow.as_ref().expect("child must inherit ShadowSpec");
+    assert_eq!(spec.topology, "unverified_inherited");
     assert_eq!(spec.prelude, vec![0x0000_000fu32.to_le_bytes().to_vec()]);
     assert_eq!(spec.fallthrough, vec![0x0000_0013u32.to_le_bytes().to_vec()]);
 }
@@ -2479,6 +2480,9 @@ fn 死路径机器码按长度标记和两侧扩展校验() {
     let compressed = 0x0085u16.to_le_bytes();
     assert!(!isa.shadow_encoding_allowed(&sample, &compressed));
     sample.pre_registers.insert("mstatus".into(), json!("0x2200"));
+    for (name, value) in [("vlenb", 16), ("vtype", 0), ("vl", 1), ("vstart", 0), ("vcsr", 0)] {
+        sample.pre_registers.insert(name.into(), json!({"bits": format!("{value:064b}")}));
+    }
     for (misa, expected) in [
         ("0x0", [false, false, false, false]),
         ("0x24", [true, true, false, false]),
@@ -2539,4 +2543,56 @@ fn 死路径机器码按长度标记和两侧扩展校验() {
         .map(|b| isa.shadow_encoding_allowed(&sample, b)),
         [false, true, false, false, false]
     );
+}
+
+#[test]
+fn 死路径机器码拒绝保留编码错误字长和越权系统指令() {
+    use crate::isarch::isa::{
+        riscv::{Riscv32Isa, Riscv64Isa},
+        FuzzIsa,
+    };
+
+    let mut sample = super::super::tests::example_sample();
+    sample.pre_registers.insert("misa".into(), json!("0x200024"));
+    sample.pre_registers.insert("mstatus".into(), json!("0x2200"));
+    let rv64 = Riscv64Isa::new();
+    let rv32 = Riscv32Isa::new();
+
+    // C.ADDIW x0, 0、SYSTEM funct3=4 和 U 态 MRET/SFENCE.VMA 都是编码或特权层面不可执行的候选。
+    assert_eq!(
+        [
+            0x2001u16.to_le_bytes().as_slice(),
+            0x0000_4073u32.to_le_bytes().as_slice(),
+            0x3020_0073u32.to_le_bytes().as_slice(),
+            0x1200_0073u32.to_le_bytes().as_slice()
+        ]
+        .map(|bytes| rv64.shadow_encoding_allowed(&sample, bytes)),
+        [false, false, false, false]
+    );
+    assert!(!rv32.shadow_encoding_allowed(&sample, &0x0200_1013u32.to_le_bytes()));
+
+    sample.pre_registers.insert("cur_privilege".into(), json!({"enum":"Machine"}));
+    assert!(rv64.shadow_encoding_allowed(&sample, &0x3020_0073u32.to_le_bytes()));
+}
+
+#[test]
+fn 向量死路径仅在已恢复的有效配置下允许依赖配置的运算() {
+    use crate::isarch::isa::{riscv::Riscv64Isa, FuzzIsa};
+
+    let mut sample = super::super::tests::example_sample();
+    sample.pre_registers.insert("misa".into(), json!("0x200000"));
+    sample.pre_registers.insert("mstatus".into(), json!("0x600"));
+    let isa = Riscv64Isa::new();
+    let dependent = 0x0000_0057u32.to_le_bytes();
+    let configuration = 0x0000_7057u32.to_le_bytes();
+
+    assert!(!isa.shadow_encoding_allowed(&sample, &dependent));
+    assert!(isa.shadow_encoding_allowed(&sample, &configuration));
+
+    for (name, value) in [("vlenb", 16), ("vtype", 0), ("vl", 1), ("vstart", 0), ("vcsr", 0)] {
+        sample.pre_registers.insert(name.into(), json!({"bits": format!("{value:064b}")}));
+    }
+    assert!(isa.shadow_encoding_allowed(&sample, &dependent));
+    sample.pre_registers.insert("vtype".into(), json!({"bits": format!("{:064b}", 1u64 << 63)}));
+    assert!(!isa.shadow_encoding_allowed(&sample, &dependent));
 }

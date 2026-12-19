@@ -116,7 +116,18 @@ pub(in crate::isarch) fn untaken_branch_target(case: &GeneratedCase) -> Option<u
     };
     let target = super::elf::direct_target(sys.pc, word, width).ok().flatten()?;
     let masked = target & (u64::MAX >> (64 - sys.replay.xlen));
-    (masked != seq_next && masked & 1 == 0).then_some(masked)
+    let misa = sys.csrs.get("misa").copied().unwrap_or_else(|| {
+        let init = sys.replay.csr_init.get("misa").expect("回放平台必须提供 misa 初值");
+        if init.is_object() {
+            ["dut", "reference"]
+                .into_iter()
+                .fold(u64::MAX, |bits, side| bits & integer(&init[side]).expect("misa 初值必须可具体化"))
+        } else {
+            integer(init).expect("misa 初值必须可具体化")
+        }
+    });
+    let alignment = if misa & misa_extension(b'C') != 0 { 2 } else { 4 };
+    (masked != seq_next && masked % alignment == 0).then_some(masked)
 }
 
 pub(super) fn hardware_float(case: &GeneratedCase) -> bool {
@@ -1425,6 +1436,20 @@ mod tests {
         );
         case.prelude.push(0x0000_100fu32.to_le_bytes().to_vec());
         assert_eq!(untaken_shadow_write(&case, EntryMode::Mprv).unwrap(), None);
+    }
+
+    #[test]
+    fn 未跳目标按生效压缩扩展要求取指对齐() {
+        let mut case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0xfe00_1be3u32.to_le_bytes());
+        case.expected = ExpectedOutcome::Retired {
+            next_pc: 0x8000_1004,
+            post_privilege: Privilege::Machine,
+            checks: Default::default(),
+        };
+        case.riscv_mut().csrs.insert("misa".into(), misa_extension(b'C'));
+        assert_eq!(untaken_branch_target(&case), Some(0x8000_0ff6));
+        case.riscv_mut().csrs.insert("misa".into(), 0);
+        assert_eq!(untaken_branch_target(&case), None);
     }
 
     #[test]

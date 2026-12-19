@@ -103,6 +103,57 @@ fn shadow_bank_enablement(sample: &Sample, misa: u64, replay: Option<&RiscvRepla
     )
 }
 
+fn shadow_privilege(sample: &Sample) -> Option<crate::isarch::isa::Privilege> {
+    sample.pre_registers.get("cur_privilege").and_then(|value| super::sample::privilege(value).ok())
+}
+
+fn system_encoding_allowed(word: u32, privilege: Option<crate::isarch::isa::Privilege>, mstatus: u64) -> bool {
+    use crate::isarch::isa::Privilege;
+
+    let funct3 = (word >> 12) & 7;
+    match funct3 {
+        0 => match word {
+            0x0000_0073 | 0x0010_0073 => true, // ECALL / EBREAK
+            0x1050_0073 => matches!(privilege, Some(Privilege::Machine | Privilege::Supervisor)), // WFI
+            0x1020_0073 => {
+                matches!(privilege, Some(Privilege::Machine))
+                    || matches!(privilege, Some(Privilege::Supervisor)) && mstatus & (1 << 22) == 0
+            } // SRET / TSR
+            0x3020_0073 => matches!(privilege, Some(Privilege::Machine)), // MRET
+            _ if word & 0xfe00_7fff == 0x1200_0073 => {
+                matches!(privilege, Some(Privilege::Machine))
+                    || matches!(privilege, Some(Privilege::Supervisor)) && mstatus & (1 << 20) == 0
+                // SFENCE.VMA / TVM
+            }
+            _ => false,
+        },
+        1..=3 | 5..=7 => true, // CSR 指令的 CSR 可访问性由 Sail/执行路径判定。
+        _ => false,
+    }
+}
+
+fn integer_immediate_encoding_allowed(word: u32, xlen: usize) -> bool {
+    let funct3 = (word >> 12) & 7;
+    match funct3 {
+        0 | 2 | 3 | 4 | 6 | 7 => true,
+        1 => {
+            if xlen == 32 {
+                word >> 25 == 0
+            } else {
+                word >> 26 == 0
+            }
+        }
+        5 => {
+            if xlen == 32 {
+                matches!(word >> 25, 0 | 0x20)
+            } else {
+                matches!(word >> 26, 0 | 0x10)
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Sail encdec 和退休路径负责指令语法，具体化后按实际机器码复查宽度和样本可用扩展。
 pub(super) fn shadow_encoding_allowed(
     sample: &Sample,
@@ -127,12 +178,17 @@ pub(super) fn shadow_encoding_allowed(
     {
         return false;
     }
+    if super::vector::requires_vector_configuration(bytes) && !super::vector::has_valid_prestate(&sample.pre_registers)
+    {
+        return false;
+    }
     let double = misa & misa_extension(b'D') != 0;
     if bytes.len() == 2 {
         // C.ADDI4SPN 的非零立即数、栈加载目的寄存器和 RV32 保留位。
         let reserved = match (word & 3, word >> 13) {
             (0, 0) => word & 0x1fe0 == 0,
             (0, 4) => true,
+            (1, 1) => xlen != 64 || word & 0x0f80 == 0, // C.ADDIW rd = x0 保留。
             (1, 3) => word & 0x107c == 0,
             (1, 4) if word & 0x1c00 == 0x1c00 => xlen == 32 || word & 0x60 >= 0x40,
             (2, 0) => xlen == 32 && word & 0x1000 != 0,
@@ -158,11 +214,18 @@ pub(super) fn shadow_encoding_allowed(
             (fmt == 0 || fmt == 1 && double) && (!convert || source == 0 || source == 1 && double)
         }
         0x0f if funct3 == 1 => replay.is_some_and(|cfg| cfg.zifencei),
-        0x1b | 0x3b => xlen == 64,
+        0x13 => integer_immediate_encoding_allowed(word, xlen),
+        0x1b => xlen == 64 && integer_immediate_encoding_allowed(word, 32),
+        0x3b => xlen == 64,
         0x63 => !matches!(funct3, 2 | 3),
         0x67 | 0x0f => funct3 == 0,
         0x07 | 0x27 => matches!(funct3, 0 | 5..=7),
-        0x13 | 0x17 | 0x33 | 0x37 | 0x57 | 0x6f | 0x73 => true,
+        0x17 | 0x33 | 0x37 | 0x57 | 0x6f => true,
+        0x73 => system_encoding_allowed(
+            word,
+            shadow_privilege(sample),
+            sample.pre_registers.get("mstatus").and_then(parse_register_u64).unwrap_or(0),
+        ),
         _ => false,
     }
 }

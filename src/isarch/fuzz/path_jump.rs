@@ -471,7 +471,9 @@ pub fn inherit_compatible_shadow(parent: &Sample, child: &mut Sample, isa: Optio
         return false;
     }
 
-    child.shadow = Some(ShadowSpec { topology: prev.topology.clone(), prelude, fallthrough, untaken_target });
+    // 跨路径过滤和槽位迁移会丢失原节点的可验证依赖编号；绝不沿用 linear/diamond 等失真的标签。
+    child.shadow =
+        Some(ShadowSpec { topology: "unverified_inherited".to_owned(), prelude, fallthrough, untaken_target });
     if let Some(isa) = isa {
         if isa.generate_case(child).is_err() {
             child.shadow = None;

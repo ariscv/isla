@@ -2510,6 +2510,7 @@ pub(super) fn run<B: BV>(
                             mab_arm,
                         } = scheduled
                         {
+                            let isa = isa.expect("SimFuzz 需要 ISA 能力实现");
                             let targets = targets_by_path[&classes[parent_entry.0].path_key()].as_slice();
                             let has_control = control_classes.contains(&parent_entry.0);
                             let generate_started = Instant::now();
@@ -2519,7 +2520,7 @@ pub(super) fn run<B: BV>(
                                 let mut candidate = job.parent.clone();
                                 let (changes, mut_stats) = super::simfuzz::apply_simfuzz_block_mutation(
                                     &mut candidate,
-                                    isa.expect("SimFuzz 需要 ISA 能力实现"),
+                                    isa,
                                     &mut job.rng,
                                     super::simfuzz::DEFAULT_SIMILARITY_THRESHOLD,
                                     super::simfuzz::DEFAULT_BLOCK_RETRIES,
@@ -2527,6 +2528,10 @@ pub(super) fn run<B: BV>(
                                 );
                                 if changes.as_array().is_some_and(|a| !a.is_empty()) || mut_stats.blocks_mutated > 0 {
                                     unmutable = false;
+                                }
+                                // 进入去重表前完成回放兼容性预检，硬件专用样本不能等到消费者才变成 unreplayable。
+                                if isa.generate_case(&candidate).is_err() {
+                                    continue;
                                 }
                                 if schedule.claim_candidate(&candidate, classes[target_index].path_signature) {
                                     claimed = Some((candidate, changes, mut_stats));

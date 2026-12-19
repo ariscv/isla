@@ -115,12 +115,14 @@ impl Window {
         Self { strategy, main, burst: None, paths: vec![], clusters: vec![], roles: vec![] }
     }
 
-    fn stats(&self, inherited: usize) -> Value {
+    fn stats(&self, inherited: usize, full_window_len: usize) -> Value {
         let clusters = self.clusters.iter().collect::<BTreeSet<_>>();
         let banks = clusters.iter().filter_map(|key| key.primary_dst_bank).collect::<BTreeSet<_>>();
         serde_json::json!({
             "strategy": self.strategy,
-            "inherited": inherited,
+            "inherited_nodes": inherited,
+            "added_nodes": self.paths.len(),
+            "full_window_nodes": full_window_len,
             "roles": self.roles,
             "clusters": clusters.len(),
             "banks": banks.len(),
@@ -201,6 +203,27 @@ pub struct FlushSlots {
     pub fallthrough: bool,
     pub untaken_target: bool,
     pub is_sync_trap: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowLengthPlan {
+    prefix_spacing: usize,
+    target_len: usize,
+}
+
+/// 原生与随机消融共享窗口长度和前缀间距分布；消融模式只取消寄存器依赖绑定。
+fn plan_window_length(
+    rng: &mut (impl RngCore + ?Sized),
+    max_len: usize,
+    max_prefix: usize,
+    cross_cluster: bool,
+) -> WindowLengthPlan {
+    let prefix_spacing = (rng.next_u64() as usize % (max_prefix + 1)).min(max_len - 2);
+    let prefix_spacing = if cross_cluster && max_prefix > 0 { prefix_spacing.max(1) } else { prefix_spacing };
+    let remaining = max_len.saturating_sub(prefix_spacing).max(2);
+    let depth_span = remaining.min(6).saturating_sub(1).max(1);
+    let body_len = 2 + ((rng.next_u64() as usize) % depth_span);
+    WindowLengthPlan { prefix_spacing, target_len: (prefix_spacing + body_len).min(max_len).max(2) }
 }
 
 fn extract_json_node<'a>(root: &'a Value, path: &[FieldStep]) -> Option<&'a Value> {
@@ -1774,11 +1797,12 @@ impl<B: BV> ShadowCatalog<B> {
             let mut buckets: Vec<_> = clauses.iter().collect();
             buckets.shuffle(rng);
             // 先换子句，再换同一子句内的路径。仅在所有新路径均不可用时重复。
-            for special in [true, false] {
-                if special && !prefer_mem_or_control {
-                    continue;
-                }
-                for priority in 0..3 {
+            // 新子句优先级高于系统副作用偏好：同簇中尚未使用的普通子句不能被已用的副作用子句遮蔽。
+            for priority in 0..3 {
+                for special in [true, false] {
+                    if special && !prefer_mem_or_control {
+                        continue;
+                    }
                     for &(clause, bucket) in &buckets {
                         let used = window.paths.iter().any(|&i| self.signatures[i].clause_id == *clause);
                         if used != (priority != 0) {
@@ -1978,6 +2002,7 @@ impl<B: BV> ShadowCatalog<B> {
             self.pick_and_materialize(&candidate, &io, &mut window, srcs, dst, avoid, special, isa, rng, paths, context)
         };
         let (max_len, max_prefix) = compute_growth_limits(config, novelty_credit);
+        let length_plan = plan_window_length(rng, max_len, max_prefix, strategy == WindowStrategy::CrossClusterMix);
         let mut sequence = Vec::with_capacity(max_len);
         let mut inherited = 0;
         let mut topology = "independent";
@@ -2004,7 +2029,8 @@ impl<B: BV> ShadowCatalog<B> {
                 }
                 if !sequence.is_empty() {
                     inherited = base.len();
-                    topology = &prev.topology;
+                    // 父窗口没有可恢复的路径编号与依赖边，拼接后不得继续声称 linear/diamond 等拓扑。
+                    topology = "unverified_incremental";
                     if mode == 0 {
                         sequence.extend_from_slice(base);
                     } else {
@@ -2021,11 +2047,7 @@ impl<B: BV> ShadowCatalog<B> {
                 4 => HazardTopology::PreservedWaw,
                 _ => HazardTopology::WarAndControl,
             };
-            let spacing = (rng.next_u64() as usize % (max_prefix + 1)).min(max_len - 2);
-            // 混排给独立节点留出空间，即使没有可跨堆读写的子句也可以并发发射。
-            let spacing =
-                if strategy == WindowStrategy::CrossClusterMix && max_prefix > 0 { spacing.max(1) } else { spacing };
-            for _ in 0..spacing {
+            for _ in 0..length_plan.prefix_spacing {
                 let Some((bytes, _)) = pick(&[], None, anchor.as_slice(), false, rng) else { break };
                 sequence.push(bytes);
             }
@@ -2098,7 +2120,7 @@ impl<B: BV> ShadowCatalog<B> {
             }
 
             // 约束不满足时仅补独立节点，不把独立节点计为依赖边。
-            while sequence.len() < 2 {
+            while sequence.len() < length_plan.target_len {
                 let Some((bytes, _)) = pick(&[], None, &[], false, rng) else { break };
                 sequence.push(bytes);
             }
@@ -2112,7 +2134,9 @@ impl<B: BV> ShadowCatalog<B> {
             fallthrough: if slots.fallthrough { sequence.clone() } else { Vec::new() },
             untaken_target: if slots.untaken_target { sequence } else { Vec::new() },
         };
-        Some((candidate, spec, rematerialized, window.stats(inherited)))
+        let full_window_len = spec.fallthrough.len().max(spec.untaken_target.len());
+        let stats = window.stats(inherited, full_window_len);
+        Some((candidate, spec, rematerialized, stats))
     }
 
     /// 消融对照（RandomShadow）：严格复用相同的节点合法性筛选（`node_allowed`）、槽位、增量生长决策、
@@ -2144,6 +2168,8 @@ impl<B: BV> ShadowCatalog<B> {
             return None;
         }
         let (max_len, max_prefix) = compute_growth_limits(config, novelty_credit);
+        let cross_cluster = rng.next_u64() & 1 != 0;
+        let length_plan = plan_window_length(rng, max_len, max_prefix, cross_cluster);
         let pick_random_node = |rng: &mut dyn RngCore, context: &mut ManagedContext| -> Option<Vec<u8>> {
             let sig_idx = allowed_nodes[(rng.next_u64() as usize) % allowed_nodes.len()];
             let imm_variant = (rng.next_u64() % 4) as u8;
@@ -2215,16 +2241,8 @@ impl<B: BV> ShadowCatalog<B> {
             }
         }
 
-        // 共享与原生路径一致的前缀间距 + 主体深度长度分布。
-        let prefix_spacing = if max_prefix == 0 { 0 } else { (rng.next_u64() as usize) % (max_prefix + 1) };
-        let capped_prefix = prefix_spacing.min(max_len.saturating_sub(2));
-        let remaining = max_len.saturating_sub(capped_prefix).max(2);
-        let depth_span = remaining.min(6).saturating_sub(1).max(1);
-        let body_len = 2 + ((rng.next_u64() as usize) % depth_span);
-        let target_len = (capped_prefix + body_len).min(max_len).max(2);
-
-        let mut sequence = Vec::with_capacity(target_len);
-        for _ in 0..target_len {
+        let mut sequence = Vec::with_capacity(length_plan.target_len);
+        for _ in 0..length_plan.target_len {
             if let Some(bytes) = pick_random_node(rng, context) {
                 sequence.push(bytes);
             }
@@ -2805,6 +2823,31 @@ mod tests {
         let mut sample = crate::isarch::fuzz::tests::example_sample();
         sample.pre_registers.insert("misa".into(), json!("0x24"));
         let mut ctx = ManagedContext::new(Config::for_model());
+
+        // 已使用的系统副作用 C.ADDW 不得抢占同簇尚未使用的普通 RTYPE。
+        sample.pre_registers.insert("mstatus".into(), json!("0x2000"));
+        let io = catalog.extract_main_io(&sample, &isa);
+        let mut priority_window = Window::new(WindowStrategy::SameClusterBurst, Some(gpr));
+        priority_window.paths.push(1);
+        priority_window.clusters.push(gpr);
+        priority_window.roles.push("independent");
+        catalog
+            .pick_and_materialize(
+                &sample,
+                &io,
+                &mut priority_window,
+                &[],
+                None,
+                &[],
+                true,
+                &isa,
+                &mut ChaCha8Rng::seed_from_u64(20261220),
+                &paths,
+                &mut ctx,
+            )
+            .unwrap();
+        assert_eq!(*priority_window.paths.last().unwrap(), 0);
+
         for (strategy, status, expected) in [
             (WindowStrategy::SameClusterBurst, "0x2000", [gpr, gpr, gpr]),
             (WindowStrategy::CrossClusterMix, "0x2000", [fpr, gpr, fpr]),
@@ -2893,6 +2936,7 @@ mod tests {
         sample.path_signature = 101;
         sample.pre_registers.insert("mstatus".into(), json!("0x2000"));
         let mut strategies = BTreeSet::new();
+        let mut cross_cluster_mix_hits = 0;
         for seed in 0..8 {
             let (_, spec, _, stats) = catalog
                 .synthesize_or_grow(
@@ -2940,12 +2984,14 @@ mod tests {
                 )
                 .unwrap();
             if stats["strategy"] == "CrossClusterMix" {
+                cross_cluster_mix_hits += 1;
                 assert_eq!(stats["banks"], 2);
                 assert_eq!(stats["roles"][0], "independent");
                 assert_eq!(spec.fallthrough[0], 0x0031_00d3u32.to_le_bytes());
                 assert_eq!(spec.fallthrough[1][0] & 0x7f, 0x33);
             }
         }
+        assert_eq!(cross_cluster_mix_hits, 5);
     }
 
     #[test]
@@ -3174,9 +3220,10 @@ mod tests {
 
         // 连续多轮反馈驱动生长：阴影长度必须自动突破 6 条上限并受 max_len 约束。
         let mut max_seen_len = spec.fallthrough.len();
+        let mut saw_unverified_incremental = false;
         for round in 1..=10 {
             evolved.shadow = Some(spec.clone());
-            let (next_sample, next_spec, _, _) = catalog
+            let (next_sample, next_spec, _, stats) = catalog
                 .synthesize_or_grow(
                     &evolved,
                     FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
@@ -3189,10 +3236,20 @@ mod tests {
                 )
                 .expect("反馈驱动阴影自动生长必须成功");
             assert!(next_spec.fallthrough.len() <= grow_cfg.max_len);
+            if next_spec.topology == "unverified_incremental" {
+                saw_unverified_incremental = true;
+                assert_eq!(stats["inherited_nodes"], evolved.shadow.as_ref().unwrap().fallthrough.len());
+                assert_eq!(stats["full_window_nodes"], next_spec.fallthrough.len());
+                assert_eq!(
+                    stats["added_nodes"].as_u64().unwrap() + stats["inherited_nodes"].as_u64().unwrap(),
+                    stats["full_window_nodes"].as_u64().unwrap()
+                );
+            }
             max_seen_len = max_seen_len.max(next_spec.fallthrough.len());
             evolved = next_sample;
             spec = next_spec;
         }
+        assert!(saw_unverified_incremental, "固定种子必须覆盖增量拼接后的未验证拓扑标签");
         assert!(max_seen_len > 6, "自动生长后的阴影长度应突破初始 6 条上限，实际最大={max_seen_len}");
     }
 }

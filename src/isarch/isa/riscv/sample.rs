@@ -822,10 +822,19 @@ pub(super) fn generate_case(
     }
 
     let uses_vector = super::vector::uses_vector(&instruction_bytes);
+    let requires_vector_configuration = super::vector::requires_vector_configuration(&instruction_bytes);
     if uses_vector && status & (3 << 9) == 0 && matches!(expected, ExpectedOutcome::Retired { .. }) {
         return Err("预期正常退休的向量样本要求 mstatus.VS 非 Off".into());
     }
-    let vector = if uses_vector { Some(vector::prestate(pre)?) } else { None };
+    let vector = if requires_vector_configuration {
+        let vector = vector::prestate(pre)?;
+        if !vector::has_valid_state(&vector) {
+            return Err(CaseGenerationError::UnobservableState("有效向量配置".into()));
+        }
+        Some(vector)
+    } else {
+        None
+    };
     let scalar_access = scalar_access(&instruction_bytes, pre, xlen)?;
     let mut post = memory(&sample.post_memory)?;
     let mut before = memory(&sample.pre_memory)?;
