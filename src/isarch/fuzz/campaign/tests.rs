@@ -1933,6 +1933,80 @@ fn stage_totals_merge_and_zero_counts_are_well_defined() {
 }
 
 #[test]
+fn 硬件专用样本只奖励父条目且不写入模型认证账本() {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("isla-hardware-only-{nonce}"));
+    std::fs::create_dir(&root).unwrap();
+    let mut options = test_options(&root);
+    options.feedback = "verilator_cov".parse().unwrap();
+    let mut parent = super::super::tests::example_sample();
+    parent.sample_id = 0;
+    let identity = ClassIdentity {
+        scenario_config_id: options.scenario.clone(),
+        clause_id: parent.clause_id.clone(),
+        path_signature: parent.path_signature,
+        guard_vector: "0".into(),
+    };
+    let directory = Directory {
+        classes: BTreeMap::from([(identity.clone(), (0, 0))]),
+        entries: BTreeMap::from([(0, identity.clone())]),
+    };
+    let classes = [identity.clone()];
+    let (mut writer, mut state, _) = CampaignOutput::open(
+        &options,
+        None,
+        &directory,
+        std::slice::from_ref(&parent),
+        &classes,
+        FeedbackState::new(&options.feedback),
+        &options.feedback,
+        (None, false),
+        Instant::now(),
+        false,
+    );
+    state.pending = 1;
+    state.rounds.in_flight[0] = 1;
+    let schedule = Arc::new(CampaignSchedule { state: Mutex::new(state), ..test_schedule(1) });
+    let mut input = prepared_for_reassignment(1);
+    input.hardware_only = true;
+    input.judged = None;
+    input.certificate = None;
+    input.parent_entry = Some((0, 0));
+    input.record = json!({"operator":"generic_mut","parent_corpus_entry":{"identity":identity,"input_id":"initial:0"},"actual_identity":null});
+    input.sample.class_id = None;
+    input.sample.pre_registers.insert("test".into(), json!({"i64":"1"}));
+    input.sample.terminal =
+        isla_lib::executor::samples::Terminal::SailException { throw_location: "hardware_only".into() };
+    let mut result = ExecutionResult::new(1, difftest::tests::mock_comparison(1, 1, "agree"));
+    let coverage = root.join("coverage.dat");
+    std::fs::write(&coverage, "COVERAGE-3\nC 'point' 5\n").unwrap();
+    result.coverage_file = Some(coverage);
+    writer.record(
+        &options,
+        &classes,
+        &schedule,
+        Submission {
+            input,
+            cluster_id: 0,
+            reservation: Reservation { schedule: schedule.clone(), class: 0, mutation: None },
+        },
+        Some(result),
+    );
+    let state = schedule.state.lock().unwrap();
+    writer.finish(&options, &options.feedback, &json!({}), &state);
+    assert_eq!((state.admitted, state.hw_only_admitted, state.hits[0]), (0, 1, 0));
+    assert_eq!(state.entries[0][0].children_executed, 1);
+    assert!(!state.entries[0][1].smt_parent_eligible);
+    let ledger = lines(&root.join("ledger.jsonl"));
+    assert_eq!(ledger.len(), 1);
+    assert!(ledger[0]["actual_identity"].is_null() && ledger[0]["actual_class_id"].is_null());
+    assert_eq!(lines(&root.join("hardware-only-corpus.jsonl")).len(), 1);
+    assert!(lines(&root.join("certified.jsonl")).is_empty());
+    assert!(lines(&root.join("judged.jsonl")).is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn sdmodel_hardware_only_entries_are_excluded_from_smt_parent_selection() {
     let certified_sample = super::super::tests::example_sample();
     assert!(!is_hardware_only_sample(&certified_sample));
@@ -2296,7 +2370,7 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
         let target = crate::isarch::target::RV64::default();
         use super::super::classifier::{with_campaign_classifier, Classification};
         let certify = |samples: &[Sample]| {
-            with_campaign_classifier(&paths, &facts, &shared, &target, |classify| {
+            with_campaign_classifier(&paths, &facts, &shared, &target, None, |classify| {
                 samples
                     .iter()
                     .map(|sample| classify(sample, Classification::ExternalCorpus).unwrap())

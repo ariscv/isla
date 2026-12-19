@@ -112,8 +112,10 @@ impl History {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExhaustionReason {
-    /// 目标类相对父本在未排除任何历史样本前即无可变自由度（例如唯一模型类）。
+    /// 目标类相对父本在结构上无可变输入，或完整替代输入条件已由求解器证明 UNSAT。
     ZeroDegreesOfFreedom,
+    /// 单字段/单字节局部候选耗尽，但目标类仍存在耦合多字段等可行替代输入（不得误判为零自由度）。
+    LocalCandidatesExhausted,
     /// 目标类曾存在合法变异，但已生成集合耗尽了剩余候选。
     HistoryExhausted,
 }
@@ -962,6 +964,7 @@ impl<B: BV> PathMutator<B> {
             self.record_projection(solver, target, values, active, &mut log);
             return Ok(MutationOutcome::Mutated(Mutation { sample, changes }));
         }
+        // 类内完整投影已尝试过所有剩余解，局部搜索失败本身不能证明零自由度。
         Ok(MutationOutcome::Exhausted(ExhaustionReason::HistoryExhausted))
     }
 

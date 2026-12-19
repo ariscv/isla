@@ -1630,7 +1630,7 @@ impl Drop for Context {
         self.small_simplifications.get_mut().clear(self.z3_ctx);
         self.lowered_terms.get_mut().clear(self.z3_ctx);
         unsafe { Z3_del_context(self.z3_ctx) }
-        memory_reclaim::trim_process_heap(self.config.solver_options.memory, native_bytes);
+        memory_reclaim::trim_process_heap(self.config.solver_options.memory, native_bytes, "smt::Context::drop");
         #[cfg(test)]
         TEST_CONTEXT_LIFETIMES.set((TEST_CONTEXT_LIFETIMES.get().0, TEST_CONTEXT_LIFETIMES.get().1 + 1));
     }
@@ -4429,6 +4429,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     pub fn define_bitvector(&mut self, exp: Exp<Sym>, info: SourceLoc) -> Sym {
         self.with_def_attrs(self.def_attrs.sail_bitvector(), |solver| solver.define_const(exp, info))
+    }
+
+    /// 与历史定义一样冻结原始操作数，首次读取新定义时再整体化简。
+    pub(crate) fn with_raw_operands<T>(&mut self, define: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = self.replay_mode;
+        if previous == ReplayMode::None {
+            self.replay_mode = ReplayMode::History;
+        }
+        let result = define(self);
+        self.replay_mode = previous;
+        result
     }
 
     fn tracks_declarations(&self) -> bool {

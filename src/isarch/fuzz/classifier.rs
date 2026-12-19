@@ -235,15 +235,18 @@ pub(super) fn with_campaign_classifier<B: BV, R>(
     facts: &[FastFacts],
     shared: &SharedState<B>,
     target: &dyn Target<B>,
+    #[allow(unused_variables)] isa: Option<&dyn crate::isarch::isa::Isa>,
     run: impl FnOnce(&mut Classify<'_>) -> R,
 ) -> R {
     let mut context = ManagedContext::new(Config::for_model());
     if let [path] = paths {
         with_path_solver(&mut context, path, |solver| {
-            run(&mut |input, mode| classify_with(input, mode, paths, Solvers::Single(solver), facts, shared, target))
+            run(&mut |input, mode| {
+                classify_with(input, mode, paths, Solvers::Single(solver), facts, shared, target, isa)
+            })
         })
     } else {
-        run(&mut |input, mode| classify_input(input, mode, paths, &mut context, facts, shared, target))
+        run(&mut |input, mode| classify_input(input, mode, paths, &mut context, facts, shared, target, isa))
     }
 }
 
@@ -260,8 +263,9 @@ pub(super) fn classify_input<B: BV>(
     facts: &[FastFacts],
     shared: &SharedState<B>,
     target: &dyn Target<B>,
+    #[allow(unused_variables)] isa: Option<&dyn crate::isarch::isa::Isa>,
 ) -> Result<Option<Value>, ExecError> {
-    classify_with(input, mode, paths, Solvers::Scan(context), facts, shared, target)
+    classify_with(input, mode, paths, Solvers::Scan(context), facts, shared, target, isa)
 }
 
 fn classify_with<B: BV>(
@@ -272,6 +276,7 @@ fn classify_with<B: BV>(
     facts: &[FastFacts],
     shared: &SharedState<B>,
     target: &dyn Target<B>,
+    #[allow(unused_variables)] isa: Option<&dyn crate::isarch::isa::Isa>,
 ) -> Result<Option<Value>, ExecError> {
     if let Some(prelude) = input.shadow.as_ref().map(|s| s.prelude.as_slice()).filter(|p| !p.is_empty()) {
         #[cfg(not(feature = "fuzz-prelude"))]
@@ -284,10 +289,10 @@ fn classify_with<B: BV>(
         }
         #[cfg(feature = "fuzz-prelude")]
         {
-            let isa = target.sample_isa().ok_or_else(|| {
+            let isa = isa.or_else(|| target.sample_isa()).ok_or_else(|| {
                 ExecError::Type("当前目标缺少 ISA 前导校验能力，拒绝携带前导的样本".into(), SourceLoc::unknown())
             })?;
-            isa.validate_prelude(prelude)
+            isa.validate_prelude(input, prelude)
                 .map_err(|error| ExecError::Type(format!("样本前导校验失败：{error}"), SourceLoc::unknown()))?;
         }
     }
@@ -555,6 +560,8 @@ pub fn run<B: BV>(
     );
     let index_seconds = index_start.elapsed().as_secs_f64();
     let started = Instant::now();
+    let effective_isa =
+        options.difftest.as_ref().map(|selection| selection.platform.isa()).or_else(|| target.sample_isa());
     let mut corpus_rows = match (|| -> Result<Vec<Option<Value>>, String> {
         // 外部语料的兼容性及认证错误在主线程返回；变异工作线程接收的父本均已认证。
         #[cfg(feature = "fuzz-ablation")]
@@ -564,7 +571,7 @@ pub fn run<B: BV>(
         for sample in &corpus {
             for path in &paths {
                 if sample.clause_id.is_empty() || sample.clause_id == path.clause_id {
-                    validate_input(sample, &path.path.pre, shared, target.sample_isa(), allow_prelude)?;
+                    validate_input(sample, &path.path.pre, shared, effective_isa, allow_prelude)?;
                 }
             }
         }
@@ -581,7 +588,7 @@ pub fn run<B: BV>(
                     ));
                 }
                 rows.push(
-                    classify_input(input, mode, &paths, &mut context, &facts, shared, target)
+                    classify_input(input, mode, &paths, &mut context, &facts, shared, target, effective_isa)
                         .map_err(|error| incompatible(format!("样本 {} 认证失败：{error}", input.sample_id)))?,
                 );
             }
@@ -612,7 +619,7 @@ pub fn run<B: BV>(
         write_lines(temporary_path, &corpus);
         canonicalize_enumeration_class_ids(enumerations, &class_ids);
     }
-    let directory = match Directory::reconfirm(&options.scenario, &corpus, &corpus_rows, output, target.sample_isa()) {
+    let directory = match Directory::reconfirm(&options.scenario, &corpus, &corpus_rows, output, effective_isa) {
         Ok(directory) => directory,
         Err(error) => {
             if let Some((temporary_path, ..)) = &generated_initial_corpus {
@@ -719,6 +726,7 @@ pub fn run<B: BV>(
                             facts,
                             shared,
                             target,
+                            effective_isa,
                         )
                         .expect("fuzz 判定失败");
                         if output_tx.send(Ok((index, accepted))).is_err() {
@@ -749,7 +757,7 @@ pub fn run<B: BV>(
         eprintln!("[PATH_CACHE_READY] {}", serde_json::to_string(&cache_timing).unwrap());
         cache.stages.record("campaign_start", 0.0, json!({"to_campaign_seconds":cache_timing.to_campaign_seconds}));
         let started = Instant::now();
-        let (samples, records, audit) = super::replay::prepare(options, &corpus, &source_corpus, target.sample_isa());
+        let (samples, records, audit) = super::replay::prepare(options, &corpus, &source_corpus, effective_isa);
         write_json(&output.join("input-audit.json"), &audit);
         let mut judged = classify(&mut executor, &samples, options.certify_all, MODEL_BATCH_SIZE);
         let judge_seconds = started.elapsed().as_secs_f64();
@@ -757,7 +765,7 @@ pub fn run<B: BV>(
             let identity = directory.identity(&options.scenario, row);
             row["sample"]["class_id"] = json!(directory.classes.get(&identity).map(|(class_id, _)| class_id));
         }
-        super::report::write(options, target.sample_isa(), &directory, &samples, &records, &judged);
+        super::report::write(options, effective_isa, &directory, &samples, &records, &judged);
         write_json(
             &output.join("timing.json"),
             &json!({"threads":threads,"exploration_seconds":exploration_seconds,"index_seconds":index_seconds,"restore_seconds":restore_seconds,"reconfirm_seconds":reconfirm_seconds,"judge_seconds":judge_seconds,"loop_seconds":started.elapsed().as_secs_f64()}),

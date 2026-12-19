@@ -198,6 +198,16 @@ impl ArmFacts {
         min..=max
     }
 
+    fn retain_in_scope(&self, sym: Sym, range: &RangeInclusive<i128>, values: &mut Vec<Exp<Sym>>) {
+        let ordinary = self.ordinary.exclusions.get(&sym);
+        let guards = self.guards.exclusions.get(&sym);
+        values.retain(|v| {
+            signed(v).is_none_or(|v| range.contains(&v))
+                && !ordinary.is_some_and(|excluded| excluded.contains(v))
+                && !guards.is_some_and(|excluded| excluded.contains(v))
+        });
+    }
+
     pub(super) fn truncate_guards(&mut self, depth: usize) {
         self.guards.truncate(depth);
         self.derived.clear();
@@ -775,6 +785,31 @@ impl<B: BV> Solver<'_, B> {
         Some(facts.signed_range(sym))
     }
 
+    /// 已有重试子域时保留标量解析的优先级。完整定义也须与当前臂的范围和排除项求交。
+    pub(crate) fn scoped_bit_length_candidates(&self, sym: Sym, site: SourceLoc, has_range_cap: bool) -> Bound {
+        let prefix = PathConditions::new(self)?;
+        if prefix.index.retry_bound.as_ref().is_some_and(|bound| bound.sym == sym && bound.site == site)
+            || self.savepoints.iter().any(|arm| arm.operand_bound.as_ref().is_some_and(|bound| bound.sym == sym))
+        {
+            return match self.resolve_scalar(sym, site) {
+                FiniteDomain::Known(values) | FiniteDomain::Bounded(values) => Some(values),
+                FiniteDomain::Unknown => None,
+            };
+        }
+        let mut facts = prefix.index.arm_facts.borrow_mut();
+        facts.update(self, &prefix);
+        // 连续范围已足够时，仅在有离散排除的情况下枚举完整定义。
+        if has_range_cap && !facts.ordinary.exclusions.contains_key(&sym) && !facts.guards.exclusions.contains_key(&sym)
+        {
+            return None;
+        }
+        let range = facts.signed_range(sym);
+        drop(facts);
+        let mut values = self.bit_length_candidates(sym)?;
+        prefix.index.arm_facts.borrow().retain_in_scope(sym, &range, &mut values);
+        Some(values)
+    }
+
     pub(crate) fn resolve_scalar(&self, sym: Sym, site: SourceLoc) -> FiniteDomain {
         self.resolve_scalar_in_scope(sym, site, false)
     }
@@ -802,14 +837,7 @@ impl<B: BV> Solver<'_, B> {
         };
         // 投影也会访问臂事实。等投影结束再借用，所有来源共用同一次求交。
         if let FiniteDomain::Known(values) | FiniteDomain::Bounded(values) = &mut domain {
-            let facts = prefix.index.arm_facts.borrow();
-            let ordinary = facts.ordinary.exclusions.get(&sym);
-            let guards = facts.guards.exclusions.get(&sym);
-            values.retain(|v| {
-                signed(v).is_none_or(|v| range.contains(&v))
-                    && !ordinary.is_some_and(|excluded| excluded.contains(v))
-                    && !guards.is_some_and(|excluded| excluded.contains(v))
-            });
+            prefix.index.arm_facts.borrow().retain_in_scope(sym, &range, values);
         }
         domain
     }

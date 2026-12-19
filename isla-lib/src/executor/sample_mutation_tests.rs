@@ -935,6 +935,73 @@ fn mutation_run_scopes_热求解器生成两解后轮换仍保持耗尽() {
     check::<crate::bitvector::b129::B129>();
 }
 
+#[test]
+fn mutation_coupled_fields_not_misclassified_as_zero_dof() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    let loc = SourceLoc::unknown();
+    let x = solver.declare_bitvector(2, loc);
+    let y = solver.declare_bitvector(2, loc);
+    // 耦合约束 x == y：单改 x 或单改 y 均不可满足，但 (1,1) 是合法替代输入，绝不可判为 ZeroDegreesOfFreedom。
+    solver.assert_eq(Exp::Var(x), Exp::Var(y));
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: [("x".into(), Val::Symbolic(x)), ("y".into(), Val::Symbolic(y))].into(),
+        post: [("out_x".into(), Val::Symbolic(x)), ("out_y".into(), Val::Symbolic(y))].into(),
+        register_write_guards: [("out_x".into(), Exp::Bool(true)), ("out_y".into(), Exp::Bool(true))].into(),
+        result: Val::Unit,
+        memory: vec![],
+        memory_guards: Default::default(),
+    };
+    let parent = {
+        let tx = solver.start_transaction();
+        solver.assert_eq(Exp::Var(x), bits64(0, 2));
+        solver.assert_eq(Exp::Var(y), bits64(0, 2));
+        assert!(matches!(solver.check_sat(loc), SmtResult::Sat));
+        let mut model = Model::new(&mut solver);
+        model.set_complete_model(true);
+        let sample = path.materialize(&mut model, &shared, "merge", 1, None).unwrap();
+        drop(model);
+        solver.rollback_transaction(tx);
+        sample
+    };
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]);
+    let outcome = mutator.generate_with_reason(&path, &mut solver, &shared, &parent, "", false, &mut || 1).unwrap();
+    match outcome {
+        mutation::MutationOutcome::Exhausted(reason) => {
+            assert_eq!(
+                reason,
+                mutation::ExhaustionReason::LocalCandidatesExhausted,
+                "x == y 耦合两字段存在 (1,1) 替代解，不得误判为 ZeroDegreesOfFreedom"
+            );
+        }
+        mutation::MutationOutcome::Mutated(_) => {
+            // 若未来扩展为多字段联合搜索能够直接生成 (1,1)，同样满足要求。
+        }
+    }
+
+    // 对照：真零自由度（x == 0 && y == 0）必须返回 ZeroDegreesOfFreedom。
+    let mut solver2 = Solver::<B64>::new(&context);
+    let x2 = solver2.declare_bitvector(2, loc);
+    let y2 = solver2.declare_bitvector(2, loc);
+    solver2.assert_eq(Exp::Var(x2), bits64(0, 2));
+    solver2.assert_eq(Exp::Var(y2), bits64(0, 2));
+    let path2 = SamplePath {
+        terminal: Default::default(),
+        pre: [("x".into(), Val::Symbolic(x2)), ("y".into(), Val::Symbolic(y2))].into(),
+        post: Default::default(),
+        register_write_guards: Default::default(),
+        result: Val::Unit,
+        memory: vec![],
+        memory_guards: Default::default(),
+    };
+    let mut mutator2 = mutation::PathMutator::new(&path2, &solver2, &[]);
+    let outcome2 = mutator2.generate_with_reason(&path2, &mut solver2, &shared, &parent, "", false, &mut || 1).unwrap();
+    assert!(matches!(outcome2, mutation::MutationOutcome::Exhausted(mutation::ExhaustionReason::ZeroDegreesOfFreedom)));
+}
+
 fn guarded_replay<B: BV>(width: u32) {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());

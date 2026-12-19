@@ -292,6 +292,7 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
             &facts,
             &shared,
             &RV64::default(),
+            None,
         );
         if valid {
             let row = result.unwrap().unwrap();
@@ -307,7 +308,7 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
     // 单路径在一批内只恢复一次检查点，快档和认证交替绑定不同的输入。
     TEST_SCAN.set((0, 0, 0));
     for round in 1..=2 {
-        with_campaign_classifier(&paths, &facts, &shared, &RV64::default(), |classify| {
+        with_campaign_classifier(&paths, &facts, &shared, &RV64::default(), None, |classify| {
             for bit in ["0", "1", "0"] {
                 sample.pre_registers.insert("high".into(), json!({"bits":bit}));
                 for mode in [Classification::Fast, Classification::Certified] {
@@ -359,7 +360,7 @@ fn 快档与认证档跨批次绑定确定的后态并逐路径释放求解器()
     sample.pre_memory.clear();
     TEST_SCAN.set((0, 0, 0));
     for (round, inputs) in [(1, [("00", "0"), ("10", "1")]), (2, [("01", "0"), ("11", "1")])] {
-        with_campaign_classifier(&paths, &facts, &shared, &RV64::default(), |classify| {
+        with_campaign_classifier(&paths, &facts, &shared, &RV64::default(), None, |classify| {
             for (bits, expected) in inputs {
                 sample.pre_registers.insert("x".into(), json!({"bits":bits}));
                 profile::reset();
@@ -401,14 +402,22 @@ fn check_duplicate_paths(
     let mut managed = isla_lib::smt::ManagedContext::new(Config::for_model());
     for mode in [Classification::Fast, Classification::Certified, Classification::ExternalCorpus] {
         TEST_SCAN.set((0, 0, 0));
-        let result =
-            super::classifier::classify_input(sample, mode, &paths, &mut managed, &facts, shared, &RV64::default());
+        let result = super::classifier::classify_input(
+            sample,
+            mode,
+            &paths,
+            &mut managed,
+            &facts,
+            shared,
+            &RV64::default(),
+            None,
+        );
         assert!(
             matches!(result, Err(ExecError::Type(message, _)) if message == format!("输入 {} 被多条路径接纳", sample.sample_id))
         );
         assert_eq!(TEST_SCAN.get(), (0, 1, 2));
         TEST_SCAN.set((0, 0, 0));
-        with_campaign_classifier(&paths, &facts, shared, &RV64::default(), |classify| {
+        with_campaign_classifier(&paths, &facts, shared, &RV64::default(), None, |classify| {
             assert!(
                 matches!(classify(sample, mode), Err(ExecError::Type(message, _)) if message == format!("输入 {} 被多条路径接纳", sample.sample_id))
             );

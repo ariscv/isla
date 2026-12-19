@@ -276,7 +276,7 @@ define_path_merge_fields! {
     #[derive(Copy)]
     PathMergeMemoryConfig at (path_merge.memory) {
         config {
-            budget_mb: u64 = 0, "主动回收的 Z3 内存目标，单位 MiB，0 关闭主动压降"
+            budget_mb: u64 = 0, "内存预算取主 Z3 分配估算与 Linux 进程 RSS 的较大值判定，单位 MiB。设为 0 时关闭预算驱动的整式重放抑制与缓存压力判定，宿主堆仍按默认 8 GiB 阈值尝试回收。隔离 Z3 上下文销毁时始终尝试回收"
                 => value("z3-memory-budget", "size", None, cli_memory_budget);
             cache_idle_ms: u64 = 1000, "远端臂缓存的空闲回收阈值，单位毫秒"
                 => value("z3-cache-idle-ms", "ms", None, cli_nonnegative);
@@ -313,7 +313,7 @@ define_path_merge_fields! {
                 => boolean("region-witness-eval");
         }
         solver {
-            memory: PathMergeMemoryConfig = Default::default(), "Z3 内存水位和回收参数。";
+            memory: PathMergeMemoryConfig = Default::default(), "内存水位和回收参数。";
         }
         shared {}
     }
