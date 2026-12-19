@@ -605,9 +605,8 @@ pub fn run<B: BV>(
     let mut cache_timing = cache.loaded.as_mut().map(|loaded| std::mem::take(&mut loaded.timing)).unwrap_or_default();
     cache_timing.paths = paths.len();
     if cache.loaded.is_none() || cache.options.export_dag {
-        let mut context = ManagedContext::new(Config::new());
         let started = Instant::now();
-        cache_timing.dag_replay_seconds = super::dag::export(&paths, &mut context, shared, output);
+        cache_timing.dag_replay_seconds = super::dag::export(&paths, shared, output, threads);
         cache_timing.dag_seconds = started.elapsed().as_secs_f64() - cache_timing.dag_replay_seconds;
         cache.stages.record("dag", started.elapsed().as_secs_f64(), json!({"paths":paths.len(),"z3_replay_seconds":cache_timing.dag_replay_seconds,"export_seconds":cache_timing.dag_seconds}));
     }
@@ -664,22 +663,86 @@ pub fn run<B: BV>(
     let isolate_live = external && matches!(options.mode, Mode::Campaign);
     let mut rejected = if isolate_live { super::report::rejected_live_prefixes(output) } else { BTreeMap::new() };
     let result = {
-        let mut context = ManagedContext::new(Config::for_model());
-        let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
         let mode = if external { Classification::ExternalCorpus } else { Classification::Certified };
-        certify_corpus(&mut corpus, isolate_live, &mut rejected, |input| {
-            for path in &paths {
-                if input.clause_id.is_empty() || input.clause_id == path.clause_id {
-                    validate_input(input, &path.path.pre, shared, effective_isa, allow_prelude)?;
+        let workers = threads.max(1).min(corpus.len().max(1));
+        if workers <= 1 {
+            let mut context = ManagedContext::new(Config::for_model());
+            let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
+            certify_corpus(&mut corpus, isolate_live, &mut rejected, |input| {
+                for path in &paths {
+                    if input.clause_id.is_empty() || input.clause_id == path.clause_id {
+                        validate_input(input, &path.path.pre, shared, effective_isa, allow_prelude)?;
+                    }
                 }
-            }
-            let row = classify_with(input, mode, &paths, Solvers::Scan(&mut context), &facts, shared, target, replay)
-                .map_err(|error| incompatible(format!("样本 {} 认证失败：{error}", input.sample_id)))?;
-            if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
-                Directory::checked_identity(&options.scenario, input, &row, effective_isa)?;
-            }
-            Ok(row)
-        })
+                let row =
+                    classify_with(input, mode, &paths, Solvers::Scan(&mut context), &facts, shared, target, replay)
+                        .map_err(|error| incompatible(format!("样本 {} 认证失败：{error}", input.sample_id)))?;
+                if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
+                    Directory::checked_identity(&options.scenario, input, &row, effective_isa)?;
+                }
+                Ok(row)
+            })
+        } else {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let outcomes: std::sync::Mutex<Vec<Option<Result<Option<Value>, String>>>> =
+                std::sync::Mutex::new(vec![None; corpus.len()]);
+            std::thread::scope(|scope| {
+                let paths = &paths;
+                let facts = &facts;
+                let corpus_ref = &corpus;
+                let next = &next;
+                let outcomes = &outcomes;
+                let scenario = &options.scenario;
+                for _ in 0..workers {
+                    scope.spawn(move || {
+                        let mut context = ManagedContext::new(Config::for_model());
+                        let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
+                        loop {
+                            if isla_lib::executor::program_control::stopping() {
+                                break;
+                            }
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= corpus_ref.len() {
+                                break;
+                            }
+                            let input = &corpus_ref[idx];
+                            let res = (|| -> Result<Option<Value>, String> {
+                                for path in paths {
+                                    if input.clause_id.is_empty() || input.clause_id == path.clause_id {
+                                        validate_input(input, &path.path.pre, shared, effective_isa, allow_prelude)?;
+                                    }
+                                }
+                                let row = classify_with(
+                                    input,
+                                    mode,
+                                    paths,
+                                    Solvers::Scan(&mut context),
+                                    facts,
+                                    shared,
+                                    target,
+                                    replay,
+                                )
+                                .map_err(|error| incompatible(format!("样本 {} 认证失败：{error}", input.sample_id)))?;
+                                if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
+                                    Directory::checked_identity(scenario, input, &row, effective_isa)?;
+                                }
+                                Ok(row)
+                            })();
+                            outcomes.lock().unwrap()[idx] = Some(res);
+                        }
+                    });
+                }
+            });
+            let mut outcomes = outcomes.into_inner().unwrap().into_iter();
+            certify_corpus(&mut corpus, isolate_live, &mut rejected, |_| {
+                outcomes.next().flatten().unwrap_or_else(|| {
+                    Err(format!(
+                        "初始 corpus 认证因 {} 停止，未发布正式文件",
+                        isla_lib::executor::program_control::reason().unwrap_or("程序停止")
+                    ))
+                })
+            })
+        }
     };
     if isolate_live {
         write_json(&output.join("rejected-live-prefix.json"), &rejected.into_values().collect::<Vec<_>>());

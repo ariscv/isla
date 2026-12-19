@@ -278,6 +278,9 @@ pub(super) fn write(
             streams.get_mut(name).unwrap().record(&row);
         }
     }
+    for stream in streams.values_mut() {
+        stream.flush();
+    }
     writer.finish();
 }
 
