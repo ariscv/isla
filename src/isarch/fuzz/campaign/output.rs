@@ -542,7 +542,7 @@ impl<'a> CampaignOutput<'a> {
             .then(|| (input.sample.clone(), corpus::input_key(&input.sample)));
 
         let mut live_gain = None;
-        let (added, new_coverage, scores, data_obs) = {
+        let (added, shadow_inspect, new_coverage, mut scores, data_obs) = {
             let mut state = schedule.state.lock().unwrap();
             let mut was_new_dynamic_class = false;
             let actual_class = if path_jump_active {
@@ -708,6 +708,7 @@ impl<'a> CampaignOutput<'a> {
                 }
             }
             let credible = !known && (new_coverage != 0 || finding_reward);
+            let mut shadow_inspect = None;
             let added = actual_class
                 .or(hw_only_class)
                 .filter(|&class| {
@@ -729,11 +730,6 @@ impl<'a> CampaignOutput<'a> {
                     state.keys.insert(*key).then(|| {
                         let origin = if regression { "known_bug_seed" } else { "novel" };
                         let id = format!("mutant:{index}");
-                        let slots = if is_hw_only || !state.shadow_enabled {
-                            ShadowSlots::Unreplayable
-                        } else {
-                            ShadowSlots::inspect(sample, self.replay_isa)
-                        };
                         let parent_smt_eligible = input
                             .parent_entry
                             .and_then(|(p, e)| state.entries.get(p).and_then(|v| v.get(e)))
@@ -742,14 +738,23 @@ impl<'a> CampaignOutput<'a> {
                             && (input.record["actual_certified"] == true
                                 || (input.record["operator"] == "S" && parent_smt_eligible))
                             && !super::is_hardware_only_sample(sample);
-                        let mut new_entry =
-                            CorpusEntry::new(sample.clone(), id.clone(), origin, slots, smt_parent_eligible);
+                        let mut new_entry = CorpusEntry::new(
+                            sample.clone(),
+                            id.clone(),
+                            origin,
+                            ShadowSlots::Unreplayable,
+                            smt_parent_eligible,
+                        );
                         if sample.shadow.as_ref().is_some_and(|spec| spec.live_prefix_is_certified()) {
                             new_entry.live_credit = new_coverage;
                         }
                         new_entry.configure_shadow(state.dead_enabled, state.live_limit, self.replay_isa);
                         new_entry.born_from_near = input.record["operator"] == "near_jump";
+                        let entry_idx = state.entries[class].len();
                         state.entries[class].push(new_entry);
+                        if !is_hw_only && state.shadow_enabled {
+                            shadow_inspect = Some((class, entry_idx));
+                        }
                         if options.control_percent < 100 {
                             state.rounds.active[class] = true;
                         }
@@ -788,7 +793,13 @@ impl<'a> CampaignOutput<'a> {
                 state.update_scores(classes);
             } else {
                 if let Some(class) = actual_class {
-                    state.update_class_score(class, classes);
+                    if state.dag_guided_sched && !state.classes.is_empty() {
+                        for sibling in state.targets_for_class(class) {
+                            state.update_class_score(sibling, classes);
+                        }
+                    } else {
+                        state.update_class_score(class, classes);
+                    }
                 }
                 if let Some((parent, _)) = input.parent_entry {
                     if Some(parent) != actual_class {
@@ -810,8 +821,26 @@ impl<'a> CampaignOutput<'a> {
                 }
             });
             schedule.stop_if_ready(&state, options, classes);
-            (added, new_coverage, scores, data_obs)
+            (added, shadow_inspect, new_coverage, scores, data_obs)
         };
+        if let Some((class, entry_idx)) = shadow_inspect {
+            let sample = &added.as_ref().expect("阴影检查仅针对新准入语料").0;
+            let slots = ShadowSlots::inspect(sample, self.replay_isa);
+            if !matches!(slots, ShadowSlots::Unreplayable) {
+                let mut state = schedule.state.lock().unwrap();
+                let (dead_enabled, live_limit) = (state.dead_enabled, state.live_limit);
+                if let Some(entry) = state.entries.get_mut(class).and_then(|v| v.get_mut(entry_idx)) {
+                    entry.slots = slots;
+                    entry.configure_shadow(dead_enabled, live_limit, self.replay_isa);
+                }
+                state.update_class_score(class, classes);
+                if let Some(scheduler) = state.weighted.as_ref() {
+                    if self.last_emitted_scores.as_ref() != Some(&scheduler.scores) {
+                        scores = Some(scheduler.scores.clone());
+                    }
+                }
+            }
+        }
         if let Some(ref scores) = scores {
             self.last_emitted_scores = Some(scores.clone());
         }

@@ -607,8 +607,9 @@ pub fn run<B: BV>(
     if cache.loaded.is_none() || cache.options.export_dag {
         let started = Instant::now();
         cache_timing.dag_replay_seconds = super::dag::export(&paths, shared, output, threads);
-        cache_timing.dag_seconds = started.elapsed().as_secs_f64() - cache_timing.dag_replay_seconds;
-        cache.stages.record("dag", started.elapsed().as_secs_f64(), json!({"paths":paths.len(),"z3_replay_seconds":cache_timing.dag_replay_seconds,"export_seconds":cache_timing.dag_seconds}));
+        let wall_seconds = started.elapsed().as_secs_f64();
+        cache_timing.dag_seconds = (wall_seconds - cache_timing.dag_replay_seconds).max(0.0);
+        cache.stages.record("dag", wall_seconds, json!({"paths":paths.len(),"z3_replay_seconds":cache_timing.dag_replay_seconds,"export_seconds":cache_timing.dag_seconds}));
     }
     let facts_started = Instant::now();
     let facts = if let Some(loaded) = &cache.loaded {

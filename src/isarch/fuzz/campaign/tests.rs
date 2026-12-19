@@ -1853,6 +1853,50 @@ fn weighted_scheduler_keeps_service_bounded_with_twenty_high_rewards() {
     assert_eq!(longest, [3, 7, 8]);
 }
 
+#[test]
+fn feedback_scheduler_overdue_and_shared_last_served_stay_in_sync() {
+    let assert_matches_full_sort = |scheduler: &FeedbackScheduler| {
+        let mut expected: Vec<usize> = (0..scheduler.counts.len()).collect();
+        expected.sort_by(|&a, &b| scheduler.cmp_classes(a, b));
+        assert_eq!(scheduler.order(), expected);
+    };
+
+    let mut scheduler = FeedbackScheduler::new(vec![100.0, 1.0, 1.0]);
+    assert_matches_full_sort(&scheduler);
+
+    // 第 1 步调度 class 0（position = 1），随后同轮两次 grow() 产生共享 last_served == 1 的类 3、4。
+    let first = scheduler.order()[0];
+    assert_eq!(first, 0);
+    scheduler.scheduled(first);
+    assert_matches_full_sort(&scheduler);
+
+    scheduler.grow(1.0);
+    assert_matches_full_sort(&scheduler);
+    scheduler.grow(1.0);
+    assert_matches_full_sort(&scheduler);
+    assert_eq!(scheduler.last_served, vec![1, 0, 0, 1, 1]);
+
+    // 连续调度 25 步：覆盖 threshold == 0（pos=10）以及 pos=11 时过期类被调度且类 3、4 同时新晋过期。
+    let mut observed_overdue_with_shared_threshold = false;
+    for _ in 0..25 {
+        let len2 = 2 * scheduler.counts.len();
+        let next = scheduler.order()[0];
+        let next_was_overdue = scheduler.position.saturating_sub(scheduler.last_served[next]) >= len2;
+        let next_threshold = (scheduler.position + 1).checked_sub(len2);
+        let shared_newly_overdue = next_threshold
+            .filter(|&t| t > 0)
+            .map_or(0, |t| scheduler.last_served.iter().filter(|&&ls| ls == t).count());
+        if next_was_overdue && shared_newly_overdue >= 2 {
+            observed_overdue_with_shared_threshold = true;
+        }
+        scheduler.scheduled(next);
+        assert_matches_full_sort(&scheduler);
+    }
+    assert!(observed_overdue_with_shared_threshold);
+    assert_eq!(scheduler.counts, vec![18, 2, 2, 2, 2]);
+    assert_eq!(scheduler.order(), vec![0, 1, 2, 3, 4]);
+}
+
 pub(in crate::isarch::fuzz) fn record_sample_feedback(
     output: &Path,
     parent: &Sample,

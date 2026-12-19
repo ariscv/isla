@@ -168,8 +168,10 @@ pub(super) fn extract_encoding_mask<B: BV>(resident: &ResidentPath<B>) -> Option
                             apply_sym_bit_constraints(a, *sym, &defs, &mut sym_mask, &mut sym_val);
                         }
                         let w_mask = if w == 128 { u128::MAX } else { (1u128 << w) - 1 };
-                        fixed_mask = (fixed_mask << w) | (sym_mask & w_mask);
-                        fixed_value = (fixed_value << w) | (sym_val & w_mask);
+                        let shifted_mask = if w == 128 { 0 } else { fixed_mask << w };
+                        let shifted_value = if w == 128 { 0 } else { fixed_value << w };
+                        fixed_mask = shifted_mask | (sym_mask & w_mask);
+                        fixed_value = shifted_value | (sym_val & w_mask);
                         total_width += w;
                     }
                 }
@@ -532,5 +534,63 @@ impl<B: BV> ShadowCatalog<B> {
             false,
             stats,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use isla_lib::{
+        bitvector::{b64::B64, BV},
+        executor::samples::{SamplePath, Terminal},
+        ir::{BitsSegment, Val},
+        smt::{checkpoint, smtlib::Exp, Config, Context, Solver},
+        source_loc::SourceLoc,
+    };
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn extract_encoding_mask_handles_128_bit_symbolic_segment() {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let sym = solver.declare_const(Ty::BitVec(128), SourceLoc::unknown());
+        solver.assert(Exp::Eq(
+            Box::new(Exp::Extract(7, 0, Box::new(Exp::Var(sym)))),
+            Box::new(Exp::Bits64(B64::new(0x5a, 8))),
+        ));
+        solver.assert(Exp::Eq(
+            Box::new(Exp::Extract(127, 120, Box::new(Exp::Var(sym)))),
+            Box::new(Exp::Bits64(B64::new(0xa5, 8))),
+        ));
+
+        let mut pre = BTreeMap::new();
+        pre.insert("$encoding".to_string(), Val::MixedBits(vec![BitsSegment::Symbolic(sym)]));
+        let resident = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "test_128bit".into(),
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Terminal::Normal,
+                pre,
+                post: BTreeMap::new(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::new(),
+            },
+            records: Vec::new().into(),
+            signature: 42,
+            pure_definitions: Vec::new(),
+        };
+
+        let expected_mask = (0xffu128 << 120) | 0xffu128;
+        let expected_value = (0xa5u128 << 120) | 0x5au128;
+        let mask = extract_encoding_mask(&resident).expect("应能提取 128 位符号段掩码");
+        assert_eq!(mask, EncodingMask { width: 128, fixed_mask: expected_mask, fixed_value: expected_value });
+
+        let matching = format!("{:08b}{}{:08b}", 0xa5u8, "0".repeat(112), 0x5au8);
+        let mismatching = format!("{:08b}{}{:08b}", 0xa5u8, "0".repeat(112), 0x5bu8);
+        assert!(mask.matches(&matching));
+        assert!(!mask.matches(&mismatching));
     }
 }

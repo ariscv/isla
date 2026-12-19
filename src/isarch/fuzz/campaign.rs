@@ -146,9 +146,17 @@ impl FeedbackScheduler {
                 self.resort();
                 return;
             }
-            // position 仅增 1，至多 1 个类的 last_served 恰好等于 threshold 而新晋过期。
-            if let Some(newly_overdue) = self.last_served.iter().position(|&t| t == threshold) {
-                self.reposition(newly_overdue);
+            // grow() 可能让多个类共享同一个 last_served；先收集全部新晋过期类并连同 class 一并移出，
+            // 确保剩余 cached_order 严格有序后再逐个用 partition_point 插回。
+            let newly_overdue: Vec<usize> =
+                self.last_served.iter().enumerate().filter_map(|(c, &t)| (t == threshold).then_some(c)).collect();
+            if !newly_overdue.is_empty() {
+                self.cached_order.retain(|&c| c != class && self.last_served[c] != threshold);
+                for c in newly_overdue.into_iter().chain(std::iter::once(class)) {
+                    let insert_at = self.cached_order.partition_point(|&other| self.cmp_classes(other, c).is_lt());
+                    self.cached_order.insert(insert_at, c);
+                }
+                return;
             }
         }
         self.reposition(class);
