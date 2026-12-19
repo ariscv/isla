@@ -73,6 +73,7 @@ impl JsonLines {
 
     pub fn record_text(&mut self, row: &str) {
         writeln!(self.writer, "{row}").unwrap();
+        self.writer.flush().unwrap();
         self.len += row.len() as u64 + 1;
     }
 
