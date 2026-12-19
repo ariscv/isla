@@ -607,6 +607,7 @@ impl<B: BV> Solver<'_, B> {
         let values = match domain {
             FiniteDomain::Unknown => return Err(missing(None, width)),
             FiniteDomain::Known(values) => values,
+            FiniteDomain::Bounded(values) if values.is_empty() => values,
             FiniteDomain::Bounded(mut values) => {
                 let Some(bounds) = bounds else {
                     return Err(missing(Some(values), width));

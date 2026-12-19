@@ -164,6 +164,50 @@ fn symbolic_finite_domain_handles_ite_intersection_and_exclusions() {
 }
 
 #[test]
+fn pow_int_with_empty_exponent_domain_is_dead_without_smt() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.no_smt = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let exponent = solver.declare_bitvector(64, info());
+    solver.assert(equal(exponent, 3));
+    solver.assert(Formula::Not(Box::new(equal(exponent, 3))));
+
+    let variable = test_name(745);
+    let mut frame = make_frame(vec![
+        Instr::PrimopBinary(
+            Loc::Id(RETURN),
+            primop::binary_primops()["pow_int"],
+            Exp::I128(2),
+            Exp::Id(variable),
+            info(),
+        ),
+        Instr::End,
+    ]);
+    frame.vars_mut().insert(variable, UVal::Init(Val::Symbolic(exponent)));
+    let state = TaskState::new();
+    let shared = empty_shared_state();
+    let queue = Worker::new_lifo();
+    let start = crate::smt::test_query_count();
+    let result = run_loop(
+        0,
+        TaskId::fresh(),
+        &mut Fraction::one(),
+        PathTimeout::unlimited(),
+        None,
+        &SingleForkSink { queue: &queue },
+        &mut frame,
+        &state,
+        &shared,
+        &mut solver,
+    );
+    assert!(matches!(result.unwrap(), Run::Dead));
+    assert_eq!(crate::smt::test_query_count() - start, 0);
+    assert_eq!(queue.len(), 0);
+}
+
+#[test]
 fn symbolic_finite_domain_unknown_reports_error_and_does_not_certify() {
     let (results, queries) = lengths(true, |_, _| ());
     assert!(matches!(results.as_slice(), [Err(ExecError::Smt(cause))]
