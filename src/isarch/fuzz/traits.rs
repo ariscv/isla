@@ -39,12 +39,12 @@ impl ReplayScheduler {
 }
 impl ReplayScheduler {
     pub(super) fn round_robin(classes: usize) -> Self {
-        assert!(classes > 0);
         Self { position: 0, total: usize::MAX, classes: Some(classes) }
     }
 
     pub(super) fn advance_round_robin(&mut self, class: usize) {
         let classes = self.classes.expect("需要轮询调度");
+        assert!(classes > 0, "轮询调度推进时类数必须大于零");
         self.position = (class + 1) % classes;
     }
 
@@ -60,12 +60,18 @@ impl Scheduler for ReplayScheduler {
     fn next_batch(&self, limit: usize) -> Vec<usize> {
         assert!(limit > 0, "批量大小必须大于零");
         if let Some(classes) = self.classes {
+            if classes == 0 {
+                return Vec::new();
+            }
             return (0..limit).map(|offset| (self.position + offset) % classes).collect();
         }
         (self.position..self.total.min(self.position.saturating_add(limit))).collect()
     }
     fn on_batch_end(&mut self, completed: usize) {
         if let Some(classes) = self.classes {
+            if classes == 0 {
+                return;
+            }
             self.position = (self.position + completed) % classes;
             return;
         }
