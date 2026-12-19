@@ -322,37 +322,49 @@ fn require<B: BV>(condition: Term, operation: &str, solver: &mut Solver<B>, info
     Err(ExecError::RetryCondition(condition, info))
 }
 
-fn cap_for<B: BV>(len: &Term, solver: &Solver<B>) -> Option<(i128, u32)> {
-    let (min, max) = match constant_length(len) {
-        Some(value) => (value, value),
-        None => solver.structural_int_bounds(len)?,
-    };
+fn width_cap((min, max): (i128, i128)) -> Option<(i128, u32)> {
     Some((min, u32::try_from(max).ok()?.max(1)))
 }
 
-/// 在当前路径已登记的宽度范围内构造载荷。有限候选允许包含不可行项，
-/// 这里仅取覆盖全部候选的容量，不把候选当作新的路径假设。
-fn scoped_width_cap<B: BV>(len: &Term, solver: &Solver<B>, info: SourceLoc) -> Option<(i128, u32)> {
-    let Exp::Var(sym) = len else { return None };
-    if let Some(range) = solver.known_signed_range(*sym) {
-        if let Ok(cap) = u32::try_from(*range.end()) {
-            if !range.is_empty() && range.start() < range.end() {
-                return Some((*range.start(), cap.max(1)));
-            }
-        }
-    }
-    let values = match solver.resolve_scalar(*sym, info) {
-        crate::smt::FiniteDomain::Known(values) | crate::smt::FiniteDomain::Bounded(values) => values,
-        crate::smt::FiniteDomain::Unknown if solver.region_queries_deferred() => solver.bit_length_candidates(*sym)?,
-        crate::smt::FiniteDomain::Unknown => return None,
-    };
+fn cap_for<B: BV>(len: &Term, solver: &Solver<B>) -> Option<(i128, u32)> {
+    width_cap(constant_length(len).map(|n| (n, n)).or_else(|| solver.structural_int_bounds(len))?)
+}
+
+fn candidate_width_cap(values: &[Term]) -> Option<(i128, u32)> {
     let mut values = values.iter().map(constant_length);
     let first = values.next()??;
     let (min, max) = values.try_fold((first, first), |(min, max), n| {
         let n = n?;
         Some((min.min(n), max.max(n)))
     })?;
-    (min < max).then_some((min, u32::try_from(max).ok()?.max(1)))
+    // 空域和单值仍交给原有的可行性与具体化流程认证。
+    width_cap((min, max)).filter(|_| min < max)
+}
+
+/// 在当前路径已登记的宽度范围内构造载荷。有限候选允许包含不可行项，
+/// 这里仅取覆盖全部候选的容量，不把候选当作新的路径假设。
+fn scoped_width_cap<B: BV>(len: &Term, solver: &Solver<B>, info: SourceLoc) -> Option<(i128, u32)> {
+    let Exp::Var(sym) = len else { return cap_for(len, solver) };
+    if let Some(range) = solver.known_signed_range(*sym).filter(|range| range.start() < range.end()) {
+        if let Some(cap) = width_cap(range.into_inner()) {
+            return Some(cap);
+        }
+        if solver.region_queries_deferred() {
+            if let Some(cap) = solver.bit_length_candidates(*sym).as_deref().and_then(candidate_width_cap) {
+                return Some(cap);
+            }
+        }
+    }
+    if crate::executor::program_control::stopping() {
+        return None;
+    }
+    // 定义不足时仍保留原先化简后可证明的范围，最后才投影整个前缀。
+    cap_for(len, solver).or_else(|| match solver.resolve_scalar(*sym, info) {
+        crate::smt::FiniteDomain::Known(values) | crate::smt::FiniteDomain::Bounded(values) => {
+            candidate_width_cap(&values)
+        }
+        crate::smt::FiniteDomain::Unknown => None,
+    })
 }
 
 pub(super) fn output_width_cap<B: BV>(
@@ -362,7 +374,9 @@ pub(super) fn output_width_cap<B: BV>(
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<Option<u32>, ExecError> {
-    let Some((min, cap)) = cap_for(len, solver).or_else(|| scoped_width_cap(len, solver, info)) else {
+    let bounds = constant_length(len).map(|n| (n, n)).or_else(|| solver.capacity_int_bounds(len));
+    let cap = bounds.and_then(width_cap).or_else(|| scoped_width_cap(len, solver, info));
+    let Some((min, cap)) = cap.filter(|_| !crate::executor::program_control::stopping()) else {
         return Ok(None);
     };
     if min < i128::from(minimum) {
