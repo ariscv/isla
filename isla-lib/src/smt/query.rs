@@ -3681,6 +3681,63 @@ pub(super) mod tests {
 
     #[cfg(has_bitwuzla)]
     #[test]
+    fn bitwuzla_compete_skips_only_whole_replay_under_pressure() {
+        if !crate::run_in_test_process(concat!(
+            module_path!(),
+            "::bitwuzla_compete_skips_only_whole_replay_under_pressure"
+        )) {
+            return;
+        }
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let mut config = Config::new();
+        config.solver_options.memory.budget_mb = 1;
+        let ctx = Context::new(config);
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let premises: Vec<_> = (0..MIN_DAG_NODES)
+            .map(|_| {
+                let var = solver.declare_const(Ty::Bool, info);
+                solver.translate_exp(&Exp::Var(var))
+            })
+            .collect();
+        let stable: Vec<_> = premises.iter().map(|term| term.z3_ast).collect();
+        let goal = premises[0].mk_not();
+        for (bytes, sessions) in [(2 * 1024 * 1024, 1), (0, 2)] {
+            memory_reclaim::TEST_ESTIMATED_BYTES.set(Some(bytes));
+            let before = bitwuzla::TEST_SESSIONS.get();
+            let (release, gate) = std::sync::mpsc::channel();
+            bitwuzla::TEST_START_SEARCH.set(Some(gate));
+            unsafe {
+                let query = QuerySolver::lowered(&ctx, 0, Z3Backend::Bitwuzla, None);
+                assert!(rewrite::narrow::assert_all(&ctx, query.z3_solver, &stable));
+                Z3_solver_assert(ctx.z3_ctx, query.z3_solver, goal.z3_ast);
+                let answer = bitwuzla::compete(
+                    query.lowering.as_ref().unwrap(),
+                    &mut None,
+                    &stable,
+                    query.z3_solver,
+                    Instant::now() + Duration::from_secs(30),
+                    info,
+                    |_, finished| {
+                        // 若已启动整式重放，等它完成再放行增量搜索，避免重放在创建会话前被撤销。
+                        if HEAVY_QUERIES.active() == 1 {
+                            finished.recv_timeout(Duration::from_secs(5)).unwrap();
+                        }
+                        release.send(()).unwrap();
+                        Ok(None::<()>)
+                    },
+                )
+                .unwrap();
+                assert!(matches!(answer, bitwuzla::Outcome::Exact(Z3_L_FALSE)));
+            }
+            assert_eq!(bitwuzla::TEST_SESSIONS.get() - before, sessions);
+            assert_eq!(HEAVY_QUERIES.active(), 0);
+        }
+        memory_reclaim::TEST_ESTIMATED_BYTES.set(None);
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
     fn bitwuzla_whole_query_can_finish_before_incremental_search() {
         if !default_tactic_child("smt::query::tests::bitwuzla_whole_query_can_finish_before_incremental_search") {
             return;

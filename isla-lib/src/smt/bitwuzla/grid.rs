@@ -18,6 +18,7 @@ pub(in crate::smt) unsafe fn refute_grid<'ctx>(
     permit: QueryPermit<'static>,
 ) -> Outcome<'ctx> {
     assert!(!cells.is_empty());
+    let _trim = TrimAfterSessions(ctx.config.solver_options.memory);
     let checks = program_control::checks_enabled();
     let cancel = Arc::new(AtomicBool::new(false));
     let stopped = || exact_done() || sat::interrupted(Some(until)) || cancel.load(Ordering::Acquire);

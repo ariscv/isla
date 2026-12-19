@@ -14,6 +14,7 @@ struct Api {
     del_config: unsafe extern "C" fn(Z3_config),
     mk_context: unsafe extern "C" fn(Z3_config) -> Z3_context,
     del_context: unsafe extern "C" fn(Z3_context),
+    malloc_trim: unsafe extern "C" fn(libc::size_t) -> libc::c_int,
     set_error_handler: unsafe extern "C" fn(Z3_context, Z3_error_handler),
     error: unsafe extern "C" fn(Z3_context) -> ErrorCode,
     eval: unsafe extern "C" fn(Z3_context, Z3_string) -> Z3_string,
@@ -39,6 +40,8 @@ impl Api {
             del_config: load!(Z3_del_config),
             mk_context: load!(Z3_mk_context_rc),
             del_context: load!(Z3_del_context),
+            // 从隔离库的依赖链解析，宿主的分配器无法收缩这个命名空间的堆。
+            malloc_trim: load!(malloc_trim),
             set_error_handler: load!(Z3_set_error_handler),
             error: load!(Z3_get_error_code),
             eval: load!(Z3_eval_smtlib2_string),
@@ -93,7 +96,10 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        unsafe { (self.api.del_context)(self.raw) }
+        unsafe {
+            (self.api.del_context)(self.raw);
+            (self.api.malloc_trim)(0);
+        }
         AVAILABLE.lock().unwrap().push(self.api);
     }
 }
@@ -105,5 +111,23 @@ unsafe impl Send for Interrupt<'_> {}
 impl Interrupt<'_> {
     pub(super) fn interrupt(&self) {
         unsafe { (self.0.api.interrupt)(self.0.raw) }
+    }
+}
+
+#[test]
+fn isolated_heap_is_trimmed_before_reuse() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::isolated_heap_is_trimmed_before_reuse")) {
+        return;
+    }
+    for (value, expected) in [("false", Z3_L_FALSE), ("true", Z3_L_TRUE), ("false", Z3_L_FALSE)] {
+        let ctx = Context::new();
+        assert!(AVAILABLE.lock().unwrap().is_empty());
+        let trim = ctx.api.malloc_trim as *const ();
+        assert_ne!(trim, libc::malloc_trim as *const ());
+        assert_eq!(ctx.eval(&format!("(assert {value})(check-sat)")), expected);
+        drop(ctx);
+        let pool = AVAILABLE.lock().unwrap();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].malloc_trim as *const (), trim);
     }
 }

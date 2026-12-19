@@ -1,4 +1,4 @@
-//! 依据进程内 Z3 的分配估算回收引擎持有的缓存。
+//! 依据主 Z3 的分配估算和进程驻留内存回收引擎持有的缓存。
 use crate::config::PathMergeMemoryConfig;
 use std::time::Duration;
 
@@ -23,12 +23,29 @@ thread_local! {
     pub(crate) static TEST_ESTIMATED_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(target_os = "linux")]
+fn process_rss_bytes() -> u64 {
+    static PAGE_SIZE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        assert!(size > 0, "无法获取系统页大小");
+        size as u64
+    });
+    let statm = std::fs::read_to_string("/proc/self/statm").expect("无法读取进程内存统计");
+    let pages: u64 = statm.split_ascii_whitespace().nth(1).expect("缺少驻留页数").parse().expect("驻留页数无效");
+    pages * *PAGE_SIZE
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_rss_bytes() -> u64 {
+    0
+}
+
 pub(crate) fn estimated_bytes() -> u64 {
     #[cfg(test)]
     if let Some(bytes) = TEST_ESTIMATED_BYTES.get() {
         return bytes;
     }
-    unsafe { z3_sys::Z3_get_estimated_alloc_size() }
+    unsafe { z3_sys::Z3_get_estimated_alloc_size() }.max(process_rss_bytes())
 }
 
 pub(super) fn trim_process_heap(memory: PathMergeMemoryConfig, native_bytes: u64) {
@@ -63,4 +80,26 @@ pub(super) fn trim_if_due(
     // 持锁直到调用结束，间隔为零时也只允许一次回收在执行。
     unsafe { libc::malloc_trim(0) };
     true
+}
+
+#[test]
+fn estimated_bytes_override_is_thread_local() {
+    assert_eq!(TEST_ESTIMATED_BYTES.replace(Some(0)), None);
+    assert_eq!(estimated_bytes(), 0);
+    std::thread::spawn(|| {
+        assert_eq!(TEST_ESTIMATED_BYTES.replace(Some(17)), None);
+        assert_eq!(estimated_bytes(), 17);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(estimated_bytes(), 0);
+    assert_eq!(TEST_ESTIMATED_BYTES.take(), Some(0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn process_rss_counts_resident_pages() {
+    let bytes = process_rss_bytes();
+    assert_ne!(bytes, 0);
+    assert_eq!(bytes % unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64, 0);
 }

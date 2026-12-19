@@ -11,7 +11,7 @@ mod qfabv;
 pub(super) const DELAY: std::time::Duration = qfabv::DELAY;
 mod replay;
 use self::ffi::*;
-use super::{decl_kind, rewrite, sat, witness_shadow, z3_timeout, Ast, Context, SmtError};
+use super::{decl_kind, memory_reclaim, rewrite, sat, witness_shadow, z3_timeout, Ast, Context, SmtError};
 use crate::source_loc::SourceLoc;
 use crate::timeout::SmtOperation;
 use ahash::AHashMap;
@@ -92,6 +92,15 @@ pub(super) struct Incremental<'ctx> {
     pub stable: Vec<Ast<'ctx>>,
     pub guards: Vec<Ast<'ctx>>,
     pub cache: std::cell::Cell<Option<Prefix<'ctx>>>,
+}
+
+// 在查询会话之前声明，保证提前返回时也先汇合线程并释放未缓存的会话，再收缩宿主堆。
+struct TrimAfterSessions(crate::config::PathMergeMemoryConfig);
+
+impl Drop for TrimAfterSessions {
+    fn drop(&mut self) {
+        memory_reclaim::trim_process_heap(self.0, memory_reclaim::estimated_bytes());
+    }
 }
 
 struct CancelOnDrop<'a>(&'a AtomicBool);
@@ -235,6 +244,8 @@ pub(super) unsafe fn compete<'ctx, T>(
 ) -> Result<Outcome<T>, SmtError> {
     use crate::executor::program_control;
     let start = Instant::now();
+    let memory = query.ctx.config.solver_options.memory;
+    let _trim = TrimAfterSessions(memory);
     let cancel = Arc::new(AtomicBool::new(false));
     let interrupt = Interrupt { until: Some(until), cancel: Some(cancel.clone()) };
     let z3 = query.ctx.z3_ctx;
@@ -249,9 +260,11 @@ pub(super) unsafe fn compete<'ctx, T>(
     // 一次断言原式的完整合取。两者使用相同的截止时间，均不得加入试片等式。
     // 只有作用域两侧都贡献了子图时，整式预处理才有机会利用额外的跨层关系。
     let nodes = prefix.session.translated.terms.len();
-    let permit = (nodes >= super::query::MIN_DAG_NODES && (1..nodes).contains(&permanent.terms.len()))
-        .then(|| super::query::HEAVY_QUERIES.try_acquire())
-        .flatten();
+    let permit = (nodes >= super::query::MIN_DAG_NODES
+        && (1..nodes).contains(&permanent.terms.len())
+        && !memory.under_pressure(memory_reclaim::estimated_bytes()))
+    .then(|| super::query::HEAVY_QUERIES.try_acquire())
+    .flatten();
     enum Job<'a> {
         Incremental(Search<'a>),
         Whole(replay::Whole<'a>),
@@ -268,6 +281,8 @@ pub(super) unsafe fn compete<'ctx, T>(
         }));
     #[cfg(test)]
     let mut start_search = TEST_START_SEARCH.take();
+    #[cfg(test)]
+    let replay_sessions = &std::sync::atomic::AtomicUsize::new(0);
     let (probe, (whole, result, finished), refuted) = std::thread::scope(|scope| {
         let (finished, wait) = std::sync::mpsc::channel();
         let started = Instant::now();
@@ -308,7 +323,10 @@ pub(super) unsafe fn compete<'ctx, T>(
                         (search.solve(), None)
                     }
                     Job::Whole(input) => {
-                        let Some(session) = input.prepare() else {
+                        let session = input.prepare();
+                        #[cfg(test)]
+                        replay_sessions.store(TEST_SESSIONS.get(), Ordering::Relaxed);
+                        let Some(session) = session else {
                             return (None, BITWUZLA_UNKNOWN, Instant::now());
                         };
                         z3_timeout::count_native_check();
@@ -371,6 +389,9 @@ pub(super) unsafe fn compete<'ctx, T>(
             .unwrap();
         (probe, winner, refuted)
     });
+    // 整式会话在独立线程创建，汇合后将该线程的计数并入调用方。
+    #[cfg(test)]
+    TEST_SESSIONS.set(TEST_SESSIONS.get() + replay_sessions.load(Ordering::Relaxed));
     if program_control::stopping() {
         return Err(SmtError::ProgramStopped);
     }
