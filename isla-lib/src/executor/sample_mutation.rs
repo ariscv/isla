@@ -29,12 +29,69 @@ struct Field {
     ty: Ty,
     atoms: Vec<Atoms>,
     mutable: bool,
+    projection_index: Option<usize>,
 }
+
+/// 同一路径按守卫向量保存具体值投影。字段顺序、类型和活动条件由原检查点与路径重建。
+#[derive(Default)]
+pub struct MutationHistory {
+    by_target: BTreeMap<String, Vec<Projection>>,
+}
+
+type Projection = Box<[(Exp<Sym>, bool)]>;
 
 struct History {
     remaining: Sym,
     unseen: Vec<Option<Sym>>,
     generated: usize,
+}
+
+impl History {
+    // 新生成与重放必须使用同一套完整输入阻断和字段级偏好。
+    fn block<B: BV>(
+        &mut self,
+        solver: &mut Solver<B>,
+        fields: &[Field],
+        groups: &[Vec<usize>],
+        projection: &Projection,
+    ) {
+        let value = |i: usize| &projection[fields[i].projection_index.unwrap()];
+        let same = conjunction(groups.iter().filter_map(|group| {
+            let matches = |current: usize, selected: usize| {
+                let field = &fields[current];
+                let inactive = Exp::Not(Box::new(field.active.clone()));
+                // 历史具体值保留当时活动分支的类型。异型分支只有未激活时才不影响匹配。
+                if field.ty != fields[selected].ty {
+                    return inactive;
+                }
+                Exp::Or(
+                    Box::new(inactive),
+                    Box::new(Exp::Eq(Box::new(field.expression.clone()), Box::new(value(selected).0.clone()))),
+                )
+            };
+            if let [only] = group.as_slice() {
+                return fields[*only].mutable.then(|| matches(*only, *only));
+            }
+            Some(conjunction(
+                group
+                    .iter()
+                    .copied()
+                    .filter(|index| value(*index).1)
+                    .flat_map(|selected| group.iter().map(move |current| matches(*current, selected))),
+            ))
+        }));
+        self.remaining = solver
+            .define_const(conjunction([Exp::Var(self.remaining), Exp::Not(Box::new(same))]), SourceLoc::unknown());
+        for (index, field) in fields.iter().enumerate().filter(|(_, field)| field.mutable) {
+            let different = different(field.expression.clone(), value(index).0.clone());
+            let unseen = match self.unseen[index] {
+                Some(previous) => conjunction([Exp::Var(previous), different]),
+                None => different,
+            };
+            self.unseen[index] = Some(solver.define_const(unseen, SourceLoc::unknown()));
+        }
+        self.generated += 1;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,6 +124,7 @@ pub struct PathMutator<B: BV> {
     constraints: Vec<Atoms>,
     fields_by_name: Vec<Vec<usize>>,
     history: BTreeMap<String, History>,
+    persistent: MutationHistory,
     records: Vec<super::super::RegionMergeRecord<B>>,
     order: Vec<usize>,
 }
@@ -224,6 +282,20 @@ fn structured_bitvec_preference(
 
 impl<B: BV> PathMutator<B> {
     pub fn new(path: &SamplePath<B>, solver: &Solver<B>, records: &[super::super::RegionMergeRecord<B>]) -> Self {
+        Self::from_history(path, solver, records, MutationHistory::default())
+    }
+
+    pub fn into_history(self) -> MutationHistory {
+        self.persistent
+    }
+
+    /// 必须从同一路径的原检查点恢复。仅在首次访问某个目标类时重放该类的历史。
+    pub fn from_history(
+        path: &SamplePath<B>,
+        solver: &Solver<B>,
+        records: &[super::super::RegionMergeRecord<B>],
+        persistent: MutationHistory,
+    ) -> Self {
         let mut definitions = HashMap::new();
         let mut types = HashMap::new();
         let mut assertions = Vec::new();
@@ -372,7 +444,7 @@ impl<B: BV> PathMutator<B> {
             }
         }
         let type_context = solver_type_context(solver);
-        let fields: Vec<_> = values
+        let mut fields: Vec<_> = values
             .into_iter()
             .map(|(name, expression, active, deduplicate)| {
                 let ty = expression.infer(&type_context, &HashMap::new()).expect("变异字段必须有确定的 SMT 类型");
@@ -381,19 +453,31 @@ impl<B: BV> PathMutator<B> {
                     _ => vec![support.collect(&expression, None)],
                 };
                 let mutable = name.starts_with("read.") || atoms.iter().any(|a| !a.is_disjoint(&relevant));
-                Field { name, expression, active, deduplicate, ty, atoms, mutable }
+                Field { name, expression, active, deduplicate, ty, atoms, mutable, projection_index: None }
             })
             .collect();
         let mut fields_by_name = BTreeMap::<&str, Vec<usize>>::new();
         for (index, field) in fields.iter().enumerate().filter(|(_, field)| field.deduplicate) {
             fields_by_name.entry(&field.name).or_default().push(index);
         }
+        let fields_by_name: Vec<_> = fields_by_name.into_values().collect();
+        // 单一不可变字段不参与阻断。异宽同名分支即使不可变，也要记录当时活动的类型。
+        let mut projected: Vec<_> = fields.iter().map(|field| field.mutable).collect();
+        for group in fields_by_name.iter().filter(|group| group.len() > 1) {
+            for &index in group {
+                projected[index] = true;
+            }
+        }
+        for (slot, (field, _)) in fields.iter_mut().zip(projected).filter(|(_, keep)| *keep).enumerate() {
+            field.projection_index = Some(slot);
+        }
         Self {
+            persistent,
             profile: MutationProfile::default(),
             #[cfg(feature = "fuzz-ablation")]
             structured_bitvec: true,
             solver_identity: Arc::clone(solver.identity()),
-            fields_by_name: fields_by_name.into_values().collect(),
+            fields_by_name,
             fields,
             guards,
             guard_atoms,
@@ -489,17 +573,22 @@ impl<B: BV> PathMutator<B> {
         let (baseline, active, parent_vector) = baseline?;
         QUERY_PROFILE.with(|p| p.borrow_mut().parent_seconds = parent_started.elapsed().as_secs_f64());
         let structured_enabled = self.structured_mut_enabled();
+        let generated = self.persistent.by_target.entry(target.into()).or_default();
         let history = self.history.entry(target.into()).or_insert_with(|| {
             let class = conjunction(self.guards.iter().zip(target.bytes()).map(|(guard, bit)| match bit {
                 b'1' => guard.clone(),
                 b'0' => Exp::Not(Box::new(guard.clone())),
                 _ => panic!("目标守卫只能取 0 或 1"),
             }));
-            History {
+            let mut history = History {
                 remaining: solver.define_const(class, SourceLoc::unknown()),
                 unseen: vec![None; self.fields.len()],
                 generated: 0,
+            };
+            for projection in generated.iter() {
+                history.block(solver, &self.fields, &self.fields_by_name, projection);
             }
+            history
         });
         let mut candidates = Vec::new();
         if neighbor {
@@ -793,43 +882,22 @@ impl<B: BV> PathMutator<B> {
             let sample = path.materialize(&mut model, shared, "merge", parent.path_signature, None)?;
             drop(model);
             QUERY_PROFILE.with(|p| p.borrow_mut().materialize_seconds = materialize_started.elapsed().as_secs_f64());
-            let same = conjunction(self.fields_by_name.iter().filter_map(|fields| {
-                let matches = |current: usize, selected: usize| {
-                    let field = &self.fields[current];
-                    let inactive = Exp::Not(Box::new(field.active.clone()));
-                    // 历史具体值保留当时活动分支的类型。异型分支只有未激活时才不影响匹配。
-                    if field.ty != self.fields[selected].ty {
-                        return inactive;
-                    }
-                    Exp::Or(
-                        Box::new(inactive),
-                        Box::new(Exp::Eq(Box::new(field.expression.clone()), Box::new(values[selected].clone()))),
-                    )
-                };
-                if let [only] = fields.as_slice() {
-                    return self.fields[*only].mutable.then(|| matches(*only, *only));
-                }
-                Some(conjunction(
-                    fields
-                        .iter()
-                        .copied()
-                        .filter(|index| active[*index])
-                        .flat_map(|selected| fields.iter().map(move |current| matches(*current, selected))),
-                ))
-            }));
-            history.remaining = solver.define_const(
-                conjunction([Exp::Var(history.remaining), Exp::Not(Box::new(same))]),
-                SourceLoc::unknown(),
-            );
-            for (index, field) in self.fields.iter().enumerate().filter(|(_, field)| field.mutable) {
-                let different = different(field.expression.clone(), values[index].clone());
-                let unseen = match history.unseen[index] {
-                    Some(previous) => conjunction([Exp::Var(previous), different]),
-                    None => different,
-                };
-                history.unseen[index] = Some(solver.define_const(unseen, SourceLoc::unknown()));
-            }
-            history.generated += 1;
+            let projection = self
+                .fields
+                .iter()
+                .zip(values)
+                .zip(active)
+                .filter_map(|((field, value), active)| {
+                    field.projection_index?;
+                    assert!(
+                        matches!(value, Exp::Bits(_) | Exp::Bits64(_) | Exp::Bool(_) | Exp::Enum(_)),
+                        "变异历史只能保存具体值"
+                    );
+                    Some((value, active))
+                })
+                .collect::<Projection>();
+            history.block(solver, &self.fields, &self.fields_by_name, &projection);
+            generated.push(projection);
             return Ok(MutationOutcome::Mutated(Mutation { sample, changes }));
         }
         let reason = if !neighbor && history.generated == 0 {

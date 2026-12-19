@@ -232,6 +232,10 @@ fn mutation_未证明和超时后重试保留历史且不跳过候选() {
 #[test]
 #[should_panic(expected = "变异器必须复用创建时的求解器")]
 fn mutation_拒绝同一上下文中的其他求解器() {
+    reject_different_solver(false);
+}
+
+fn reject_different_solver(rebuild_context: bool) {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&context);
@@ -251,7 +255,15 @@ fn mutation_拒绝同一上下文中的其他求解器() {
     let mut mutator = mutation::PathMutator::new(&path, &solver, &[]);
     let mut moved = solver;
     mutator.generate(&path, &mut moved, &shared, &parent, "", false, &mut || 1).unwrap().unwrap();
-    let mut other = Solver::from_checkpoint(&context, crate::smt::checkpoint(&mut moved));
+    let point = crate::smt::checkpoint(&mut moved);
+    drop(moved);
+    let context = if rebuild_context {
+        drop(context);
+        Context::new(Config::new())
+    } else {
+        context
+    };
+    let mut other = Solver::from_checkpoint(&context, point);
     mutator.generate(&path, &mut other, &shared, &parent, "", false, &mut || 1).unwrap();
 }
 
@@ -810,5 +822,160 @@ fn mutation_without_structured_mut_restores_byte_window_only_path() {
         // 关闭结构化变异后，64 位字段只能修改单个 8 位字节窗口，不得跨多字节跳变。
         let changed_bytes = (0..8).filter(|byte| ((diff >> (byte * 8)) & 0xff) != 0).count();
         assert_eq!(changed_bytes, 1, "step {step}: diff={diff:#018x} 不应跨越多个字节窗口");
+    }
+}
+
+fn two_bit_replay<B: BV>() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B>::new(&context);
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    let x = solver.declare_bitvector(2, SourceLoc::unknown());
+    solver.assert(Exp::Neq(Box::new(Exp::Var(x)), Box::new(bits64(3, 2))));
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([("x".into(), Val::Symbolic(x))]),
+        post: BTreeMap::new(),
+        result: Val::Symbolic(x),
+        memory: vec![],
+        memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
+    };
+    assert!(sat(&mut solver).unwrap());
+    let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
+    parent.pre_registers.insert("x".into(), json!({"bits":"00"}));
+    let point = crate::smt::checkpoint(&mut solver);
+    drop(solver);
+    drop(context);
+    let mut config = Config::new();
+    config.solver_options.memory.cache_jobs = 0;
+    let mut managed = crate::smt::ManagedContext::new(config);
+    let mut history = mutation::MutationHistory::default();
+    for expected in [Some("01"), Some("10"), None] {
+        managed.with_solver(&point, |solver| {
+            let mut mutator = mutation::PathMutator::from_history(&path, solver, &[], std::mem::take(&mut history));
+            let outcome = mutator.generate_with_reason(&path, solver, &shared, &parent, "", false, &mut || 1).unwrap();
+            history = mutator.into_history();
+            match outcome {
+                mutation::MutationOutcome::Mutated(changed) => {
+                    let value = json!({"bits":expected.unwrap()});
+                    assert_eq!(changed.sample.pre_registers["x"], value);
+                    assert_eq!(changed.sample.result, value);
+                }
+                mutation::MutationOutcome::Exhausted(reason) => {
+                    assert_eq!(expected, None);
+                    assert_eq!(reason, mutation::ExhaustionReason::HistoryExhausted);
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn mutation_每次轮换后重建历史与异宽守卫() {
+    use crate::bitvector::b129::B129;
+    two_bit_replay::<B64>();
+    two_bit_replay::<B129>();
+    guarded_replay::<B64>();
+    guarded_replay::<B129>();
+}
+
+fn guarded_replay<B: BV>() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B>::new(&context);
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    let loc = SourceLoc::unknown();
+    let guard = solver.declare_const(Ty::Bool, loc);
+    let short = solver.declare_bitvector(4, loc);
+    let long = solver.declare_bitvector(8, loc);
+    solver.assert_eq(Exp::Var(short), bits64(1, 4));
+    solver.assert_eq(Exp::Var(long), bits64(1, 8));
+    let value = Val::Guarded(guard, Box::new((Val::Symbolic(short), Val::Symbolic(long))));
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([("data".into(), value.clone())]),
+        post: BTreeMap::new(),
+        result: value,
+        memory: vec![],
+        memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
+    };
+    assert!(sat(&mut solver).unwrap());
+    let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
+    parent.pre_registers.insert("data".into(), json!({"bits":"00000001"}));
+    let point = crate::smt::checkpoint(&mut solver);
+    drop(solver);
+    drop(context);
+    let mut config = Config::new();
+    config.solver_options.memory.cache_jobs = 0;
+    let mut managed = crate::smt::ManagedContext::new(config);
+    let mut history = mutation::MutationHistory::default();
+    for expected in [Some("0001"), Some("00000001"), None] {
+        let changed = managed.with_solver(&point, |solver| {
+            let mut mutator = mutation::PathMutator::from_history(&path, solver, &[], std::mem::take(&mut history));
+            let result = mutator.generate(&path, solver, &shared, &parent, "", false, &mut || 1).unwrap();
+            history = mutator.into_history();
+            result
+        });
+        assert_eq!(changed.as_ref().map(|m| &m.sample.result), expected.map(|bits| json!({"bits":bits})).as_ref());
+        if let Some(changed) = changed {
+            assert_eq!(changed.sample.pre_registers["data"], changed.sample.result);
+            parent = changed.sample;
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "变异器必须复用创建时的求解器")]
+fn mutation_拒绝跨上下文复用求解器符号() {
+    reject_different_solver(true);
+}
+
+#[test]
+fn mutation_重建后按守卫隔离历史并优先未见字段取值() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let x = solver.declare_bitvector(2, loc);
+    let y = solver.declare_bitvector(1, loc);
+    let flag = solver.declare_const(Ty::Bool, loc);
+    solver.assert(Exp::Neq(Box::new(Exp::Var(x)), Box::new(bits64(3, 2))));
+    let records = [super::tests::judge_record(0, flag)];
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([
+            ("a".into(), Val::Symbolic(x)),
+            ("b".into(), Val::Symbolic(y)),
+            ("flag".into(), Val::Symbolic(flag)),
+        ]),
+        post: BTreeMap::new(),
+        result: Val::Vector(vec![Val::Symbolic(x), Val::Symbolic(y)]),
+        memory: vec![],
+        memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
+    };
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    assert!(sat(&mut solver).unwrap());
+    let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
+    let point = crate::smt::checkpoint(&mut solver);
+    let managed = crate::smt::ManagedContext::new(Config::new());
+    let mut history = mutation::MutationHistory::default();
+    // 同一类改变 b 后，先选择从未出现的 a，再允许此前出现过的 a 构成新的完整输入。
+    for (target, b, expected) in [("1", "0", "01"), ("0", "0", "01"), ("1", "1", "10"), ("1", "1", "01")] {
+        parent.pre_registers.insert("flag".into(), json!({"bool":target=="1"}));
+        parent.pre_registers.insert("a".into(), json!({"bits":"00"}));
+        parent.pre_registers.insert("b".into(), json!({"bits":b}));
+        managed.with_isolated_solver(&point, |solver| {
+            let mut mutator =
+                mutation::PathMutator::from_history(&path, solver, &records, std::mem::take(&mut history));
+            let changed =
+                mutator.generate(&path, solver, &shared, &parent, target, false, &mut || 17).unwrap().unwrap();
+            history = mutator.into_history();
+            assert_eq!(changed.sample.pre_registers["a"], json!({"bits":expected}));
+            assert_eq!(changed.sample.pre_registers["b"], json!({"bits":b}));
+            assert_eq!(changed.sample.pre_registers["flag"], json!({"bool":target=="1"}));
+        });
     }
 }
