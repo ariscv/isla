@@ -1,10 +1,12 @@
 //! 生产者并行制备，消费线程按提交记录单次入账。
 use super::{
     corpus::{self, ClassIdentity, Directory},
+    data_diversity::DataObservation,
     difftest::{self, DifftestExecutor, ExecutionResult, Selection},
     feedback::{Feature, FeedbackSelection, FeedbackState, CORE_SUBSPACE_COUNT},
     generation::Job,
     mutator::{solve_attempt, Attempt},
+    prior::{SemanticPriorClass, SemanticPriorTracker},
     random_stream,
     shadow::ShadowCatalog,
     FlushSlots, Mode, Options, ReplayScheduler, Scheduler,
@@ -425,6 +427,9 @@ struct Schedule {
     path_hits: Vec<usize>,
     path_mutant_hits: Vec<usize>,
     path_exhausted: Vec<bool>,
+    path_priors: Vec<SemanticPriorClass>,
+    class_priors: Vec<SemanticPriorClass>,
+    prior_tracker: SemanticPriorTracker,
     unvisited_near_exhausted: BTreeSet<(usize, String)>,
     all_near_exhausted: BTreeSet<(usize, String)>,
     all_far_exhausted: BTreeSet<(usize, String)>,
@@ -493,6 +498,9 @@ impl Schedule {
             path_hits: Vec::new(),
             path_mutant_hits: Vec::new(),
             path_exhausted: Vec::new(),
+            path_priors: Vec::new(),
+            class_priors: vec![SemanticPriorClass::PlainAlu; classes],
+            prior_tracker: SemanticPriorTracker::new(false),
             unvisited_near_exhausted: BTreeSet::new(),
             all_near_exhausted: BTreeSet::new(),
             all_far_exhausted: BTreeSet::new(),
@@ -552,7 +560,7 @@ impl Schedule {
             let pkey = (class.clause_id.clone(), class.path_signature);
             self.class_ids.push(directory.classes[class].0);
             self.targets_by_path.entry(pkey.clone()).or_default().push(idx);
-            let gvs = self.guard_vectors_by_path.entry(pkey).or_default();
+            let gvs = self.guard_vectors_by_path.entry(pkey.clone()).or_default();
             if !gvs.contains(&class.guard_vector) {
                 gvs.push(class.guard_vector.clone());
             }
@@ -578,6 +586,21 @@ impl Schedule {
         self.seeded_paths_count = seeded_paths.len();
     }
 
+    pub(super) fn init_path_priors<B: BV>(
+        &mut self,
+        paths: &[ResidentPath<B>],
+        isa: Option<&dyn crate::isarch::isa::Isa>,
+    ) {
+        self.path_priors = paths.iter().map(|p| SemanticPriorClass::classify_path(p, isa)).collect();
+        for (idx, class) in self.classes.iter().enumerate() {
+            if let Some(&pidx) = self.path_key_to_idx.get(&(class.clause_id.clone(), class.path_signature)) {
+                if let Some(&p_prior) = self.path_priors.get(pidx) {
+                    self.class_priors[idx] = self.class_priors[idx].combine(p_prior);
+                }
+            }
+        }
+    }
+
     pub(super) fn ensure_class(&mut self, identity: &ClassIdentity) -> (usize, bool) {
         if let Some(&idx) = self.class_index.get(identity) {
             return (idx, false);
@@ -594,12 +617,15 @@ impl Schedule {
             .map_or(0, |id| id.checked_add(1).expect("路径内类号耗尽"));
         self.class_ids.push(next);
         targets.push(new_idx);
-        let gvs = self.guard_vectors_by_path.entry(pkey).or_default();
+        let gvs = self.guard_vectors_by_path.entry(pkey.clone()).or_default();
         if !gvs.contains(&identity.guard_vector) {
             gvs.push(identity.guard_vector.clone());
         }
         self.entries.push(Vec::new());
         self.hits.push(0);
+        let init_prior =
+            self.path_key_to_idx.get(&pkey).and_then(|&pidx| self.path_priors.get(pidx).copied()).unwrap_or_default();
+        self.class_priors.push(init_prior);
         self.class_vector_gain.push([0.0; CORE_SUBSPACE_COUNT]);
         self.last_vector_gain_round.push(self.rounds.completed);
         self.findings.push((false, false));
@@ -778,6 +804,12 @@ impl Schedule {
                         1.0
                     };
                     let dag_boost = self.dag_rarity_proximity_multiplier(index, class);
+                    let prior_boost = if !simfuzz_only && !divefuzz_only && !drvfuzz_only {
+                        let cat = self.class_priors.get(index).copied().unwrap_or_default();
+                        self.prior_tracker.weight(cat)
+                    } else {
+                        1.0
+                    };
                     if self.feedback.mode.is_vector() && !simfuzz_only && !divefuzz_only && !drvfuzz_only {
                         let w = self.feedback.dim_weights();
                         let direct_energy: f64 =
@@ -794,13 +826,13 @@ impl Schedule {
                         let stagnant_rounds = self.rounds.completed.saturating_sub(self.last_vector_gain_round[index]);
                         let decay =
                             if stagnant_rounds >= 1 { (-0.25 * (stagnant_rounds as f64)).exp().max(0.25) } else { 1.0 };
-                        score * vec_mult * decay * flush_boost * dag_boost
+                        score * vec_mult * decay * flush_boost * dag_boost * prior_boost
                     } else {
                         let reward = self.entries[index]
                             .iter()
                             .map(|entry| entry.children_novel_buckets + entry.children_new_disagreements)
                             .sum::<usize>();
-                        score * (1.0 + (reward.min(8) as f64) / 8.0) * flush_boost * dag_boost
+                        score * (1.0 + (reward.min(8) as f64) / 8.0) * flush_boost * dag_boost * prior_boost
                     }
                 })
                 .collect();
@@ -1455,6 +1487,9 @@ pub(super) fn run<B: BV>(
     if isa.is_some() {
         supported.push("model_semantic");
     }
+    if options.feedback_mode.uses_data_diversity() || options.feedback.explicitly_mentions("data_diversity") {
+        supported.push("data_diversity");
+    }
     let selection = options.feedback.supported(&supported);
     let feedback = FeedbackState::with_mode(&selection, options.feedback_mode);
     let difftest_path = options.output.join("difftest");
@@ -1478,6 +1513,7 @@ pub(super) fn run<B: BV>(
         }
     }
     state.init_dag(&dag_catalog, directory);
+    state.init_path_priors(paths, isa);
     state.shadow_enabled = shadow_enabled;
     let dead_enabled = shadow_catalog.has_candidates();
     state.dead_enabled = dead_enabled;
@@ -3138,13 +3174,26 @@ pub(super) fn run<B: BV>(
                         assert_eq!(record["target_identity"], json!(actual), "求解器 mutant 未命中目标类");
                     }
                     let extraction = Instant::now();
+                    let concrete_sample: Option<Sample> = (selection.enabled("model_semantic")
+                        || selection.enabled("data_diversity"))
+                    .then(|| judged.as_ref().map(|j| serde_json::from_value(j["sample"].clone()).unwrap()))
+                    .flatten();
                     let feature = actual.as_ref().filter(|_| selection.enabled("model_semantic")).map(|identity| {
-                        let concrete = serde_json::from_value(judged.as_ref().unwrap()["sample"].clone()).unwrap();
-                        super::feedback::extract(&concrete, identity, isa.expect("模型覆盖需要指令集实现"))
+                        super::feedback::extract(
+                            concrete_sample.as_ref().unwrap(),
+                            identity,
+                            isa.expect("模型覆盖需要指令集实现"),
+                        )
                     });
-                    let novel = feature
-                        .as_ref()
-                        .is_some_and(|feature| schedule.state.lock().unwrap().feedback.is_model_novel(feature));
+                    let data_obs = selection
+                        .enabled("data_diversity")
+                        .then(|| concrete_sample.as_ref().map(DataObservation::from_sample))
+                        .flatten();
+                    let novel = {
+                        let guard = schedule.state.lock().unwrap();
+                        feature.as_ref().is_some_and(|feature| guard.feedback.is_model_novel(feature))
+                            || data_obs.as_ref().is_some_and(|obs| guard.feedback.is_data_novel(obs))
+                    };
                     let extraction = extraction.elapsed();
                     #[cfg(feature = "fuzz-drvfuzz")]
                     let drvfuzz_needs_cert = options.drvfuzz_mode.is_enabled();

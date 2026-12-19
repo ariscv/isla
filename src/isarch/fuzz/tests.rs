@@ -169,6 +169,7 @@ fn p1b_path_aliases_start_at_one() {
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         path_jump_mode: Default::default(),
+        prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
@@ -560,6 +561,7 @@ fn replay_按源类号定位父样本后记录本地类号() {
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         path_jump_mode: Default::default(),
+        prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
@@ -649,6 +651,7 @@ fn session_rejects_old_corpus_missing_isa_state() {
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         path_jump_mode: Default::default(),
+        prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
@@ -732,6 +735,7 @@ fn mutation_metadata_identifies_current_corpus_entry() {
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         path_jump_mode: Default::default(),
+        prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
@@ -802,6 +806,7 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         path_jump_mode: Default::default(),
+        prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::All,

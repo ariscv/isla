@@ -215,6 +215,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         path_jump_mode: Default::default(),
+        prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
@@ -410,6 +411,7 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         path_jump_mode: Default::default(),
+        prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
@@ -673,6 +675,7 @@ pub(super) fn test_options(output: &Path) -> Options {
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         path_jump_mode: Default::default(),
+        prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: FeedbackSelection::None,
@@ -1009,6 +1012,7 @@ sys.exit(7)
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         path_jump_mode: Default::default(),
+        prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
@@ -1636,6 +1640,9 @@ fn compact_journal_imports_legacy_rows_and_replays_all_feedback_modes() {
                     "mode":"fcov_isa","unique_signatures":1,"unique_obligations":2,
                     "total_observations":32,"semantic_subspace_discoveries":dims(0,2,1)
                 })
+            }
+            FeedbackMode::DataDiversity | FeedbackMode::FcovData => {
+                unreachable!("compact legacy journal replay tests scalar/vector_uarch/fcov_isa")
             }
         }
         snapshot
@@ -3114,4 +3121,158 @@ fn 活前导只累计自身有效反馈并记录重复执行增量() {
         drop(writer);
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn schedule_update_scores_applies_semantic_prior_and_efficiency_calibration_with_toggle() {
+    use super::super::prior::SemanticPriorClass;
+
+    let classes = [
+        ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "c_exc".into(),
+            path_signature: 1,
+            guard_vector: "0".into(),
+        },
+        ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "c_mem".into(),
+            path_signature: 2,
+            guard_vector: "0".into(),
+        },
+        ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "c_alu".into(),
+            path_signature: 3,
+            guard_vector: "0".into(),
+        },
+    ];
+    let make_entry = |id: &str| {
+        CorpusEntry::new(super::super::tests::example_sample(), id.into(), "initial", ShadowSlots::Unreplayable, true)
+    };
+    let mut state = Schedule::new(
+        vec![vec![make_entry("e0")], vec![make_entry("e1")], vec![make_entry("e2")]],
+        FeedbackState::new(&FeedbackSelection::None),
+        true,
+        Instant::now(),
+    );
+    state.class_priors =
+        vec![SemanticPriorClass::ExceptionTrap, SemanticPriorClass::MemoryPtw, SemanticPriorClass::PlainAlu];
+
+    // 1. w/o prior_table (disabled): all classes receive exact baseline score 1.0.
+    state.prior_tracker.set_enabled(false);
+    state.update_scores(&classes);
+    assert_eq!(state.weighted.as_ref().unwrap().scores.as_slice(), &[1.0, 1.0, 1.0]);
+
+    // 2. Full (prior_table enabled, cold start): exact semantic prior weights [3.0, 2.0, 1.0].
+    state.prior_tracker.set_enabled(true);
+    state.update_scores(&classes);
+    assert_eq!(state.weighted.as_ref().unwrap().scores.as_slice(), &[3.0, 2.0, 1.0]);
+
+    // 3. After 4 zero-gain attempts on ExceptionTrap (eff = 4/8 = 0.5 -> 1.5) and
+    //    4 productive attempts on PlainAlu (eff = 20/8 = 2.5 -> 2.5):
+    //    PlainAlu adapts above saturated ExceptionTrap while ExceptionTrap stays > 0.
+    for _ in 0..4 {
+        state.prior_tracker.record(SemanticPriorClass::ExceptionTrap, 0.0);
+        state.prior_tracker.record(SemanticPriorClass::PlainAlu, 1.0);
+    }
+    state.update_scores(&classes);
+    assert_eq!(state.weighted.as_ref().unwrap().scores.as_slice(), &[1.5, 2.0, 2.5]);
+}
+
+#[test]
+fn leave_one_out_feedback_and_prior_cli_combinations_parse_cleanly() {
+    use crate::isarch::fuzz::{FeedbackMode, PriorTableMode};
+
+    let mut opts = getopts::Options::new();
+    for name in [
+        "fuzz-mode",
+        "fuzz-scenario",
+        "fuzz-corpus",
+        "fuzz-inputs",
+        "fuzz-mutations",
+        "fuzz-output",
+        "fuzz-seed",
+        "fuzz-budget",
+        "fuzz-producers",
+        "fuzz-class-limit",
+        "fuzz-control-percent",
+        "fuzz-known-bug-policy",
+        "difftest-known-bugs",
+        "fuzz-path-jump-mode",
+        "fuzz-prior-table",
+        "fuzz-shadow-prob",
+        "fuzz-mut-smt-timeout",
+        "fuzz-feedback",
+        "fuzz-feedback-mode",
+    ] {
+        opts.optopt("", name, "", "");
+    }
+    for flag in [
+        "fuzz-certify-all",
+        "check-samples",
+        "check-samples-judge",
+        "judge-resident",
+        "judge-resident-out",
+        "judge-resident-fast",
+        "judge-resident-batch-size",
+    ] {
+        opts.optflag("", flag, "");
+    }
+    let base = ["--fuzz-mode", "campaign", "--fuzz-scenario", "s", "--fuzz-output", "output/fuzz-unit/loo-parse"];
+
+    // Legacy default keeps Scalar + PriorTableMode::Auto (effective_prior_table == false) for backwards compatibility.
+    let default_opts = Options::parse(&opts.parse(base).unwrap()).unwrap();
+    assert_eq!(default_opts.feedback_mode, FeedbackMode::Scalar);
+    assert_eq!(default_opts.prior_table_mode, PriorTableMode::Auto);
+    assert!(!default_opts.effective_prior_table());
+
+    // Arm 1: fcov_isa only
+    let mut arm1 = base.to_vec();
+    arm1.extend(["--fuzz-feedback-mode", "fcov_isa", "--fuzz-feedback", "model_semantic", "--fuzz-prior-table", "on"]);
+    let p1 = Options::parse(&opts.parse(arm1).unwrap()).unwrap();
+    assert_eq!(p1.feedback_mode, FeedbackMode::FcovIsa);
+    assert_eq!(p1.feedback, "model_semantic".parse().unwrap());
+    assert!(p1.effective_prior_table());
+
+    // Arm 2: data_diversity only
+    let mut arm2 = base.to_vec();
+    arm2.extend(["--fuzz-feedback-mode", "data_diversity", "--fuzz-feedback", "data_diversity"]);
+    let p2 = Options::parse(&opts.parse(arm2).unwrap()).unwrap();
+    assert_eq!(p2.feedback_mode, FeedbackMode::DataDiversity);
+    assert_eq!(p2.feedback, "data_diversity".parse().unwrap());
+    assert!(p2.effective_prior_table());
+
+    // Arm 3: fcov_isa + data_diversity (Full default, prior enabled via Auto)
+    for alias in ["fcov_data", "fcov_isa+data_diversity", "full"] {
+        let mut arm3 = base.to_vec();
+        arm3.extend(["--fuzz-feedback-mode", alias, "--fuzz-feedback", "model_semantic,data_diversity"]);
+        let p3 = Options::parse(&opts.parse(arm3).unwrap()).unwrap();
+        assert_eq!(p3.feedback_mode, FeedbackMode::FcovData);
+        assert!(p3.effective_prior_table());
+    }
+
+    // Arm 3 w/o prior_table
+    let mut arm3_no_prior = base.to_vec();
+    arm3_no_prior.extend(["--fuzz-feedback-mode", "fcov_data", "--fuzz-prior-table", "off"]);
+    let p3_no_prior = Options::parse(&opts.parse(arm3_no_prior).unwrap()).unwrap();
+    assert_eq!(p3_no_prior.feedback_mode, FeedbackMode::FcovData);
+    assert_eq!(p3_no_prior.prior_table_mode, PriorTableMode::Off);
+    assert!(!p3_no_prior.effective_prior_table());
+
+    // Arm 4: vector_uarch (instrumented RTL comparison arm)
+    let mut arm4 = base.to_vec();
+    arm4.extend(["--fuzz-feedback-mode", "vector_uarch", "--fuzz-feedback", "all"]);
+    let p4 = Options::parse(&opts.parse(arm4).unwrap()).unwrap();
+    assert_eq!(p4.feedback_mode, FeedbackMode::VectorUarch);
+    assert_eq!(p4.feedback, FeedbackSelection::All);
+
+    // Invalid values rejected
+    let mut bad_mode = base.to_vec();
+    bad_mode.extend(["--fuzz-feedback-mode", "unknown_mode"]);
+    assert!(Options::parse(&opts.parse(bad_mode).unwrap()).is_err());
+
+    let mut bad_prior = base.to_vec();
+    bad_prior.extend(["--fuzz-prior-table", "maybe"]);
+    assert!(Options::parse(&opts.parse(bad_prior).unwrap()).is_err());
 }

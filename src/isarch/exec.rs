@@ -3817,6 +3817,7 @@ mod tests {
                 #[cfg(feature = "fuzz-simfuzz")]
                 simfuzz_mode: Default::default(),
                 path_jump_mode: Default::default(),
+                prior_table_mode: Default::default(),
                 shadow_prob: None,
                 mut_smt_timeout_secs: None,
                 feedback: fuzz::FeedbackSelection::All,

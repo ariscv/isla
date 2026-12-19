@@ -642,12 +642,18 @@ fn isla_main() -> i32 {
         "跨路径 SMT 变异单次可中断看门超时（秒；启用 path-jump 时默认 3 秒）",
         "<secs>",
     );
+    opts.optopt(
+        "",
+        "fuzz-prior-table",
+        "模型无关 Sail 语义先验表 × 平滑滑窗效率比调度：auto（默认）、on 或 off（消融 w/o prior_table）",
+        "<auto|on|off>",
+    );
     opts.optopt("", "fuzz-feedback", "campaign 反馈：all（默认）、none 或以逗号分隔的通道名", "<mode>");
     opts.optopt(
         "",
         "fuzz-feedback-mode",
-        "反馈聚合与微架构解掩蔽模式：scalar（默认）、vector_uarch 或 fcov_isa",
-        "<scalar|vector_uarch|fcov_isa>",
+        "反馈聚合与微架构解掩蔽模式：scalar（默认）、vector_uarch、fcov_isa、data_diversity 或 fcov_data（fcov_isa+data_diversity）",
+        "<scalar|vector_uarch|fcov_isa|data_diversity|fcov_data>",
     );
     opts.optopt("", "judge-resident", "", "<mutants.jsonl>");
     opts.optopt("", "judge-resident-out", "", "<judged.jsonl>");

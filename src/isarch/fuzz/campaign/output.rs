@@ -1,9 +1,11 @@
 //! 流式发布 campaign 样本、差分证据与可重放的反馈记录。
 use super::{corpus, CampaignSchedule, ClassIdentity, CorpusEntry, Directory, Schedule, ShadowSlots, Submission};
 use crate::isarch::fuzz::{
+    data_diversity::DataObservation,
     feedback::{self, Feature, FeedbackSelection, FeedbackState},
     io::{self, read_lines, write_json, JsonLines},
     platform::{observation::RunStatus, DifftestObservation},
+    prior::SemanticPriorClass,
     report::{self, ReportWriter},
     Options, Oracle,
 };
@@ -153,6 +155,8 @@ struct FeedbackRecord {
     point_drop: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<Feature>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data_obs: Option<DataObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     points: Option<BTreeMap<String, u64>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -253,9 +257,11 @@ impl<'a> CampaignOutput<'a> {
         }
         let replay_isa = options.difftest.as_ref().map(|selection| selection.platform.isa());
         let mut entries = classes.iter().map(|_| Vec::new()).collect::<Vec<_>>();
+        let mut initial_class_priors = vec![SemanticPriorClass::PlainAlu; classes.len()];
         for sample in corpus {
             let identity = directory.entry_identity(sample.sample_id);
             let index = classes.binary_search(identity).unwrap();
+            let mut extracted_feat = None;
             if feedback.model.is_some() {
                 let feat = feedback::extract(sample, identity, isa.expect("模型覆盖需要指令集实现"));
                 if let Some(model) = feedback.model.as_mut() {
@@ -265,7 +271,14 @@ impl<'a> CampaignOutput<'a> {
                 if let Some(fcov) = feedback.fcov_isa.as_mut() {
                     let _ = fcov.record_feature(&feat);
                 }
+                extracted_feat = Some(feat);
             }
+            if let Some(dd) = feedback.data_diversity.as_mut() {
+                let obs = DataObservation::from_sample(sample);
+                let _ = dd.record_observation(&obs);
+            }
+            let sample_prior = SemanticPriorClass::classify_sample(sample, extracted_feat.as_ref(), isa);
+            initial_class_priors[index] = initial_class_priors[index].combine(sample_prior);
             let (origin, input_id, credit) = origins.get(&sample.sample_id).map_or_else(
                 || ("initial", format!("initial:{}", sample.sample_id), 0),
                 |&(origin, input_id, credit)| (origin, input_id.to_owned(), credit),
@@ -298,10 +311,13 @@ impl<'a> CampaignOutput<'a> {
                 || drvfuzz_weighted
                 || divefuzz_weighted
                 || simfuzz_weighted
-                || options.effective_path_jump_mode().is_dag_guided(),
+                || options.effective_path_jump_mode().is_dag_guided()
+                || options.effective_prior_table(),
             Instant::now(),
         );
         state.dag_guided_sched = options.effective_path_jump_mode().is_dag_guided();
+        state.class_priors = initial_class_priors;
+        state.prior_tracker.set_enabled(options.effective_prior_table());
         state.init_classes(classes, directory);
         #[cfg(feature = "fuzz-drvfuzz")]
         {
@@ -376,8 +392,9 @@ impl<'a> CampaignOutput<'a> {
                     .as_ref()
                     .and_then(|saved| serde_json::from_value::<ClassIdentity>(saved.identity.clone()).ok());
                 let saved_path_key = saved_path.as_ref().map(ClassIdentity::path_key);
-                state.feedback.record_observation(
+                state.feedback.record_observation_with_data(
                     record.model.as_ref(),
+                    record.data_obs.as_ref(),
                     saved_path_key,
                     points.as_ref(),
                     Some(&record.perf),
@@ -524,7 +541,7 @@ impl<'a> CampaignOutput<'a> {
         };
 
         let mut live_gain = None;
-        let (added, new_coverage, scores) = {
+        let (added, new_coverage, scores, data_obs) = {
             let mut state = schedule.state.lock().unwrap();
             let mut was_new_dynamic_class = false;
             let actual_class = if path_jump_active {
@@ -565,7 +582,16 @@ impl<'a> CampaignOutput<'a> {
                 .as_ref()
                 .map(ClassIdentity::path_key)
                 .or_else(|| model.as_ref().map(|m| m.identity.path_key()));
-            let outcome = state.feedback.record_observation(model.as_ref(), path_key, points.as_ref(), Some(&perf));
+            let sample_for_obs = certified_sample.as_ref().map(|(s, _)| s).unwrap_or(&input.sample);
+            let data_obs = (effective && state.feedback.data_diversity.is_some())
+                .then(|| DataObservation::from_sample(sample_for_obs));
+            let outcome = state.feedback.record_observation_with_data(
+                model.as_ref(),
+                data_obs.as_ref(),
+                path_key,
+                points.as_ref(),
+                Some(&perf),
+            );
             #[allow(unused_mut)]
             let mut new_coverage = outcome.admission_novelty;
             #[cfg(feature = "fuzz-drvfuzz")]
@@ -622,6 +648,14 @@ impl<'a> CampaignOutput<'a> {
                 state.hits[class] += usize::from(effective);
                 if effective {
                     state.record_class_vector_gain(class, &outcome.vector_gain, new_bug);
+                    let sample_prior =
+                        SemanticPriorClass::classify_sample(sample_for_obs, model.as_ref(), self.replay_isa);
+                    if let Some(slot) = state.class_priors.get_mut(class) {
+                        *slot = slot.combine(sample_prior);
+                    }
+                    let marginal_gain = if new_bug { 3.0 } else { 0.0 } + if new_coverage != 0 { 1.0 } else { 0.0 };
+                    let cat = state.class_priors.get(class).copied().unwrap_or_default();
+                    state.prior_tracker.record(cat, marginal_gain);
                 }
                 if effective
                     && state.weighted.is_none()
@@ -743,7 +777,7 @@ impl<'a> CampaignOutput<'a> {
                 .filter(|scheduler| before.as_ref() != Some(&scheduler.scores))
                 .map(|scheduler| scheduler.scores.clone());
             schedule.stop_if_ready(&state, options, classes);
-            (added, new_coverage, scores)
+            (added, new_coverage, scores, data_obs)
         };
 
         let certified_row = input.judged.as_ref().filter(|_| !input.hardware_only);
@@ -796,6 +830,7 @@ impl<'a> CampaignOutput<'a> {
             live_gain,
             sample_id: Some(input.sample.sample_id),
             model,
+            data_obs,
             perf,
             difftest: observed.map(|observation| RecordedFinding {
                 index,
@@ -859,6 +894,9 @@ impl<'a> CampaignOutput<'a> {
             "corpus_added":state.admitted,"rounds":state.rounds.completed,
             "stages":stages,"attempts":self.attempts,"completed_samples":state.progress.completed,"stalled":state.progress.stalled,
         });
+        if state.prior_tracker.is_enabled() {
+            feedback_summary["semantic_prior"] = state.prior_tracker.telemetry_json();
+        }
         #[cfg(feature = "fuzz-drvfuzz")]
         if options.drvfuzz_mode.is_enabled() {
             feedback_summary["drvfuzz_mode"] = json!(options.drvfuzz_mode);
