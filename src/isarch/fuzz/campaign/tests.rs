@@ -2362,6 +2362,10 @@ fn 跨路径阴影使用认证后态和真实回放配置() {
     let fixture: Value = serde_json::from_str(include_str!("../../../../tests/difftest_fixtures/000.json")).unwrap();
     let mut child: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
     certify_fixture(&mut child, 0x0000b103);
+    let mut small = Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap();
+    small.harness.reserved[1] = 0x8000_1108;
+    let small = Riscv64Isa::with_replay(small);
+    assert!(small.generate_case(&child).is_ok());
     let mut parent = child.clone();
     parent.shadow = Some(ShadowSpec {
         topology: "linear_raw".into(),
@@ -2369,6 +2373,9 @@ fn 跨路径阴影使用认证后态和真实回放配置() {
         fallthrough: vec![0x0000_0013u32.to_le_bytes().to_vec()],
         untaken_target: vec![],
     });
+    let mut no_room = child.clone();
+    assert!(!super::super::path_jump::inherit_compatible_shadow(&parent, &mut no_room, Some(&small)));
+    assert_eq!(no_room.shadow, None);
     let mut raw = child.clone();
     raw.post_registers.clear();
     raw.result = Value::Null;
@@ -2449,6 +2456,8 @@ fn 两种字长按架构能力选择阴影指令() {
     let rv32 = Riscv32Isa::new();
     let rv64 = Riscv64Isa::new();
     for (width, isa) in [(32, &rv32 as &dyn FuzzIsa), (64, &rv64 as &dyn FuzzIsa)] {
+        sample.pre_registers.remove("misa");
+        assert_eq!(isa.shadow_bank_enablement(&sample), (false, false, false));
         for (value, enabled) in [(0, false), (4, true)] {
             sample.pre_registers.insert("misa".into(), json!({"struct":{"bits":{"bits":format!("{value:0width$b}")}}}));
             assert_eq!(isa.shadow_bank_enablement(&sample), (enabled, false, false));
@@ -2460,4 +2469,74 @@ fn 两种字长按架构能力选择阴影指令() {
             [0x0330_000fu32, 0x0000_100f].map(|word| word.to_le_bytes().to_vec())
         );
     }
+}
+
+#[test]
+fn 死路径机器码按长度标记和两侧扩展校验() {
+    use crate::isarch::isa::{riscv::Riscv64Isa, FuzzIsa};
+    let mut sample = super::super::tests::example_sample();
+    let isa = Riscv64Isa::new();
+    let compressed = 0x0085u16.to_le_bytes();
+    assert!(!isa.shadow_encoding_allowed(&sample, &compressed));
+    sample.pre_registers.insert("mstatus".into(), json!("0x2200"));
+    for (misa, expected) in [
+        ("0x0", [false, false, false, false]),
+        ("0x24", [true, true, false, false]),
+        ("0x20002c", [true, true, true, true]),
+    ] {
+        sample.pre_registers.insert("misa".into(), json!(misa));
+        assert_eq!(
+            [
+                compressed.as_slice(),
+                &0x0031_00d3u32.to_le_bytes(),
+                &0x0231_00d3u32.to_le_bytes(),
+                &0x0200_0057u32.to_le_bytes()
+            ]
+            .map(|b| isa.shadow_encoding_allowed(&sample, b)),
+            expected
+        );
+    }
+    for bytes in [&[0u8, 0][..], &[3, 0], &[1, 0, 0, 0], &[0xff; 4], &[0x13; 3]] {
+        assert!(!isa.shadow_encoding_allowed(&sample, bytes));
+    }
+    let rv32 = crate::isarch::isa::riscv::Riscv32Isa::new();
+    for word in [0x0200_003b_u32, 0x0000_3003, 0x0000_3023] {
+        assert!(!rv32.shadow_encoding_allowed(&sample, &word.to_le_bytes()));
+    }
+    assert!(!isa.shadow_encoding_allowed(&sample, &0x0004u16.to_le_bytes()));
+    sample.pre_registers.insert("mstatus".into(), json!("0x0"));
+    assert_eq!(
+        [0x0031_00d3u32, 0x0200_0057].map(|w| isa.shadow_encoding_allowed(&sample, &w.to_le_bytes())),
+        [false, false]
+    );
+    sample.pre_registers.insert("mstatus".into(), json!("0x2200"));
+    sample.pre_registers.insert("misa".into(), json!("0x0"));
+    let integer_extensions = [0x0200_0033u32, 0x0000_202f];
+    assert_eq!(integer_extensions.map(|w| isa.shadow_encoding_allowed(&sample, &w.to_le_bytes())), [false, false]);
+    sample.pre_registers.insert("misa".into(), json!("0x1001"));
+    assert_eq!(integer_extensions.map(|w| isa.shadow_encoding_allowed(&sample, &w.to_le_bytes())), [true, true]);
+    sample.pre_registers.remove("misa");
+    let config = super::super::testcase::tests::config("xiangshan");
+    let mut replay = Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap();
+    assert!(Riscv64Isa::with_replay(replay.clone()).shadow_encoding_allowed(&sample, &compressed));
+    sample.pre_registers.insert("misa".into(), json!("0x20002c"));
+    replay.mstatus_clear_mask = 0x6600;
+    let cleared = Riscv64Isa::with_replay(replay.clone());
+    assert_eq!(cleared.shadow_bank_enablement(&sample), (true, false, false));
+    replay.mstatus_clear_mask = 0;
+    replay.csr_init["misa"] = json!({"dut":"0x20002c","reference":"0x20"});
+    replay.writable_misa_mask = 0;
+    replay.zifencei = false;
+    let isa = Riscv64Isa::with_replay(replay);
+    assert_eq!(
+        [
+            compressed.as_slice(),
+            &0x0031_00d3u32.to_le_bytes(),
+            &0x0231_00d3u32.to_le_bytes(),
+            &0x0200_0057u32.to_le_bytes(),
+            &0x100fu32.to_le_bytes()
+        ]
+        .map(|b| isa.shadow_encoding_allowed(&sample, b)),
+        [false, true, false, false, false]
+    );
 }

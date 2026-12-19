@@ -2209,17 +2209,21 @@ pub(super) fn run<B: BV>(
                                 paths,
                                 &mut context,
                             );
-                            let Some((mut candidate, spec, rematerialized)) = synthesized else {
+                            let Some((mut candidate, spec, rematerialized, window)) = synthesized else {
                                 break;
                             };
                             candidate.shadow = Some(spec.clone());
+                            // 只有完整可安装的窗口才参与去重、调度和反馈。
+                            if isa.unwrap().generate_case(&candidate).is_err() {
+                                continue;
+                            }
                             if schedule.claim_candidate(&candidate, identity.path_signature) {
-                                claimed = Some((candidate, spec, rematerialized));
+                                claimed = Some((candidate, spec, rematerialized, window));
                                 break;
                             }
                         }
                         preparation.mutate.record(generate_started.elapsed());
-                        let Some((mut candidate, spec, rematerialized)) = claimed else {
+                        let Some((mut candidate, spec, rematerialized, window)) = claimed else {
                             {
                                 let mut state = schedule.state.lock().unwrap();
                                 let (p_idx, e_idx) = parent_entry;
@@ -2271,7 +2275,7 @@ pub(super) fn run<B: BV>(
                             super::io::canonical_coordinates(&mut row);
                             (identity.clone(), row)
                         };
-                        job.record["changes"] = json!([{"shadow_topology": spec.topology, "fallthrough": spec.fallthrough.len(), "untaken_target": spec.untaken_target.len(), "rematerialized_dst": rematerialized}]);
+                        job.record["changes"] = json!([{"shadow_topology": spec.topology, "window": window, "fallthrough": spec.fallthrough.len(), "untaken_target": spec.untaken_target.len(), "rematerialized_dst": rematerialized}]);
                         job.record["actual_identity"] = json!(&actual_identity);
                         job.record["actual_certified"] = json!(true);
                         let extraction_started = Instant::now();
