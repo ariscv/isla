@@ -37,20 +37,51 @@ pub(crate) fn concrete_length<B: BV>(
 
 /// 边界只拆分位宽，承载数据仍保留原有符号关系。
 pub(crate) fn concretize<B: BV>(value: &mut Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<(), ExecError> {
+    concretize_args(std::slice::from_mut(value), solver, info)
+}
+
+/// 一次遍历只查询守卫、定义新载荷，不修改已有绑定或路径断言。重试时重新认证。
+pub(crate) fn concretize_args<B: BV>(
+    args: &mut [Val<B>],
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<(), ExecError> {
+    let mut lengths = HashMap::new();
+    for value in args {
+        concretize_value(value, solver, info, &mut lengths)?;
+    }
+    Ok(())
+}
+
+fn concretize_value<B: BV>(
+    value: &mut Val<B>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+    lengths: &mut HashMap<Sym, u32>,
+) -> Result<(), ExecError> {
+    let mut length = |len: Sym, cap: u32| -> Result<u32, ExecError> {
+        if let Some(&concrete) = lengths.get(&len) {
+            assert!(concrete <= cap, "符号长度超过容量");
+            return Ok(concrete);
+        }
+        let concrete = concrete_length(len, cap, solver, info)?;
+        lengths.insert(len, concrete);
+        Ok(concrete)
+    };
     match value {
         Val::OverlayVector(_) if value.contains_sym_bits() => {
             crate::primop_util::materialize_overlays(value, solver, info)?;
-            concretize(value, solver, info)?;
+            concretize_value(value, solver, info, lengths)?;
         }
         Val::VectorPrefix { len, slots } => {
             let cap = u32::try_from(slots.len()).expect("向量容量超出符号长度的范围");
-            let length = concrete_length(*len, cap, solver, info)?;
+            let length = length(*len, cap)?;
             slots.truncate(length as usize);
             *value = Val::Vector(std::mem::take(slots));
-            concretize(value, solver, info)?;
+            concretize_value(value, solver, info, lengths)?;
         }
         Val::SymBits { data, len, cap } => {
-            let length = concrete_length(*len, *cap, solver, info)?;
+            let length = length(*len, *cap)?;
             *value = if length == 0 {
                 Val::Bits(B::zeros(0))
             } else if length == *cap {
@@ -62,7 +93,7 @@ pub(crate) fn concretize<B: BV>(value: &mut Val<B>, solver: &mut Solver<B>, info
         Val::Guarded(guard, values) if values.0.contains_sym_bits() || values.1.contains_sym_bits() => {
             let selected = prove_boundary_guard(Exp::Var(*guard), solver, info)?;
             *value = if selected { values.0.clone() } else { values.1.clone() };
-            concretize(value, solver, info)?;
+            concretize_value(value, solver, info, lengths)?;
         }
         Val::SymbolicCtor(tag, fields) if fields.values().any(Val::contains_sym_bits) => {
             let mut inactive = Vec::new();
@@ -70,7 +101,7 @@ pub(crate) fn concretize<B: BV>(value: &mut Val<B>, solver: &mut Solver<B>, info
             for (ctor, payload) in fields.iter_mut().filter(|(_, payload)| payload.contains_sym_bits()) {
                 let guard = Exp::Eq(Box::new(Exp::Var(*tag)), Box::new(ctor.to_smt()));
                 if solver.path_implies_tag(*tag, *ctor) || prove_boundary_guard(guard, solver, info)? {
-                    concretize(payload, solver, info)?;
+                    concretize_value(payload, solver, info, lengths)?;
                     active = Some(Val::Ctor(*ctor, Box::new(payload.clone())));
                     break;
                 }
@@ -89,15 +120,15 @@ pub(crate) fn concretize<B: BV>(value: &mut Val<B>, solver: &mut Solver<B>, info
         }
         Val::Struct(fields) => {
             for value in fields.values_mut() {
-                concretize(value, solver, info)?;
+                concretize_value(value, solver, info, lengths)?;
             }
         }
         Val::Vector(values) | Val::List(values) => {
             for value in values {
-                concretize(value, solver, info)?;
+                concretize_value(value, solver, info, lengths)?;
             }
         }
-        Val::Ctor(_, value) => concretize(value, solver, info)?,
+        Val::Ctor(_, value) => concretize_value(value, solver, info, lengths)?,
         _ => (),
     }
     Ok(())

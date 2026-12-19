@@ -1629,6 +1629,7 @@ fn proven_symbolic_i128_in_scope<B: BV>(
             return Ok(concrete);
         }
         FiniteDomain::Known(_) => return Ok(None),
+        FiniteDomain::Bounded(values) if values.is_empty() => return Ok(None),
         FiniteDomain::Bounded(_) | FiniteDomain::Unknown => (),
     }
     if solver.no_smt() {

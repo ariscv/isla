@@ -10,6 +10,7 @@ pub(super) const fn enabled() -> bool {
 enum PriorFact {
     Constant(Sym, Option<Exp<Sym>>),
     Range(Sym, Option<RangeInclusive<i128>>),
+    Exclusion(Sym),
 }
 
 #[derive(Default)]
@@ -18,6 +19,7 @@ struct Facts {
     undo: Vec<PriorFact>,
     constants: HashMap<Sym, Exp<Sym>>,
     ranges: HashMap<Sym, RangeInclusive<i128>>,
+    exclusions: HashMap<Sym, Vec<Exp<Sym>>>,
 }
 
 pub(super) fn signed(value: &Exp<Sym>) -> Option<i128> {
@@ -48,6 +50,14 @@ impl Facts {
             + map_bytes::<Sym, Exp<Sym>>(self.constants.capacity())
             + self.constants.values().map(exp_heap_bytes).sum::<usize>()
             + map_bytes::<Sym, RangeInclusive<i128>>(self.ranges.capacity())
+            + map_bytes::<Sym, Vec<Exp<Sym>>>(self.exclusions.capacity())
+            + self
+                .exclusions
+                .values()
+                .map(|values| {
+                    values.capacity() * size_of::<Exp<Sym>>() + values.iter().map(exp_heap_bytes).sum::<usize>()
+                })
+                .sum::<usize>()
     }
 
     fn constant(&mut self, sym: Sym, value: Exp<Sym>) {
@@ -76,12 +86,19 @@ impl Facts {
                     PriorFact::Range(sym, None) => {
                         self.ranges.remove(&sym);
                     }
+                    PriorFact::Exclusion(sym) => {
+                        let values = self.exclusions.get_mut(&sym).unwrap();
+                        values.pop().unwrap();
+                        if values.is_empty() {
+                            self.exclusions.remove(&sym);
+                        }
+                    }
                 }
             }
         }
     }
 
-    fn record<B: BV>(&mut self, predicate: &Exp<Sym>, prefix: &PathConditions<'_, B>) {
+    fn record<B: BV>(&mut self, predicate: &Exp<Sym>, prefix: &PathConditions<'_, B>, solver: &Solver<B>) {
         #[cfg(test)]
         PREDICATE_VISITS.set(PREDICATE_VISITS.get() + 1);
         self.marks.push(self.undo.len());
@@ -101,14 +118,33 @@ impl Facts {
                 Not(inner) => pending.push((inner, !truth)),
                 And(a, b) if truth => pending.extend([(a.as_ref(), truth), (b.as_ref(), truth)]),
                 Or(a, b) if !truth => pending.extend([(a.as_ref(), truth), (b.as_ref(), truth)]),
-                Eq(a, b) | Neq(a, b) if matches!(exp, Eq(..)) == truth => {
+                Eq(a, b) | Neq(a, b) => {
+                    let equal = matches!(exp, Eq(..)) == truth;
                     for (symbol, value) in [(a, b), (b, a)] {
                         if let Var(sym) = **symbol {
                             let value = resolve(value, prefix);
                             if let Bool(value) = value {
-                                pending.push((symbol, *value));
+                                if equal {
+                                    pending.push((symbol, *value));
+                                }
                             } else if let Some(v) = constant(value) {
-                                self.constant(sym, v);
+                                if equal {
+                                    self.constant(sym, v);
+                                    continue;
+                                }
+                                let width = match &v {
+                                    Bits64(bits) => bits.len(),
+                                    Bits(bits) => u32::try_from(bits.len()).unwrap(),
+                                    _ => unreachable!(),
+                                };
+                                if solver.length(sym) == Some(width) {
+                                    let values = self.exclusions.entry(sym).or_default();
+                                    // 只有首次插入才登记撤销，内层重复项不能撤回外层事实。
+                                    if !values.contains(&v) {
+                                        values.push(v);
+                                        self.undo.push(PriorFact::Exclusion(sym));
+                                    }
+                                }
                             }
                         }
                     }
@@ -193,7 +229,7 @@ impl ArmFacts {
 
     pub(super) fn update_guards<B: BV>(&mut self, solver: &Solver<'_, B>, prefix: &PathConditions<'_, B>) {
         for guard in &solver.transaction_conditions[self.guards.marks.len()..] {
-            self.guards.record(guard, prefix);
+            self.guards.record(guard, prefix, solver);
             self.derived.clear();
             self.guard_truths.clear();
         }
@@ -371,7 +407,7 @@ impl ArmFacts {
 
     fn update<B: BV>(&mut self, solver: &Solver<B>, prefix: &PathConditions<'_, B>) {
         for assertion in prefix.ordinary_suffix(self.ordinary.marks.len()) {
-            self.ordinary.record(assertion, prefix);
+            self.ordinary.record(assertion, prefix, solver);
             self.derived.clear();
         }
         self.update_guards(solver, prefix);
@@ -755,13 +791,42 @@ impl<B: BV> Solver<'_, B> {
         let mut facts = prefix.index.arm_facts.borrow_mut();
         facts.update(self, &prefix);
         let value = facts.value(sym, self, &prefix).and_then(|v| constant(&v));
-        if let Some(v) = value {
-            // 结构常量只证明取值，前缀可行性仍由调用方按执行模式认证。
-            return FiniteDomain::Bounded(vec![v]);
-        }
         let range = facts.signed_range(sym);
         drop(facts);
-        let domain = || self.finite_domain_for(&prefix, sym, unique.then_some(&range));
+        let mut domain = if let Some(v) = value {
+            // 结构常量只证明取值，前缀可行性仍由调用方按执行模式认证。
+            FiniteDomain::Bounded(vec![v])
+        } else {
+            self.scalar_candidates(&prefix, sym, site, persist, unique.then_some(&range))
+        };
+        // 投影也会访问臂事实。等投影结束再借用，所有来源共用同一次求交。
+        if let FiniteDomain::Known(values) | FiniteDomain::Bounded(values) = &mut domain {
+            let facts = prefix.index.arm_facts.borrow();
+            let ordinary = facts.ordinary.exclusions.get(&sym);
+            let guards = facts.guards.exclusions.get(&sym);
+            values.retain(|v| {
+                signed(v).is_none_or(|v| range.contains(&v))
+                    && !ordinary.is_some_and(|excluded| excluded.contains(v))
+                    && !guards.is_some_and(|excluded| excluded.contains(v))
+            });
+        }
+        domain
+    }
+
+    fn scalar_candidates(
+        &self,
+        prefix: &PathConditions<'_, B>,
+        sym: Sym,
+        site: SourceLoc,
+        persist: bool,
+        unique_range: Option<&RangeInclusive<i128>>,
+    ) -> FiniteDomain {
+        if let Some(bound) = &prefix.index.retry_bound {
+            if bound.sym == sym && bound.site == site {
+                return FiniteDomain::Bounded(bound.values.clone());
+            }
+        }
+        let domain = || self.finite_domain_for(prefix, sym, unique_range);
         let inherited = self.operand_bound(sym);
         // 同条重试的子域由互补守卫保证穷尽；其它位置还需与当前前缀取交。
         let own = self
@@ -769,7 +834,7 @@ impl<B: BV> Solver<'_, B> {
             .last()
             .and_then(|arm| arm.operand_bound.as_ref())
             .is_some_and(|b| b.sym == sym && b.site == site);
-        let domain = match inherited {
+        match inherited {
             Some(domain) if own => domain,
             Some(FiniteDomain::Bounded(mut values)) => match domain() {
                 FiniteDomain::Known(mut exact) => {
@@ -797,7 +862,7 @@ impl<B: BV> Solver<'_, B> {
                             .last()
                             .and_then(|savepoint| prefix.scalar_proof_prefix(sym, savepoint.events_len))
                         {
-                            if let Some(values) = self.scalar_definition_upper(&prefix, sym, count) {
+                            if let Some(values) = self.scalar_definition_upper(prefix, sym, count) {
                                 prefix.remember_scalar_upper(sym, count, values);
                             }
                         }
@@ -806,13 +871,6 @@ impl<B: BV> Solver<'_, B> {
                 }
             }
             _ => domain(),
-        };
-        match domain {
-            FiniteDomain::Bounded(mut values) => {
-                values.retain(|v| signed(v).is_none_or(|v| range.contains(&v)));
-                FiniteDomain::Bounded(values)
-            }
-            other => other,
         }
     }
 }

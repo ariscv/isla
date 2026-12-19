@@ -4,6 +4,90 @@ use crate::bitvector::b64::B64;
 use crate::ir::RETURN;
 use crate::smt::{checkpoint, Config, Context};
 
+#[test]
+fn write_arguments_share_only_the_proven_length() {
+    fn check<B: BV>() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let input = solver.declare_bitvector(128, info);
+        solver.assert(binary(
+            Exp::Or,
+            binary(Exp::Eq, Exp::Var(input), int(8)),
+            binary(Exp::Eq, Exp::Var(input), int(9)),
+        ));
+        let mask = solver.declare_bitvector(128, info);
+        solver.assert(binary(
+            Exp::Or,
+            binary(Exp::Eq, Exp::Var(mask), int(10)),
+            binary(Exp::Eq, Exp::Var(mask), int(12)),
+        ));
+        let len = solver.define_const(binary(Exp::Bvand, Exp::Var(input), Exp::Var(mask)), info);
+        let first = solver.declare_bitvector(16, info);
+        let last = solver.declare_bitvector(32, info);
+        let field = crate::ir::Name::from_u32(1800);
+        let request = Val::Struct(
+            [(field, Val::Ctor(field, Box::new(Val::SymBits { data: first, len, cap: 16 })))].into_iter().collect(),
+        );
+        let mut args =
+            [request, Val::I128(64), Val::Bits(B::zeros(64)), Val::Unit, Val::SymBits { data: last, len, cap: 32 }];
+        let calls = CONCRETE_LENGTH_CALLS.get();
+        let projections = Solver::<B>::test_domain_projections();
+        assert!(!solver.has_stashed_model());
+        concretize_args(&mut args, &mut solver, info).unwrap();
+        assert!(solver.has_stashed_model());
+        assert_eq!((CONCRETE_LENGTH_CALLS.get() - calls, Solver::<B>::test_domain_projections() - projections), (1, 1));
+        let Val::Struct(fields) = &args[0] else { panic!() };
+        let Val::Ctor(_, payload) = &fields[&field] else { panic!() };
+        for (value, data) in [(payload.as_ref(), first), (&args[4], last)] {
+            let Val::Symbolic(actual) = value else { panic!() };
+            assert_eq!(solver.length(*actual), Some(8));
+            let expected = Exp::Extract(7, 0, Box::new(Exp::Var(data)));
+            assert_eq!(solver.check_sat_with(&binary(Exp::Neq, Exp::Var(*actual), expected), info), SmtResult::Unsat);
+        }
+    }
+    check::<B64>();
+    check::<B129>();
+}
+
+#[test]
+fn shared_length_is_certified_again_after_rollback() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let flag = solver.declare_const(Ty::Bool, info);
+    let len = solver.define_const(choose(Exp::Var(flag), int(8), int(16)), info);
+    let data = solver.declare_bitvector(16, info);
+    let original = Val::SymBits { data, len, cap: 16 };
+    for (guard, width) in [(Exp::Var(flag), 8), (Exp::Not(Box::new(Exp::Var(flag))), 16)] {
+        let tx = solver.start_transaction_with_guard(Some(guard));
+        let mut args = [original.clone(), original.clone()];
+        let calls = CONCRETE_LENGTH_CALLS.get();
+        concretize_args(&mut args, &mut solver, info).unwrap();
+        assert_eq!(CONCRETE_LENGTH_CALLS.get() - calls, 1);
+        for value in args {
+            assert_eq!(length_bits(&value, &mut solver, info).unwrap(), width);
+        }
+        solver.rollback_transaction(tx);
+    }
+    assert!(matches!(concretize_args(&mut [original], &mut solver, info),
+        Err(ExecError::SymbolicNatural { symbol, .. }) if symbol == len));
+}
+
+#[test]
+#[should_panic(expected = "符号长度超过容量")]
+fn shared_write_length_checks_the_second_capacity() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let len = solver.define_const(int(8), info);
+    let mut args = [16, 4].map(|cap| Val::SymBits { data: solver.declare_bitvector(cap, info), len, cap });
+    concretize_args(&mut args, &mut solver, info).unwrap();
+}
+
 fn write_subrange<B: BV>(args: &[Val<B>], solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
     let mut frame = LocalFrame::new(RETURN, &[], &crate::ir::Ty::Unit, None, &[]);
     vector_update_subrange(args.to_vec(), solver, &mut frame, info)
