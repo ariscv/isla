@@ -646,7 +646,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
     writer.finish(&options, &selection, &json!({}), &schedule.state.lock().unwrap());
 }
 
-fn test_options(output: &Path) -> Options {
+pub(super) fn test_options(output: &Path) -> Options {
     Options {
         mode: Mode::Campaign,
         scenario: "场景".into(),
@@ -1491,8 +1491,20 @@ fn compact_journal_rolls_back_first_write_and_rejects_committed_damage() {
     let original = std::fs::read_to_string(&ledger).unwrap();
     let corpus = root.join("corpus.jsonl");
     let seed = std::fs::read_to_string(&corpus).unwrap();
-    for damaged in [String::new(), original.replacen("\"sample_id\":1", "\"sample_id\":9", 1)] {
-        assert_ne!(damaged, original);
+    let identity = json!({"scenario_config_id":"场景","clause_id":"","path_signature":123,"guard_vector":"0"});
+    let ledger_line = |id| {
+        format!(
+            "{}\n",
+            json!({
+                "scene":"场景","sample_id":id,"mutant":"mutant-0001","operator":"A","parent_sample_id":0,
+                "parent_path":123,"parent_path_alias":"P01","parent_class_id":null,
+                "actual_path":123,"actual_path_alias":"P01","actual_class_id":0,"guard_vector":"0",
+                "status":"stay","result":{"unit":true},"judge_cause":null,"parent_identity":identity,"actual_identity":identity
+            })
+        )
+    };
+    assert_eq!(original, ledger_line(1));
+    for damaged in [String::new(), ledger_line(9)] {
         std::fs::write(&ledger, &damaged).unwrap();
         assert!(std::panic::catch_unwind(|| recover_history(&root)).is_err());
         assert_eq!(std::fs::read_to_string(&ledger).unwrap(), damaged);
@@ -1576,7 +1588,59 @@ fn compact_journal_imports_legacy_rows_and_replays_all_feedback_modes() {
         drop(writer);
         state.feedback.snapshot()
     };
-    assert_eq!(open(modes[0], &source, false), expected[0].snapshot());
+    // 32 轮中 1..=31 各缺席一次，两个新增点分别累加偶数和奇数。
+    let hits: BTreeMap<_, _> = (0..2050)
+        .map(|id| {
+            (
+                name(id),
+                match id {
+                    0 => 592,
+                    1..=31 => 93,
+                    32..=2047 => 96,
+                    2048 => 240,
+                    2049 => 256,
+                    _ => unreachable!(),
+                },
+            )
+        })
+        .collect();
+    let fixed = |mode| {
+        let mut snapshot = json!({
+            "model_semantic":{"rounds":0,"class_value_buckets":1,"classes":[{
+                "identity":{"scenario_config_id":"场景","clause_id":"","path_signature":1,"guard_vector":"0"},
+                "buckets":["cause:2"],"potential":9,"last_new_round":0
+            }]},
+            "verilator_cov":{"hits":hits},"dut_native_perf":{"counters":{"hardware_cycles":528}}
+        });
+        let dims = |front, decode, rename| {
+            json!({"frontend_bp":front,"decode_ctrl_csr":decode,
+            "rename_dispatch_rob":rename,"exu_arith_fp_vec":0,"lsu_mem_queue":0,"mmu_ptw_pmp":0,
+            "cache_mshr":0,"core_other":0})
+        };
+        match mode {
+            FeedbackMode::Scalar => (),
+            FeedbackMode::VectorUarch => {
+                snapshot["vector_uarch"] = json!({
+                    "mode":"vector_uarch","subspace_discoveries":dims(2050,0,2),
+                    "verilator_subspace_points":dims(2050,0,0),"perf_subspace_hazard_tiers":dims(0,0,0),
+                    "dim_weights":{"frontend_bp":0.021609,"decode_ctrl_csr":1.0,"rename_dispatch_rob":0.414214,
+                        "exu_arith_fp_vec":1.0,"lsu_mem_queue":1.0,"mmu_ptw_pmp":1.0,"cache_mshr":1.0,"core_other":1.0},
+                    "hazard_tiers_discovered":0,"concurrent_hazard_pairs":0,"stall_tiers_discovered":2,
+                    "uncore_filtered_points":0,"total_point_observations":32,"total_perf_observations":32
+                })
+            }
+            FeedbackMode::FcovIsa => {
+                snapshot["fcov_isa"] = json!({
+                    "mode":"fcov_isa","unique_signatures":1,"unique_obligations":2,
+                    "total_observations":32,"semantic_subspace_discoveries":dims(0,2,1)
+                })
+            }
+        }
+        snapshot
+    };
+    let imported = open(modes[0], &source, false);
+    assert_eq!(imported, expected[0].snapshot());
+    assert_eq!(imported, fixed(modes[0]));
     let journal = output.join("feedback-state.jsonl");
     let dict = output.join("coverage-points.dict.jsonl");
     let records = lines(&journal);
@@ -1587,13 +1651,26 @@ fn compact_journal_imports_legacy_rows_and_replays_all_feedback_modes() {
     assert!(records.iter().all(|row| row.get("rows").is_none() && row.get("points").is_none()));
     for (mode, state) in modes.into_iter().zip(expected) {
         recover_history(&output);
-        assert_eq!(open(mode, &output, true), state.snapshot());
+        let resumed = open(mode, &output, true);
+        assert_eq!(resumed, state.snapshot());
+        assert_eq!(resumed, fixed(mode));
         assert_eq!(std::fs::read(output.join("mutants.jsonl")).unwrap(), b"");
     }
     assert_eq!(
         (old_bytes, journal.metadata().unwrap().len(), dict.metadata().unwrap().len()),
-        (15_344_340, 25_256, 488_840)
+        (15_344_340, 25_337, 488_840)
     );
+    for (path, from, to) in
+        [(&journal, r#""point_set":[[0,4],[2048,1]]"#, r#""point_set":[[0,9],[2048,1]]"#), (&dict, "00000", "90000")]
+    {
+        let original = std::fs::read_to_string(path).unwrap();
+        assert_eq!(original.matches(from).count(), 1);
+        let damaged = original.replace(from, to);
+        std::fs::write(path, &damaged).unwrap();
+        assert!(std::panic::catch_unwind(|| recover_history(&output)).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), damaged);
+        std::fs::write(path, original).unwrap();
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 

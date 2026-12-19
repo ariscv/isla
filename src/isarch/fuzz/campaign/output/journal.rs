@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
+    io::{BufRead, BufReader, Write},
     os::unix::fs::FileExt,
     path::Path,
     sync::Arc,
@@ -14,7 +15,31 @@ const JOURNAL_BATCH: usize = 256;
 pub(super) const JOURNAL: &str = "feedback-state.jsonl";
 const DICTIONARY: &str = "coverage-points.dict.jsonl";
 
+// 摘要覆盖实际序列化的元数据，保留差分证据中浮点数的原始文本，避免反序列化后舍入。
+fn metadata_digest(mut digest: Sha256, fields: &[u8]) -> String {
+    digest.input(fields);
+    digest.input(b"}");
+    digest.input((fields.len() as u64 + 1).to_le_bytes());
+    format!("{:x}", digest.result())
+}
+
 impl FeedbackRecord {
+    fn append_to(&self, pending: &mut Vec<u8>, digest: Sha256) {
+        assert!(self.rows_sha256.is_none() && !self.stream_ends.is_empty());
+        let start = pending.len();
+        serde_json::to_writer(&mut *pending, self).unwrap();
+        assert_eq!(pending.pop(), Some(b'}'));
+        let hash = metadata_digest(digest, &pending[start..]);
+        writeln!(pending, ",\"rows_sha256\":\"{hash}\"}}").unwrap();
+    }
+
+    fn verify(&self, row: &[u8], digest: Sha256) {
+        let expected = self.rows_sha256.as_ref().expect("缺少提交摘要");
+        let suffix = format!(",\"rows_sha256\":\"{expected}\"}}\n");
+        let fields = row.strip_suffix(suffix.as_bytes()).expect("提交摘要格式损坏");
+        assert_eq!(expected, &metadata_digest(digest, fields), "提交 {:?} 输出或元数据与日志不符", self.sample_id);
+    }
+
     pub(super) fn is_checkpoint(&self) -> bool {
         self.sample_id.is_none() && !self.stream_ends.is_empty()
     }
@@ -120,6 +145,7 @@ pub(super) struct Journal {
     file: JsonLines,
     pending: Vec<u8>,
     count: usize,
+    publishing: bool,
     dirty: BTreeSet<&'static str>,
 }
 
@@ -138,6 +164,7 @@ impl Journal {
             file: JsonLines::open(&output.join(JOURNAL), resume),
             pending: Vec::new(),
             count: 0,
+            publishing: false,
             dirty: BTreeSet::new(),
         }
     }
@@ -153,14 +180,25 @@ impl Journal {
         self.file.record(&record);
     }
 
-    pub(super) fn checkpoint(&mut self, corpus_len: u64) {
+    pub(super) fn checkpoint(&mut self, output: &Path) {
         let mut record = FeedbackRecord::default();
         for (&name, stream) in &self.streams {
             record.stream_ends.insert(name.to_owned(), stream.len());
         }
-        record.stream_ends.insert(CORPUS.to_owned(), corpus_len);
+        let mut corpus = output.join(CORPUS);
+        if !self.streams.contains_key(CORPUS) {
+            corpus = io::temporary_path(&corpus);
+            record.stream_ends.insert(CORPUS.to_owned(), corpus.metadata().unwrap().len());
+        }
         self.streams[DICTIONARY].sync();
-        self.file.record(&record);
+        // 包括跨目录导入的历史或原地升级的旧日志，此时初始语料可能尚未改名。
+        let mut digest = Sha256::new();
+        let mut buffer = vec![0; 64 * 1024];
+        hash_range(&mut digest, &File::open(output.join(JOURNAL)).unwrap(), JOURNAL, 0, self.file.len(), &mut buffer);
+        initial_streams(output, &corpus, &record.stream_ends, &mut digest, &mut buffer);
+        record.append_to(&mut self.pending, digest);
+        self.file.record_batch(&self.pending);
+        self.pending.clear();
         self.file.sync();
     }
 
@@ -170,6 +208,7 @@ impl Journal {
         points: Option<&BTreeMap<String, u64>>,
         rows: &BTreeMap<&'static str, Value>,
     ) {
+        assert!(!self.publishing, "上次发布未完成");
         let mut digest = Sha256::new();
         for (&name, row) in rows {
             let stream = self.streams.get_mut(name).unwrap();
@@ -190,9 +229,7 @@ impl Journal {
                 record.stream_ends.insert(DICTIONARY.to_owned(), dict.len());
             }
         }
-        record.rows_sha256 = Some(format!("{:x}", digest.result()));
-        serde_json::to_writer(&mut self.pending, &record).unwrap();
-        self.pending.push(b'\n');
+        record.append_to(&mut self.pending, digest);
         self.count += 1;
         if self.count == JOURNAL_BATCH {
             self.sync();
@@ -200,9 +237,19 @@ impl Journal {
     }
 
     pub(super) fn sync(&mut self) {
+        self.publish(|file, pending| {
+            file.record_batch(pending);
+            file.sync();
+        });
+    }
+
+    fn publish(&mut self, write: impl FnOnce(&mut JsonLines, &[u8])) {
+        assert!(!self.publishing, "上次发布未完成");
         if self.count == 0 {
             return;
         }
+        // 部分写入或同步失败后无法确定已发布多少行，只允许重新打开并恢复。
+        self.publishing = true;
         // 先保证本批数据持久化，避免掉电时提交行先于被引用的输出落盘。
         // 同时提交各文件的同步请求，避免在同一块盘上逐个等待写屏障。
         std::thread::scope(|scope| {
@@ -211,36 +258,31 @@ impl Journal {
                 scope.spawn(move || stream.sync());
             }
         });
-        self.file.record_batch(&self.pending);
-        self.file.sync();
+        write(&mut self.file, &self.pending);
         self.pending.clear();
         self.dirty.clear();
         self.count = 0;
+        self.publishing = false;
     }
 }
 
 impl Drop for Journal {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
+        if !self.publishing && !std::thread::panicking() {
             self.sync();
         }
     }
 }
 
-pub(in crate::isarch::fuzz) fn recover_history(source: &Path) {
+fn recover_legacy(source: &Path) {
     let journal = source.join(JOURNAL);
     io::repair_jsonl(&journal, true);
-    let dictionary = source.join(DICTIONARY);
-    io::repair_jsonl(&dictionary, true);
+    for name in STREAMS.iter().chain(report::STREAMS) {
+        io::repair_jsonl(&source.join(name), false);
+    }
     let mut committed = BTreeSet::new();
     let mut streams = BTreeMap::new();
-    let mut records = read_lines::<FeedbackRecord>(&journal).peekable();
-    // 新目录和升级后的目录都有字典。仅纯旧目录允许给完整 JSON 补换行。
-    let legacy = !dictionary.try_exists().unwrap() && !records.peek().is_some_and(FeedbackRecord::is_checkpoint);
-    for name in STREAMS.iter().chain(report::STREAMS) {
-        io::repair_jsonl(&source.join(name), !legacy);
-    }
-    while let Some(record) = records.next_if(|record| !record.is_checkpoint()) {
+    for record in read_lines::<FeedbackRecord>(&journal) {
         assert!(record.stream_ends.is_empty(), "缺少初始提交位置");
         if let Some(id) = record.sample_id {
             assert!(committed.insert(id), "提交日志重复记录样本 {id}");
@@ -290,120 +332,116 @@ pub(in crate::isarch::fuzz) fn recover_history(source: &Path) {
             *expected = end;
         }
     }
-    let checkpoint = records.next();
     for (name, (_, original_len, expected, writer)) in streams {
-        if let Some(checkpoint) = &checkpoint {
-            assert_eq!(checkpoint.stream_ends[&name], expected, "{name} 升级前后提交位置不一致");
-        } else {
-            assert!(original_len <= expected, "{name} 存在未记录的完整行");
-        }
+        assert!(original_len <= expected, "{name} 存在未记录的完整行");
         if let Some(writer) = writer {
             writer.sync();
         }
     }
-    let Some(checkpoint) = checkpoint else { return };
-    assert!(checkpoint.rows.is_empty(), "初始提交位置混入旧格式输出");
-    let mut ends = checkpoint.stream_ends;
+}
+
+// 固定缓冲区同时处理大型初始语料和单次增量，不按日志中的偏移分配内存。
+fn hash_range(digest: &mut Sha256, file: &File, name: &str, mut start: u64, end: u64, buffer: &mut [u8]) {
+    while start < end {
+        let len = (end - start).min(buffer.len() as u64) as usize;
+        file.read_exact_at(&mut buffer[..len], start).unwrap_or_else(|err| panic!("{name} 读取 {start} 失败：{err}"));
+        digest.input(&buffer[..len]);
+        start += len as u64;
+        if start == end {
+            assert_eq!(buffer[len - 1], b'\n', "{name} 提交位置不在行尾");
+        }
+    }
+}
+
+fn initial_streams(
+    source: &Path,
+    corpus: &Path,
+    ends: &BTreeMap<String, u64>,
+    digest: &mut Sha256,
+    buffer: &mut [u8],
+) -> BTreeMap<&'static str, (File, u64)> {
     let mut files = BTreeMap::new();
     for name in STREAMS.iter().chain(report::STREAMS).copied().chain([DICTIONARY]) {
-        let path = source.join(name);
-        let file = match File::open(&path) {
-            Ok(file) => Some(file),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => panic!("打开 {} 失败：{error}", path.display()),
-        };
-        let len = file.as_ref().map_or(0, |file| file.metadata().unwrap().len());
+        let path = if name == CORPUS { corpus.to_owned() } else { source.join(name) };
+        let file = File::open(&path).unwrap_or_else(|err| panic!("打开 {} 失败：{err}", path.display()));
+        let len = file.metadata().unwrap().len();
         assert!(len >= ends[name], "{name} 缺少初始数据");
+        hash_range(digest, &file, name, 0, ends[name], buffer);
         files.insert(name, (file, len));
     }
     assert_eq!(files.len(), ends.len(), "未知初始输出流");
-    let mut bytes = Vec::new();
-    for mut record in records {
-        let id = record.sample_id.expect("提交日志缺少样本编号");
-        assert!(committed.insert(id), "提交日志重复记录样本 {id}");
+    files
+}
+
+pub(in crate::isarch::fuzz) fn recover_history(source: &Path) {
+    let journal = source.join(JOURNAL);
+    let dictionary = source.join(DICTIONARY);
+    if !journal.try_exists().unwrap() {
+        assert!(!dictionary.try_exists().unwrap(), "缺少提交日志");
+        return recover_legacy(source);
+    }
+    let mut reader = BufReader::new(File::open(&journal).unwrap());
+    let mut row = Vec::new();
+    let mut committed = BTreeSet::new();
+    let mut history = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut offset = 0;
+    let mut line = 0;
+    let mut ends = BTreeMap::new();
+    let mut files = BTreeMap::new();
+    loop {
+        row.clear();
+        reader.read_until(b'\n', &mut row).unwrap();
+        if !row.ends_with(b"\n") {
+            break;
+        }
+        line += 1;
+        offset += row.len() as u64;
+        let record: FeedbackRecord =
+            serde_json::from_slice(&row).unwrap_or_else(|err| panic!("{} 第 {line} 行损坏：{err}", journal.display()));
+        if let Some(id) = record.sample_id {
+            assert!(committed.insert(id), "提交日志重复记录样本 {id}");
+        }
+        if ends.is_empty() {
+            if !record.is_checkpoint() {
+                assert!(record.stream_ends.is_empty() && record.rows_sha256.is_none(), "缺少初始提交位置");
+                assert!(record.sample_id.is_some() || record.rows.is_empty(), "提交日志缺少样本编号");
+                history.input(&row);
+                continue;
+            }
+            assert!(record.rows.is_empty(), "初始提交位置混入旧格式输出");
+            files = initial_streams(source, &source.join(CORPUS), &record.stream_ends, &mut history, &mut buffer);
+            record.verify(&row, history.clone());
+            ends = record.stream_ends;
+            continue;
+        }
+        record.sample_id.expect("提交日志缺少样本编号");
         assert!(record.rows.is_empty() && !record.stream_ends.is_empty(), "提交日志格式冲突");
         let mut digest = Sha256::new();
         // 与写入顺序一致，普通流按文件名排序，新增字典项排在最后。
-        let dict = record.stream_ends.remove_entry(DICTIONARY);
-        for (name, end) in record.stream_ends.into_iter().chain(dict) {
-            let start = ends.get_mut(&name).expect("未知样本输出");
+        let dict = record.stream_ends.get_key_value(DICTIONARY);
+        for (name, &end) in record.stream_ends.iter().filter(|(name, _)| name.as_str() != DICTIONARY).chain(dict) {
+            let start = ends.get_mut(name).expect("未知样本输出");
             let (file, len) = &files[name.as_str()];
             assert!(end > *start && end <= *len, "{name} 提交位置 {end} 不连续或缺少已提交数据");
-            bytes.resize((end - *start).try_into().unwrap(), 0);
-            file.as_ref().unwrap().read_exact_at(&mut bytes, *start).unwrap();
-            assert_eq!(bytes.last(), Some(&b'\n'), "{name} 提交位置不在行尾");
-            digest.input(&bytes);
+            hash_range(&mut digest, file, name, *start, end, &mut buffer);
             *start = end;
         }
-        assert_eq!(record.rows_sha256.unwrap(), format!("{:x}", digest.result()), "样本 {id} 输出与日志不符");
+        record.verify(&row, digest);
     }
-    for (name, (_, len)) in files {
-        let end = ends[name];
-        if len > end {
-            let file = File::options().write(true).open(source.join(name)).unwrap();
-            // 截断本身可重复，后续提交会在引用新数据前同步该流。
-            file.set_len(end).unwrap();
+    if ends.is_empty() {
+        assert!(!dictionary.try_exists().unwrap(), "缺少初始提交位置");
+        return recover_legacy(source);
+    }
+    // 所有完整提交都通过验证后，才允许改动文件，包括日志自身的残行。
+    ends.insert(JOURNAL.to_owned(), offset);
+    let journal_len = reader.get_ref().metadata().unwrap().len();
+    for (name, len) in files.into_iter().map(|(name, (_, len))| (name, len)).chain([(JOURNAL, journal_len)]) {
+        if len > ends[name] {
+            File::options().write(true).open(source.join(name)).unwrap().set_len(ends[name]).unwrap();
         }
     }
 }
 
 #[cfg(test)]
-#[test]
-fn compact_journal_live_bytes_and_exact_points_across_batch() {
-    use serde_json::json;
-    let root = std::env::temp_dir().join(format!("compact-batch-{}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
-    let mut journal = Journal::open(&root, true);
-    journal.checkpoint(0);
-    let name = |id| {
-        format!("\x01f\x02../rtl/encarsia_boom_all30.sv\x01l\x02{id:05}\x01h\x02TOP.core.lsu.{}", "level.".repeat(24))
-    };
-    let base: BTreeMap<_, _> = (0..2048).map(|id| (name(id), 1)).collect();
-    let observation = |id: u64| match id {
-        0 => None,
-        1 | 256 => Some(BTreeMap::new()),
-        2 | 3 => Some(base.clone()),
-        _ => {
-            let mut map = base.clone();
-            map.remove(&name(id));
-            map.insert(name(0), id);
-            map.insert(name(2048 + id % 3), if id == 4 { u64::MAX } else { 0 });
-            Some(map)
-        }
-    };
-    let mut old_bytes = 0;
-    for id in 0..257 {
-        let points = observation(id);
-        let rows: BTreeMap<_, _> = STREAMS
-            .iter()
-            .chain(report::STREAMS)
-            .copied()
-            .filter(|&name| name != CORPUS && name != super::HW_ONLY_CORPUS)
-            .map(|name| (name, json!({"sample_id":id,"text":"测量"})))
-            .collect();
-        let old_rows =
-            rows.iter().map(|(&name, row)| (name.to_owned(), (journal.streams[name].len(), row.to_string()))).collect();
-        let old = FeedbackRecord { sample_id: Some(id), points, rows: old_rows, ..FeedbackRecord::default() };
-        old_bytes += serde_json::to_vec(&old).unwrap().len() + 1;
-        journal.commit(FeedbackRecord { sample_id: Some(id), ..FeedbackRecord::default() }, old.points.as_ref(), &rows);
-        if id == 255 {
-            assert_eq!(read_lines::<FeedbackRecord>(&root.join(JOURNAL)).count(), 257);
-        }
-    }
-    drop(journal);
-    recover_history(&root);
-    let mut table = PointTable::load(&root);
-    let mut records = read_lines::<FeedbackRecord>(&root.join(JOURNAL));
-    assert!(records.next().unwrap().is_checkpoint());
-    for id in 0..257 {
-        let mut record = records.next().unwrap();
-        assert_eq!(record.sample_id, Some(id));
-        assert!(record.rows.is_empty() && record.points.is_none());
-        assert_eq!(table.decode(&mut record), observation(id));
-    }
-    assert!(records.next().is_none());
-    assert_eq!(table.names.len(), 2051);
-    let bytes = |name| std::fs::metadata(root.join(name)).unwrap().len();
-    assert_eq!((old_bytes, bytes(JOURNAL), bytes(DICTIONARY)), (122_484_590, 152_788, 491_130));
-    std::fs::remove_dir_all(root).unwrap();
-}
+mod tests;

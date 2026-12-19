@@ -393,13 +393,13 @@ impl<'a> CampaignOutput<'a> {
             io::write_lines(&pending, corpus);
             let file = File::open(&pending).unwrap();
             file.sync_data().unwrap();
-            output.journal.checkpoint(file.metadata().unwrap().len());
+            output.journal.checkpoint(&options.output);
             std::fs::rename(pending, &path).expect("发布初始语料失败");
             File::open(&options.output).unwrap().sync_all().unwrap();
             output.journal.streams.insert(CORPUS, JsonLines::open(&path, true));
         } else if !checkpoint {
             // 旧目录升级时也要保护首条新提交之前的语料和未参与过提交的流。
-            output.journal.checkpoint(output.journal.streams[CORPUS].len());
+            output.journal.checkpoint(&options.output);
             File::open(&options.output).unwrap().sync_all().unwrap();
         }
         // 历史记录恢复属于启动阶段，停滞计时从恢复完成后开始。
