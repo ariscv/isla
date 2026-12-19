@@ -1295,7 +1295,7 @@ pub fn solve_state_main<'ir, B: BV>(
         return false;
     }
 
-    let samples =
+    let mut samples =
         match super::samples::SampleSession::new(sample_options, execution_config.path_merge.enumeration.as_ref()) {
             Ok(samples) => samples,
             Err(error) => {
@@ -1353,6 +1353,29 @@ pub fn solve_state_main<'ir, B: BV>(
         panic!("itrace: 使用 --itrace 时必须同时指定 --arch/-A 提供 IR 文件路径");
     }
 
+    let resolved_cache_dirs = if samples.path_cache.read.is_some() {
+        let encoding = samples.path_cache.encoding.unwrap();
+        match super::path_cache::discover_cache_dirs(&samples.path_cache.read_roots(), encoding) {
+            Ok(dirs) => dirs,
+            Err(error) => {
+                eprintln!("路径缓存发现失败：{error}");
+                return false;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    if clause_set.is_empty() && samples.fuzz.is_some() && !resolved_cache_dirs.is_empty() {
+        match super::path_cache::discover_manifest_clauses(&resolved_cache_dirs) {
+            Ok(derived) => clause_set.extend(derived),
+            Err(error) => {
+                eprintln!("从路径缓存推导 clause 失败：{error}");
+                return false;
+            }
+        }
+    }
+
     if clause_set.is_empty() {
         eprintln!("错误: 未指定任何要符号执行的 clause");
         eprintln!("请使用 --clause, --extension, --instruction-name 或 --all 指定");
@@ -1376,11 +1399,15 @@ pub fn solve_state_main<'ir, B: BV>(
         None
     };
     let num_clauses = clause_set.len();
-    let multi_cache_fuzz = !samples.path_cache.extra_reads.is_empty();
+    let multi_cache_fuzz = resolved_cache_dirs.len() > 1;
     if multi_cache_fuzz {
-        assert!(samples.fuzz.is_some(), "多次指定 --path-cache-read 仅支持 fuzz 模式");
+        assert!(samples.fuzz.is_some(), "多目录/多子句 --path-cache-read 仅支持 fuzz 模式");
     } else {
         assert!(!samples.path_cache.enabled() || num_clauses == 1, "缓存一次只能保存或恢复一个 clause");
+        if let Some(single_dir) = resolved_cache_dirs.first() {
+            samples.path_cache.read = Some(single_dir.clone());
+            samples.path_cache.extra_reads.clear();
+        }
     }
     log!(log::SYM_EXEC, &format!("solve_state: 共 {} 个 clause 待执行", num_clauses));
     let mut execution_options = solve_execution_options(&shared_state.symtab, execution_config);
@@ -1389,14 +1416,13 @@ pub fn solve_state_main<'ir, B: BV>(
 
     if multi_cache_fuzz {
         let session = samples.fuzz.as_ref().unwrap();
-        let primary = samples.path_cache.read.as_ref().unwrap();
         let mut cache = super::path_cache::Run::new(&samples.path_cache, "multi", session.output());
         let encoding = samples.path_cache.encoding.unwrap();
         let mut seen_clauses = std::collections::BTreeSet::new();
         let mut combined_pairs = Vec::new();
         let mut first_loaded: Option<super::path_cache::Loaded<B>> = None;
         let mut total_summary = super::solve_summary::SolveSummary::default();
-        for dir in std::iter::once(primary).chain(samples.path_cache.extra_reads.iter()) {
+        for dir in &resolved_cache_dirs {
             let mut loaded = super::path_cache::load_with_manifest_clause(
                 dir,
                 encoding,
