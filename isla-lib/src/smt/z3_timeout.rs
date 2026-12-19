@@ -520,6 +520,35 @@ pub fn with_interruptible_timeout<T>(limit: Duration, f: impl FnOnce() -> T) -> 
     f()
 }
 
+/// Same as `with_interruptible_timeout`, but converts soft-timeout interruptions
+/// (including `ProgramStopped` emitted by internal `program_call` helpers when
+/// `!program_control::stopping()`, `DeferredQuery`, `Unproven`, and `Z3Timeout`)
+/// into `Ok(None)` so callers never mistake a per-query soft timeout for a
+/// global campaign stop.
+pub fn with_interruptible_query<T>(
+    limit: Duration,
+    f: impl FnOnce() -> Result<Option<T>, crate::error::ExecError>,
+) -> Result<Option<T>, crate::error::ExecError> {
+    with_interruptible_timeout(limit, || match f() {
+        Ok(v) => Ok(v),
+        Err(crate::error::ExecError::ProgramStopped | crate::error::ExecError::Smt(SmtError::ProgramStopped))
+            if !crate::executor::program_control::stopping() =>
+        {
+            Ok(None)
+        }
+        Err(
+            crate::error::ExecError::Unproven(_)
+            | crate::error::ExecError::Smt(
+                SmtError::Z3Timeout(_)
+                | SmtError::DeferredQuery { .. }
+                | SmtError::Z3ResourceExhausted(_)
+                | SmtError::Z3Unknown(_),
+            ),
+        ) => Ok(None),
+        Err(e) => Err(e),
+    })
+}
+
 pub(super) fn soft_deadline_expired() -> bool {
     SOFT_QUERY_DEADLINE.get().is_some_and(|d| Instant::now() >= d.until)
 }

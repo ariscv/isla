@@ -106,7 +106,7 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
                 .generate_cross_path(&self.path.path, &mut solver, self.shared, parent, target, &mut || rng.next_u64())
         };
         let changed = match smt_timeout {
-            Some(limit) => isla_lib::smt::with_interruptible_timeout(limit, run_query)?,
+            Some(limit) => isla_lib::smt::with_interruptible_query(limit, run_query)?,
             None => run_query()?,
         };
         if std::env::var_os("ISLA_MUTATION_PROFILE").is_some() {

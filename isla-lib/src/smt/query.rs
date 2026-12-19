@@ -2494,6 +2494,14 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn interruptible_query_converts_soft_program_stopped_into_ok_none() {
+        let res = z3_timeout::with_interruptible_query::<()>(Duration::from_millis(5), || {
+            Err(crate::error::ExecError::Smt(SmtError::ProgramStopped))
+        });
+        assert!(matches!(res, Ok(None)), "soft-timeout ProgramStopped must map to Ok(None), got {res:?}");
+    }
+
+    #[test]
     fn flat_shared_store_chain_uses_native_arrays_or_declines_expansion() {
         if !backend_child("smt::query::tests::flat_shared_store_chain_uses_native_arrays_or_declines_expansion") {
             return;
