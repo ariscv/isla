@@ -223,6 +223,7 @@ pub(super) struct CampaignOutput<'a> {
     pub(super) campaign_started: Instant,
     pub(super) attempts: usize,
     pub(super) certified: usize,
+    last_emitted_scores: Option<Vec<f64>>,
 }
 
 impl<'a> CampaignOutput<'a> {
@@ -355,6 +356,7 @@ impl<'a> CampaignOutput<'a> {
             campaign_started,
             attempts: 0,
             certified: 0,
+            last_emitted_scores: None,
         };
 
         let mut checkpoint = false;
@@ -517,7 +519,10 @@ impl<'a> CampaignOutput<'a> {
                 .as_ref()
                 .filter(|_| (static_actual_class.is_some() || path_jump_active) && can_admit && effective)
                 .map(|row| {
-                    let mut sample = serde_json::from_value::<Sample>(row["sample"].clone()).unwrap();
+                    let mut sample = input
+                        .judged_sample
+                        .clone()
+                        .unwrap_or_else(|| serde_json::from_value::<Sample>(row["sample"].clone()).unwrap());
                     if sample.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
                         assert!(input.sample.shadow.as_ref().is_some_and(|s| {
                             s.is_live_prefix()
@@ -535,13 +540,6 @@ impl<'a> CampaignOutput<'a> {
         let hw_only_class = input.parent_entry.filter(|_| input.hardware_only).map(|(p, _)| p);
         let hw_only_sample = (hw_only_class.is_some() && can_admit && effective)
             .then(|| (input.sample.clone(), corpus::input_key(&input.sample)));
-        let admitted_flush_slots = if schedule.state.lock().unwrap().shadow_enabled {
-            certified_sample
-                .as_ref()
-                .map_or(ShadowSlots::Unreplayable, |(sample, _)| ShadowSlots::inspect(sample, self.replay_isa))
-        } else {
-            ShadowSlots::Unreplayable
-        };
 
         let mut live_gain = None;
         let (added, new_coverage, scores, data_obs) = {
@@ -731,7 +729,11 @@ impl<'a> CampaignOutput<'a> {
                     state.keys.insert(*key).then(|| {
                         let origin = if regression { "known_bug_seed" } else { "novel" };
                         let id = format!("mutant:{index}");
-                        let slots = if is_hw_only { ShadowSlots::Unreplayable } else { admitted_flush_slots };
+                        let slots = if is_hw_only || !state.shadow_enabled {
+                            ShadowSlots::Unreplayable
+                        } else {
+                            ShadowSlots::inspect(sample, self.replay_isa)
+                        };
                         let parent_smt_eligible = input
                             .parent_entry
                             .and_then(|(p, e)| state.entries.get(p).and_then(|v| v.get(e)))
@@ -770,25 +772,55 @@ impl<'a> CampaignOutput<'a> {
                         (sample.clone(), id, origin, is_hw_only)
                     })
                 });
+            let prev_round = state.rounds.completed;
             if effective {
                 state.rounds.complete(cluster_id);
                 state.progress.record(new_coverage != 0, new_bug, Instant::now());
             } else if !cancelled {
                 state.progress.invalid_attempt();
             }
-            let before = state.weighted.as_ref().map(|scheduler| scheduler.scores.clone());
-            state.update_scores(classes);
-            let scores = state
-                .weighted
-                .as_ref()
-                .filter(|scheduler| before.as_ref() != Some(&scheduler.scores))
-                .map(|scheduler| scheduler.scores.clone());
+            let global_score_changed = state.rounds.completed != prev_round
+                || was_new_dynamic_class
+                || (effective && state.prior_tracker.is_enabled())
+                || (new_coverage != 0 && state.feedback.mode.is_vector())
+                || (new_coverage != 0 && state.feedback.model.is_some());
+            if global_score_changed {
+                state.update_scores(classes);
+            } else {
+                if let Some(class) = actual_class {
+                    state.update_class_score(class, classes);
+                }
+                if let Some((parent, _)) = input.parent_entry {
+                    if Some(parent) != actual_class {
+                        state.update_class_score(parent, classes);
+                    }
+                }
+            }
+            let emit_scores = added.is_some()
+                || new_coverage != 0
+                || new_bug
+                || was_new_dynamic_class
+                || state.rounds.completed != prev_round
+                || (self.attempts & 15) == 0;
+            let scores = state.weighted.as_ref().filter(|_| emit_scores).and_then(|scheduler| {
+                if self.last_emitted_scores.as_ref() != Some(&scheduler.scores) {
+                    Some(scheduler.scores.clone())
+                } else {
+                    None
+                }
+            });
             schedule.stop_if_ready(&state, options, classes);
             (added, new_coverage, scores, data_obs)
         };
+        if let Some(ref scores) = scores {
+            self.last_emitted_scores = Some(scores.clone());
+        }
 
         let certified_row = input.judged.as_ref().filter(|_| !input.hardware_only);
-        let mut rows = self.report.rows(&input.sample, &input.record, certified_row);
+        let typed_certified = (!input.hardware_only)
+            .then(|| certified_sample.as_ref().map(|(s, _)| s).or(input.judged_sample.as_ref()))
+            .flatten();
+        let mut rows = self.report.rows(&input.sample, &input.record, certified_row, typed_certified);
         if let Some((sample, id, origin, is_hw_only)) = added {
             if is_hw_only {
                 // 硬件专用变异样本仅归档写入独立文件，不参与正式 SMT 恢复，严禁污染 corpus.jsonl。

@@ -207,3 +207,36 @@ fn invalid_attempts_do_not_consume_alu_novelty_or_rounds_across_journal_batches(
     assert_eq!(summary("corpus-lineage.json")["origins"][0]["children_executed"], 2);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn worker_prefetches_verilator_coverage_dat_before_returning_to_consumer() {
+    let _lock = super::SIGNAL_TEST_LOCK.lock().unwrap();
+    let root = std::env::temp_dir().join(format!("isla-worker-cov-prefetch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let dat_path = root.join("coverage.dat");
+    std::fs::write(
+        &dat_path,
+        "# SystemC::Coverage-3\nC '\x01t\x02line\x01h\x02top.alu.add' 7\nC '\x01t\x02toggle\x01h\x02top.alu.zero' 3\n",
+    )
+    .unwrap();
+    let dat_for_worker = dat_path.clone();
+    let mut exec = super::DifftestExecutor::spawn(1, move |index, sample, _| {
+        let mut res = ExecutionResult::new(index, mock_comparison(index, sample.sample_id, "agree"));
+        res.coverage_file = Some(dat_for_worker.clone());
+        res
+    });
+    assert!(exec.submit_one(0, super::super::tests::example_sample()));
+    let (idx, res) = exec.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    let mut res = res.unwrap();
+    assert_eq!(idx, 0);
+    // Worker 线程已提前完成解析并清理文件，消费线程无需再做磁盘 I/O
+    assert!(res.coverage_file.is_none());
+    assert!(res.parsed_coverage.is_some());
+    assert!(!dat_path.exists());
+    let points = res.read_coverage().unwrap();
+    assert_eq!(points.len(), 2);
+    assert_eq!(points["\x01t\x02line\x01h\x02top.alu.add"], 7);
+    assert_eq!(points["\x01t\x02toggle\x01h\x02top.alu.zero"], 3);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -146,7 +146,13 @@ impl<'a> ReportWriter<'a> {
         }
     }
 
-    pub(super) fn rows(&self, sample: &Sample, record: &Value, row: Option<&Value>) -> BTreeMap<&'static str, Value> {
+    pub(super) fn rows(
+        &self,
+        sample: &Sample,
+        record: &Value,
+        row: Option<&Value>,
+        certified_sample: Option<&Sample>,
+    ) -> BTreeMap<&'static str, Value> {
         let parent = if let Some(identity) = record["parent_corpus_entry"].get("identity") {
             Some(serde_json::from_value::<ClassIdentity>(identity.clone()).unwrap())
         } else if let (Some(path), Some(class_id)) =
@@ -181,8 +187,12 @@ impl<'a> ReportWriter<'a> {
         };
         let result = row.map(|row| &row["sample"]["result"]);
         let cause = self.isa.zip(row).and_then(|(isa, row)| {
-            let certified = serde_json::from_value(row["sample"].clone()).expect("认证样本 JSON 损坏");
-            isa.expected_outcome(&certified).ok()?.trap_cause()
+            if let Some(certified) = certified_sample {
+                isa.expected_outcome(certified).ok()?.trap_cause()
+            } else {
+                let certified = serde_json::from_value(row["sample"].clone()).expect("认证样本 JSON 损坏");
+                isa.expected_outcome(&certified).ok()?.trap_cause()
+            }
         });
         let ledger = json!({"scene":self.scene,"sample_id":sample.sample_id,
             "mutant":format!("mutant-{:04}",sample.sample_id),"operator":record["operator"],
@@ -262,7 +272,7 @@ pub(super) fn write(
         .map(|&name| (name, JsonLines::open(&options.output.join(name), false)))
         .collect::<BTreeMap<_, _>>();
     for ((sample, record), row) in samples.iter().zip(records).zip(judged) {
-        let rows = writer.rows(sample, record, row.as_ref());
+        let rows = writer.rows(sample, record, row.as_ref(), None);
         writer.accumulate(&rows["ledger.jsonl"]);
         for (name, row) in rows {
             streams.get_mut(name).unwrap().record(&row);

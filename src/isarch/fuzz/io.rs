@@ -73,14 +73,19 @@ impl JsonLines {
 
     pub fn record_text(&mut self, row: &str) {
         writeln!(self.writer, "{row}").unwrap();
-        self.writer.flush().unwrap();
         self.len += row.len() as u64 + 1;
+    }
+
+    pub fn flush(&mut self) {
+        self.writer.flush().unwrap();
     }
 
     pub fn record_batch(&mut self, rows: &[u8]) {
         assert_eq!(rows.last(), Some(&b'\n'));
+        if !self.writer.buffer().is_empty() {
+            self.writer.flush().unwrap();
+        }
         // 批次已经在内存中拼好。直接写文件，避免部分写入失败后 BufWriter 析构时重试。
-        assert!(self.writer.buffer().is_empty());
         self.writer.get_mut().write_all(rows).unwrap();
         self.len += rows.len() as u64;
     }

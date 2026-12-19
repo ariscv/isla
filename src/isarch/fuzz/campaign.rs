@@ -822,112 +822,116 @@ impl Schedule {
         }
     }
 
+    fn compute_class_score(&self, index: usize, class: &ClassIdentity) -> f64 {
+        #[cfg(feature = "fuzz-drvfuzz")]
+        let drvfuzz_only = self.drvfuzz_mode.is_only();
+        #[cfg(not(feature = "fuzz-drvfuzz"))]
+        let drvfuzz_only = false;
+        #[cfg(feature = "fuzz-divefuzz")]
+        let divefuzz_only = self.divefuzz_mode.is_only();
+        #[cfg(not(feature = "fuzz-divefuzz"))]
+        let divefuzz_only = false;
+        #[cfg(feature = "fuzz-simfuzz")]
+        let simfuzz_only = self.simfuzz_mode.is_only();
+        #[cfg(not(feature = "fuzz-simfuzz"))]
+        let simfuzz_only = false;
+        let (known, unknown) = self.findings[index];
+        let score = if simfuzz_only {
+            #[cfg(feature = "fuzz-simfuzz")]
+            {
+                self.simfuzz_tracker.class_energy(index)
+            }
+            #[cfg(not(feature = "fuzz-simfuzz"))]
+            {
+                1.0
+            }
+        } else if divefuzz_only {
+            #[cfg(feature = "fuzz-divefuzz")]
+            {
+                self.divefuzz_cache.class_energy(index)
+            }
+            #[cfg(not(feature = "fuzz-divefuzz"))]
+            {
+                1.0
+            }
+        } else if drvfuzz_only {
+            1.0
+        } else {
+            let base = self.feedback.model.as_ref().map_or(1.0, |model| model.score(class, known, unknown));
+            #[cfg(feature = "fuzz-divefuzz")]
+            let mult =
+                if self.divefuzz_mode.is_hybrid() { self.divefuzz_cache.class_energy_multiplier(index) } else { 1.0 };
+            #[cfg(not(feature = "fuzz-divefuzz"))]
+            let mult = 1.0;
+            #[cfg(feature = "fuzz-simfuzz")]
+            let sim_mult =
+                if self.simfuzz_mode.is_hybrid() { self.simfuzz_tracker.class_energy_multiplier(index) } else { 1.0 };
+            #[cfg(not(feature = "fuzz-simfuzz"))]
+            let sim_mult = 1.0;
+            base * mult * sim_mult
+        };
+        let flush_boost = if !simfuzz_only
+            && !drvfuzz_only
+            && !divefuzz_only
+            && self.shadow_enabled
+            && self.entries[index].iter().any(|e| e.shadow_choices() != (false, false))
+        {
+            2.5
+        } else {
+            1.0
+        };
+        let dag_boost = self.dag_rarity_proximity_multiplier(index, class);
+        let prior_boost = if !simfuzz_only && !divefuzz_only && !drvfuzz_only {
+            let cat = self.class_priors.get(index).copied().unwrap_or_default();
+            self.prior_tracker.weight(cat)
+        } else {
+            1.0
+        };
+        if self.feedback.mode.is_vector() && !simfuzz_only && !divefuzz_only && !drvfuzz_only {
+            let w = self.feedback.dim_weights();
+            let direct_energy: f64 = w.iter().zip(&self.class_vector_gain[index]).map(|(wd, gd)| wd * gd).sum();
+            let entry_energy: f64 = self.entries[index]
+                .iter()
+                .map(|entry| {
+                    w.iter().zip(&entry.children_vector_gain).map(|(wd, gd)| wd * gd).sum::<f64>()
+                        + (entry.children_new_disagreements as f64) * 2.0
+                })
+                .sum();
+            let combined_energy = 0.5 * (direct_energy + entry_energy);
+            let vec_mult = 1.0 + (1.0 + combined_energy).ln();
+            let stagnant_rounds = self.rounds.completed.saturating_sub(self.last_vector_gain_round[index]);
+            let decay = if stagnant_rounds >= 1 { (-0.25 * (stagnant_rounds as f64)).exp().max(0.25) } else { 1.0 };
+            score * vec_mult * decay * flush_boost * dag_boost * prior_boost
+        } else {
+            let reward = self.entries[index]
+                .iter()
+                .map(|entry| entry.children_novel_buckets + entry.children_new_disagreements)
+                .sum::<usize>();
+            score * (1.0 + (reward.min(8) as f64) / 8.0) * flush_boost * dag_boost * prior_boost
+        }
+    }
+
+    fn update_class_score(&mut self, index: usize, classes: &[ClassIdentity]) {
+        if let Some(model) = self.feedback.model.as_mut() {
+            model.round = self.rounds.completed;
+        }
+        if self.weighted.is_some() {
+            let active_classes = if self.classes.is_empty() { classes } else { self.classes.as_slice() };
+            let score = self.compute_class_score(index, &active_classes[index]);
+            self.weighted.as_mut().unwrap().set_score(index, score);
+        }
+    }
+
     fn update_scores(&mut self, classes: &[ClassIdentity]) {
         if let Some(model) = self.feedback.model.as_mut() {
             model.round = self.rounds.completed;
         }
         if self.weighted.is_some() {
-            #[cfg(feature = "fuzz-drvfuzz")]
-            let drvfuzz_only = self.drvfuzz_mode.is_only();
-            #[cfg(not(feature = "fuzz-drvfuzz"))]
-            let drvfuzz_only = false;
-            #[cfg(feature = "fuzz-divefuzz")]
-            let divefuzz_only = self.divefuzz_mode.is_only();
-            #[cfg(not(feature = "fuzz-divefuzz"))]
-            let divefuzz_only = false;
-            #[cfg(feature = "fuzz-simfuzz")]
-            let simfuzz_only = self.simfuzz_mode.is_only();
-            #[cfg(not(feature = "fuzz-simfuzz"))]
-            let simfuzz_only = false;
             let active_classes = if self.classes.is_empty() { classes } else { self.classes.as_slice() };
             let scores = active_classes
                 .iter()
-                .zip(&self.findings)
                 .enumerate()
-                .map(|(index, (class, (known, unknown)))| {
-                    let score = if simfuzz_only {
-                        #[cfg(feature = "fuzz-simfuzz")]
-                        {
-                            self.simfuzz_tracker.class_energy(index)
-                        }
-                        #[cfg(not(feature = "fuzz-simfuzz"))]
-                        {
-                            1.0
-                        }
-                    } else if divefuzz_only {
-                        #[cfg(feature = "fuzz-divefuzz")]
-                        {
-                            self.divefuzz_cache.class_energy(index)
-                        }
-                        #[cfg(not(feature = "fuzz-divefuzz"))]
-                        {
-                            1.0
-                        }
-                    } else if drvfuzz_only {
-                        1.0
-                    } else {
-                        let base =
-                            self.feedback.model.as_ref().map_or(1.0, |model| model.score(class, *known, *unknown));
-                        #[cfg(feature = "fuzz-divefuzz")]
-                        let mult = if self.divefuzz_mode.is_hybrid() {
-                            self.divefuzz_cache.class_energy_multiplier(index)
-                        } else {
-                            1.0
-                        };
-                        #[cfg(not(feature = "fuzz-divefuzz"))]
-                        let mult = 1.0;
-                        #[cfg(feature = "fuzz-simfuzz")]
-                        let sim_mult = if self.simfuzz_mode.is_hybrid() {
-                            self.simfuzz_tracker.class_energy_multiplier(index)
-                        } else {
-                            1.0
-                        };
-                        #[cfg(not(feature = "fuzz-simfuzz"))]
-                        let sim_mult = 1.0;
-                        base * mult * sim_mult
-                    };
-                    let flush_boost = if !simfuzz_only
-                        && !drvfuzz_only
-                        && !divefuzz_only
-                        && self.shadow_enabled
-                        && self.entries[index].iter().any(|e| e.shadow_choices() != (false, false))
-                    {
-                        2.5
-                    } else {
-                        1.0
-                    };
-                    let dag_boost = self.dag_rarity_proximity_multiplier(index, class);
-                    let prior_boost = if !simfuzz_only && !divefuzz_only && !drvfuzz_only {
-                        let cat = self.class_priors.get(index).copied().unwrap_or_default();
-                        self.prior_tracker.weight(cat)
-                    } else {
-                        1.0
-                    };
-                    if self.feedback.mode.is_vector() && !simfuzz_only && !divefuzz_only && !drvfuzz_only {
-                        let w = self.feedback.dim_weights();
-                        let direct_energy: f64 =
-                            w.iter().zip(&self.class_vector_gain[index]).map(|(wd, gd)| wd * gd).sum();
-                        let entry_energy: f64 = self.entries[index]
-                            .iter()
-                            .map(|entry| {
-                                w.iter().zip(&entry.children_vector_gain).map(|(wd, gd)| wd * gd).sum::<f64>()
-                                    + (entry.children_new_disagreements as f64) * 2.0
-                            })
-                            .sum();
-                        let combined_energy = 0.5 * (direct_energy + entry_energy);
-                        let vec_mult = 1.0 + (1.0 + combined_energy).ln();
-                        let stagnant_rounds = self.rounds.completed.saturating_sub(self.last_vector_gain_round[index]);
-                        let decay =
-                            if stagnant_rounds >= 1 { (-0.25 * (stagnant_rounds as f64)).exp().max(0.25) } else { 1.0 };
-                        score * vec_mult * decay * flush_boost * dag_boost * prior_boost
-                    } else {
-                        let reward = self.entries[index]
-                            .iter()
-                            .map(|entry| entry.children_novel_buckets + entry.children_new_disagreements)
-                            .sum::<usize>();
-                        score * (1.0 + (reward.min(8) as f64) / 8.0) * flush_boost * dag_boost * prior_boost
-                    }
-                })
+                .map(|(index, class)| self.compute_class_score(index, class))
                 .collect();
             self.weighted.as_mut().unwrap().set_scores(scores);
         }
@@ -1192,6 +1196,7 @@ struct Preparation {
 
 struct Prepared {
     sample: Sample,
+    judged_sample: Option<Sample>,
     record: Value,
     judged: Option<Value>,
     certificate: Option<Value>,
@@ -1206,6 +1211,9 @@ struct Prepared {
 impl Prepared {
     fn assign_sample_id(&mut self, sample_id: u64) {
         self.sample.sample_id = sample_id;
+        if let Some(judged_sample) = &mut self.judged_sample {
+            judged_sample.sample_id = sample_id;
+        }
         self.record["sample_id"] = json!(sample_id);
         for row in [&mut self.judged, &mut self.certificate].into_iter().flatten() {
             row["sample_id"] = json!(sample_id);
@@ -1349,7 +1357,11 @@ fn consume(
                         match (hardware.as_mut(), &submission.input.judged, submission.input.hardware_only) {
                             (Some(hardware), Some(row), false) => {
                                 assert!(submission.input.certificate.is_some(), "正式 SMT 样本上硬件前必须认证");
-                                let mut sample: Sample = serde_json::from_value(row["sample"].clone()).unwrap();
+                                let mut sample: Sample = submission
+                                    .input
+                                    .judged_sample
+                                    .clone()
+                                    .unwrap_or_else(|| serde_json::from_value(row["sample"].clone()).unwrap());
                                 if sample.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
                                     assert!(submission
                                         .input
@@ -2624,6 +2636,7 @@ pub(super) fn run<B: BV>(
                         });
                         let extraction = extraction_started.elapsed();
                         let input = Prepared {
+                            judged_sample: Some(candidate.clone()),
                             sample: candidate,
                             record: job.record,
                             judged: Some(row.clone()),
@@ -2707,6 +2720,7 @@ pub(super) fn run<B: BV>(
                             job.record["sample_provenance"] = json!("hardware_only");
                             let input = Prepared {
                                 sample: candidate,
+                                judged_sample: None,
                                 record: job.record,
                                 judged: None,
                                 certificate: None,
@@ -2795,6 +2809,7 @@ pub(super) fn run<B: BV>(
                             let attributed_arm = mab_arm.filter(|&a| a == super::mab::MutationArm::SdModel);
                             let input = Prepared {
                                 sample: candidate,
+                                judged_sample: None,
                                 record: job.record,
                                 judged: None,
                                 certificate: None,
@@ -2891,6 +2906,7 @@ pub(super) fn run<B: BV>(
                             let attributed_arm = mab_arm.filter(|&a| a == super::mab::MutationArm::SimFuzz);
                             let input = Prepared {
                                 sample: candidate,
+                                judged_sample: None,
                                 record: job.record,
                                 judged: None,
                                 certificate: None,
@@ -3281,14 +3297,15 @@ pub(super) fn run<B: BV>(
                     if schedule.producer_stop.requested() || difftest::cancelled_requested() {
                         break;
                     }
-                    let (mut judged, direct_certified) = if let Some(in_place) = in_place_judged {
+                    let (mut judged, mut judged_sample, direct_certified) = if let Some(in_place) = in_place_judged {
                         let prelude_isa = replay_isa.or_else(|| target.sample_isa());
                         super::corpus::validate_sample_prelude(&sample, prelude_isa, true)
                             .expect("原地认证样本前导校验失败");
+                        let typed_sample = in_place.sample.clone();
                         let mut row = serde_json::to_value(in_place).unwrap();
                         row["clause_id"] = json!(&sample.clause_id);
                         super::io::canonical_coordinates(&mut row);
-                        (Some(row), !options.certify_all)
+                        (Some(row), Some(typed_sample), !options.certify_all)
                     } else {
                         let direct_certified = options.difftest.is_some() && !options.certify_all;
                         let classification_started = Instant::now();
@@ -3301,7 +3318,9 @@ pub(super) fn run<B: BV>(
                         let Some(judged) = judged else {
                             break;
                         };
-                        (judged, direct_certified)
+                        let typed_sample =
+                            judged.as_ref().map(|j| serde_json::from_value::<Sample>(j["sample"].clone()).unwrap());
+                        (judged, typed_sample, direct_certified)
                     };
                     let actual = judged.as_ref().map(|row| directory.identity(&options.scenario, row));
                     record["actual_identity"] = json!(actual);
@@ -3309,20 +3328,16 @@ pub(super) fn run<B: BV>(
                         assert_eq!(record["target_identity"], json!(actual), "求解器 mutant 未命中目标类");
                     }
                     let extraction = Instant::now();
-                    let concrete_sample: Option<Sample> = (selection.enabled("model_semantic")
-                        || selection.enabled("data_diversity"))
-                    .then(|| judged.as_ref().map(|j| serde_json::from_value(j["sample"].clone()).unwrap()))
-                    .flatten();
                     let feature = actual.as_ref().filter(|_| selection.enabled("model_semantic")).map(|identity| {
                         super::feedback::extract(
-                            concrete_sample.as_ref().unwrap(),
+                            judged_sample.as_ref().unwrap(),
                             identity,
                             isa.expect("模型覆盖需要指令集实现"),
                         )
                     });
                     let data_obs = selection
                         .enabled("data_diversity")
-                        .then(|| concrete_sample.as_ref().map(DataObservation::from_sample))
+                        .then(|| judged_sample.as_ref().map(DataObservation::from_sample))
                         .flatten();
                     let novel = {
                         let guard = schedule.state.lock().unwrap();
@@ -3390,6 +3405,11 @@ pub(super) fn run<B: BV>(
                             &mut certificate,
                             replay_isa,
                         );
+                        if inherited {
+                            if let Some(js) = &mut judged_sample {
+                                js.shadow.clone_from(&sample.shadow);
+                            }
+                        }
                         if !schedule.claim_candidate(&sample, identity.path_signature) {
                             preparation.duplicates += 1;
                             continue;
@@ -3400,13 +3420,17 @@ pub(super) fn run<B: BV>(
                         }
                     }
                     if let Some(identity) = &actual {
-                        let class_id = directory.classes.get(identity).map(|(id, _)| id);
+                        let class_id = directory.classes.get(identity).map(|(id, _)| *id);
+                        if let Some(js) = &mut judged_sample {
+                            js.class_id = class_id;
+                        }
                         for row in [&mut judged, &mut certificate].into_iter().flatten() {
                             row["sample"]["class_id"] = json!(class_id);
                         }
                     }
                     let input = Prepared {
                         sample,
+                        judged_sample,
                         record,
                         judged,
                         certificate,

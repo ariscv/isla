@@ -38,7 +38,8 @@ fn prepared_for_reassignment(sample_id: u64) -> Prepared {
     sample.sample_id = sample_id;
     let row = json!({"sample_id":sample_id,"sample":sample});
     Prepared {
-        sample: serde_json::from_value(row["sample"].clone()).unwrap(),
+        judged_sample: Some(sample.clone()),
+        sample,
         record: json!({"sample_id":sample_id}),
         judged: Some(row.clone()),
         certificate: Some(row),
@@ -624,6 +625,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
         let index = sample.sample_id as usize;
         let row = json!({"sample_id":sample.sample_id,"sample":sample,"clause_id":sample.clause_id,"path_signature":123,"guard_vector":"0"});
         let input = Prepared {
+            judged_sample: Some(sample.clone()),
             sample,
             record: json!({"operator":"given","actual_certified":true,"actual_identity":identity}),
             judged: Some(row.clone()),
@@ -1330,6 +1332,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         sender
             .send(Submission {
                 input: Prepared {
+                    judged_sample: Some(sample.clone()),
                     sample,
                     record,
                     judged: Some(row.clone()),
@@ -1915,6 +1918,7 @@ fn record_feedback_cases(
             &schedule,
             Submission {
                 input: Prepared {
+                    judged_sample: Some(sample.clone()),
                     sample,
                     record,
                     judged: Some(row.clone()),
