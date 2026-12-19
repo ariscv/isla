@@ -110,7 +110,7 @@ pub(super) fn serial_exit(port: u32, control_offset: u32, stop: u32) -> String {
 pub(super) enum ExitProtocol {
     Selected { dut_exit: String, store: &'static str, entry_offset: u64, linker_name: &'static str, putc: u64 },
     Htif { linker_name: &'static str },
-    Tsi,
+    Tsi { putchar_evidence: bool },
 }
 
 pub(super) fn prepare_case(case: &GeneratedCase, mut harness: riscv::Harness, exit: ExitProtocol) -> PreparedCase {
@@ -135,10 +135,13 @@ pub(super) fn prepare_case(case: &GeneratedCase, mut harness: riscv::Harness, ex
     exits.push_str("init_trap:\n    j fail_init\n_exit:\n");
 
     let hardware_only = matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. });
-    let tsi = matches!(exit, ExitProtocol::Tsi);
+    let (tsi, tsi_putchar) = match exit {
+        ExitProtocol::Tsi { putchar_evidence } => (true, putchar_evidence),
+        _ => (false, false),
+    };
     let putc = match &exit {
         ExitProtocol::Selected { putc, .. } => *putc,
-        ExitProtocol::Htif { .. } | ExitProtocol::Tsi => 0,
+        ExitProtocol::Htif { .. } | ExitProtocol::Tsi { .. } => 0,
     };
     if hardware_only || tsi {
         let layout = EvidenceLayout::new(case);
@@ -149,7 +152,7 @@ pub(super) fn prepare_case(case: &GeneratedCase, mut harness: riscv::Harness, ex
             (words - 1) * 8
         )
         .unwrap();
-        if rv32 || tsi {
+        if rv32 || (tsi && !tsi_putchar) {
             let text_bytes = if tsi && !rv32 && hardware_only { words * 20 + 16 } else { words * 16 + 16 };
             writeln!(
                 harness.snapshot,
@@ -157,7 +160,7 @@ pub(super) fn prepare_case(case: &GeneratedCase, mut harness: riscv::Harness, ex
             )
             .unwrap();
         }
-        write_hardware_evidence(&mut exits, &layout, hardware_only, tsi, putc);
+        write_hardware_evidence(&mut exits, &layout, hardware_only, tsi, tsi_putchar, putc);
     }
     let (entry_offset, linker_name) = match exit {
         ExitProtocol::Selected { dut_exit, store, entry_offset, linker_name, .. } => {
@@ -177,7 +180,7 @@ pub(super) fn prepare_case(case: &GeneratedCase, mut harness: riscv::Harness, ex
             .unwrap();
             (0, linker_name)
         }
-        ExitProtocol::Tsi => {
+        ExitProtocol::Tsi { .. } => {
             writeln!(
                 exits,
                 "    la t0, tohost\n    li a1, {}\n    sd a1, 0(t0)\n1:  j 1b\nevidence_write_fail:\n    la t0, tohost\n    li a1, {}\n    sd a1, 0(t0)\n2:  j 2b",
@@ -747,7 +750,14 @@ pub(super) fn parse_hardware_evidence(log: &str) -> Option<Vec<u64>> {
         .collect()
 }
 
-fn write_hardware_evidence(exits: &mut String, layout: &EvidenceLayout, hardware_only: bool, tsi: bool, putc: u64) {
+fn write_hardware_evidence(
+    exits: &mut String,
+    layout: &EvidenceLayout,
+    hardware_only: bool,
+    tsi: bool,
+    tsi_putchar: bool,
+    putc: u64,
+) {
     let (load, store, slot) = if layout.rv32 { ("lw", "sw", 4) } else { ("ld", "sd", 8) };
     writeln!(exits, "    la s4, hardware_evidence\n    {store} a0, 8(s4)\n    li s5, 2").unwrap();
     if hardware_only {
@@ -863,7 +873,7 @@ evidence_done:
         );
         return;
     }
-    if tsi {
+    if tsi && !tsi_putchar {
         // Chipyard SimTSI 每次逐字节 HTIF putchar 约耗时 ~1000 周期；改为单次 HTIF SYS_write(1, buf, len)
         // 批量写出，并在 hardware_only 模式下采用无损稀疏十六进制编码跳过零字，消除 27x 吞吐瓶颈。
         if hardware_only {
