@@ -298,6 +298,7 @@ fn classify_with<B: BV>(
         if !input.clause_id.is_empty() && input.clause_id != path.clause_id {
             continue;
         }
+        let mut candidate: Option<isla_lib::executor::samples::JudgedSample> = None;
         let mut visit =
             |solver: &mut Solver<B>| {
                 let consume = |sample: &mut Sample, model: &mut isla_lib::smt::Model<B>| {
@@ -341,32 +342,7 @@ fn classify_with<B: BV>(
                             row.sample.post_registers.get_mut(name).unwrap().clone_from(&input.post_registers[name]);
                         }
                     }
-                    if live {
-                        #[cfg(not(all(feature = "fuzz-shadow", feature = "fuzz-prelude")))]
-                        return Ok(());
-                        #[cfg(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))]
-                        {
-                            if !row.guard_unique
-                                || !row.post_unique
-                                || !super::shadow::prove_live_prefix(&row.sample, paths, shared, isa.unwrap())
-                            {
-                                return Ok(());
-                            }
-                            let spec = row.sample.shadow.as_mut().unwrap();
-                            spec.main_certified = true;
-                            spec.live_prefix_certified = true;
-                            spec.installed = false;
-                            spec.actual_certified = false;
-                            if replay.is_some_and(|isa| !isa.live_prefix_installable(&row.sample)) {
-                                return Ok(());
-                            }
-                            record_live_proof(&mut row.sample, replay.is_some());
-                        }
-                    }
-                    let mut row = serde_json::to_value(row).unwrap();
-                    row["clause_id"] = json!(path.clause_id);
-                    canonical_coordinates(&mut row);
-                    accepted = Some(row);
+                    candidate = Some(row);
                 }
                 Ok::<_, ExecError>(())
             };
@@ -374,6 +350,54 @@ fn classify_with<B: BV>(
             Solvers::Single(solver) => visit(solver),
             Solvers::Scan(context) => with_path_solver(context, path, visit),
         }?;
+        if let Some(mut row) = candidate {
+            if live {
+                #[cfg(not(all(feature = "fuzz-shadow", feature = "fuzz-prelude")))]
+                continue;
+                #[cfg(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))]
+                {
+                    let live_ok = if !row.guard_unique || !row.post_unique {
+                        false
+                    } else {
+                        match &mut solvers {
+                            Solvers::Scan(context) => super::shadow::prove_live_prefix_with_context(
+                                &row.sample,
+                                paths,
+                                shared,
+                                isa.unwrap(),
+                                context,
+                            ),
+                            Solvers::Single(_) => {
+                                let mut ctx = ManagedContext::new(Config::for_model());
+                                super::shadow::prove_live_prefix_with_context(
+                                    &row.sample,
+                                    paths,
+                                    shared,
+                                    isa.unwrap(),
+                                    &mut ctx,
+                                )
+                            }
+                        }
+                    };
+                    if !live_ok {
+                        continue;
+                    }
+                    let spec = row.sample.shadow.as_mut().unwrap();
+                    spec.main_certified = true;
+                    spec.live_prefix_certified = true;
+                    spec.installed = false;
+                    spec.actual_certified = false;
+                    if replay.is_some_and(|isa| !isa.live_prefix_installable(&row.sample)) {
+                        continue;
+                    }
+                    record_live_proof(&mut row.sample, replay.is_some());
+                }
+            }
+            let mut row = serde_json::to_value(row).unwrap();
+            row["clause_id"] = json!(path.clause_id);
+            canonical_coordinates(&mut row);
+            accepted = Some(row);
+        }
     }
     Ok(accepted)
 }

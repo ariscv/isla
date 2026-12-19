@@ -22,7 +22,9 @@ use isla_lib::{
     zencode,
 };
 #[cfg(feature = "fuzz-prelude")]
+#[cfg(test)]
 pub(super) use live::prove_live_prefix;
+pub(super) use live::prove_live_prefix_with_context;
 #[cfg(all(feature = "fuzz-prelude", test))]
 use live::val_must_retire;
 use rand::{seq::SliceRandom, RngCore};

@@ -1,6 +1,216 @@
 //! 候选索引只供生成，不能缩小完整检查点上的反例搜索域。
 use super::*;
-use isla_lib::{executor::samples::equal, primop::eq_anything, smt::Config};
+use isla_lib::{
+    executor::samples::equal,
+    primop::eq_anything,
+    smt::{
+        smtlib::{Def, Exp, Ty},
+        Config,
+    },
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct EncodingMask {
+    width: usize,
+    fixed_mask: u128,
+    fixed_value: u128,
+}
+
+impl EncodingMask {
+    fn from_bits(val: u128, width: usize) -> Option<Self> {
+        if width == 0 || width > 128 {
+            return None;
+        }
+        let mask = if width == 128 { u128::MAX } else { (1u128 << width) - 1 };
+        Some(Self { width, fixed_mask: mask, fixed_value: val & mask })
+    }
+
+    fn matches(&self, bitstr: &str) -> bool {
+        if bitstr.len() != self.width {
+            return false;
+        }
+        let mut val = 0u128;
+        for b in bitstr.bytes() {
+            val = (val << 1) | u128::from(b == b'1');
+        }
+        (val & self.fixed_mask) == self.fixed_value
+    }
+}
+
+fn exp_const_bits(exp: &Exp<Sym>) -> Option<(u128, usize)> {
+    match exp {
+        Exp::Bits64(bv) => Some((bv.lower_u64() as u128, bv.len() as usize)),
+        Exp::Bits(bits) if bits.len() <= 128 => {
+            let mut val = 0u128;
+            for (i, &bit) in bits.iter().enumerate() {
+                if bit {
+                    val |= 1u128 << i;
+                }
+            }
+            Some((val, bits.len()))
+        }
+        _ => None,
+    }
+}
+
+fn apply_sym_bit_constraints(
+    exp: &Exp<Sym>,
+    target: Sym,
+    defs: &HashMap<Sym, &Exp<Sym>>,
+    fixed_mask: &mut u128,
+    fixed_value: &mut u128,
+) {
+    match exp {
+        Exp::And(a, b) => {
+            apply_sym_bit_constraints(a, target, defs, fixed_mask, fixed_value);
+            apply_sym_bit_constraints(b, target, defs, fixed_mask, fixed_value);
+        }
+        Exp::Var(sym) => {
+            if let Some(def) = defs.get(sym) {
+                apply_sym_bit_constraints(def, target, defs, fixed_mask, fixed_value);
+            }
+        }
+        Exp::Eq(lhs, rhs) => {
+            let pair = if let Some(c) = exp_const_bits(rhs) {
+                Some((lhs.as_ref(), c))
+            } else {
+                exp_const_bits(lhs).map(|c| (rhs.as_ref(), c))
+            };
+            let Some((sym_exp, (cval, cwidth))) = pair else { return };
+            let resolved = match sym_exp {
+                Exp::Var(s) if *s != target => defs.get(s).copied().unwrap_or(sym_exp),
+                _ => sym_exp,
+            };
+            match resolved {
+                Exp::Var(s) if *s == target && cwidth <= 128 => {
+                    let mask = if cwidth == 128 { u128::MAX } else { (1u128 << cwidth) - 1 };
+                    *fixed_mask |= mask;
+                    *fixed_value = (*fixed_value & !mask) | (cval & mask);
+                }
+                Exp::Extract(hi, lo, inner) => {
+                    let inner_resolved = match inner.as_ref() {
+                        Exp::Var(s) if *s != target => defs.get(s).copied().unwrap_or(inner.as_ref()),
+                        other => other,
+                    };
+                    if matches!(inner_resolved, Exp::Var(s) if *s == target)
+                        && *hi >= *lo
+                        && (*hi as usize) < 128
+                        && (*hi - *lo + 1) as usize == cwidth
+                    {
+                        let raw_mask = if cwidth == 128 { u128::MAX } else { (1u128 << cwidth) - 1 };
+                        let shifted_mask = raw_mask << (*lo as usize);
+                        *fixed_mask |= shifted_mask;
+                        *fixed_value = (*fixed_value & !shifted_mask) | ((cval & raw_mask) << (*lo as usize));
+                    }
+                }
+                _ => (),
+            }
+        }
+        _ => (),
+    }
+}
+
+/// 从路径 `$encoding` 前态及检查点 SMT 约束中提取模型无关的静态固定位掩码。
+/// 返回 `None` 时不做静态跳过，交由求解器做完整判定。
+pub(super) fn extract_encoding_mask<B: BV>(resident: &ResidentPath<B>) -> Option<EncodingMask> {
+    let enc = resident.path.pre.get("$encoding")?;
+    match enc {
+        Val::Bits(bv) => {
+            let width = bv.len() as usize;
+            if width <= 64 {
+                EncodingMask::from_bits(bv.lower_u64() as u128, width)
+            } else {
+                None
+            }
+        }
+        Val::MixedBits(segments) => {
+            let trace = resident.checkpoint.trace().as_ref()?;
+            let mut widths = HashMap::<Sym, usize>::new();
+            let mut defs = HashMap::<Sym, &Exp<Sym>>::new();
+            let mut asserts = Vec::new();
+            for (event, _) in trace.events_with_guards_rev() {
+                if let Event::Smt(def, ..) = event {
+                    match def {
+                        Def::DeclareConst(s, Ty::BitVec(w)) => {
+                            widths.insert(*s, *w as usize);
+                        }
+                        Def::DefineConst(s, e) => {
+                            defs.insert(*s, e);
+                        }
+                        Def::Assert(e) => asserts.push(e),
+                        _ => (),
+                    }
+                }
+            }
+            let mut total_width = 0usize;
+            let mut fixed_mask = 0u128;
+            let mut fixed_value = 0u128;
+            for seg in segments {
+                match seg {
+                    BitsSegment::Concrete(bv) => {
+                        let w = bv.len() as usize;
+                        if total_width + w > 128 || w > 64 {
+                            return None;
+                        }
+                        let mask = if w == 128 { u128::MAX } else { (1u128 << w) - 1 };
+                        fixed_mask = (fixed_mask << w) | mask;
+                        fixed_value = (fixed_value << w) | ((bv.lower_u64() as u128) & mask);
+                        total_width += w;
+                    }
+                    BitsSegment::Symbolic(sym) => {
+                        let w = *widths.get(sym)?;
+                        if total_width + w > 128 {
+                            return None;
+                        }
+                        let mut sym_mask = 0u128;
+                        let mut sym_val = 0u128;
+                        for a in &asserts {
+                            apply_sym_bit_constraints(a, *sym, &defs, &mut sym_mask, &mut sym_val);
+                        }
+                        let w_mask = if w == 128 { u128::MAX } else { (1u128 << w) - 1 };
+                        fixed_mask = (fixed_mask << w) | (sym_mask & w_mask);
+                        fixed_value = (fixed_value << w) | (sym_val & w_mask);
+                        total_width += w;
+                    }
+                }
+            }
+            (total_width > 0).then_some(EncodingMask { width: total_width, fixed_mask, fixed_value })
+        }
+        Val::Symbolic(sym) => {
+            let trace = resident.checkpoint.trace().as_ref()?;
+            let mut width = None;
+            let mut defs = HashMap::<Sym, &Exp<Sym>>::new();
+            let mut asserts = Vec::new();
+            for (event, _) in trace.events_with_guards_rev() {
+                if let Event::Smt(def, ..) = event {
+                    match def {
+                        Def::DeclareConst(s, Ty::BitVec(w)) if s == sym => {
+                            width = Some(*w as usize);
+                        }
+                        Def::DefineConst(s, e) => {
+                            defs.insert(*s, e);
+                        }
+                        Def::Assert(e) => asserts.push(e),
+                        _ => (),
+                    }
+                }
+            }
+            let width = width.filter(|&w| w > 0 && w <= 128)?;
+            let mut fixed_mask = 0u128;
+            let mut fixed_value = 0u128;
+            for a in &asserts {
+                apply_sym_bit_constraints(a, *sym, &defs, &mut fixed_mask, &mut fixed_value);
+            }
+            Some(EncodingMask { width, fixed_mask, fixed_value })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static LIVE_SOLVER_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 pub(super) fn val_must_retire<B: BV>(val: &Val<B>, decode: &impl Fn(Name) -> String, isa: &dyn Isa) -> bool {
     match val {
@@ -104,6 +314,17 @@ pub(in crate::isarch::fuzz) fn prove_live_prefix<B: BV>(
     shared: &SharedState<B>,
     isa: &dyn Isa,
 ) -> bool {
+    let mut ctx = ManagedContext::new(Config::for_model());
+    prove_live_prefix_with_context(sample, paths, shared, isa, &mut ctx)
+}
+
+pub(in crate::isarch::fuzz) fn prove_live_prefix_with_context<B: BV>(
+    sample: &Sample,
+    paths: &[ResidentPath<B>],
+    shared: &SharedState<B>,
+    isa: &dyn Isa,
+    ctx: &mut ManagedContext,
+) -> bool {
     let Some(spec) = &sample.shadow else { return false };
     let Some(focal) = isa.live_prefix_pc(sample) else { return false };
     let Some((pc_name, next_name)) = isa.live_prefix_entry_registers() else { return false };
@@ -114,7 +335,7 @@ pub(in crate::isarch::fuzz) fn prove_live_prefix<B: BV>(
         return false;
     }
     let complete = complete_clauses(paths);
-    let mut ctx = ManagedContext::new(Config::for_model());
+    let encoding_masks: Vec<Option<EncodingMask>> = paths.iter().map(extract_encoding_mask).collect();
     let info = SourceLoc::unknown();
     let total = spec.live_prefix.iter().map(|bytes| bytes.len() as u64).sum();
     let Some(mut pc) = focal.checked_sub(total) else { return false };
@@ -123,10 +344,18 @@ pub(in crate::isarch::fuzz) fn prove_live_prefix<B: BV>(
         let Some(bits) = isa.encoding_le_bytes_to_bitstring(bytes) else { return false };
         let encoding = serde_json::json!({"bits":bits});
         let mut reachable = false;
-        for resident in paths {
+        for (resident, mask) in paths.iter().zip(&encoding_masks) {
             if isla_lib::executor::program_control::stopping() {
                 return false;
             }
+            // 模型无关的静态 `$encoding` 位掩码预过滤：位宽或固定位冲突时必为 UNSAT，跳过 Z3 检查点重放。
+            if let Some(mask) = mask {
+                if !mask.matches(&bits) {
+                    continue;
+                }
+            }
+            #[cfg(test)]
+            LIVE_SOLVER_CHECKS.with(|c| c.set(c.get() + 1));
             let path = &resident.path;
             let outcome = ctx.with_solver(&resident.checkpoint, |solver| -> Option<bool> {
                 let enc = equal(path.pre.get("$encoding")?, &encoding, shared, solver).ok()?;
