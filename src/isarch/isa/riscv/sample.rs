@@ -822,10 +822,19 @@ pub(super) fn generate_case(
     }
 
     let uses_vector = super::vector::uses_vector(&instruction_bytes);
+    let requires_vector_configuration = super::vector::requires_vector_configuration(&instruction_bytes);
     if uses_vector && status & (3 << 9) == 0 && matches!(expected, ExpectedOutcome::Retired { .. }) {
         return Err("预期正常退休的向量样本要求 mstatus.VS 非 Off".into());
     }
-    let vector = if uses_vector { Some(vector::prestate(pre)?) } else { None };
+    let vector = if requires_vector_configuration {
+        let vector = vector::prestate(pre)?;
+        if !vector::has_valid_state(&vector) {
+            return Err(CaseGenerationError::UnobservableState("有效向量配置".into()));
+        }
+        Some(vector)
+    } else {
+        None
+    };
     let scalar_access = scalar_access(&instruction_bytes, pre, xlen)?;
     let mut post = memory(&sample.post_memory)?;
     let mut before = memory(&sample.pre_memory)?;
@@ -938,10 +947,8 @@ pub(super) fn generate_case(
         .collect::<Result<_, String>>()?;
     let validate_shadow_seq = |seq: &[Vec<u8>]| -> Result<Vec<Vec<u8>>, CaseGenerationError> {
         for insn in seq {
-            match insn.as_slice() {
-                [a, b] if (*a != 0 || *b != 0) && (*a & 3) != 3 => (),
-                [a, ..] if insn.len() == 4 && (*a & 3) == 3 && (*a & 31) != 31 => (),
-                _ => return Err("阴影机器码长度或编码非法".into()),
+            if !super::fuzz_support::shadow_encoding_allowed(sample, insn, xlen, Some(platform)) {
+                return Err("阴影机器码非法或当前平台未启用所需扩展".into());
             }
         }
         Ok(seq.to_vec())
@@ -991,7 +998,13 @@ pub(super) fn generate_case(
         } else {
             Vec::new()
         };
-        let ft = if redirects_or_traps && !shadow.fallthrough.is_empty() {
+        // 不可完整安装的候选不得以空窗口通过回放预检。
+        if (!redirects_or_traps && !shadow.fallthrough.is_empty())
+            || (!sequential_retired && !shadow.untaken_target.is_empty())
+        {
+            return Err(CaseGenerationError::UnobservableState("阴影与实际冲刷槽位不符".into()));
+        }
+        let ft = if !shadow.fallthrough.is_empty() {
             let validated = validate_shadow_seq(&shadow.fallthrough)?;
             let total_bytes: u64 = validated.iter().map(|i| i.len() as u64).sum();
             if pc
@@ -1000,22 +1013,19 @@ pub(super) fn generate_case(
             {
                 validated
             } else {
-                Vec::new()
+                return Err(CaseGenerationError::UnobservableState("顺序落点阴影安装地址窗口不可用".into()));
             }
         } else {
             Vec::new()
         };
-        let ut = if sequential_retired && !shadow.untaken_target.is_empty() {
-            validate_shadow_seq(&shadow.untaken_target)?
-        } else {
-            Vec::new()
-        };
+        let ut =
+            if !shadow.untaken_target.is_empty() { validate_shadow_seq(&shadow.untaken_target)? } else { Vec::new() };
         (pre, ft, ut)
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
     let display_comment = sample.isa_state.get("$instruction").cloned().unwrap_or_default();
-    Ok(GeneratedCase {
+    let case = GeneratedCase {
         instruction_bytes,
         prelude,
         fallthrough_shadow,
@@ -1040,7 +1050,14 @@ pub(super) fn generate_case(
             pte_levels,
             replay: Arc::clone(platform),
         }),
-    })
+    };
+    // 条件分支不走 MPRV 数据访存代理，两种入口共用同一取指映射和落点检查。
+    if !case.target_shadow.is_empty()
+        && crate::isarch::fuzz::platform::runners::riscv::untaken_shadow_write(&case, EntryMode::S)?.is_none()
+    {
+        return Err(CaseGenerationError::UnobservableState("未跳目标阴影安装地址窗口不可用".into()));
+    }
+    Ok(case)
 }
 
 #[cfg(test)]

@@ -16,6 +16,33 @@ pub(crate) fn uses_vector(bytes: &[u8]) -> bool {
     }
 }
 
+/// vsetvl[i]/vsetivli 只建立配置，不读取既有的 `vtype`、`vl` 或 `vstart`。
+pub(crate) fn is_vector_configuration(bytes: &[u8]) -> bool {
+    matches!(bytes, [a, b, ..] if bytes.len() == 4 && a & 127 == 0x57 && (b >> 4) & 7 == 7)
+}
+
+pub(crate) fn requires_vector_configuration(bytes: &[u8]) -> bool {
+    uses_vector(bytes) && !is_vector_configuration(bytes)
+}
+
+/// 阴影运算会在主指令后的可恢复前态执行；缺少任何配置字段、`vill` 或超出 VLMAX 的范围均不可证明安全。
+pub(crate) fn has_valid_prestate(pre: &BTreeMap<String, Value>) -> bool {
+    let Ok(state) = prestate(pre) else { return false };
+    has_valid_state(&state)
+}
+
+pub(crate) fn has_valid_state(state: &RiscvVectorState) -> bool {
+    let lmul_encoding = (state.vtype & 7) as i32;
+    let lmul = if lmul_encoding > 4 { lmul_encoding - 8 } else { lmul_encoding };
+    let sew = ((state.vtype >> 3) & 7) as i32;
+    if state.vtype >> 8 != 0 || sew > 3 || lmul_encoding == 4 {
+        return false;
+    }
+    let vlen_bytes = u64::from(state.vlen_bits / 8);
+    let vlmax = (vlen_bytes << (lmul + 3)) >> (sew + 3);
+    state.vl <= vlmax && state.vstart <= state.vl
+}
+
 pub(crate) fn vector_bytes(value: &Value, width: usize) -> Result<Vec<u8>, String> {
     Ok(bit_text(value, width)?
         .as_bytes()

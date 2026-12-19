@@ -424,16 +424,9 @@ pub fn inherit_compatible_shadow(parent: &Sample, child: &mut Sample, isa: Optio
 
     let filter_seq = |seq: &[Vec<u8>]| -> Vec<Vec<u8>> {
         let Some(isa) = isa else { return seq.to_vec() };
-        let (compressed, ..) = isa.shadow_bank_enablement(child);
-        seq.iter()
-            .filter(|insn| {
-                let width = u32::try_from(insn.len() * 8).unwrap();
-                isa.is_valid_shadow_encoding_width(width) && (compressed || !isa.is_compressed_encoding_width(width))
-            })
-            .cloned()
-            .collect()
+        seq.iter().filter(|insn| isa.shadow_encoding_allowed(child, insn)).cloned().collect()
     };
-    let mut prelude = filter_seq(&prev.prelude);
+    let mut prelude = prev.prelude.clone();
     if let Some(isa) = isa {
         let candidates = isa.serialization_prelude_candidates(child);
         prelude.retain(|insn| candidates.contains(insn));
@@ -478,7 +471,9 @@ pub fn inherit_compatible_shadow(parent: &Sample, child: &mut Sample, isa: Optio
         return false;
     }
 
-    child.shadow = Some(ShadowSpec { topology: prev.topology.clone(), prelude, fallthrough, untaken_target });
+    // 跨路径过滤和槽位迁移会丢失原节点的可验证依赖编号；绝不沿用 linear/diamond 等失真的标签。
+    child.shadow =
+        Some(ShadowSpec { topology: "unverified_inherited".to_owned(), prelude, fallthrough, untaken_target });
     if let Some(isa) = isa {
         if isa.generate_case(child).is_err() {
             child.shadow = None;

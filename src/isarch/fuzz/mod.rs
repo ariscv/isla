@@ -82,7 +82,7 @@ mod shadow {
             _: &mut impl RngCore,
             _: &[ResidentPath<B>],
             _: &mut ManagedContext,
-        ) -> Option<(Sample, ShadowSpec, bool)> {
+        ) -> Option<(Sample, ShadowSpec, bool, serde_json::Value)> {
             None
         }
         #[cfg(feature = "fuzz-ablation")]
@@ -97,7 +97,7 @@ mod shadow {
             _: &mut impl RngCore,
             _: &[ResidentPath<B>],
             _: &mut ManagedContext,
-        ) -> Option<(Sample, ShadowSpec, bool)> {
+        ) -> Option<(Sample, ShadowSpec, bool, serde_json::Value)> {
             None
         }
     }

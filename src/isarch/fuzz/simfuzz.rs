@@ -484,6 +484,12 @@ pub fn apply_simfuzz_block_mutation(
     }
 
     if switch_hardware_only {
+        // 硬件专用样本失去 Sail 结局，不能证明任何死路径冲刷条件；仅保留已经单独认证的前导屏障。
+        if let Some(shadow) = sample.shadow.as_mut() {
+            shadow.fallthrough.clear();
+            shadow.untaken_target.clear();
+            shadow.topology = "unverified_hardware_only".to_owned();
+        }
         sample.sample_id = 0;
         sample.terminal = Terminal::SailException { throw_location: "hardware_only".to_owned() };
         sample.result = Value::Null;
@@ -816,9 +822,10 @@ mod tests {
         assert!(stats.blocks_mutated >= 1);
 
         assert_eq!(sample.shadow.as_ref().unwrap().prelude, vec![fence_i.to_le_bytes().to_vec()]);
+        assert!(sample.shadow.as_ref().unwrap().fallthrough.is_empty());
+        assert!(sample.shadow.as_ref().unwrap().untaken_target.is_empty());
         let after = extract_sample_insns(&sample, &isa);
-        assert_eq!(after.len(), 2);
-        assert_eq!(after[1], jalr, "CTI instruction must never be mutated");
+        assert_eq!(after.len(), 1);
         assert_ne!(after[0], addi, "non-CTI primary instruction must mutate");
 
         assert!(
