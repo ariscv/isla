@@ -1649,11 +1649,19 @@ pub(super) fn run<B: BV>(
     #[cfg(test)]
     let test_executor = Mutex::new(executor);
     let histories = paths_by_key.keys().map(|&key| (key, Default::default())).collect::<BTreeMap<_, _>>();
+    let schemas = paths_by_key.keys().map(|&key| (key, super::mutator::SchemaSlot::new())).collect::<BTreeMap<_, _>>();
+    let facts_by_key = paths
+        .iter()
+        .zip(facts)
+        .map(|(path, fact)| ((path.clause_id.as_str(), path.signature), fact))
+        .collect::<BTreeMap<_, _>>();
     let (preparation, hardware_seconds, panic) = std::thread::scope(|scope| {
         let classes = &classes;
         let dag_catalog = &dag_catalog;
         let targets_by_path = &targets_by_path;
         let paths_by_key = &paths_by_key;
+        let facts_by_key = &facts_by_key;
+        let schemas = &schemas;
         let shadow_catalog = &shadow_catalog;
         let selection = &selection;
         let schedule = &schedule;
@@ -1718,7 +1726,7 @@ pub(super) fn run<B: BV>(
                     let mode = super::classifier::Classification::for_mutant(certified);
                     scan(sample, mode)
                 };
-                let mut mutators = super::mutator::HotMutators::new(histories);
+                let mut mutators = super::mutator::HotMutators::new(histories, schemas);
                 let mut completed_job = false;
                 'produce: loop {
                     // 在领取下一项任务前统一结算，覆盖重复候选、耗尽和提前 continue 的分支。
@@ -2798,9 +2806,9 @@ pub(super) fn run<B: BV>(
                     #[cfg(feature = "fuzz-mab")]
                     let mut chosen_mab_arm: Option<super::mab::MutationArm> = None;
                     let mut shadow_parent = None;
-                    let (mut sample, mut record, parent_entry) = match scheduled {
+                    let (mut sample, mut record, parent_entry, in_place_judged) = match scheduled {
                         Scheduled::Shadow { .. } => unreachable!("Shadow 分支已提前处理"),
-                        Scheduled::Control(sample, record, parent_entry) => (sample, record, Some(parent_entry)),
+                        Scheduled::Control(sample, record, parent_entry) => (sample, record, Some(parent_entry), None),
                         Scheduled::PathJump { mut job, plan, fallback_within, parent_entry } => {
                             use isla_lib::executor::samples::mutation::GuardTarget;
                             assert!(!is_hardware_only_sample(&job.parent), "非 SMT 认证样本不得进入 Isla SMT 路径变异");
@@ -2910,7 +2918,7 @@ pub(super) fn run<B: BV>(
                                                 break;
                                             }
                                             #[allow(unused_mut)]
-                                            Attempt::Generated((mut sample, realized_identity)) => {
+                                            Attempt::Generated((mut sample, realized_identity, mut judged)) => {
                                                 #[cfg(feature = "fuzz-prelude")]
                                                 if job.parent.shadow.is_none() && sample.shadow.is_none() {
                                                     #[cfg(feature = "fuzz-ablation")]
@@ -2926,6 +2934,7 @@ pub(super) fn run<B: BV>(
                                                             isa.expect("前导指令需要 ISA 能力实现"),
                                                             &mut job.rng,
                                                         );
+                                                        judged.sample.shadow.clone_from(&sample.shadow);
                                                     }
                                                 }
                                                 if job.parent.shadow.is_none()
@@ -2938,32 +2947,28 @@ pub(super) fn run<B: BV>(
                                                 job.record["jump_kind"] = json!(step.kind());
                                                 job.record["inherited_shadow"] = json!(false);
                                                 job.record["changes"] = json!(*mutator.changes.borrow());
-                                                jumped = Some(sample);
+                                                jumped = Some((sample, judged));
                                                 return true;
                                             }
                                         }
                                     }
                                     false
                                 };
-                                let done = if matches!(step, super::path_jump::PathJumpStep::CrossResidentPath { .. }) {
-                                    context.with_ephemeral_context(|isolated| {
-                                        mutators.with_isolated(resident, isolated, shared, target, |mutator| {
-                                            #[cfg(feature = "fuzz-ablation")]
-                                            mutator.set_structured_bitvec(options.ablation.structured_mut);
-                                            run_step(mutator)
-                                        })
-                                    })
-                                } else {
-                                    let mutator = mutators.get_or_insert_with(key, |history| {
-                                        let m =
-                                            super::mutator::SolverMutator::new(resident, ctx, history, shared, target);
-                                        #[cfg(feature = "fuzz-ablation")]
-                                        m.set_structured_bitvec(options.ablation.structured_mut);
-                                        m
-                                    });
-                                    run_step(mutator)
-                                };
-                                if done {
+                                let mutator = mutators.get_or_insert_with(key, |history, schema| {
+                                    let m = super::mutator::SolverMutator::new(
+                                        resident,
+                                        facts.get(pidx),
+                                        ctx,
+                                        history,
+                                        schema,
+                                        shared,
+                                        target,
+                                    );
+                                    #[cfg(feature = "fuzz-ablation")]
+                                    m.set_structured_bitvec(options.ablation.structured_mut);
+                                    m
+                                });
+                                if run_step(mutator) {
                                     break 'plan;
                                 }
                             }
@@ -2973,21 +2978,29 @@ pub(super) fn run<B: BV>(
                                 break 'produce;
                             }
 
-                            if let Some(sample) = jumped {
+                            if let Some((sample, judged)) = jumped {
                                 preparation.mutate.record(generate_started.elapsed());
                                 reservation.generated(None);
                                 if job.parent.shadow.is_some() {
                                     shadow_parent = Some(job.parent);
                                 }
-                                (sample, job.record, Some(parent_entry))
+                                (sample, job.record, Some(parent_entry), Some(judged))
                             } else if let Some(within_id) = fallback_within {
                                 let pidx = dag_catalog
                                     .path_index(&within_id.clause_id, within_id.path_signature)
                                     .expect("回退类路径必须存在");
                                 let resident = &paths[pidx];
                                 let key = (resident.clause_id.as_str(), resident.signature);
-                                let mutator = mutators.get_or_insert_with(key, |history| {
-                                    let m = super::mutator::SolverMutator::new(resident, ctx, history, shared, target);
+                                let mutator = mutators.get_or_insert_with(key, |history, schema| {
+                                    let m = super::mutator::SolverMutator::new(
+                                        resident,
+                                        facts.get(pidx),
+                                        ctx,
+                                        history,
+                                        schema,
+                                        shared,
+                                        target,
+                                    );
                                     #[cfg(feature = "fuzz-ablation")]
                                     m.set_structured_bitvec(options.ablation.structured_mut);
                                     m
@@ -3016,7 +3029,7 @@ pub(super) fn run<B: BV>(
                                     shadow_enabled,
                                     enabled_ops,
                                 )));
-                                if let Attempt::Generated(sample) = candidate {
+                                if let Attempt::Generated((sample, judged)) = candidate {
                                     if job.parent.shadow.is_some() {
                                         shadow_parent = Some(job.parent);
                                     } else if !schedule.claim_candidate(&sample, within_id.path_signature) {
@@ -3025,7 +3038,7 @@ pub(super) fn run<B: BV>(
                                     }
                                     job.record["inherited_shadow"] = json!(false);
                                     job.record["changes"] = json!(*mutator.changes.borrow());
-                                    (sample, job.record, Some(parent_entry))
+                                    (sample, job.record, Some(parent_entry), Some(judged))
                                 } else {
                                     let direct_seed = options.difftest.is_some()
                                         && matches!(
@@ -3037,7 +3050,7 @@ pub(super) fn run<B: BV>(
                                         let mut direct = job.parent.clone();
                                         direct.sample_id = 0;
                                         job.record["changes"] = json!([{"seed_direct": true}]);
-                                        (direct, job.record, Some(parent_entry))
+                                        (direct, job.record, Some(parent_entry), None)
                                     } else {
                                         preparation.exhausted += 1;
                                         continue;
@@ -3063,11 +3076,13 @@ pub(super) fn run<B: BV>(
                             }
                             let generate_started = Instant::now();
                             let key = classes[target_index].path_key();
-                            let mutator = mutators.get_or_insert_with(key, |history| {
+                            let mutator = mutators.get_or_insert_with(key, |history, schema| {
                                 let mutator = super::mutator::SolverMutator::new(
                                     paths_by_key[&key],
+                                    facts_by_key.get(&key).copied(),
                                     ctx,
                                     history,
+                                    schema,
                                     shared,
                                     target,
                                 );
@@ -3084,7 +3099,7 @@ pub(super) fn run<B: BV>(
                             let candidate = match attempt {
                                 Attempt::Stopped => break 'produce,
                                 Attempt::Deferred => continue,
-                                Attempt::Generated(sample) => Ok(sample),
+                                Attempt::Generated(generated) => Ok(generated),
                                 Attempt::ProvenExhausted(reason) => Err(reason),
                             };
                             let exhausted = candidate.is_err().then(|| {
@@ -3094,7 +3109,7 @@ pub(super) fn run<B: BV>(
                             reservation.generated(exhausted);
                             #[allow(unused_mut)]
                             match candidate {
-                                Ok(mut sample) => {
+                                Ok((mut sample, mut judged)) => {
                                     #[cfg(feature = "fuzz-prelude")]
                                     {
                                         #[cfg(feature = "fuzz-ablation")]
@@ -3119,6 +3134,7 @@ pub(super) fn run<B: BV>(
                                                     prelude_isa,
                                                     &mut job.rng,
                                                 );
+                                                judged.sample.shadow.clone_from(&sample.shadow);
                                             }
                                         }
                                     }
@@ -3127,7 +3143,7 @@ pub(super) fn run<B: BV>(
                                         continue;
                                     }
                                     job.record["changes"] = json!(*mutator.changes.borrow());
-                                    (sample, job.record, Some(parent_entry))
+                                    (sample, job.record, Some(parent_entry), Some(judged))
                                 }
                                 Err(exhaustion_reason) => {
                                     // 仅在求解器证明类内无替代输入（ZeroDegreesOfFreedom，如 FENCE.I / EBREAK）时
@@ -3145,7 +3161,7 @@ pub(super) fn run<B: BV>(
                                         let mut direct = job.parent.clone();
                                         direct.sample_id = 0;
                                         job.record["changes"] = json!([{"seed_direct": true}]);
-                                        (direct, job.record, Some(parent_entry))
+                                        (direct, job.record, Some(parent_entry), None)
                                     } else {
                                         preparation.exhausted += 1;
                                         continue;
@@ -3157,16 +3173,27 @@ pub(super) fn run<B: BV>(
                     if schedule.producer_stop.requested() || difftest::cancelled_requested() {
                         break;
                     }
-                    let direct_certified = options.difftest.is_some() && !options.certify_all;
-                    let classification_started = Instant::now();
-                    let judged = until_program_stop(classify(&sample, direct_certified), "fuzz 判定失败");
-                    if direct_certified {
-                        preparation.certify.record(classification_started.elapsed());
+                    let (mut judged, direct_certified) = if let Some(in_place) = in_place_judged {
+                        let prelude_isa = replay_isa.or_else(|| target.sample_isa());
+                        super::corpus::validate_sample_prelude(&sample, prelude_isa, true)
+                            .expect("原地认证样本前导校验失败");
+                        let mut row = serde_json::to_value(in_place).unwrap();
+                        row["clause_id"] = json!(&sample.clause_id);
+                        super::io::canonical_coordinates(&mut row);
+                        (Some(row), !options.certify_all)
                     } else {
-                        preparation.fast_seconds += classification_started.elapsed().as_secs_f64();
-                    }
-                    let Some(mut judged) = judged else {
-                        break;
+                        let direct_certified = options.difftest.is_some() && !options.certify_all;
+                        let classification_started = Instant::now();
+                        let judged = until_program_stop(classify(&sample, direct_certified), "fuzz 判定失败");
+                        if direct_certified {
+                            preparation.certify.record(classification_started.elapsed());
+                        } else {
+                            preparation.fast_seconds += classification_started.elapsed().as_secs_f64();
+                        }
+                        let Some(judged) = judged else {
+                            break;
+                        };
+                        (judged, direct_certified)
                     };
                     let actual = judged.as_ref().map(|row| directory.identity(&options.scenario, row));
                     record["actual_identity"] = json!(actual);

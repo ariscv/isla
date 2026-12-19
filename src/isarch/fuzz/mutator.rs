@@ -5,8 +5,9 @@ use isla_lib::{
     bitvector::BV,
     error::{ExecError, SmtError},
     executor::samples::{
-        mutation::{ExhaustionReason, GuardTarget, MutationHistory, MutationOutcome, PathMutator},
-        Sample,
+        fast::FastFacts,
+        mutation::{ExhaustionReason, GuardTarget, MutationHistory, MutationOutcome, PathMutationSchema, PathMutator},
+        JudgedSample, Sample,
     },
     ir::SharedState,
     smt::{Context, Model, Solver},
@@ -15,6 +16,7 @@ use rand::RngCore;
 use rand_chacha::ChaCha8Rng;
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, OnceLock};
 use std::{cell::RefCell, time::Duration};
 
 /// 只有完整目标的不可满足证明允许调度器关闭任务。
@@ -38,54 +40,64 @@ pub(super) fn solve_attempt<T, E>(
     }
 }
 
-type PathKey<'a> = (&'a str, u64);
+pub(super) type PathKey<'a> = (&'a str, u64);
+pub(super) type SchemaSlot<B> = OnceLock<Arc<PathMutationSchema<B>>>;
 
-/// 所有生产者共用路径历史表。热槽和隔离任务仅借用同一日志的句柄，求解器与符号留在各自上下文。
+/// 所有生产者共用路径历史表与静态变异骨架。热槽按 LRU 复用求解器，不再为跨路径跳转创建临时 Context。
 pub(super) struct HotMutators<'a, 'ctx, 'ir, B: BV> {
     histories: &'ctx BTreeMap<PathKey<'a>, MutationHistory>,
+    schemas: &'ctx BTreeMap<PathKey<'a>, SchemaSlot<B>>,
     mutators: BTreeMap<PathKey<'a>, SolverMutator<'a, 'ctx, 'ir, B>>,
     order: VecDeque<PathKey<'a>>,
+    capacity: usize,
 }
 
 impl<'a, 'ctx, 'ir, B: BV> HotMutators<'a, 'ctx, 'ir, B> {
-    pub(super) fn new(histories: &'ctx BTreeMap<PathKey<'a>, MutationHistory>) -> Self {
-        Self { histories, mutators: BTreeMap::new(), order: VecDeque::new() }
+    const DEFAULT_CAPACITY: usize = 32;
+
+    pub(super) fn new(
+        histories: &'ctx BTreeMap<PathKey<'a>, MutationHistory>,
+        schemas: &'ctx BTreeMap<PathKey<'a>, SchemaSlot<B>>,
+    ) -> Self {
+        Self::with_capacity(histories, schemas, Self::DEFAULT_CAPACITY)
+    }
+
+    pub(super) fn with_capacity(
+        histories: &'ctx BTreeMap<PathKey<'a>, MutationHistory>,
+        schemas: &'ctx BTreeMap<PathKey<'a>, SchemaSlot<B>>,
+        capacity: usize,
+    ) -> Self {
+        assert!(capacity > 0, "热槽容量必须大于 0");
+        Self { histories, schemas, mutators: BTreeMap::new(), order: VecDeque::with_capacity(capacity), capacity }
     }
 
     pub(super) fn get_or_insert_with(
         &mut self,
         key: PathKey<'a>,
-        create: impl FnOnce(MutationHistory) -> SolverMutator<'a, 'ctx, 'ir, B>,
+        create: impl FnOnce(MutationHistory, &'ctx SchemaSlot<B>) -> SolverMutator<'a, 'ctx, 'ir, B>,
     ) -> &SolverMutator<'a, 'ctx, 'ir, B> {
-        const CAPACITY: usize = 8;
-        if !self.mutators.contains_key(&key) {
-            if self.mutators.len() == CAPACITY {
-                let oldest = self.order.pop_front().unwrap();
-                self.mutators.remove(&oldest).unwrap();
+        if self.mutators.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| *k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key);
+        } else {
+            if self.mutators.len() == self.capacity {
+                let lru = self.order.pop_front().unwrap();
+                self.mutators.remove(&lru).unwrap();
             }
             let history = self.histories[&key].clone();
-            self.mutators.insert(key, create(history));
+            let schema_slot = &self.schemas[&key];
+            self.mutators.insert(key, create(history, schema_slot));
             self.order.push_back(key);
         }
         &self.mutators[&key]
-    }
-
-    pub(super) fn with_isolated<R>(
-        &mut self,
-        path: &'a ResidentPath<B>,
-        ctx: &Context,
-        shared: &'a SharedState<'ir, B>,
-        target: &'a dyn Target<B>,
-        run: impl FnOnce(&SolverMutator<'a, '_, 'ir, B>) -> R,
-    ) -> R {
-        let key = (path.clause_id.as_str(), path.signature);
-        let slot = SolverMutator::new(path, ctx, self.histories[&key].clone(), shared, target);
-        run(&slot)
     }
 }
 
 pub struct SolverMutator<'a, 'ctx, 'ir, B: BV> {
     pub path: &'a ResidentPath<B>,
+    facts: Option<&'a FastFacts>,
     shared: &'a SharedState<'ir, B>,
     target: &'a dyn Target<B>,
     solver: RefCell<Solver<'ctx, B>>,
@@ -95,15 +107,19 @@ pub struct SolverMutator<'a, 'ctx, 'ir, B: BV> {
 impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
     pub fn new(
         path: &'a ResidentPath<B>,
+        facts: Option<&'a FastFacts>,
         context: &'ctx Context,
         history: MutationHistory,
+        schema_slot: &SchemaSlot<B>,
         shared: &'a SharedState<'ir, B>,
         target: &'a dyn Target<B>,
     ) -> Self {
         let solver = Solver::from_checkpoint(context, path.checkpoint.clone());
-        let mutator = PathMutator::from_history(&path.path, &solver, &path.records, history);
+        let schema = schema_slot.get_or_init(|| Arc::new(PathMutationSchema::new(&path.path, &solver, &path.records)));
+        let mutator = PathMutator::from_schema(Arc::clone(schema), &solver, history);
         Self {
             path,
+            facts,
             shared,
             target,
             solver: RefCell::new(solver),
@@ -119,14 +135,44 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
 
     fn finish_sample(&self, sample: &mut Sample, model: &mut Model<B>) -> Result<(), ExecError> {
         sample.clause_id.clone_from(&self.path.clause_id);
-        sample.isa_state = crate::isarch::samples::isa_state(self.target, sample, model, self.shared)?;
-        sample.path_signature = 0;
+        sample.path_signature = self.path.signature;
+        sample.mode = if self.path.records.is_empty() { "fork" } else { "merge" }.into();
         sample.class_id = None;
-        sample.post_registers.clear();
-        sample.post_memory.clear();
-        sample.result = Value::Null;
-        sample.ret_val.clear();
+        sample.isa_state = crate::isarch::samples::isa_state(self.target, sample, model, self.shared)?;
         Ok(())
+    }
+
+    fn certify_in_place(
+        &self,
+        solver: &mut Solver<'ctx, B>,
+        sample: Sample,
+        guard_vector: String,
+    ) -> Result<JudgedSample, ExecError> {
+        let shadow = sample.shadow.clone();
+        let consume = |s: &mut Sample, model: &mut Model<B>| {
+            s.clause_id.clone_from(&self.path.clause_id);
+            s.shadow.clone_from(&shadow);
+            s.isa_state = crate::isarch::samples::isa_state(self.target, s, model, self.shared)?;
+            Ok(())
+        };
+        if let Some(facts) = self.facts {
+            self.path.path.certify_materialized(
+                solver,
+                self.shared,
+                sample,
+                guard_vector,
+                &self.path.records,
+                self.path.signature,
+                facts,
+                consume,
+            )
+        } else {
+            Ok(self
+                .path
+                .path
+                .judge(solver, self.shared, &sample, &self.path.records, self.path.signature, consume)?
+                .expect("原地生成的样本必须被当前路径接纳"))
+        }
     }
 
     pub(super) fn generate(
@@ -136,7 +182,7 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         rng: &mut ChaCha8Rng,
     ) -> Result<Option<Sample>, ExecError> {
         match self.generate_with_reason(parent, record, rng)? {
-            Ok(sample) => Ok(Some(sample)),
+            Ok((sample, _)) => Ok(Some(sample)),
             Err(_) => Ok(None),
         }
     }
@@ -146,7 +192,7 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         parent: &Sample,
         record: &Value,
         rng: &mut ChaCha8Rng,
-    ) -> Result<Result<Sample, ExhaustionReason>, ExecError> {
+    ) -> Result<Result<(Sample, JudgedSample), ExhaustionReason>, ExecError> {
         let identity: ClassIdentity = serde_json::from_value(record["target_identity"].clone()).unwrap();
         assert_eq!(identity.path_key(), (self.path.clause_id.as_str(), self.path.signature));
         assert_eq!(parent.clause_id, identity.clause_id);
@@ -172,7 +218,8 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         *self.changes.borrow_mut() = changed.changes;
         let mut sample = changed.sample;
         sample.sample_id = record["sample_id"].as_u64().unwrap();
-        Ok(Ok(sample))
+        let judged = self.certify_in_place(&mut solver, sample.clone(), identity.guard_vector)?;
+        Ok(Ok((judged.sample.clone(), judged)))
     }
 
     pub(super) fn generate_cross_path(
@@ -183,7 +230,7 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         target: GuardTarget<'_>,
         smt_timeout: Duration,
         rng: &mut ChaCha8Rng,
-    ) -> Attempt<(Sample, ClassIdentity), ()> {
+    ) -> Attempt<(Sample, ClassIdentity, JudgedSample), ()> {
         let mut solver = self.solver.borrow_mut();
         let mut mutator = self.mutator.borrow_mut();
         solve_attempt(smt_timeout, || {
@@ -205,13 +252,14 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
             *self.changes.borrow_mut() = changed.changes;
             let mut sample = changed.sample;
             sample.sample_id = sample_id;
+            let judged = self.certify_in_place(&mut solver, sample, changed.guard_vector.clone())?;
             let realized = ClassIdentity {
                 scenario_config_id: scenario.to_owned(),
                 clause_id: self.path.clause_id.clone(),
                 path_signature: self.path.signature,
                 guard_vector: changed.guard_vector,
             };
-            Ok(Ok((sample, realized)))
+            Ok(Ok((judged.sample.clone(), realized, judged)))
         })
     }
 }
@@ -228,7 +276,7 @@ impl<B: BV> Mutator for SolverMutator<'_, '_, '_, B> {
 
 #[cfg(test)]
 #[test]
-fn 热槽命中不重建且仅驱逐最早插入的路径() {
+fn 热槽按lru驱逐保留后态并复用骨架() {
     use crate::isarch::target::RV64;
     use isla_lib::{
         bitvector::b64::B64,
@@ -241,11 +289,11 @@ fn 热槽命中不重建且仅驱逐最早插入的路径() {
     let shared = SharedState::empty(Symtab::new());
     let target = RV64::default();
     let mut managed = ManagedContext::new(Config::for_model());
-    let paths = managed.with_context(|ctx| {
+    let (paths, facts) = managed.with_context(|ctx| {
         let mut solver = Solver::<B64>::new(ctx);
         let x = solver.declare_bitvector(2, SourceLoc::unknown());
         let point = checkpoint(&mut solver);
-        (0..9)
+        let paths = (0..9)
             .map(|signature| ResidentPath {
                 coverage: Default::default(),
                 clause_id: String::new(),
@@ -254,7 +302,7 @@ fn 热槽命中不重建且仅驱逐最早插入的路径() {
                 path: SamplePath {
                     terminal: Default::default(),
                     pre: [("x".into(), Val::Symbolic(x))].into(),
-                    post: Default::default(),
+                    post: [("x".into(), Val::Symbolic(x))].into(),
                     result: Val::Symbolic(x),
                     memory: vec![],
                     memory_guards: Default::default(),
@@ -263,7 +311,15 @@ fn 热槽命中不重建且仅驱逐最早插入的路径() {
                 records: Vec::new().into(),
                 pure_definitions: vec![],
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        let facts = paths
+            .iter()
+            .map(|p| {
+                FastFacts::analyze(&p.path, &mut Solver::from_checkpoint(ctx, p.checkpoint.clone()), &p.records)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        (paths, facts)
     });
     let mut parent = super::tests::example_sample();
     parent.pre_memory.clear();
@@ -272,22 +328,29 @@ fn 热槽命中不重建且仅驱逐最早插入的路径() {
         scenario_config_id:"测试".into(), clause_id:String::new(), path_signature:0, guard_vector:String::new()
     }});
     let histories = paths.iter().map(|p| (("", p.signature), MutationHistory::default())).collect();
+    let schemas: BTreeMap<_, _> = paths.iter().map(|p| (("", p.signature), SchemaSlot::new())).collect();
     let mut values = std::collections::BTreeSet::new();
     let mut rounds = 0;
     let result = managed.run_scopes(|ctx, _| {
         rounds += 1;
-        let mut cache = HotMutators::new(&histories);
+        let mut cache = HotMutators::with_capacity(&histories, &schemas, 8);
         let mut get = |index: usize, cold: bool| {
             let mut created = false;
-            let mutator = cache.get_or_insert_with(("", index as u64), |history| {
+            let mutator = cache.get_or_insert_with(("", index as u64), |history, schema| {
                 created = true;
-                SolverMutator::new(&paths[index], ctx, history, &shared, &target)
+                SolverMutator::new(&paths[index], Some(&facts[index]), ctx, history, schema, &shared, &target)
             });
             assert_eq!(created, cold);
             if index == 0 {
                 let mut rng = super::random_stream(42, "测试", 0);
-                let sample = mutator.generate(&parent, &record, &mut rng).unwrap();
-                if let Some(sample) = sample {
+                let res = mutator.generate_with_reason(&parent, &record, &mut rng).unwrap();
+                if let Ok((sample, judged)) = res {
+                    // 验证原地保留了 path_signature、后态与完整认证结果
+                    assert_eq!(sample.path_signature, 0);
+                    assert_eq!(judged.path_signature, 0);
+                    assert_eq!(sample.post_registers["x"], sample.pre_registers["x"]);
+                    assert_eq!(sample.result, sample.pre_registers["x"]);
+                    assert!(judged.guard_unique && judged.post_unique);
                     assert!(values.insert(sample.pre_registers["x"]["bits"].as_str().unwrap().to_owned()));
                 } else {
                     assert_eq!(rounds, 2);
@@ -298,26 +361,30 @@ fn 热槽命中不重建且仅驱逐最早插入的路径() {
             for index in 0..8 {
                 get(index, true);
             }
+            // 访问 0 将其刷新为最新，插入 8 应按 LRU 驱逐 1 而保留 0
             get(0, false);
             get(8, true);
-            get(1, false);
-            get(0, true);
+            get(0, false);
+            get(1, true);
             ScopeAction::Recycle
         } else {
             get(0, true);
-            let cold = ManagedContext::new(Config::for_model());
             let mut rng = super::random_stream(42, "测试", 1);
+            let slot = cache.get_or_insert_with(("", 0), |history, schema| {
+                SolverMutator::new(&paths[0], Some(&facts[0]), ctx, history, schema, &shared, &target)
+            });
             for step in 0..3 {
-                let outcome = cold.with_ephemeral_context(|isolated| {
-                    cache.with_isolated(&paths[0], isolated, &shared, &target, |slot| {
-                        let timeout = if step == 0 { Duration::ZERO } else { Duration::from_secs(3) };
-                        slot.generate_cross_path(&parent, "测试", 2, GuardTarget::Any { avoid: &[] }, timeout, &mut rng)
-                    })
-                });
+                let timeout = if step == 0 { Duration::ZERO } else { Duration::from_secs(3) };
+                let outcome =
+                    slot.generate_cross_path(&parent, "测试", 2, GuardTarget::Any { avoid: &[] }, timeout, &mut rng);
                 match (step, outcome) {
                     (0, Attempt::Deferred) | (2, Attempt::ProvenExhausted(())) => (),
-                    (1, Attempt::Generated((sample, _))) => assert_eq!(sample.pre_registers["x"]["bits"], "00"),
-                    _ => panic!("隔离任务没有延续同一路径的阻断历史"),
+                    (1, Attempt::Generated((sample, _, judged))) => {
+                        assert_eq!(sample.pre_registers["x"]["bits"], "00");
+                        assert_eq!(sample.post_registers["x"]["bits"], "00");
+                        assert_eq!(judged.path_signature, 0);
+                    }
+                    _ => panic!("跨路径任务没有延续同一路径的阻断历史或后态"),
                 }
             }
             ScopeAction::Done(())

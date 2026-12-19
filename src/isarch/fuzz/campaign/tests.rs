@@ -2544,9 +2544,9 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
     let (fb_guided, stats_guided, _) = run_fixture(PathJumpMode::Near75Far25Guided, "path-jump-near75-far25-guided");
     assert_eq!(fb_guided["path_jump"]["mode"], "near75_far25_guided");
     assert_eq!(fb_guided["path_jump"]["visited_paths_total"], 3);
-    assert_eq!(fb_guided["path_jump"]["hscheduler_throttled_pulls"], 48);
-    assert_eq!(stats_guided["dag-jump-test/near_jump"]["total"], 37);
-    assert_eq!(stats_guided["dag-jump-test/far_jump"]["total"], 23);
+    assert_eq!(fb_guided["path_jump"]["hscheduler_throttled_pulls"], 47);
+    assert_eq!(stats_guided["dag-jump-test/near_jump"]["total"], 38);
+    assert_eq!(stats_guided["dag-jump-test/far_jump"]["total"], 22);
 }
 
 #[test]
