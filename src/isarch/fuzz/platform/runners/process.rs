@@ -164,8 +164,13 @@ impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let pid = child.id() as i32;
-            let mut owned = std::mem::take(&mut self.known_descendants);
+            let mut owned = Vec::new();
             let _ = descendants(pid, &mut owned);
+            for dpid in std::mem::take(&mut self.known_descendants) {
+                if !owned.contains(&dpid) {
+                    owned.push(dpid);
+                }
+            }
             for dpid in &owned {
                 unsafe {
                     libc::kill(*dpid, libc::SIGKILL);
@@ -192,8 +197,13 @@ impl Drop for ChildGuard {
 
 fn stop_process_inner(child: &mut std::process::Child, known_descendants: &[i32]) -> (Result<ExitStatus, String>, bool) {
     let pid = child.id() as i32;
-    let mut owned = known_descendants.to_vec();
+    let mut owned = Vec::new();
     let enum_error = descendants(pid, &mut owned).err();
+    for &dpid in known_descendants {
+        if !owned.contains(&dpid) {
+            owned.push(dpid);
+        }
+    }
     unsafe {
         libc::kill(pid, libc::SIGTERM);
     }

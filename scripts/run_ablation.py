@@ -586,9 +586,10 @@ def match_target_bug(bench_name: str, r: dict, run_sample_dir: pathlib.Path) -> 
             return False
         if ref_o.get("kind") not in ("retired", "sync_trap", "interrupt"):
             return False
-        dut_ev = (r.get("dut") or {}).get("evidence") or {}
+        dut_obj = r.get("dut") or {}
+        dut_ev = dut_obj.get("evidence") or {}
         reason_text = str(dut_o.get("reason") or "").strip()
-        ev_assertion = str(dut_ev.get("assertion_line") or "").strip()
+        ev_assertion = str(dut_obj.get("assertion_line") or dut_ev.get("assertion_line") or "").strip()
 
         def _is_assertion_line(line: str) -> bool:
             return bool(
@@ -601,13 +602,18 @@ def match_target_bug(bench_name: str, r: dict, run_sample_dir: pathlib.Path) -> 
         def _line_matches_7215(line: str) -> bool:
             if not _is_assertion_line(line):
                 return False
-            if "MemRegCache" in line:
+            if "MemRegCache" in line and "read a invalid entry" in line:
                 return True
             if "Invalid read" in line and ("RegCache" in line or "MemBlock" in line):
                 return True
             return False
 
-        structured = [c for c in (reason_text, ev_assertion) if c and c.lower() != "assertion"]
+        structured = [
+            line.strip()
+            for raw in (reason_text, ev_assertion)
+            for line in raw.splitlines()
+            if line.strip() and line.strip().lower() != "assertion"
+        ]
         if structured:
             return any(_line_matches_7215(c) for c in structured)
         log_path = run_sample_dir / "difftest.log"

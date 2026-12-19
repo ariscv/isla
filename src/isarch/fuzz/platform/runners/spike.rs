@@ -1378,7 +1378,7 @@ pub(super) fn decode_exit(log: &str, stderr: &str, status: i64, backend: Backend
                 r"(?m)^\[\d+\] %Error: TestHarness\.sv:\d+: Assertion failed in TestDriver\.testHarness: ",
                 r"Assertion failed: \*\*\* FAILED \*\*\* \(exit code = +{}\)\r?\n\r?\n",
                 r#"    at SimTSI\.scala:\d+ assert\(!error, "\*\*\* FAILED \*\*\* \(exit code = %%d\)\\n", exit >> 1\.U\)\r?\n\r?\n"#,
-                r"%Error: (?:[^\r\n]*/)?TestHarness\.sv:\d+: Verilog \$stop\r?\nAborting\.\.\.\r?\n\z"
+                r"%Error: (?:[^\r\n]*/)?TestHarness\.sv:\d+: Verilog \$stop(?:\r?\nAborting\.\.\.)?"
             ),
             TSI_EVIDENCE_WRITE_FAIL
         ))

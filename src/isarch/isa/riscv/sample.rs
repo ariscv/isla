@@ -776,7 +776,7 @@ pub(super) fn generate_case(
     }
     let privilege = privilege(&pre["cur_privilege"])?;
     let satp = pre.get("satp").map(|v| bits(v, xlen)).transpose()?.unwrap_or(0);
-    let status = csr_value(&pre["mstatus"])?;
+    let status = csr_value(pre.get("mstatus").ok_or("样本缺少 mstatus")?)?;
     let menvcfg = pre.get("menvcfg").map(csr_value).transpose()?.unwrap_or(0);
     let pmp_entries = pmp_entries(pre, platform.pmp.as_ref(), xlen)?;
     for (name, actual) in [("mstatus", status), ("menvcfg", menvcfg)] {
