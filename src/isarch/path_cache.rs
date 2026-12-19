@@ -698,6 +698,223 @@ mod tests {
         assert_eq!(error.downcast_ref::<String>().unwrap(), "缓存引用未声明的常量 v19");
         fs::remove_dir_all(directory).unwrap();
     }
+
+    struct TempDiscoveryDir(PathBuf);
+    impl TempDiscoveryDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let root =
+                std::env::temp_dir().join(format!("isla-path-cache-discover-{label}-{}-{nanos}", std::process::id()));
+            fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+        fn to_path_buf(&self) -> PathBuf {
+            self.0.clone()
+        }
+        fn join(&self, path: impl AsRef<Path>) -> PathBuf {
+            self.0.join(path)
+        }
+    }
+    impl Drop for TempDiscoveryDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_stub_cache(dir: &Path, clause: &str, encoding: Encoding) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("manifest.json"), serde_json::to_vec(&json!({"clause": clause})).unwrap()).unwrap();
+        let ext = extension(encoding);
+        fs::write(dir.join(format!("paths.{ext}")), b"stub").unwrap();
+        fs::write(dir.join(format!("segments.{ext}")), b"stub").unwrap();
+    }
+
+    #[test]
+    fn discover_cache_dirs_single_leaf_backward_compatible() {
+        let root = TempDiscoveryDir::new("leaf");
+        let leaf = root.join("ITYPE");
+        write_stub_cache(&leaf, "zITYPE", Encoding::Bin);
+        // 叶子缓存目录包含 manifest.json，绝不能向下递归其子目录。
+        write_stub_cache(&leaf.join("nested_decoy"), "zDECOY", Encoding::Bin);
+
+        let discovered = discover_cache_dirs(&[leaf.clone()], Encoding::Bin).unwrap();
+        assert_eq!(discovered, vec![leaf]);
+        assert_eq!(discover_manifest_clauses(&discovered).unwrap(), vec!["zITYPE".to_string()]);
+    }
+
+    #[test]
+    fn discover_cache_dirs_nested_tree_lexicographical_and_encoding_filter() {
+        let root = TempDiscoveryDir::new("nested");
+        let dir_b = root.join("b/sub/BTYPE");
+        let dir_a = root.join("a/ITYPE");
+        let dir_json = root.join("c/ONLY_JSON");
+        let dir_notes = root.join("notes");
+        write_stub_cache(&dir_b, "zBTYPE", Encoding::Bin);
+        write_stub_cache(&dir_a, "zITYPE", Encoding::Bin);
+        write_stub_cache(&dir_json, "zONLY_JSON", Encoding::Json);
+        fs::create_dir_all(&dir_notes).unwrap();
+        fs::write(dir_notes.join("readme.txt"), b"not a cache").unwrap();
+
+        let bin_dirs = discover_cache_dirs(&[root.to_path_buf()], Encoding::Bin).unwrap();
+        assert_eq!(bin_dirs, vec![dir_a, dir_b]);
+        assert_eq!(discover_manifest_clauses(&bin_dirs).unwrap(), vec!["zBTYPE".to_string(), "zITYPE".to_string()]);
+
+        let json_dirs = discover_cache_dirs(&[root.to_path_buf()], Encoding::Json).unwrap();
+        assert_eq!(json_dirs, vec![dir_json]);
+        assert_eq!(discover_manifest_clauses(&json_dirs).unwrap(), vec!["zONLY_JSON".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_cache_dirs_deduplicates_parent_child_and_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDiscoveryDir::new("dedup");
+        let tree = root.join("tree");
+        let dir_a = tree.join("a/ITYPE");
+        let dir_b = tree.join("b/sub/BTYPE");
+        write_stub_cache(&dir_a, "zITYPE", Encoding::Bin);
+        write_stub_cache(&dir_b, "zBTYPE", Encoding::Bin);
+        let link_tree = root.join("tree_link");
+        symlink(&tree, &link_tree).unwrap();
+
+        // 父目录 + 子目录 + 指向父目录的符号链接 -> 规范路径去重并保持确定性顺序。
+        let discovered = discover_cache_dirs(&[tree.clone(), dir_a.clone(), link_tree], Encoding::Bin).unwrap();
+        assert_eq!(discovered, vec![dir_a.clone(), dir_b.clone()]);
+
+        // 子目录在前、父目录在后 -> 保持首次发现顺序并去重。
+        let reversed = discover_cache_dirs(&[dir_b.clone(), tree], Encoding::Bin).unwrap();
+        assert_eq!(reversed, vec![dir_b, dir_a]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_cache_dirs_protects_against_symlink_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDiscoveryDir::new("cycle");
+        let dir_a = root.join("a/ITYPE");
+        write_stub_cache(&dir_a, "zITYPE", Encoding::Bin);
+        symlink(root.to_path_buf(), root.join("a/loop_to_root")).unwrap();
+
+        let c1 = root.join("c1");
+        let c2 = root.join("c2");
+        fs::create_dir_all(&c1).unwrap();
+        fs::create_dir_all(&c2).unwrap();
+        symlink(&c2, c1.join("to_c2")).unwrap();
+        symlink(&c1, c2.join("to_c1")).unwrap();
+
+        let discovered = discover_cache_dirs(&[root.to_path_buf()], Encoding::Bin).unwrap();
+        assert_eq!(discovered, vec![dir_a]);
+    }
+
+    #[test]
+    fn discover_cache_dirs_rejects_empty_missing_and_mismatched_encoding() {
+        let root = TempDiscoveryDir::new("errors");
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let err_empty = discover_cache_dirs(&[empty.clone()], Encoding::Bin).unwrap_err();
+        assert_eq!(
+            err_empty,
+            format!("路径缓存目录 {} 中未找到任何有效的路径缓存（缺少 manifest.json）", empty.display())
+        );
+
+        let missing = root.join("does_not_exist");
+        let err_missing = discover_cache_dirs(&[missing.clone()], Encoding::Bin).unwrap_err();
+        assert_eq!(err_missing, format!("路径缓存目录不存在或不是目录：{}", missing.display()));
+
+        let bin_only = root.join("bin_only");
+        write_stub_cache(&bin_only.join("ITYPE"), "zITYPE", Encoding::Bin);
+        let err_mismatch = discover_cache_dirs(&[bin_only.clone()], Encoding::Json).unwrap_err();
+        assert_eq!(
+            err_mismatch,
+            format!(
+                "路径缓存目录 {} 中未找到有效的 json 编码缓存（发现 1 个含 manifest.json 但缺少 paths.json/segments.json 的目录，请检查 --path-cache-encoding）",
+                bin_only.display()
+            )
+        );
+    }
+
+    #[test]
+    fn discover_manifest_clauses_rejects_missing_and_empty_clause() {
+        let root = TempDiscoveryDir::new("manifest-clauses-err");
+
+        let no_manifest = root.join("no_manifest");
+        fs::create_dir_all(&no_manifest).unwrap();
+        let err_open = discover_manifest_clauses(&[no_manifest]).unwrap_err();
+        assert!(err_open.contains("无法打开路径缓存清单"), "{err_open}");
+
+        let missing_field = root.join("missing_field");
+        fs::create_dir_all(&missing_field).unwrap();
+        fs::write(missing_field.join("manifest.json"), b"{}").unwrap();
+        let err_missing = discover_manifest_clauses(&[missing_field]).unwrap_err();
+        assert!(err_missing.contains("缺少有效 clause 字段"), "{err_missing}");
+
+        let empty_clause = root.join("empty_clause");
+        fs::create_dir_all(&empty_clause).unwrap();
+        fs::write(empty_clause.join("manifest.json"), b"{\"clause\":\"\"}").unwrap();
+        let err_empty = discover_manifest_clauses(&[empty_clause]).unwrap_err();
+        assert!(err_empty.contains("clause 字段为空"), "{err_empty}");
+    }
+
+    #[test]
+    fn filter_cache_dirs_by_clauses_selects_subset_and_rejects_missing() {
+        let root = TempDiscoveryDir::new("filter-clauses");
+        let dir_addiw = root.join("a/ADDIW");
+        let dir_btype = root.join("b/BTYPE");
+        let dir_itype = root.join("c/ITYPE");
+        write_stub_cache(&dir_addiw, "zADDIW", Encoding::Bin);
+        write_stub_cache(&dir_btype, "zBTYPE", Encoding::Bin);
+        write_stub_cache(&dir_itype, "zITYPE", Encoding::Bin);
+
+        let all_dirs = discover_cache_dirs(&[root.to_path_buf()], Encoding::Bin).unwrap();
+        assert_eq!(all_dirs, vec![dir_addiw.clone(), dir_btype.clone(), dir_itype.clone()]);
+
+        let single_req: std::collections::HashSet<String> = ["zITYPE".to_string()].into_iter().collect();
+        assert_eq!(filter_cache_dirs_by_clauses(&all_dirs, &single_req).unwrap(), vec![dir_itype.clone()]);
+
+        let pair_req: std::collections::HashSet<String> =
+            ["zITYPE".to_string(), "zADDIW".to_string()].into_iter().collect();
+        assert_eq!(filter_cache_dirs_by_clauses(&all_dirs, &pair_req).unwrap(), vec![dir_addiw, dir_itype]);
+
+        let missing_req: std::collections::HashSet<String> =
+            ["zITYPE".to_string(), "zNO_SUCH".to_string()].into_iter().collect();
+        let err = filter_cache_dirs_by_clauses(&all_dirs, &missing_req).unwrap_err();
+        assert_eq!(
+            err,
+            "请求的 clause [\"zNO_SUCH\"] 未出现在已发现的路径缓存集合 {\"zADDIW\", \"zBTYPE\", \"zITYPE\"} 中"
+        );
+    }
+
+    #[test]
+    fn discover_cache_dirs_real_boom_ablation_caches_readonly() {
+        let caches_boom = PathBuf::from(
+            "/data2/baiyifan/workplace/isla-runner/output/ablation-20261217/boom-7d1b075-ablation/caches_boom",
+        );
+        if !caches_boom.is_dir() {
+            return;
+        }
+        let dirs = discover_cache_dirs(&[caches_boom.clone()], Encoding::Bin).unwrap();
+        let dirs_again = discover_cache_dirs(&[caches_boom.clone()], Encoding::Bin).unwrap();
+        assert_eq!(dirs, dirs_again);
+        assert_eq!(dirs.len(), 62);
+        assert_eq!(dirs.first().unwrap().file_name().unwrap().to_str().unwrap(), "ADDIW");
+        assert_eq!(dirs.last().unwrap().file_name().unwrap().to_str().unwrap(), "STORE_FP");
+
+        let clauses = discover_manifest_clauses(&dirs).unwrap();
+        assert_eq!(clauses.len(), 62);
+        assert_eq!(clauses.first().unwrap(), "zADDIW");
+        assert_eq!(clauses.last().unwrap(), "zSTORE_FP");
+
+        let err_json = discover_cache_dirs(&[caches_boom.clone()], Encoding::Json).unwrap_err();
+        assert_eq!(
+            err_json,
+            format!(
+                "路径缓存目录 {} 中未找到有效的 json 编码缓存（发现 62 个含 manifest.json 但缺少 paths.json/segments.json 的目录，请检查 --path-cache-encoding）",
+                caches_boom.display()
+            )
+        );
+    }
 }
 
 use super::{resident::ResidentPath, target::Target};
@@ -780,10 +997,18 @@ impl Options {
     pub fn enabled(&self) -> bool {
         self.read.is_some() || self.write.is_some()
     }
+    pub fn read_roots(&self) -> Vec<PathBuf> {
+        self.read.iter().chain(&self.extra_reads).cloned().collect()
+    }
     pub fn add_cli(opts: &mut getopts::Options) {
         opts.optopt("", "path-cache-write", "探索完成后写出缓存（必须是新目录）", "<dir>");
         opts.optflag("", "path-cache-only", "仅写符号路径，跳过类枚举和具体样例生成");
-        opts.optmulti("", "path-cache-read", "读回缓存并跳过探索（fuzz 模式下可多次指定）", "<dir>");
+        opts.optmulti(
+            "",
+            "path-cache-read",
+            "读回缓存并跳过探索（支持递归发现子目录缓存；fuzz 模式下可多次指定）",
+            "<dir>",
+        );
         opts.optopt("", "path-cache-format", "写出格式 json、bin、both，默认 both", "<format>");
         opts.optopt("", "path-cache-encoding", "读入格式 json、bin，默认 json", "<encoding>");
         opts.optflag("", "path-cache-crosscheck", "同时解码 JSON 和 bin，逐字段核对");
@@ -1070,6 +1295,171 @@ pub fn current_source() -> Value {
     digest.input(bytes);
     source["binary"] = json!({"path":executable,"sha256":format!("{:x}",digest.result())});
     source
+}
+
+/// 递归发现路径缓存目录，按确定性字典序收集叶子缓存并按规范路径去重。
+///
+/// 规则：
+/// - 若某目录自身包含 `manifest.json`，视为叶子缓存目录，不再向下递归其子目录；
+/// - 叶子目录必须同时具备当前编码对应的数据文件（`paths.<ext>` 与 `segments.<ext>`）；
+/// - 否则按目录项名称字典序递归遍历子目录，借助规范路径集合防止符号链接环；
+/// - 跨多个根参数按规范路径去重并保持首次发现顺序；
+/// - 任一根参数下若未发现任何有效缓存，返回明确错误。
+pub fn discover_cache_dirs(roots: &[PathBuf], encoding: Encoding) -> Result<Vec<PathBuf>, String> {
+    use std::collections::HashSet;
+
+    fn has_encoding_payload(dir: &Path, encoding: Encoding) -> bool {
+        let ext = extension(encoding);
+        dir.join(format!("paths.{ext}")).is_file() && dir.join(format!("segments.{ext}")).is_file()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_dir(
+        dir: &Path,
+        canonical_dir: PathBuf,
+        encoding: Encoding,
+        visited_dirs: &mut HashSet<PathBuf>,
+        seen_caches: &mut HashSet<PathBuf>,
+        results: &mut Vec<PathBuf>,
+        found_in_root: &mut usize,
+        mismatched_in_root: &mut usize,
+    ) -> Result<(), String> {
+        if dir.join("manifest.json").is_file() {
+            if has_encoding_payload(dir, encoding) {
+                *found_in_root += 1;
+                if seen_caches.insert(canonical_dir) {
+                    results.push(dir.to_path_buf());
+                }
+            } else {
+                *mismatched_in_root += 1;
+            }
+            return Ok(());
+        }
+
+        let read_dir = fs::read_dir(dir).map_err(|e| format!("无法读取路径缓存目录 {}：{e}", dir.display()))?;
+        let mut entries: Vec<fs::DirEntry> = Vec::new();
+        for entry in read_dir {
+            let entry = entry.map_err(|e| format!("读取路径缓存目录项失败 {}：{e}", dir.display()))?;
+            entries.push(entry);
+        }
+        entries.sort_by_key(|entry| entry.file_name());
+
+        for entry in entries {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Ok(canonical_child) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !visited_dirs.insert(canonical_child.clone()) {
+                continue;
+            }
+            visit_dir(
+                &path,
+                canonical_child,
+                encoding,
+                visited_dirs,
+                seen_caches,
+                results,
+                found_in_root,
+                mismatched_in_root,
+            )?;
+        }
+        Ok(())
+    }
+
+    let mut seen_caches = HashSet::new();
+    let mut results = Vec::new();
+    let ext = extension(encoding);
+
+    for root in roots {
+        if !root.is_dir() {
+            return Err(format!("路径缓存目录不存在或不是目录：{}", root.display()));
+        }
+        let canonical_root =
+            fs::canonicalize(root).map_err(|e| format!("无法解析路径缓存目录 {}：{e}", root.display()))?;
+        let mut visited_dirs = HashSet::new();
+        visited_dirs.insert(canonical_root.clone());
+        let mut found_in_root = 0usize;
+        let mut mismatched_in_root = 0usize;
+        visit_dir(
+            root,
+            canonical_root,
+            encoding,
+            &mut visited_dirs,
+            &mut seen_caches,
+            &mut results,
+            &mut found_in_root,
+            &mut mismatched_in_root,
+        )?;
+        if found_in_root == 0 {
+            if mismatched_in_root > 0 {
+                return Err(format!(
+                    "路径缓存目录 {} 中未找到有效的 {} 编码缓存（发现 {} 个含 manifest.json 但缺少 paths.{ext}/segments.{ext} 的目录，请检查 --path-cache-encoding）",
+                    root.display(),
+                    ext,
+                    mismatched_in_root,
+                ));
+            }
+            return Err(format!("路径缓存目录 {} 中未找到任何有效的路径缓存（缺少 manifest.json）", root.display()));
+        }
+    }
+
+    Ok(results)
+}
+
+fn read_manifest_clause(dir: &Path) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct ClauseOnly {
+        clause: String,
+    }
+
+    let manifest_path = dir.join("manifest.json");
+    let file =
+        File::open(&manifest_path).map_err(|e| format!("无法打开路径缓存清单 {}：{e}", manifest_path.display()))?;
+    let parsed: ClauseOnly = serde_json::from_reader(std::io::BufReader::new(file))
+        .map_err(|e| format!("路径缓存清单 {} 缺少有效 clause 字段：{e}", manifest_path.display()))?;
+    if parsed.clause.is_empty() {
+        return Err(format!("路径缓存清单 {} 的 clause 字段为空", manifest_path.display()));
+    }
+    Ok(parsed.clause)
+}
+
+/// 从已发现的缓存目录列表中按确定性顺序提取去重后的 `clause` 列表。
+pub fn discover_manifest_clauses(dirs: &[PathBuf]) -> Result<Vec<String>, String> {
+    let mut clauses = std::collections::BTreeSet::new();
+    for dir in dirs {
+        clauses.insert(read_manifest_clause(dir)?);
+    }
+    Ok(clauses.into_iter().collect())
+}
+
+/// 按显式请求的 `clause` 集合筛选已发现的缓存目录，保留原确定性顺序。
+/// 若有任一请求 `clause` 未出现在缓存集合中，返回明确错误。
+pub fn filter_cache_dirs_by_clauses(
+    dirs: &[PathBuf],
+    requested_clauses: &std::collections::HashSet<String>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut seen_clauses = std::collections::BTreeSet::new();
+    let mut matched = Vec::new();
+    for dir in dirs {
+        let clause = read_manifest_clause(dir)?;
+        seen_clauses.insert(clause.clone());
+        if requested_clauses.contains(&clause) {
+            matched.push(dir.clone());
+        }
+    }
+    let mut missing: Vec<&str> = requested_clauses
+        .iter()
+        .filter(|requested| !seen_clauses.contains(requested.as_str()))
+        .map(String::as_str)
+        .collect();
+    missing.sort_unstable();
+    if !missing.is_empty() {
+        return Err(format!("请求的 clause {:?} 未出现在已发现的路径缓存集合 {:?} 中", missing, seen_clauses));
+    }
+    Ok(matched)
 }
 
 pub fn load<B: BV>(
