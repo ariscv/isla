@@ -1924,6 +1924,11 @@ pub fn adapt_paths_to_target<B: BV>(paths: &mut [ResidentPath<B>], shared: &Shar
     let Some(target_pc) = entry.payload_addr else { return };
     let pc_id = shared.symtab.get(&isla_lib::zencode::encode(entry.pc));
     let next_pc_id = shared.symtab.get(&isla_lib::zencode::encode(entry.next_pc));
+    let can_trace_pc = matches!(
+        (pc_id, next_pc_id),
+        (Some(p), Some(n))
+            if !shared.untraced_registers.contains(&p) && !shared.untraced_registers.contains(&n)
+    );
     let mut relocated_concrete_pc = 0usize;
     let mut constrained_symbolic_pc = 0usize;
 
@@ -1964,7 +1969,7 @@ pub fn adapt_paths_to_target<B: BV>(paths: &mut [ResidentPath<B>], shared: &Shar
             continue;
         }
 
-        let mut pc_touched_in_body = false;
+        let mut pc_touched_in_body = concrete_pc_candidate.is_some() && !can_trace_pc;
         let mut symbolic_pc_width: Option<u32> = None;
         if let Some(trace) = resident.checkpoint.trace() {
             let events = trace.to_vec();

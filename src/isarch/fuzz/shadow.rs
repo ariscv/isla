@@ -1125,6 +1125,17 @@ fn analyze_single_path<B: BV>(
         .map(|(_, value)| value)
         .collect();
 
+    // 预折叠纯常量或可静态化简的 dependent_defs，确保稀疏增量折叠与原全量替换语义等价。
+    let mut base_subst: HashMap<Sym, Exp<Sym>> = HashMap::new();
+    for (sym, def_exp, direct_vars) in &dependent_defs {
+        if direct_vars.is_empty() || direct_vars.iter().any(|v| base_subst.contains_key(v)) {
+            let evaluated = substitute_and_fold(def_exp, &base_subst);
+            if is_atomic_exp(&evaluated) {
+                base_subst.insert(*sym, evaluated);
+            }
+        }
+    }
+
     let mut read_regs_cache: HashMap<Vec<(u32, u64)>, BTreeSet<String>> = HashMap::new();
     let mut active_read_regs = |bindings: &HashMap<Sym, B64>| -> BTreeSet<String> {
         let mut cache_key: Vec<(u32, u64)> = bindings.iter().map(|(s, bv)| (s.as_u32(), bv.lower_u64())).collect();
@@ -1132,7 +1143,10 @@ fn analyze_single_path<B: BV>(
         if let Some(cached) = read_regs_cache.get(&cache_key) {
             return cached.clone();
         }
-        let mut subst: HashMap<Sym, Exp<Sym>> = bindings.iter().map(|(&sym, &bv)| (sym, Exp::Bits64(bv))).collect();
+        let mut subst = base_subst.clone();
+        for (&sym, &bv) in bindings {
+            subst.insert(sym, Exp::Bits64(bv));
+        }
         let mut mux_overrides: HashMap<Sym, Exp<Sym>> = HashMap::new();
         let mut mux_regs: Vec<SmallBitSet> = vec![SmallBitSet::new(num_regs); dependent_defs.len()];
 
