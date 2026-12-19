@@ -3,6 +3,7 @@ mod campaign;
 mod classifier;
 mod corpus;
 mod dag;
+pub mod data_diversity;
 mod difftest;
 #[cfg(feature = "fuzz-divefuzz")]
 pub(crate) mod divefuzz;
@@ -22,6 +23,7 @@ pub mod path_jump;
 pub mod platform;
 #[cfg(feature = "fuzz-prelude")]
 pub mod prelude;
+pub mod prior;
 mod replay;
 mod report;
 #[cfg(feature = "fuzz-shadow")]
@@ -116,6 +118,7 @@ mod shadow {
 pub mod testcase;
 mod traits;
 
+pub use data_diversity::{DataDiversityTracker, DataObservation};
 #[cfg(feature = "fuzz-divefuzz")]
 pub use divefuzz::DiveFuzzMode;
 #[cfg(feature = "fuzz-drvfuzz")]
@@ -128,6 +131,7 @@ pub use mab::MabMode;
 pub use options::{AblationOptions, ShadowMode};
 pub use options::{KnownBugPolicy, Mode, Options};
 pub use path_jump::PathJumpMode;
+pub use prior::{PriorTableMode, SemanticPriorClass, SemanticPriorTracker};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use sha2::{Digest, Sha256};

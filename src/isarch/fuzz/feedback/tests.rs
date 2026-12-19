@@ -672,3 +672,136 @@ fn fcov_isa_with_dut_native_perf_rewards_delta_cycle_stall_tiers_on_duplicate_is
     // Repeated same stall tier does not re-trigger.
     assert_eq!(with_perf.record_observation(Some(&f), None, None, Some(&stalled_perf)).admission_novelty, 0);
 }
+
+#[test]
+fn data_diversity_breaks_fcov_isa_self_referential_loop_within_same_class() {
+    use super::super::data_diversity::DataObservation;
+
+    let id = ClassIdentity {
+        scenario_config_id: "scen".into(),
+        clause_id: "zOP".into(),
+        path_signature: 99,
+        guard_vector: "1101".into(),
+    };
+    // All three samples share the EXACT SAME (clause_id, path_signature, guard_vector) AND identical Feature buckets!
+    let shared_feature = Feature {
+        identity: id,
+        buckets: ["pre.x1:positive".into(), "post.x2:positive".into()].into_iter().collect(),
+        potential: 16,
+    };
+
+    let make_sample = |x1: u64, x2_post: u64, f1_post: u64| {
+        let mut s = sample(0, 0, &[], None);
+        s.clause_id = "zOP".into();
+        s.path_signature = 99;
+        s.pre_registers = BTreeMap::from([("x1".into(), bits(x1, 64)), ("x2".into(), bits(0, 64))]);
+        s.post_registers = BTreeMap::from([("x2".into(), bits(x2_post, 64)), ("f1".into(), bits(f1_post, 64))]);
+        s
+    };
+
+    let s1 = make_sample(0x0003, 0x0005, 0x3ff0_0000_0000_0000);
+    let s2 = make_sample(0x7fff_ffff_ffff_ffff, 1u64 << 63, 0x7ff0_0000_0000_0000); // INT_MAX -> sign_bit + IEEE +Inf
+    let s3 = make_sample(0x0000_0000_0000_0001, u64::MAX, 0x7ff8_0000_0000_0000); // 1 -> all_ones + IEEE qNaN
+
+    let d1 = DataObservation::from_sample(&s1);
+    let d2 = DataObservation::from_sample(&s2);
+    let d3 = DataObservation::from_sample(&s3);
+
+    // 1. fcov_isa only: s1 is novel, s2 & s3 yield ZERO novelty (self-referential DAG loop!).
+    let mut fcov_only = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::FcovIsa);
+    assert!(fcov_only.data_diversity.is_none());
+    let f_o1 = fcov_only.record_observation_with_data(Some(&shared_feature), Some(&d1), None, None, None);
+    let f_o2 = fcov_only.record_observation_with_data(Some(&shared_feature), Some(&d2), None, None, None);
+    let f_o3 = fcov_only.record_observation_with_data(Some(&shared_feature), Some(&d3), None, None, None);
+    assert_eq!(f_o1.admission_novelty, 4);
+    assert_eq!(f_o2.admission_novelty, 0);
+    assert_eq!(f_o3.admission_novelty, 0);
+    assert_eq!((f_o2.weighted_energy, f_o3.weighted_energy), (0.0, 0.0));
+
+    // 2. data_diversity only: awards novelty on s1, s2, s3 within the exact same class, and 0 on duplicate s2!
+    let mut data_only = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::DataDiversity);
+    assert!(data_only.fcov_isa.is_none());
+    assert!(data_only.data_diversity.is_some());
+    assert!(data_only.is_data_novel(&d1));
+    let d_o1 = data_only.record_observation_with_data(Some(&shared_feature), Some(&d1), None, None, None);
+    assert_eq!(d_o1.admission_novelty, 8);
+    assert_eq!(d_o1.weighted_energy, 4.5);
+    assert!(data_only.is_data_novel(&d2));
+    let d_o2 = data_only.record_observation_with_data(Some(&shared_feature), Some(&d2), None, None, None);
+    assert_eq!(d_o2.admission_novelty, 9);
+    assert_eq!(d_o2.weighted_energy, 5.0 / (1.0 + 8.0_f64.sqrt()));
+    assert!(data_only.is_data_novel(&d3));
+    let d_o3 = data_only.record_observation_with_data(Some(&shared_feature), Some(&d3), None, None, None);
+    assert_eq!(d_o3.admission_novelty, 9);
+    assert!(!data_only.is_data_novel(&d2));
+    let d_o2_dup = data_only.record_observation_with_data(Some(&shared_feature), Some(&d2), None, None, None);
+    assert_eq!(d_o2_dup.admission_novelty, 0);
+    assert_eq!(d_o2_dup.weighted_energy, 0.0);
+    assert_eq!(data_only.snapshot()["data_diversity"]["unique_state_fingerprints"], 3);
+
+    // 3. fcov_data (fcov_isa + data_diversity, zero-instrumentation Full default):
+    //    awards combined novelty on s1, and continues awarding concrete data novelty on s2 & s3 after fcov_isa saturates!
+    let mut full = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::FcovData);
+    assert!(full.fcov_isa.is_some());
+    assert!(full.data_diversity.is_some());
+    let full_o1 = full.record_observation_with_data(Some(&shared_feature), Some(&d1), None, None, None);
+    assert_eq!(full_o1.admission_novelty, f_o1.admission_novelty + d_o1.admission_novelty);
+    let full_o2 = full.record_observation_with_data(Some(&shared_feature), Some(&d2), None, None, None);
+    assert_eq!(full_o2.admission_novelty, d_o2.admission_novelty);
+    let full_o3 = full.record_observation_with_data(Some(&shared_feature), Some(&d3), None, None, None);
+    assert_eq!(full_o3.admission_novelty, d_o3.admission_novelty);
+    let full_o3_dup = full.record_observation_with_data(Some(&shared_feature), Some(&d3), None, None, None);
+    assert_eq!(full_o3_dup.admission_novelty, 0);
+    let snap = full.snapshot();
+    assert_eq!(snap["fcov_isa"]["mode"], "fcov_data");
+    assert_eq!(snap["fcov_isa"]["unique_signatures"], 1);
+    assert_eq!(snap["data_diversity"]["unique_state_fingerprints"], 3);
+}
+
+#[test]
+fn fcov_data_mode_awards_cycle_delta_stall_novelty_without_verilator_cov() {
+    use super::super::data_diversity::DataObservation;
+
+    let sel: FeedbackSelection = "model_semantic,data_diversity,dut_native_perf".parse().unwrap();
+    let mut state = FeedbackState::with_mode(&sel, FeedbackMode::FcovData);
+    assert!(state.verilator.is_none());
+    assert!(state.dut_perf.is_some());
+
+    let id = ClassIdentity {
+        scenario_config_id: "scen".into(),
+        clause_id: "zDIV".into(),
+        path_signature: 77,
+        guard_vector: "10".into(),
+    };
+    let feat = Feature { identity: id, buckets: ["pre.x1:positive".into()].into_iter().collect(), potential: 8 };
+    let mut s = sample(0, 0, &[], None);
+    s.clause_id = "zDIV".into();
+    s.path_signature = 77;
+    s.pre_registers = BTreeMap::from([("x1".into(), bits(3, 64))]);
+    s.post_registers = BTreeMap::from([("x2".into(), bits(5, 64))]);
+    let d_obs = DataObservation::from_sample(&s);
+
+    // Observation 1: establishes baseline cycles=100 (no Δcycle stall yet), saturates fcov_isa & data_diversity.
+    // Also includes an RTL [PERF] hazard counter which FcovData must NOT score (zero-RTL-instrumentation).
+    let perf_base =
+        BTreeMap::from([("hardware_cycles".into(), 100), ("ctrlBlock.dispatch.LoadVioReplayStall".into(), 4)]);
+    let o1 = state.record_observation_with_data(Some(&feat), Some(&d_obs), None, None, Some(&perf_base));
+    assert_eq!(o1.strict_subspace_novelty[UarchSubspace::RenameDispatchRob as usize], 1); // guard obligation only
+    assert_eq!(state.snapshot()["fcov_isa"]["stall_tiers_discovered"], 0);
+
+    // Observation 2: identical feature & data_obs (0 fcov + 0 data novelty), but cycles jump 100 -> 140
+    // (excess = (140 - 100) / 8 = 5 => stall_tier = 2). Must award exact Δcycle novelty=1, gain=0.75 on RenameDispatchRob!
+    let perf_stalled =
+        BTreeMap::from([("hardware_cycles".into(), 140), ("ctrlBlock.dispatch.LoadVioReplayStall".into(), 16)]);
+    let o2 = state.record_observation_with_data(Some(&feat), Some(&d_obs), None, None, Some(&perf_stalled));
+    assert_eq!(o2.admission_novelty, 1);
+    assert_eq!(o2.strict_subspace_novelty[UarchSubspace::RenameDispatchRob as usize], 1);
+    assert_eq!(o2.vector_gain[UarchSubspace::RenameDispatchRob as usize], 0.75);
+    assert_eq!(o2.weighted_energy, 0.75 / (1.0 + 1.0_f64.sqrt()));
+    assert_eq!(state.snapshot()["fcov_isa"]["stall_tiers_discovered"], 1);
+
+    // Observation 3: duplicate stall tier yields exact 0 novelty and 0.0 energy.
+    let o3 = state.record_observation_with_data(Some(&feat), Some(&d_obs), None, None, Some(&perf_stalled));
+    assert_eq!(o3.admission_novelty, 0);
+    assert_eq!(o3.weighted_energy, 0.0);
+}

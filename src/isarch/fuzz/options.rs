@@ -124,6 +124,7 @@ pub struct Options {
     #[cfg(feature = "fuzz-simfuzz")]
     pub simfuzz_mode: super::simfuzz::SimFuzzMode,
     pub path_jump_mode: super::path_jump::PathJumpMode,
+    pub prior_table_mode: super::prior::PriorTableMode,
     pub shadow_prob: Option<u8>,
     pub mut_smt_timeout_secs: Option<u64>,
     pub feedback: FeedbackSelection,
@@ -159,6 +160,17 @@ impl Options {
             return PathJumpMode::Off;
         }
         self.path_jump_mode
+    }
+
+    pub fn effective_prior_table(&self) -> bool {
+        use super::prior::PriorTableMode;
+        match self.prior_table_mode {
+            PriorTableMode::On => true,
+            PriorTableMode::Off => false,
+            PriorTableMode::Auto => {
+                self.feedback_mode.uses_data_diversity() || self.effective_path_jump_mode().is_dag_guided()
+            }
+        }
     }
 
     pub fn parse(matches: &getopts::Matches) -> Result<Self, String> {
@@ -276,6 +288,7 @@ impl Options {
                 Some(value) => value.parse::<super::simfuzz::SimFuzzMode>()?,
             },
             path_jump_mode: option("fuzz-path-jump-mode").map(|mode| mode.parse()).transpose()?.unwrap_or_default(),
+            prior_table_mode: option("fuzz-prior-table").map(|mode| mode.parse()).transpose()?.unwrap_or_default(),
             shadow_prob: match option("fuzz-shadow-prob") {
                 None => None,
                 Some(value) => {

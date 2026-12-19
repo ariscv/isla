@@ -1,5 +1,8 @@
 //! 由消费线程统一提交各反馈通道。每个通道单独保存自己的输入与统计。
-use super::corpus::ClassIdentity;
+use super::{
+    corpus::ClassIdentity,
+    data_diversity::{DataDiversityTracker, DataObservation},
+};
 use crate::isarch::isa::FeedbackExtractor;
 use isla_lib::executor::samples::Sample;
 use serde::{Deserialize, Serialize};
@@ -17,7 +20,7 @@ pub enum FeedbackSelection {
     Only(BTreeSet<String>),
 }
 
-const CHANNELS: [&str; 3] = ["model_semantic", "verilator_cov", "dut_native_perf"];
+const CHANNELS: [&str; 4] = ["model_semantic", "data_diversity", "verilator_cov", "dut_native_perf"];
 
 impl FromStr for FeedbackSelection {
     type Err = String;
@@ -48,6 +51,10 @@ impl FeedbackSelection {
         }
     }
 
+    pub fn explicitly_mentions(&self, name: &str) -> bool {
+        matches!(self, Self::Only(names) if names.contains(name))
+    }
+
     pub(super) fn supported(&self, supported: &[&str]) -> Self {
         let names: BTreeSet<_> =
             supported.iter().filter(|name| self.enabled(name)).map(|name| (*name).to_owned()).collect();
@@ -66,11 +73,21 @@ pub enum FeedbackMode {
     Scalar,
     VectorUarch,
     FcovIsa,
+    DataDiversity,
+    FcovData,
 }
 
 impl FeedbackMode {
     pub fn is_vector(self) -> bool {
-        matches!(self, Self::VectorUarch | Self::FcovIsa)
+        matches!(self, Self::VectorUarch | Self::FcovIsa | Self::DataDiversity | Self::FcovData)
+    }
+
+    pub fn uses_fcov(self) -> bool {
+        matches!(self, Self::FcovIsa | Self::FcovData)
+    }
+
+    pub fn uses_data_diversity(self) -> bool {
+        matches!(self, Self::DataDiversity | Self::FcovData)
     }
 }
 
@@ -78,11 +95,15 @@ impl FromStr for FeedbackMode {
     type Err = String;
 
     fn from_str(mode: &str) -> Result<Self, Self::Err> {
-        match mode.trim() {
+        match mode.trim().to_ascii_lowercase().as_str() {
             "scalar" => Ok(Self::Scalar),
             "vector_uarch" => Ok(Self::VectorUarch),
             "fcov_isa" => Ok(Self::FcovIsa),
-            other => Err(format!("--fuzz-feedback-mode 必须为 scalar、vector_uarch 或 fcov_isa：{other}")),
+            "data_diversity" => Ok(Self::DataDiversity),
+            "fcov_data" | "fcov_isa+data_diversity" | "full" => Ok(Self::FcovData),
+            other => Err(format!(
+                "--fuzz-feedback-mode 必须为 scalar、vector_uarch、fcov_isa、data_diversity 或 fcov_data：{other}"
+            )),
         }
     }
 }
@@ -651,6 +672,38 @@ impl PerfMetrics {
             }
         }
 
+        self.record_cycle_delta_inner(counters, path_key, &mut strict_novel, &mut gain);
+
+        (strict_novel, gain)
+    }
+
+    /// 零 RTL 插桩被动总周期偏差 `Δcycle` 反馈（仅追踪同路径执行周期跃升档位，不解析白盒 RTL `[PERF]` 计数器）。
+    pub fn record_cycle_delta(
+        &mut self,
+        counters: &BTreeMap<String, u64>,
+        path_key: Option<(&str, u64)>,
+    ) -> ([usize; CORE_SUBSPACE_COUNT], [f64; CORE_SUBSPACE_COUNT]) {
+        for (name, value) in counters {
+            let total = self.counters.entry(name.clone()).or_default();
+            *total = total.saturating_add(*value);
+        }
+        let mut strict_novel = [0usize; CORE_SUBSPACE_COUNT];
+        let mut gain = [0.0f64; CORE_SUBSPACE_COUNT];
+        if counters.is_empty() {
+            return (strict_novel, gain);
+        }
+        self.total_observations += 1;
+        self.record_cycle_delta_inner(counters, path_key, &mut strict_novel, &mut gain);
+        (strict_novel, gain)
+    }
+
+    fn record_cycle_delta_inner(
+        &mut self,
+        counters: &BTreeMap<String, u64>,
+        path_key: Option<(&str, u64)>,
+        strict_novel: &mut [usize; CORE_SUBSPACE_COUNT],
+        gain: &mut [f64; CORE_SUBSPACE_COUNT],
+    ) {
         if let (Some((clause_id, path_sig)), Some(cycles)) = (path_key, extract_execution_cycles(counters)) {
             let key = (clause_id.to_owned(), path_sig);
             match self.path_cycles.get_mut(&key) {
@@ -675,8 +728,6 @@ impl PerfMetrics {
                 }
             }
         }
-
-        (strict_novel, gain)
     }
 }
 
@@ -842,6 +893,7 @@ pub struct FeedbackState {
     pub verilator: Option<PointCoverage>,
     pub dut_perf: Option<PerfMetrics>,
     pub fcov_isa: Option<FcovIsaTracker>,
+    pub data_diversity: Option<DataDiversityTracker>,
     pub global_dim_discoveries: [u64; CORE_SUBSPACE_COUNT],
 }
 
@@ -851,20 +903,29 @@ impl FeedbackState {
     }
 
     pub fn with_mode(selection: &FeedbackSelection, mode: FeedbackMode) -> Self {
+        let data_enabled = (mode.uses_data_diversity() && selection.enabled("data_diversity"))
+            || (mode == FeedbackMode::Scalar && selection.explicitly_mentions("data_diversity"));
         Self {
             mode,
             model: selection.enabled("model_semantic").then(ModelCoverage::default),
             verilator: selection.enabled("verilator_cov").then(PointCoverage::default),
             dut_perf: selection.enabled("dut_native_perf").then(PerfMetrics::default),
-            fcov_isa: (mode == FeedbackMode::FcovIsa && selection.enabled("model_semantic"))
-                .then(FcovIsaTracker::default),
+            fcov_isa: (mode.uses_fcov() && selection.enabled("model_semantic")).then(FcovIsaTracker::default),
+            data_diversity: data_enabled.then(DataDiversityTracker::default),
             global_dim_discoveries: [0; CORE_SUBSPACE_COUNT],
         }
     }
 
     pub fn is_model_novel(&self, feature: &Feature) -> bool {
+        if self.mode == FeedbackMode::DataDiversity {
+            return false;
+        }
         let base_novel = self.model.as_ref().is_some_and(|m| m.is_novel(feature));
         base_novel || self.fcov_isa.as_ref().is_some_and(|fcov| fcov.is_novel(feature))
+    }
+
+    pub fn is_data_novel(&self, obs: &DataObservation) -> bool {
+        self.data_diversity.as_ref().is_some_and(|dd| dd.is_novel(obs))
     }
 
     /// HiFuzz-style inverse global dimension saturation weights:
@@ -894,6 +955,17 @@ impl FeedbackState {
         points: Option<&BTreeMap<String, u64>>,
         perf: Option<&BTreeMap<String, u64>>,
     ) -> FeedbackOutcome {
+        self.record_observation_with_data(model, None, path_key, points, perf)
+    }
+
+    pub fn record_observation_with_data(
+        &mut self,
+        model: Option<&Feature>,
+        data_obs: Option<&DataObservation>,
+        path_key: Option<(&str, u64)>,
+        points: Option<&BTreeMap<String, u64>>,
+        perf: Option<&BTreeMap<String, u64>>,
+    ) -> FeedbackOutcome {
         fn record_scalar<F: FeedbackSource>(slot: &mut Option<F>, input: Option<&F::Input>) -> usize {
             slot.as_mut().zip(input).map_or(0, |(source, input)| source.record(input))
         }
@@ -902,8 +974,12 @@ impl FeedbackState {
         if self.mode == FeedbackMode::Scalar {
             let verilator_novelty = record_scalar(&mut self.verilator, points);
             let perf_novelty = record_scalar(&mut self.dut_perf, perf);
+            let data_novelty = match (self.data_diversity.as_mut(), data_obs) {
+                (Some(dd), Some(obs)) => dd.record_observation(obs).0.iter().sum::<usize>(),
+                _ => 0,
+            };
             return FeedbackOutcome {
-                admission_novelty: model_novelty + verilator_novelty + perf_novelty,
+                admission_novelty: model_novelty + verilator_novelty + perf_novelty + data_novelty,
                 ..FeedbackOutcome::default()
             };
         }
@@ -932,6 +1008,65 @@ impl FeedbackState {
             let fcov_novelty: usize = strict_subspace_novelty.iter().sum();
             return FeedbackOutcome {
                 admission_novelty: model_novelty.max(fcov_novelty),
+                strict_subspace_novelty,
+                vector_gain,
+                weighted_energy,
+            };
+        }
+
+        if self.mode == FeedbackMode::DataDiversity {
+            // Zero-RTL-instrumentation post-execution concrete data & state diversity only.
+            let _ = record_scalar(&mut self.verilator, points);
+            let _ = record_scalar(&mut self.dut_perf, perf);
+            let pre_weights = self.dim_weights();
+            let (strict_subspace_novelty, vector_gain) = match (self.data_diversity.as_mut(), data_obs) {
+                (Some(dd), Some(obs)) => dd.record_observation(obs),
+                _ => ([0; CORE_SUBSPACE_COUNT], [0.0; CORE_SUBSPACE_COUNT]),
+            };
+            let weighted_energy: f64 = pre_weights.iter().zip(&vector_gain).map(|(w, g)| w * g).sum();
+            for (d, &added) in strict_subspace_novelty.iter().enumerate() {
+                self.global_dim_discoveries[d] = self.global_dim_discoveries[d].saturating_add(added as u64);
+            }
+            let data_novelty: usize = strict_subspace_novelty.iter().sum();
+            return FeedbackOutcome {
+                admission_novelty: data_novelty,
+                strict_subspace_novelty,
+                vector_gain,
+                weighted_energy,
+            };
+        }
+
+        if self.mode == FeedbackMode::FcovData {
+            // Zero-RTL-instrumentation Full default: fcov_isa + concrete data/state diversity + passive Δcycle.
+            let _ = record_scalar(&mut self.verilator, points);
+            let pre_weights = self.dim_weights();
+            let (fcov_strict, fcov_gain) = match (self.fcov_isa.as_mut(), model) {
+                (Some(fcov), Some(feat)) => fcov.record_feature(feat),
+                _ => ([0; CORE_SUBSPACE_COUNT], [0.0; CORE_SUBSPACE_COUNT]),
+            };
+            let (data_strict, data_gain) = match (self.data_diversity.as_mut(), data_obs) {
+                (Some(dd), Some(obs)) => dd.record_observation(obs),
+                _ => ([0; CORE_SUBSPACE_COUNT], [0.0; CORE_SUBSPACE_COUNT]),
+            };
+            let resolved_path_key = path_key.or_else(|| model.map(|m| m.identity.path_key()));
+            let (cycle_strict, cycle_gain) = match (self.dut_perf.as_mut(), perf) {
+                (Some(dut_perf), Some(counters)) => dut_perf.record_cycle_delta(counters, resolved_path_key),
+                _ => ([0; CORE_SUBSPACE_COUNT], [0.0; CORE_SUBSPACE_COUNT]),
+            };
+            let mut strict_subspace_novelty = [0usize; CORE_SUBSPACE_COUNT];
+            let mut vector_gain = [0.0f64; CORE_SUBSPACE_COUNT];
+            for d in 0..CORE_SUBSPACE_COUNT {
+                strict_subspace_novelty[d] = fcov_strict[d] + data_strict[d] + cycle_strict[d];
+                vector_gain[d] = fcov_gain[d] + data_gain[d] + cycle_gain[d];
+                self.global_dim_discoveries[d] =
+                    self.global_dim_discoveries[d].saturating_add(strict_subspace_novelty[d] as u64);
+            }
+            let weighted_energy: f64 = pre_weights.iter().zip(&vector_gain).map(|(w, g)| w * g).sum();
+            let fcov_novelty: usize = fcov_strict.iter().sum();
+            let data_novelty: usize = data_strict.iter().sum();
+            let cycle_novelty: usize = cycle_strict.iter().sum();
+            return FeedbackOutcome {
+                admission_novelty: model_novelty.max(fcov_novelty) + data_novelty + cycle_novelty,
                 strict_subspace_novelty,
                 vector_gain,
                 weighted_energy,
@@ -1018,7 +1153,7 @@ impl FeedbackState {
         .collect();
         if self.mode == FeedbackMode::VectorUarch {
             obj.insert("vector_uarch".into(), self.vector_diagnostics());
-        } else if self.mode == FeedbackMode::FcovIsa {
+        } else if self.mode.uses_fcov() {
             if let Some(fcov) = &self.fcov_isa {
                 let semantic_subspaces = Value::Object(
                     UarchSubspace::CORE_NAMES
@@ -1027,21 +1162,27 @@ impl FeedbackState {
                         .map(|(&name, &v)| (name.to_owned(), json!(v)))
                         .collect(),
                 );
-                obj.insert(
-                    "fcov_isa".into(),
-                    json!({
-                        "mode": "fcov_isa",
-                        "unique_signatures": fcov.seen_signatures.len(),
-                        "unique_obligations": fcov.seen_obligations.len(),
-                        "total_observations": fcov.total_observations,
-                        "semantic_subspace_discoveries": semantic_subspaces,
-                        "hazard_tiers_discovered": self.dut_perf.as_ref().map_or(0, |p| p.hazard_tiers_discovered),
-                        "concurrent_hazard_pairs": self.dut_perf.as_ref().map_or(0, |p| p.concurrent_hazard_pairs),
-                        "stall_tiers_discovered": self.dut_perf.as_ref().map_or(0, |p| p.stall_tiers_discovered),
-                        "total_perf_observations": self.dut_perf.as_ref().map_or(0, |p| p.total_observations),
-                    }),
-                );
+                let mut fcov_val = json!({
+                    "mode": if self.mode == FeedbackMode::FcovData { "fcov_data" } else { "fcov_isa" },
+                    "unique_signatures": fcov.seen_signatures.len(),
+                    "unique_obligations": fcov.seen_obligations.len(),
+                    "total_observations": fcov.total_observations,
+                    "semantic_subspace_discoveries": semantic_subspaces,
+                    "stall_tiers_discovered": self.dut_perf.as_ref().map_or(0, |p| p.stall_tiers_discovered),
+                });
+                if self.mode == FeedbackMode::FcovIsa {
+                    fcov_val["hazard_tiers_discovered"] =
+                        json!(self.dut_perf.as_ref().map_or(0, |p| p.hazard_tiers_discovered));
+                    fcov_val["concurrent_hazard_pairs"] =
+                        json!(self.dut_perf.as_ref().map_or(0, |p| p.concurrent_hazard_pairs));
+                    fcov_val["total_perf_observations"] =
+                        json!(self.dut_perf.as_ref().map_or(0, |p| p.total_observations));
+                }
+                obj.insert("fcov_isa".into(), fcov_val);
             }
+        }
+        if let Some(dd) = &self.data_diversity {
+            obj.insert("data_diversity".into(), dd.snapshot());
         }
         Value::Object(obj)
     }

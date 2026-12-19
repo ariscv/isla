@@ -215,6 +215,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         path_jump_mode: Default::default(),
+        prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
@@ -410,6 +411,7 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         path_jump_mode: Default::default(),
+        prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
@@ -673,6 +675,7 @@ pub(super) fn test_options(output: &Path) -> Options {
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         path_jump_mode: Default::default(),
+        prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: FeedbackSelection::None,
@@ -1009,6 +1012,7 @@ sys.exit(7)
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         path_jump_mode: Default::default(),
+        prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
@@ -1292,7 +1296,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         &directory,
         &parents,
         &classes,
-        FeedbackState::new(&options.feedback),
+        FeedbackState::with_mode(&options.feedback, options.feedback_mode),
         &options.feedback,
         (None, false),
         Instant::now(),
@@ -1445,7 +1449,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         &directory,
         samples,
         &classes,
-        FeedbackState::new(&options.feedback),
+        FeedbackState::with_mode(&options.feedback, options.feedback_mode),
         &options.feedback,
         session.campaign_history(),
         Instant::now(),
@@ -1536,7 +1540,13 @@ fn compact_journal_imports_legacy_rows_and_replays_all_feedback_modes() {
     let feature = Feature::example("0", "cause:2");
     let classes = [feature.identity.clone()];
     let directory = Directory { classes: BTreeMap::from([(classes[0].clone(), (0, 0))]), entries: BTreeMap::new() };
-    let modes = [FeedbackMode::Scalar, FeedbackMode::VectorUarch, FeedbackMode::FcovIsa];
+    let modes = [
+        FeedbackMode::Scalar,
+        FeedbackMode::VectorUarch,
+        FeedbackMode::FcovIsa,
+        FeedbackMode::DataDiversity,
+        FeedbackMode::FcovData,
+    ];
     let mut expected = modes.map(|mode| FeedbackState::with_mode(&selection, mode));
     let name = |id| {
         format!(
@@ -1638,6 +1648,25 @@ fn compact_journal_imports_legacy_rows_and_replays_all_feedback_modes() {
                     "hazard_tiers_discovered":0,"concurrent_hazard_pairs":0,
                     "stall_tiers_discovered":2,"total_perf_observations":32
                 })
+            }
+            FeedbackMode::DataDiversity => {
+                snapshot["data_diversity"] = json!({
+                    "unique_state_fingerprints":0,"unique_boundary_buckets":0,"unique_reg_transitions":0,
+                    "unique_mem_fingerprints":0,"tracked_reg_bitmaps":0,"total_observations":0,
+                    "subspace_discoveries":dims(0,0,0)
+                })
+            }
+            FeedbackMode::FcovData => {
+                snapshot["fcov_isa"] = json!({
+                    "mode":"fcov_data","unique_signatures":1,"unique_obligations":2,
+                    "total_observations":32,"semantic_subspace_discoveries":dims(0,2,1),
+                    "stall_tiers_discovered":2
+                });
+                snapshot["data_diversity"] = json!({
+                    "unique_state_fingerprints":0,"unique_boundary_buckets":0,"unique_reg_transitions":0,
+                    "unique_mem_fingerprints":0,"tracked_reg_bitmaps":0,"total_observations":0,
+                    "subspace_discoveries":dims(0,0,0)
+                });
             }
         }
         snapshot
@@ -1854,7 +1883,7 @@ fn record_feedback_cases(
         &directory,
         std::slice::from_ref(parent),
         &classes,
-        FeedbackState::new(&options.feedback),
+        FeedbackState::with_mode(&options.feedback, options.feedback_mode),
         &options.feedback,
         (None, false),
         Instant::now(),
@@ -1976,7 +2005,7 @@ fn 硬件专用样本只奖励父条目且不写入模型认证账本() {
         &directory,
         std::slice::from_ref(&parent),
         &classes,
-        FeedbackState::new(&options.feedback),
+        FeedbackState::with_mode(&options.feedback, options.feedback_mode),
         &options.feedback,
         (None, false),
         Instant::now(),
@@ -3105,7 +3134,7 @@ fn 活前导只累计自身有效反馈并记录重复执行增量() {
             &directory,
             &[parent.clone(), child.clone()],
             std::slice::from_ref(&identity),
-            FeedbackState::new(&options.feedback),
+            FeedbackState::with_mode(&options.feedback, options.feedback_mode),
             &options.feedback,
             (Some(source), resume),
             Instant::now(),
@@ -3115,5 +3144,228 @@ fn 活前导只累计自身有效反馈并记录重复执行增量() {
         assert_eq!((state.entries[0][0].live_credit, state.entries[0][1].live_credit), (0, 2));
         drop(writer);
     }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn schedule_update_scores_applies_semantic_prior_and_efficiency_calibration_with_toggle() {
+    use super::super::prior::SemanticPriorClass;
+
+    let classes = [
+        ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "c_exc".into(),
+            path_signature: 1,
+            guard_vector: "0".into(),
+        },
+        ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "c_mem".into(),
+            path_signature: 2,
+            guard_vector: "0".into(),
+        },
+        ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "c_alu".into(),
+            path_signature: 3,
+            guard_vector: "0".into(),
+        },
+    ];
+    let make_entry = |id: &str| {
+        CorpusEntry::new(super::super::tests::example_sample(), id.into(), "initial", ShadowSlots::Unreplayable, true)
+    };
+    let mut state = Schedule::new(
+        vec![vec![make_entry("e0")], vec![make_entry("e1")], vec![make_entry("e2")]],
+        FeedbackState::new(&FeedbackSelection::None),
+        true,
+        Instant::now(),
+    );
+    state.class_priors =
+        vec![SemanticPriorClass::ExceptionTrap, SemanticPriorClass::MemoryPtw, SemanticPriorClass::PlainAlu];
+
+    // 1. w/o prior_table (disabled): all classes receive exact baseline score 1.0.
+    state.prior_tracker.set_enabled(false);
+    state.update_scores(&classes);
+    assert_eq!(state.weighted.as_ref().unwrap().scores.as_slice(), &[1.0, 1.0, 1.0]);
+
+    // 2. Full (prior_table enabled, cold start): exact semantic prior weights [3.0, 2.0, 1.0].
+    state.prior_tracker.set_enabled(true);
+    state.update_scores(&classes);
+    assert_eq!(state.weighted.as_ref().unwrap().scores.as_slice(), &[3.0, 2.0, 1.0]);
+
+    // 3. After 4 zero-gain attempts on ExceptionTrap (eff = 4/8 = 0.5 -> 1.5) and
+    //    4 productive attempts on PlainAlu (eff = 20/8 = 2.5 -> 2.5):
+    //    PlainAlu adapts above saturated ExceptionTrap while ExceptionTrap stays > 0.
+    for _ in 0..4 {
+        state.prior_tracker.record(SemanticPriorClass::ExceptionTrap, 0.0);
+        state.prior_tracker.record(SemanticPriorClass::PlainAlu, 1.0);
+    }
+    state.update_scores(&classes);
+    assert_eq!(state.weighted.as_ref().unwrap().scores.as_slice(), &[1.5, 2.0, 2.5]);
+}
+
+#[test]
+fn leave_one_out_feedback_and_prior_cli_combinations_parse_cleanly() {
+    use crate::isarch::fuzz::{FeedbackMode, PriorTableMode};
+
+    let mut opts = getopts::Options::new();
+    for name in [
+        "fuzz-mode",
+        "fuzz-scenario",
+        "fuzz-corpus",
+        "fuzz-inputs",
+        "fuzz-mutations",
+        "fuzz-output",
+        "fuzz-seed",
+        "fuzz-budget",
+        "fuzz-producers",
+        "fuzz-class-limit",
+        "fuzz-control-percent",
+        "fuzz-known-bug-policy",
+        "difftest-known-bugs",
+        "fuzz-path-jump-mode",
+        "fuzz-prior-table",
+        "fuzz-shadow-prob",
+        "fuzz-mut-smt-timeout",
+        "fuzz-feedback",
+        "fuzz-feedback-mode",
+    ] {
+        opts.optopt("", name, "", "");
+    }
+    for flag in [
+        "fuzz-certify-all",
+        "check-samples",
+        "check-samples-judge",
+        "judge-resident",
+        "judge-resident-out",
+        "judge-resident-fast",
+        "judge-resident-batch-size",
+    ] {
+        opts.optflag("", flag, "");
+    }
+    let base = ["--fuzz-mode", "campaign", "--fuzz-scenario", "s", "--fuzz-output", "output/fuzz-unit/loo-parse"];
+
+    // Legacy default keeps Scalar + PriorTableMode::Auto (effective_prior_table == false) for backwards compatibility.
+    let default_opts = Options::parse(&opts.parse(base).unwrap()).unwrap();
+    assert_eq!(default_opts.feedback_mode, FeedbackMode::Scalar);
+    assert_eq!(default_opts.prior_table_mode, PriorTableMode::Auto);
+    assert!(!default_opts.effective_prior_table());
+
+    // Arm 1: fcov_isa only
+    let mut arm1 = base.to_vec();
+    arm1.extend(["--fuzz-feedback-mode", "fcov_isa", "--fuzz-feedback", "model_semantic", "--fuzz-prior-table", "on"]);
+    let p1 = Options::parse(&opts.parse(arm1).unwrap()).unwrap();
+    assert_eq!(p1.feedback_mode, FeedbackMode::FcovIsa);
+    assert_eq!(p1.feedback, "model_semantic".parse().unwrap());
+    assert!(p1.effective_prior_table());
+
+    // Arm 2: data_diversity only
+    let mut arm2 = base.to_vec();
+    arm2.extend(["--fuzz-feedback-mode", "data_diversity", "--fuzz-feedback", "data_diversity"]);
+    let p2 = Options::parse(&opts.parse(arm2).unwrap()).unwrap();
+    assert_eq!(p2.feedback_mode, FeedbackMode::DataDiversity);
+    assert_eq!(p2.feedback, "data_diversity".parse().unwrap());
+    assert!(p2.effective_prior_table());
+
+    // Arm 3: fcov_isa + data_diversity (Full default, prior enabled via Auto)
+    for alias in ["fcov_data", "fcov_isa+data_diversity", "full"] {
+        let mut arm3 = base.to_vec();
+        arm3.extend(["--fuzz-feedback-mode", alias, "--fuzz-feedback", "model_semantic,data_diversity"]);
+        let p3 = Options::parse(&opts.parse(arm3).unwrap()).unwrap();
+        assert_eq!(p3.feedback_mode, FeedbackMode::FcovData);
+        assert!(p3.effective_prior_table());
+    }
+
+    // Arm 3 w/o prior_table
+    let mut arm3_no_prior = base.to_vec();
+    arm3_no_prior.extend(["--fuzz-feedback-mode", "fcov_data", "--fuzz-prior-table", "off"]);
+    let p3_no_prior = Options::parse(&opts.parse(arm3_no_prior).unwrap()).unwrap();
+    assert_eq!(p3_no_prior.feedback_mode, FeedbackMode::FcovData);
+    assert_eq!(p3_no_prior.prior_table_mode, PriorTableMode::Off);
+    assert!(!p3_no_prior.effective_prior_table());
+
+    // Arm 4: vector_uarch (instrumented RTL comparison arm)
+    let mut arm4 = base.to_vec();
+    arm4.extend(["--fuzz-feedback-mode", "vector_uarch", "--fuzz-feedback", "all"]);
+    let p4 = Options::parse(&opts.parse(arm4).unwrap()).unwrap();
+    assert_eq!(p4.feedback_mode, FeedbackMode::VectorUarch);
+    assert_eq!(p4.feedback, FeedbackSelection::All);
+
+    // Invalid values rejected
+    let mut bad_mode = base.to_vec();
+    bad_mode.extend(["--fuzz-feedback-mode", "unknown_mode"]);
+    assert!(Options::parse(&opts.parse(bad_mode).unwrap()).is_err());
+
+    let mut bad_prior = base.to_vec();
+    bad_prior.extend(["--fuzz-prior-table", "maybe"]);
+    assert!(Options::parse(&opts.parse(bad_prior).unwrap()).is_err());
+}
+
+#[test]
+fn campaign_output_admits_novel_sample_under_data_diversity_only_mode_and_replays_journal() {
+    use super::super::feedback::FeedbackMode;
+
+    let root = std::env::temp_dir().join(format!("data-div-admit-replay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+
+    let mut parent = super::super::tests::example_sample();
+    parent.sample_id = 0;
+    parent.pre_registers.insert("x1".into(), json!({"bits": format!("{:064b}", 3u64)}));
+    parent.post_registers.insert("x2".into(), json!({"bits": format!("{:064b}", 5u64)}));
+
+    // Distinct concrete operand/writeback boundary values within the EXACT SAME class as parent.
+    let mut child = parent.clone();
+    child.sample_id = 1;
+    child.pre_registers.insert("x1".into(), json!({"bits": format!("{:064b}", 0x7fff_ffff_ffff_ffffu64)}));
+    child.post_registers.insert("x2".into(), json!({"bits": format!("{:064b}", 1u64 << 63)}));
+
+    let mut options = test_options(&root);
+    options.feedback = "data_diversity".parse().unwrap();
+    options.feedback_mode = FeedbackMode::DataDiversity;
+
+    // Without model_semantic / dut_native_perf / verilator_cov / path_jump_active,
+    // DataDiversity-only mode must still set can_admit=true and admit child to corpus.jsonl!
+    let state = record_feedback_cases(&options, &parent, vec![(child.clone(), None)], |_| {});
+    assert_eq!(state.admitted, 1);
+    assert_eq!(state.entries[0].len(), 2);
+    let expected_snapshot = state.feedback.snapshot();
+    assert_eq!(expected_snapshot["data_diversity"]["unique_state_fingerprints"], 2);
+    assert_eq!(expected_snapshot["data_diversity"]["total_observations"], 2);
+
+    // Verify journal committed data_obs with 32-char lowercase hex u128 fingerprint.
+    let admitted = lines(&root.join("corpus-added.jsonl"));
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0]["sample_id"], 1);
+    let journal = lines(&root.join("feedback-state.jsonl"));
+    let data_obs_row = journal.iter().find(|row| row.get("data_obs").is_some()).expect("journal must record data_obs");
+    let fp_hex = data_obs_row["data_obs"]["state_transition_fingerprint"]
+        .as_str()
+        .expect("state_transition_fingerprint must serialize as hex string");
+    assert_eq!(fp_hex.len(), 32);
+
+    // SHA-256 recover_history + CampaignOutput::open(..., true) resume must reproduce exact snapshot.
+    recover_history(&root);
+    let identity: ClassIdentity = serde_json::from_value(admitted[0]["identity"].clone()).unwrap();
+    let directory = Directory {
+        classes: BTreeMap::from([(identity.clone(), (0, parent.sample_id))]),
+        entries: BTreeMap::from([(parent.sample_id, identity.clone()), (child.sample_id, identity.clone())]),
+    };
+    let (writer, resumed, last) = CampaignOutput::open(
+        &options,
+        None,
+        &directory,
+        std::slice::from_ref(&parent),
+        std::slice::from_ref(&identity),
+        FeedbackState::with_mode(&options.feedback, options.feedback_mode),
+        &options.feedback,
+        (Some(&root), true),
+        Instant::now(),
+        false,
+    );
+    assert_eq!(last, Some(1));
+    assert_eq!(resumed.feedback.snapshot(), expected_snapshot);
+    drop(writer);
+
     std::fs::remove_dir_all(root).unwrap();
 }
