@@ -4846,6 +4846,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         Self::new(ctx).restore_checkpoint(point, ReplayMode::History, false).unwrap()
     }
 
+    /// 从检查点恢复并启用随机相位求解器，使同一条 SAT 路径在不同种子下可抽样出不同的具体模型。
+    pub fn from_randomized_witness_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>, seed: u64) -> Self {
+        Self::new_for_randomized_witness(ctx, seed).restore_checkpoint(point, ReplayMode::History, false).unwrap()
+    }
+
     /// 场景观测核对定义形状，按执行时的消费次序构造未求解的断言集。
     pub fn from_observation_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
         Self::new(ctx).restore_checkpoint(point, ReplayMode::None, false).unwrap()
