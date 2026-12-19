@@ -14,7 +14,6 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    os::unix::fs::FileExt,
     path::Path,
     time::Instant,
 };
@@ -127,13 +126,28 @@ impl DifftestResults {
     }
 }
 
+mod journal;
+pub(in crate::isarch::fuzz) use journal::recover_history;
+use journal::{Journal, PointTable, JOURNAL};
+
 #[derive(Default, Deserialize, Serialize)]
 struct FeedbackRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     sample_id: Option<u64>,
-    // 从每份输出的原始字节位置重放，重复启动不会追加重复行。
+    // 仅旧提交保存完整输出行和覆盖点名称。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     rows: BTreeMap<String, (u64, String)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    stream_ends: BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rows_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    point_baseline: Vec<(u32, u64)>,
+    // Some([]) 表示确实有覆盖观测且没有新增或变更，None 表示没有观测或本条建立基线。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    point_set: Option<Vec<(u32, u64)>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    point_drop: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<Feature>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -177,8 +191,6 @@ impl RecordedFinding {
     }
 }
 
-const JOURNAL_BATCH: usize = 64;
-const JOURNAL: &str = "feedback-state.jsonl";
 const CORPUS: &str = "corpus.jsonl";
 const HW_ONLY_CORPUS: &str = "hardware-only-corpus.jsonl";
 const ADMISSIONS: &str = "corpus-added.jsonl";
@@ -193,78 +205,12 @@ const STREAMS: &[&str] = &[
     "schedule-scores.jsonl",
 ];
 
-pub(in crate::isarch::fuzz) fn recover_history(source: &Path) {
-    let journal = source.join(JOURNAL);
-    io::repair_jsonl(&journal, true);
-    for name in STREAMS.iter().chain(report::STREAMS) {
-        io::repair_jsonl(&source.join(name), false);
-    }
-    let mut committed = BTreeSet::new();
-    let mut streams = BTreeMap::new();
-    for record in read_lines::<FeedbackRecord>(&journal) {
-        if let Some(id) = record.sample_id {
-            assert!(committed.insert(id), "提交日志重复记录样本 {id}");
-        } else {
-            assert!(record.rows.is_empty(), "提交日志缺少样本编号");
-        }
-        for (name, (offset, row)) in record.rows {
-            assert!(
-                STREAMS.contains(&name.as_str()) || report::STREAMS.contains(&name.as_str()),
-                "未知样本输出：{name}"
-            );
-            let path = source.join(&name);
-            let (reader, original_len, expected, writer) = streams.entry(name).or_insert_with(|| {
-                let reader = match File::open(&path) {
-                    Ok(file) => Some(file),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(error) => panic!("打开 {} 失败：{error}", path.display()),
-                };
-                let len = reader.as_ref().map_or(0, |file| file.metadata().unwrap().len());
-                assert!(offset <= len, "{} 缺少提交前的历史数据", path.display());
-                (reader, len, offset, None::<JsonLines>)
-            });
-            assert_eq!(*expected, offset, "{} 提交位置不连续", path.display());
-            let end = offset + row.len() as u64 + 1;
-            if offset < *original_len {
-                let mut bytes = vec![0; row.len() + 1];
-                reader
-                    .as_ref()
-                    .unwrap()
-                    .read_exact_at(&mut bytes, offset)
-                    .unwrap_or_else(|error| panic!("{} 提交位置 {offset} 读取失败：{error}", path.display()));
-                assert!(
-                    bytes.last() == Some(&b'\n') && &bytes[..row.len()] == row.as_bytes(),
-                    "{} 提交位置 {offset} 与日志不符",
-                    path.display()
-                );
-            } else {
-                assert!(
-                    !row.contains('\n') && serde_json::from_str::<Value>(&row).is_ok(),
-                    "{} 提交位置 {offset} 的行损坏",
-                    path.display()
-                );
-                let writer = writer.get_or_insert_with(|| JsonLines::open(&path, true));
-                assert_eq!(writer.len(), offset, "{} 恢复位置不连续", path.display());
-                writer.record_text(&row);
-            }
-            *expected = end;
-        }
-    }
-    for (name, (_, original_len, expected, writer)) in streams {
-        assert!(original_len <= expected, "{name} 存在未记录的完整行");
-        if let Some(writer) = writer {
-            writer.sync();
-        }
-    }
-}
-
 pub(super) struct CampaignOutput<'a> {
     directory: &'a Directory,
     replay_isa: Option<&'a dyn Isa>,
     selection: FeedbackSelection,
     report: ReportWriter<'a>,
-    feedback: JsonLines,
-    streams: BTreeMap<&'static str, JsonLines>,
+    journal: Journal,
     hardware: DifftestResults,
     pub(super) stages: super::timing::Stages,
     pub(super) campaign_started: Instant,
@@ -368,13 +314,7 @@ impl<'a> CampaignOutput<'a> {
             replay_isa,
             selection: selection.clone(),
             report: ReportWriter::new(options, isa, directory, resume),
-            feedback: JsonLines::open(&options.output.join(JOURNAL), resume),
-            streams: STREAMS
-                .iter()
-                .chain(report::STREAMS)
-                .filter(|&&name| resume || name != CORPUS)
-                .map(|&name| (name, JsonLines::open(&options.output.join(name), resume)))
-                .collect(),
+            journal: Journal::open(&options.output, resume),
             hardware: DifftestResults {
                 rules: options
                     .difftest
@@ -391,16 +331,23 @@ impl<'a> CampaignOutput<'a> {
             certified: 0,
         };
 
+        let mut checkpoint = false;
         let mut journal_max = None;
         let mut history_max = None;
         if let Some(source) = source_dir {
             if !resume {
                 for row in admissions.as_ref().unwrap() {
-                    output.streams.get_mut(ADMISSIONS).unwrap().record(row);
+                    output.journal.streams.get_mut(ADMISSIONS).unwrap().record(row);
                 }
                 history_max = report::recorded_max_sample_id(source, &source.join("difftest"));
             }
+            let mut table = PointTable::load(source);
             for mut record in read_lines::<FeedbackRecord>(&source.join(JOURNAL)) {
+                if record.is_checkpoint() {
+                    checkpoint = true;
+                    continue;
+                }
+                let points = table.decode(&mut record);
                 journal_max = journal_max.max(record.sample_id);
                 let saved_path = record
                     .difftest
@@ -410,7 +357,7 @@ impl<'a> CampaignOutput<'a> {
                 state.feedback.record_observation(
                     record.model.as_ref(),
                     saved_path_key,
-                    record.points.as_ref(),
+                    points.as_ref(),
                     Some(&record.perf),
                 );
                 if let Some(saved) = &record.difftest {
@@ -427,23 +374,33 @@ impl<'a> CampaignOutput<'a> {
                 if !resume {
                     // 新目录导入语料和反馈状态，样本输出位置属于原目录。
                     record.rows.clear();
-                    output.feedback.record(&record);
+                    record.stream_ends.clear();
+                    record.rows_sha256 = None;
+                    output.journal.import(record, points.as_ref());
                 }
+            }
+            if resume {
+                output.journal.table = table;
             }
         }
         if !resume {
             if history_max > journal_max {
-                output.feedback.record(&FeedbackRecord { sample_id: history_max, ..FeedbackRecord::default() });
+                output.journal.import(FeedbackRecord { sample_id: history_max, ..FeedbackRecord::default() }, None);
             }
-            output.feedback.sync();
-            output.streams[ADMISSIONS].sync();
+            output.journal.streams[ADMISSIONS].sync();
             let path = options.output.join(CORPUS);
             let pending = io::temporary_path(&path);
             io::write_lines(&pending, corpus);
-            File::open(&pending).unwrap().sync_data().unwrap();
+            let file = File::open(&pending).unwrap();
+            file.sync_data().unwrap();
+            output.journal.checkpoint(file.metadata().unwrap().len());
             std::fs::rename(pending, &path).expect("发布初始语料失败");
             File::open(&options.output).unwrap().sync_all().unwrap();
-            output.streams.insert(CORPUS, JsonLines::open(&path, true));
+            output.journal.streams.insert(CORPUS, JsonLines::open(&path, true));
+        } else if !checkpoint {
+            // 旧目录升级时也要保护首条新提交之前的语料和未参与过提交的流。
+            output.journal.checkpoint(output.journal.streams[CORPUS].len());
+            File::open(&options.output).unwrap().sync_all().unwrap();
         }
         // 历史记录恢复属于启动阶段，停滞计时从恢复完成后开始。
         state.progress.last_progress = Instant::now();
@@ -767,7 +724,6 @@ impl<'a> CampaignOutput<'a> {
         let record = FeedbackRecord {
             sample_id: Some(input.sample.sample_id),
             model,
-            points,
             perf,
             difftest: observed.map(|observation| RecordedFinding {
                 index,
@@ -775,19 +731,9 @@ impl<'a> CampaignOutput<'a> {
                 finding,
                 identity: input.record["actual_identity"].clone(),
             }),
-            rows: rows
-                .iter()
-                .map(|(&name, row)| (name.to_owned(), (self.streams[name].len(), serde_json::to_string(row).unwrap())))
-                .collect(),
+            ..FeedbackRecord::default()
         };
-        self.feedback.record(&record);
-        // JSONL 逐条刷新，确保在线读者可见。每 64 条同步提交日志，收尾补齐最后一批。
-        if (self.attempts + 1) % JOURNAL_BATCH == 0 {
-            self.feedback.sync();
-        }
-        for (name, (_, row)) in &record.rows {
-            self.streams.get_mut(name.as_str()).unwrap().record_text(row);
-        }
+        self.journal.commit(record, points.as_ref(), &rows);
         self.report.accumulate(&rows["ledger.jsonl"]);
         self.attempts += 1;
         self.certified += usize::from(!input.hardware_only && input.certificate.is_some());
@@ -827,9 +773,9 @@ impl<'a> CampaignOutput<'a> {
         initial: &Value,
         state: &Schedule,
     ) -> Value {
-        if self.attempts % JOURNAL_BATCH != 0 {
+        if self.attempts != 0 {
             let started = Instant::now();
-            self.feedback.sync();
+            self.journal.sync();
             self.stages.update_corpus.total += started.elapsed();
         }
         let stages = self.stages.snapshot();

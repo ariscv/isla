@@ -1396,6 +1396,8 @@ fn check_stub_campaign(stop_on_round: bool) {
         "corpus.jsonl",
         "corpus-added.jsonl",
         "feedback-state.jsonl",
+        "coverage-points.dict.jsonl",
+        "hardware-only-corpus.jsonl",
         "mutants.jsonl",
         "mutations.jsonl",
         "ledger.jsonl",
@@ -1416,12 +1418,10 @@ fn check_stub_campaign(stop_on_round: bool) {
     std::os::unix::fs::symlink("../corpus.jsonl", &link).unwrap();
     options.corpus = Some(link);
     for (name, complete) in logs.iter().zip(&history) {
-        let text = if *name == "feedback-state.jsonl" {
-            format!("{complete}{{\"sample_id\":")
-        } else if let Some((prefix, _)) = complete.trim_end_matches('\n').rsplit_once('\n') {
-            format!("{prefix}\n{{\"sample_id\":")
-        } else {
-            continue;
+        let text = match *name {
+            "feedback-state.jsonl" => format!("{complete}{{\"sample_id\":"),
+            "coverage-points.dict.jsonl" => format!("{complete}[1,\"孤立点\"]\n[2,"),
+            _ => format!("{complete}{{\"sample_id\":8}}\n{{\"sample_id\":"),
         };
         std::fs::write(root.join(name), text).unwrap();
     }
@@ -1458,6 +1458,12 @@ fn check_stub_campaign(stop_on_round: bool) {
     assert_eq!(resumed.feedback.dut_perf.unwrap().snapshot(), json!({"counters":{"hardware_cycles":16}}));
     drop(writer);
     drop(session);
+    // 单独模拟只有完整输出、尚未开始写提交行的中断。
+    std::fs::write(
+        root.join("ledger.jsonl"),
+        format!("{}{{}}\n", std::fs::read_to_string(root.join("ledger.jsonl")).unwrap()),
+    )
+    .unwrap();
     for _ in 0..2 {
         Session::new(&options).unwrap();
         for (name, expected) in logs.iter().zip(&history) {
@@ -1466,6 +1472,128 @@ fn check_stub_campaign(stop_on_round: bool) {
             assert_eq!(&actual, expected, "{name} 历史原始字节发生变化");
         }
     }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn compact_journal_rolls_back_first_write_and_rejects_committed_damage() {
+    let root = std::env::temp_dir().join(format!("compact-crash-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut parent = super::super::tests::example_sample();
+    parent.sample_id = 0;
+    let mut child = parent.clone();
+    child.sample_id = 1;
+    record_sample_feedback(&root, &parent, vec![(child, None)], FeedbackSelection::None);
+    let journal = root.join("feedback-state.jsonl");
+    let history = std::fs::read_to_string(&journal).unwrap();
+    let (initial, commit) = history.split_once('\n').unwrap();
+    let ledger = root.join("ledger.jsonl");
+    let original = std::fs::read_to_string(&ledger).unwrap();
+    let corpus = root.join("corpus.jsonl");
+    let seed = std::fs::read_to_string(&corpus).unwrap();
+    for damaged in [String::new(), original.replacen("\"sample_id\":1", "\"sample_id\":9", 1)] {
+        assert_ne!(damaged, original);
+        std::fs::write(&ledger, &damaged).unwrap();
+        assert!(std::panic::catch_unwind(|| recover_history(&root)).is_err());
+        assert_eq!(std::fs::read_to_string(&ledger).unwrap(), damaged);
+    }
+    std::fs::write(&ledger, original).unwrap();
+    // 提交行即使已经是合法 JSON，缺少换行也必须撤回本次样本。
+    std::fs::write(&journal, format!("{initial}\n{}", commit.trim_end())).unwrap();
+    std::fs::write(&corpus, format!("{seed}{{}}\n")).unwrap();
+    for _ in 0..2 {
+        recover_history(&root);
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), format!("{initial}\n"));
+        assert_eq!(std::fs::read_to_string(&corpus).unwrap(), seed);
+        assert_eq!(std::fs::read(&ledger).unwrap(), b"");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn compact_journal_imports_legacy_rows_and_replays_all_feedback_modes() {
+    use super::super::{feedback::FeedbackMode, io};
+    let root = std::env::temp_dir().join(format!("compact-legacy-{}", std::process::id()));
+    let source = root.join("old");
+    let output = root.join("new");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir(&output).unwrap();
+    let selection = FeedbackSelection::All;
+    let feature = Feature::example("0", "cause:2");
+    let classes = [feature.identity.clone()];
+    let directory = Directory { classes: BTreeMap::from([(classes[0].clone(), (0, 0))]), entries: BTreeMap::new() };
+    let modes = [FeedbackMode::Scalar, FeedbackMode::VectorUarch, FeedbackMode::FcovIsa];
+    let mut expected = modes.map(|mode| FeedbackState::with_mode(&selection, mode));
+    let name = |id| {
+        format!(
+            "\x01f\x02../rtl/encarsia_boom_all30.sv\x01l\x02{id:05}\x01h\x02TOP.core.frontend.{}",
+            "level.".repeat(23)
+        )
+    };
+    let base: BTreeMap<_, _> = (0..2048).map(|id| (name(id), 3u64)).collect();
+    let mut legacy = io::JsonLines::open(&source.join("feedback-state.jsonl"), false);
+    let mut rows = String::new();
+    for id in 0..32u64 {
+        let mut points = base.clone();
+        if id != 0 {
+            points.remove(&name(id));
+            points.insert(name(0), id + 3);
+            points.insert(name(2048 + id % 2), id);
+        }
+        let perf = BTreeMap::from([("hardware_cycles".to_owned(), id + 1)]);
+        for state in &mut expected {
+            state.record_observation(Some(&feature), None, Some(&points), Some(&perf));
+        }
+        let row = json!({"sample_id":id,"text":"历史记录"}).to_string();
+        legacy.record(&json!({"sample_id":id,"model":feature,"points":points,"perf":perf,
+            "rows":{"mutants.jsonl":[rows.len(),row]}}));
+        rows.push_str(&row);
+        rows.push('\n');
+    }
+    let old_bytes = legacy.len();
+    drop(legacy);
+    let mutants = source.join("mutants.jsonl");
+    std::fs::write(&mutants, &rows[..rows.len() - 2]).unwrap();
+    for _ in 0..2 {
+        recover_history(&source);
+        assert_eq!(std::fs::read_to_string(&mutants).unwrap(), rows);
+    }
+    let options = test_options(&output);
+    let open = |mode, source: &Path, resume| {
+        let (writer, state, last) = CampaignOutput::open(
+            &options,
+            None,
+            &directory,
+            &[],
+            &classes,
+            FeedbackState::with_mode(&selection, mode),
+            &selection,
+            (Some(source), resume),
+            Instant::now(),
+            false,
+        );
+        assert_eq!(last, Some(31));
+        drop(writer);
+        state.feedback.snapshot()
+    };
+    assert_eq!(open(modes[0], &source, false), expected[0].snapshot());
+    let journal = output.join("feedback-state.jsonl");
+    let dict = output.join("coverage-points.dict.jsonl");
+    let records = lines(&journal);
+    assert_eq!(records[0]["point_baseline"].as_array().unwrap().len(), 2048);
+    assert_eq!(records[1]["point_set"], json!([[0, 4], [2048, 1]]));
+    assert_eq!(records[1]["point_drop"], json!([1]));
+    assert_eq!(lines(&dict).len(), 2050);
+    assert!(records.iter().all(|row| row.get("rows").is_none() && row.get("points").is_none()));
+    for (mode, state) in modes.into_iter().zip(expected) {
+        recover_history(&output);
+        assert_eq!(open(mode, &output, true), state.snapshot());
+        assert_eq!(std::fs::read(output.join("mutants.jsonl")).unwrap(), b"");
+    }
+    assert_eq!(
+        (old_bytes, journal.metadata().unwrap().len(), dict.metadata().unwrap().len()),
+        (15_344_340, 25_256, 488_840)
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 

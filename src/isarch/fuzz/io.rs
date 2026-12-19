@@ -77,6 +77,13 @@ impl JsonLines {
         self.len += row.len() as u64 + 1;
     }
 
+    pub fn record_batch(&mut self, rows: &[u8]) {
+        assert_eq!(rows.last(), Some(&b'\n'));
+        self.writer.write_all(rows).unwrap();
+        self.writer.flush().unwrap();
+        self.len += rows.len() as u64;
+    }
+
     pub fn len(&self) -> u64 {
         self.len
     }
