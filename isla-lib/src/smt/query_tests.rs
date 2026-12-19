@@ -6569,3 +6569,25 @@ fn compound_branch_repairs_an_unsatisfied_term_after_a_wide_guard() {
         solver.rollback_transaction(tx);
     });
 }
+
+#[test]
+fn managed_context_releases_on_program_stop() {
+    in_default_process("managed_context_releases_on_program_stop", || {
+        use crate::executor::program_control::{self, CheckScope, ProgramControl};
+        let control = ProgramControl::install();
+        let checks = CheckScope::enter(true);
+        let (created, dropped) = TEST_CONTEXT_LIFETIMES.get();
+        let mut managed = ManagedContext::new(Config::new());
+        let result = managed.with_solver(&Checkpoint::<B64>::new(), |_| {
+            program_control::cancel_internal();
+            if program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(ExecError::ProgramStopped)));
+        assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (created + 1, dropped + 1));
+        drop(checks);
+        drop(control);
+    });
+}
