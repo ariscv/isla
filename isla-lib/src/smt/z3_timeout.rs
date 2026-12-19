@@ -501,6 +501,23 @@ thread_local! {
     static VERIFICATION_ERROR: RefCell<Option<SmtError>> = const { RefCell::new(None) };
 }
 
+/// Run `f` under a thread-local interruptible Z3 deadline (`Z3_interrupt` watchdog)
+/// without modifying Z3 global/config `timeout` parameters (preserving `has_unbounded_rewriting()`).
+/// When the deadline expires, active solver checks return `Z3_L_UNDEF` (`SmtResult::Unproven`)
+/// and context cancellation is cleared automatically.
+pub fn with_interruptible_timeout<T>(limit: Duration, f: impl FnOnce() -> T) -> T {
+    let deadline = QueryDeadline::new(Instant::now(), limit, SourceLoc::unknown());
+    let prev = PROBE_DEADLINE.replace(Some(deadline));
+    struct Reset(Option<QueryDeadline>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PROBE_DEADLINE.set(self.0);
+        }
+    }
+    let _reset = Reset(prev);
+    f()
+}
+
 pub(super) fn query_deadline() -> Option<QueryDeadline> {
     QUERY_DEADLINE.get()
 }
@@ -861,7 +878,11 @@ pub(super) fn preprocess<T>(
 ) -> Result<Option<T>, SmtError> {
     let context = ctx.z3_ctx;
     let Some(deadline) = query_deadline() else {
-        return program_call(context, apply).map(Some).ok_or(SmtError::ProgramStopped);
+        return match program_call(context, apply) {
+            Some(value) => Ok(Some(value)),
+            None if !crate::executor::program_control::stopping() && PROBE_DEADLINE.get().is_some() => Ok(None),
+            None => Err(SmtError::ProgramStopped),
+        };
     };
     let operation = SmtOperation::CheckSat;
     let source = deadline.source;
@@ -1095,7 +1116,11 @@ pub(super) unsafe fn verify_model_eval(
         Some(result)
     };
     let Some(deadline) = query_deadline() else {
-        return program_call(context, evaluate).ok_or(SmtError::ProgramStopped);
+        return match program_call(context, evaluate) {
+            Some(value) => Ok(value),
+            None if !crate::executor::program_control::stopping() && PROBE_DEADLINE.get().is_some() => Ok(None),
+            None => Err(SmtError::ProgramStopped),
+        };
     };
     if let Some(error) = verification_error() {
         return Err(error);

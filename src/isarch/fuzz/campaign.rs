@@ -2,7 +2,7 @@
 use super::{
     corpus::{self, ClassIdentity, Directory},
     difftest::{self, DifftestExecutor, ExecutionResult, Selection},
-    feedback::{Feature, FeedbackSelection, FeedbackState},
+    feedback::{Feature, FeedbackSelection, FeedbackState, CORE_SUBSPACE_COUNT},
     generation::Job,
     random_stream,
     shadow::{FlushSlots, ShadowCatalog},
@@ -100,6 +100,7 @@ struct CorpusEntry {
     selections: usize,
     children_executed: usize,
     children_novel_buckets: usize,
+    children_vector_gain: [f64; CORE_SUBSPACE_COUNT],
     children_known_bugs: usize,
     children_new_disagreements: usize,
 }
@@ -129,8 +130,30 @@ impl CorpusEntry {
             selections: 0,
             children_executed: 0,
             children_novel_buckets: 0,
+            children_vector_gain: [0.0; CORE_SUBSPACE_COUNT],
             children_known_bugs: 0,
             children_new_disagreements: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn clone_for_test(&self) -> Self {
+        Self {
+            sample: self.sample.clone(),
+            input_id: self.input_id.clone(),
+            origin: self.origin,
+            flush_slots: self.flush_slots,
+            smt_parent_eligible: self.smt_parent_eligible,
+            born_from_near: self.born_from_near,
+            last_jump_near: self.last_jump_near,
+            stale_near_streak: self.stale_near_streak,
+            shadow_failures: self.shadow_failures,
+            selections: self.selections,
+            children_executed: self.children_executed,
+            children_novel_buckets: self.children_novel_buckets,
+            children_vector_gain: self.children_vector_gain,
+            children_known_bugs: self.children_known_bugs,
+            children_new_disagreements: self.children_new_disagreements,
         }
     }
 }
@@ -323,6 +346,8 @@ struct Schedule {
     candidates: BTreeSet<u128>,
     feedback: FeedbackState,
     hits: Vec<usize>,
+    class_vector_gain: Vec<[f64; CORE_SUBSPACE_COUNT]>,
+    last_vector_gain_round: Vec<usize>,
     findings: Vec<(bool, bool)>,
     weighted: Option<FeedbackScheduler>,
     baseline: ReplayScheduler,
@@ -382,6 +407,8 @@ impl Schedule {
             keys,
             feedback,
             hits: vec![0; classes],
+            class_vector_gain: vec![[0.0; CORE_SUBSPACE_COUNT]; classes],
+            last_vector_gain_round: vec![0; classes],
             findings: vec![(false, false); classes],
             weighted: weighted.then(|| FeedbackScheduler::new(vec![1.0; classes])),
             baseline: ReplayScheduler::round_robin(classes),
@@ -461,6 +488,8 @@ impl Schedule {
         }
         self.entries.push(Vec::new());
         self.hits.push(0);
+        self.class_vector_gain.push([0.0; CORE_SUBSPACE_COUNT]);
+        self.last_vector_gain_round.push(self.rounds.completed);
         self.findings.push((false, false));
         self.rounds.active.push(false);
         self.rounds.in_flight.push(0);
@@ -481,8 +510,26 @@ impl Schedule {
     }
 
     fn select_path_jump_entry(&self, parent: usize, feedback_none: bool) -> Option<usize> {
-        (0..self.entries[parent].len()).filter(|&entry| self.entries[parent][entry].smt_parent_eligible).min_by_key(
-            |&entry| {
+        let candidates =
+            (0..self.entries[parent].len()).filter(|&entry| self.entries[parent][entry].smt_parent_eligible);
+        if self.feedback.mode.is_vector() {
+            let w = self.feedback.dim_weights();
+            candidates.min_by(|&a, &b| {
+                let cost = |idx: usize| {
+                    let item = &self.entries[parent][idx];
+                    if feedback_none && !self.dag_guided_sched {
+                        item.selections as f64
+                    } else {
+                        let vec_energy: f64 = w.iter().zip(&item.children_vector_gain).map(|(wd, gd)| wd * gd).sum();
+                        let dominance = 1.0 + vec_energy + (item.children_new_disagreements as f64) * 2.0;
+                        let penalty = if self.dag_guided_sched { item.stale_near_streak.min(4) } else { 0 };
+                        (item.selections.saturating_add(penalty) as f64) / dominance
+                    }
+                };
+                cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
+            })
+        } else {
+            candidates.min_by_key(|&entry| {
                 let item = &self.entries[parent][entry];
                 if feedback_none && !self.dag_guided_sched {
                     item.selections
@@ -491,8 +538,8 @@ impl Schedule {
                     let penalty = if self.dag_guided_sched { item.stale_near_streak.min(4) } else { 0 };
                     item.selections.saturating_add(penalty).saturating_mul(8) / (8 + credit.min(8))
                 }
-            },
-        )
+            })
+        }
     }
 
     /// FineGrainedFuzz (DATE'26) 启发式：零 RTL 插桩下的 Sail-DAG 逆命中稀有度（$H_{\text{freq}}$）
@@ -524,6 +571,19 @@ impl Schedule {
         let frontier = (unhit_siblings + unexplored_guards).min(16);
         let h_dep = (frontier as f64) / 8.0;
         1.0 + 1.5 * h_freq + h_dep
+    }
+
+    pub(super) fn record_class_vector_gain(&mut self, class: usize, gain: &[f64; CORE_SUBSPACE_COUNT], new_bug: bool) {
+        let mut any = new_bug;
+        for (dst, &g) in self.class_vector_gain[class].iter_mut().zip(gain) {
+            if g > 0.0 {
+                *dst += g;
+                any = true;
+            }
+        }
+        if any {
+            self.last_vector_gain_round[class] = self.rounds.completed;
+        }
     }
 
     fn update_scores(&mut self, classes: &[ClassIdentity]) {
@@ -590,10 +650,6 @@ impl Schedule {
                         let sim_mult = 1.0;
                         base * mult * sim_mult
                     };
-                    let reward = self.entries[index]
-                        .iter()
-                        .map(|entry| entry.children_novel_buckets + entry.children_new_disagreements)
-                        .sum::<usize>();
                     let flush_boost = if !simfuzz_only
                         && !drvfuzz_only
                         && self.shadow_enabled
@@ -604,7 +660,30 @@ impl Schedule {
                         1.0
                     };
                     let dag_boost = self.dag_rarity_proximity_multiplier(index, class);
-                    score * (1.0 + (reward.min(8) as f64) / 8.0) * flush_boost * dag_boost
+                    if self.feedback.mode.is_vector() && !simfuzz_only && !divefuzz_only && !drvfuzz_only {
+                        let w = self.feedback.dim_weights();
+                        let direct_energy: f64 =
+                            w.iter().zip(&self.class_vector_gain[index]).map(|(wd, gd)| wd * gd).sum();
+                        let entry_energy: f64 = self.entries[index]
+                            .iter()
+                            .map(|entry| {
+                                w.iter().zip(&entry.children_vector_gain).map(|(wd, gd)| wd * gd).sum::<f64>()
+                                    + (entry.children_new_disagreements as f64) * 2.0
+                            })
+                            .sum();
+                        let combined_energy = 0.5 * (direct_energy + entry_energy);
+                        let vec_mult = 1.0 + (1.0 + combined_energy).ln();
+                        let stagnant_rounds = self.rounds.completed.saturating_sub(self.last_vector_gain_round[index]);
+                        let decay =
+                            if stagnant_rounds >= 1 { (-0.25 * (stagnant_rounds as f64)).exp().max(0.25) } else { 1.0 };
+                        score * vec_mult * decay * flush_boost * dag_boost
+                    } else {
+                        let reward = self.entries[index]
+                            .iter()
+                            .map(|entry| entry.children_novel_buckets + entry.children_new_disagreements)
+                            .sum::<usize>();
+                        score * (1.0 + (reward.min(8) as f64) / 8.0) * flush_boost * dag_boost
+                    }
                 })
                 .collect();
             self.weighted.as_mut().unwrap().set_scores(scores);
@@ -632,19 +711,33 @@ impl Schedule {
         require_smt_eligible: bool,
         feedback_none: bool,
     ) -> Option<usize> {
-        (0..self.entries[parent].len())
-            .filter(|&entry| {
-                let item = &self.entries[parent][entry];
-                if require_smt_eligible && !item.smt_parent_eligible {
-                    return false;
-                }
-                (require_smt_eligible && self.shadow_eligible(parent, entry, shadow_enabled))
-                    || targets.iter().any(|&target| {
-                        self.eligible(parent, entry, target, quota)
-                            && !self.generating.contains(&(parent, entry, target))
-                    })
+        let candidates = (0..self.entries[parent].len()).filter(|&entry| {
+            let item = &self.entries[parent][entry];
+            if require_smt_eligible && !item.smt_parent_eligible {
+                return false;
+            }
+            (require_smt_eligible && self.shadow_eligible(parent, entry, shadow_enabled))
+                || targets.iter().any(|&target| {
+                    self.eligible(parent, entry, target, quota) && !self.generating.contains(&(parent, entry, target))
+                })
+        });
+        if self.feedback.mode.is_vector() {
+            let w = self.feedback.dim_weights();
+            candidates.min_by(|&a, &b| {
+                let cost = |idx: usize| {
+                    let item = &self.entries[parent][idx];
+                    if feedback_none {
+                        item.selections as f64
+                    } else {
+                        let vec_energy: f64 = w.iter().zip(&item.children_vector_gain).map(|(wd, gd)| wd * gd).sum();
+                        let dominance = 1.0 + vec_energy + (item.children_new_disagreements as f64) * 2.0;
+                        (item.selections as f64) / dominance
+                    }
+                };
+                cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
             })
-            .min_by_key(|&entry| {
+        } else {
+            candidates.min_by_key(|&entry| {
                 let item = &self.entries[parent][entry];
                 if feedback_none {
                     item.selections
@@ -653,6 +746,7 @@ impl Schedule {
                     item.selections.saturating_mul(8) / (8 + credit.min(8))
                 }
             })
+        }
     }
 
     fn has_eligible(
@@ -1140,7 +1234,7 @@ pub(super) fn run<B: BV>(
         supported.push("model_semantic");
     }
     let selection = options.feedback.supported(&supported);
-    let feedback = FeedbackState::new(&selection);
+    let feedback = FeedbackState::with_mode(&selection, options.feedback_mode);
     let difftest_path = options.output.join("difftest");
     let (mut writer, mut state, history_max) =
         CampaignOutput::open(options, isa, directory, corpus, &classes, feedback, &selection, history, Instant::now());
@@ -1635,10 +1729,20 @@ pub(super) fn run<B: BV>(
                                             }
                                         };
                                         if pick_shadow {
+                                            let vec_credit = state.feedback.mode.is_vector().then(|| {
+                                                let w = state.feedback.dim_weights();
+                                                let e_ref = &state.entries[parent][entry];
+                                                let vec_e: f64 = w
+                                                    .iter()
+                                                    .zip(&e_ref.children_vector_gain)
+                                                    .map(|(wd, gd)| wd * gd)
+                                                    .sum();
+                                                vec_e.round() as usize
+                                            });
                                             let item = &mut state.entries[parent][entry];
                                             item.selections += 1;
                                             let slots = item.flush_slots.expect("可调度阴影算子必须具备冲刷槽位");
-                                            let novelty_credit = item.children_novel_buckets
+                                            let novelty_credit = vec_credit.unwrap_or(item.children_novel_buckets)
                                                 + item.children_new_disagreements
                                                 + usize::from(item.sample.shadow.is_some());
                                             let sample = &item.sample;
@@ -2245,11 +2349,16 @@ pub(super) fn run<B: BV>(
                                             GuardTarget::Any { avoid: &avoid_gvs }
                                         }
                                     };
+                                    let mut_smt_timeout = options
+                                        .mut_smt_timeout_secs
+                                        .or_else(|| options.path_jump_mode.is_enabled().then_some(3))
+                                        .map(Duration::from_secs);
                                     let cross_res = match mutator.generate_cross_path(
                                         &job.parent,
                                         &options.scenario,
                                         sample_id_hint,
                                         guard_target,
+                                        mut_smt_timeout,
                                         &mut job.rng,
                                     ) {
                                         Err(
@@ -2558,7 +2667,7 @@ pub(super) fn run<B: BV>(
                         super::feedback::extract(&concrete, identity, isa.expect("模型覆盖需要指令集实现"))
                     });
                     let novel = feature.as_ref().is_some_and(|feature| {
-                        schedule.state.lock().unwrap().feedback.model.as_ref().unwrap().is_novel(feature)
+                        schedule.state.lock().unwrap().feedback.is_model_novel(feature)
                     });
                     let extraction = extraction.elapsed();
                     #[cfg(feature = "fuzz-divefuzz")]

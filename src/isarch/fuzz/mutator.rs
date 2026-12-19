@@ -14,7 +14,7 @@ use isla_lib::{
 use rand::RngCore;
 use rand_chacha::ChaCha8Rng;
 use serde_json::Value;
-use std::cell::RefCell;
+use std::{cell::RefCell, time::Duration};
 
 pub struct SolverMutator<'a, 'ctx, 'ir, B: BV> {
     pub path: &'a ResidentPath<B>,
@@ -96,14 +96,19 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         scenario: &str,
         sample_id: u64,
         target: GuardTarget<'_>,
+        smt_timeout: Option<Duration>,
         rng: &mut ChaCha8Rng,
     ) -> Result<Option<(Sample, ClassIdentity)>, ExecError> {
         let mut solver = self.solver.borrow_mut();
         let mut mutator = self.mutator.borrow_mut();
-        let changed =
-            mutator.generate_cross_path(&self.path.path, &mut solver, self.shared, parent, target, &mut || {
-                rng.next_u64()
-            })?;
+        let run_query = || {
+            mutator
+                .generate_cross_path(&self.path.path, &mut solver, self.shared, parent, target, &mut || rng.next_u64())
+        };
+        let changed = match smt_timeout {
+            Some(limit) => isla_lib::smt::with_interruptible_timeout(limit, run_query)?,
+            None => run_query()?,
+        };
         if std::env::var_os("ISLA_MUTATION_PROFILE").is_some() {
             eprintln!("[FUZZ_SOLVER_PROFILE] {}", serde_json::to_string(&mutator.profile).unwrap());
         }

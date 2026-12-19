@@ -259,6 +259,7 @@ pub(in crate::isarch::fuzz) fn recover_history(source: &Path) {
 pub(super) struct CampaignOutput<'a> {
     directory: &'a Directory,
     replay_isa: Option<&'a dyn Isa>,
+    selection: FeedbackSelection,
     report: ReportWriter<'a>,
     feedback: JsonLines,
     streams: BTreeMap<&'static str, JsonLines>,
@@ -300,9 +301,15 @@ impl<'a> CampaignOutput<'a> {
         for sample in corpus {
             let identity = directory.entry_identity(sample.sample_id);
             let index = classes.binary_search(identity).unwrap();
-            if let Some(model) = feedback.model.as_mut() {
-                use feedback::FeedbackSource;
-                model.record(&feedback::extract(sample, identity, isa.expect("模型覆盖需要指令集实现")));
+            if feedback.model.is_some() {
+                let feat = feedback::extract(sample, identity, isa.expect("模型覆盖需要指令集实现"));
+                if let Some(model) = feedback.model.as_mut() {
+                    use feedback::FeedbackSource;
+                    model.record(&feat);
+                }
+                if let Some(fcov) = feedback.fcov_isa.as_mut() {
+                    let _ = fcov.record_feature(&feat);
+                }
             }
             let (origin, input_id) = origins.get(&sample.sample_id).map_or_else(
                 || ("initial", format!("initial:{}", sample.sample_id)),
@@ -355,6 +362,7 @@ impl<'a> CampaignOutput<'a> {
         let mut output = Self {
             directory,
             replay_isa,
+            selection: selection.clone(),
             report: ReportWriter::new(options, isa, directory, resume),
             feedback: JsonLines::open(&options.output.join(JOURNAL), resume),
             streams: STREAMS
@@ -390,7 +398,17 @@ impl<'a> CampaignOutput<'a> {
             }
             for mut record in read_lines::<FeedbackRecord>(&source.join(JOURNAL)) {
                 journal_max = journal_max.max(record.sample_id);
-                state.feedback.record(record.model.as_ref(), record.points.as_ref(), Some(&record.perf));
+                let saved_path = record
+                    .difftest
+                    .as_ref()
+                    .and_then(|saved| serde_json::from_value::<ClassIdentity>(saved.identity.clone()).ok());
+                let saved_path_key = saved_path.as_ref().map(ClassIdentity::path_key);
+                state.feedback.record_observation(
+                    record.model.as_ref(),
+                    saved_path_key,
+                    record.points.as_ref(),
+                    Some(&record.perf),
+                );
                 if let Some(saved) = &record.difftest {
                     journal_max = journal_max.max(Some(saved.index as u64));
                     let (observation, finding) = saved.restore();
@@ -473,10 +491,12 @@ impl<'a> CampaignOutput<'a> {
         #[cfg(not(feature = "fuzz-simfuzz"))]
         let simfuzz_active = false;
         let path_jump_active = options.path_jump_mode.is_enabled();
+        let dut_perf_ready = self.selection.enabled("dut_native_perf") && !perf.is_empty();
         let can_admit = regression
             || (!known
                 && (model.is_some()
                     || points.is_some()
+                    || dut_perf_ready
                     || finding_reward
                     || drvfuzz_active
                     || divefuzz_active
@@ -516,8 +536,13 @@ impl<'a> CampaignOutput<'a> {
                     }
                 }
             }
+            let path_key = identity
+                .as_ref()
+                .map(ClassIdentity::path_key)
+                .or_else(|| model.as_ref().map(|m| m.identity.path_key()));
+            let outcome = state.feedback.record_observation(model.as_ref(), path_key, points.as_ref(), Some(&perf));
             #[allow(unused_mut)]
-            let mut new_coverage = state.feedback.record(model.as_ref(), points.as_ref(), Some(&perf));
+            let mut new_coverage = outcome.admission_novelty;
             #[cfg(feature = "fuzz-drvfuzz")]
             if options.drvfuzz_mode.is_enabled() && effective {
                 let states = {
@@ -564,6 +589,9 @@ impl<'a> CampaignOutput<'a> {
             }
             if let Some(class) = actual_class {
                 state.hits[class] += usize::from(effective);
+                if effective {
+                    state.record_class_vector_gain(class, &outcome.vector_gain, new_bug);
+                }
                 if effective
                     && state.weighted.is_none()
                     && options.budget.is_some_and(|budget| state.hits[class] == budget.div_ceil(classes.len()))
@@ -576,6 +604,9 @@ impl<'a> CampaignOutput<'a> {
                 let entry = &mut state.entries[parent][entry];
                 entry.children_executed += 1;
                 entry.children_novel_buckets += new_coverage;
+                for (dst, &gain) in entry.children_vector_gain.iter_mut().zip(&outcome.vector_gain) {
+                    *dst += gain;
+                }
                 entry.children_known_bugs += usize::from(known);
                 entry.children_new_disagreements += usize::from(new_bug);
                 if new_coverage != 0 || new_bug || was_new_dynamic_class {
@@ -599,8 +630,13 @@ impl<'a> CampaignOutput<'a> {
                         let origin = if regression { "known_bug_seed" } else { "novel" };
                         let id = format!("mutant:{index}");
                         let slots = crate::isarch::fuzz::shadow::flush_slots(sample, self.replay_isa);
-                        let smt_parent_eligible =
-                            input.record["actual_certified"] == true && !super::is_hardware_only_sample(sample);
+                        let parent_smt_eligible = input
+                            .parent_entry
+                            .and_then(|(p, e)| state.entries.get(p).and_then(|v| v.get(e)))
+                            .is_some_and(|entry| entry.smt_parent_eligible);
+                        let smt_parent_eligible = (input.record["actual_certified"] == true
+                            || (input.record["operator"] == "S" && parent_smt_eligible))
+                            && !super::is_hardware_only_sample(sample);
                         let mut new_entry =
                             CorpusEntry::new(sample.clone(), id.clone(), origin, slots, smt_parent_eligible);
                         new_entry.born_from_near = input.record["operator"] == "near_jump";
@@ -750,7 +786,7 @@ impl<'a> CampaignOutput<'a> {
         self.hardware.write_summary(&options.output);
         #[allow(unused_mut)]
         let mut feedback_summary = json!({
-            "selection":options.feedback,"enabled":selection,"initial":initial,"final":state.feedback.snapshot(),
+            "selection":options.feedback,"feedback_mode":options.feedback_mode,"enabled":selection,"initial":initial,"final":state.feedback.snapshot(),
             "corpus_added":state.admitted,"rounds":state.rounds.completed,
             "stages":stages,"attempts":self.attempts,"completed_samples":state.progress.completed,"stalled":state.progress.stalled,
         });

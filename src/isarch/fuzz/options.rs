@@ -1,6 +1,9 @@
 //! 公共命令选项与模式约束。
 use super::platform::{CliOverrides, Platform, PlatformConfig};
-use super::{difftest::Selection, feedback::FeedbackSelection};
+use super::{
+    difftest::Selection,
+    feedback::{FeedbackMode, FeedbackSelection},
+};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -122,7 +125,9 @@ pub struct Options {
     pub simfuzz_mode: super::simfuzz::SimFuzzMode,
     pub path_jump_mode: super::path_jump::PathJumpMode,
     pub shadow_prob: Option<u8>,
+    pub mut_smt_timeout_secs: Option<u64>,
     pub feedback: FeedbackSelection,
+    pub feedback_mode: FeedbackMode,
     pub max_rounds: Option<usize>,
     pub stop_on_bugs: Option<usize>,
     pub stall_samples: Option<usize>,
@@ -267,7 +272,18 @@ impl Options {
                     Some(pct)
                 }
             },
+            mut_smt_timeout_secs: match option("fuzz-mut-smt-timeout") {
+                None => None,
+                Some(value) => {
+                    let secs = value.parse::<u64>().map_err(|_| "--fuzz-mut-smt-timeout 必须是正整数秒".to_owned())?;
+                    if secs == 0 {
+                        return Err("--fuzz-mut-smt-timeout 必须大于零".into());
+                    }
+                    Some(secs)
+                }
+            },
             feedback: option("fuzz-feedback").map_or(Ok(FeedbackSelection::All), |value| value.parse())?,
+            feedback_mode: option("fuzz-feedback-mode").map_or(Ok(FeedbackMode::Scalar), |value| value.parse())?,
             max_rounds: threshold("fuzz-max-rounds")?,
             stop_on_bugs: threshold("fuzz-stop-on-bugs")?,
             stall_samples: threshold("fuzz-stall-samples")?,

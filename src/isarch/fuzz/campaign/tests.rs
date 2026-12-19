@@ -214,7 +214,9 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         simfuzz_mode: Default::default(),
         path_jump_mode: Default::default(),
         shadow_prob: None,
+        mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
+        feedback_mode: Default::default(),
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -406,7 +408,9 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         simfuzz_mode: Default::default(),
         path_jump_mode: Default::default(),
         shadow_prob: None,
+        mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
+        feedback_mode: Default::default(),
         max_rounds: round_limit.then_some(1),
         stop_on_bugs: None,
         stall_samples: None,
@@ -662,7 +666,9 @@ fn test_options(output: &Path) -> Options {
         simfuzz_mode: Default::default(),
         path_jump_mode: Default::default(),
         shadow_prob: None,
+        mut_smt_timeout_secs: None,
         feedback: FeedbackSelection::None,
+        feedback_mode: Default::default(),
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -996,7 +1002,9 @@ sys.exit(7)
         simfuzz_mode: Default::default(),
         path_jump_mode: Default::default(),
         shadow_prob: None,
+        mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
+        feedback_mode: Default::default(),
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -1811,6 +1819,7 @@ fn path_jump_cli_options_parse_and_validate() {
         "difftest-known-bugs",
         "fuzz-path-jump-mode",
         "fuzz-shadow-prob",
+        "fuzz-mut-smt-timeout",
     ] {
         opts.optopt("", name, "", "");
     }
@@ -1855,6 +1864,14 @@ fn path_jump_cli_options_parse_and_validate() {
     let mut bad = base_args.to_vec();
     bad.extend(["--fuzz-shadow-prob", "101"]);
     assert!(Options::parse(&opts.parse(bad).unwrap()).is_err());
+
+    let mut smt_to = base_args.to_vec();
+    smt_to.extend(["--fuzz-mut-smt-timeout", "5"]);
+    assert_eq!(Options::parse(&opts.parse(smt_to).unwrap()).unwrap().mut_smt_timeout_secs, Some(5));
+
+    let mut bad_to = base_args.to_vec();
+    bad_to.extend(["--fuzz-mut-smt-timeout", "0"]);
+    assert!(Options::parse(&opts.parse(bad_to).unwrap()).is_err());
 }
 
 #[test]
@@ -2081,4 +2098,138 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
         far_guided >= far_count,
         "HScheduler 在局部停滞后应提升 Far 跨分支跳转次数 (guided far={far_guided} vs unguided far={far_count})"
     );
+}
+
+#[test]
+fn vector_uarch_schedule_weights_rare_subspaces_without_min8_saturation() {
+    use super::super::feedback::{FeedbackMode, UarchSubspace};
+    let classes = vec![
+        ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "c_exu".into(),
+            path_signature: 1,
+            guard_vector: "0".into(),
+        },
+        ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "c_mmu".into(),
+            path_signature: 2,
+            guard_vector: "1".into(),
+        },
+    ];
+    let mut feedback = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
+    // Exu dimension is heavily saturated (99 discoveries -> weight = 1/(1+sqrt(99)) ~= 0.0913),
+    // while MmuPtwPmp is rare (0 discoveries -> weight = 1.0).
+    feedback.global_dim_discoveries[UarchSubspace::ExuArithFpVec as usize] = 99;
+    feedback.global_dim_discoveries[UarchSubspace::MmuPtwPmp as usize] = 0;
+
+    let mut p_exu = CorpusEntry::new(super::super::tests::example_sample(), "p_exu".into(), "initial", None, true);
+    p_exu.selections = 2;
+    p_exu.children_novel_buckets = 12;
+    p_exu.children_vector_gain[UarchSubspace::ExuArithFpVec as usize] = 12.0;
+
+    let mut p_mmu = CorpusEntry::new(super::super::tests::example_sample(), "p_mmu".into(), "novel", None, true);
+    p_mmu.selections = 2;
+    p_mmu.children_novel_buckets = 3;
+    p_mmu.children_vector_gain[UarchSubspace::MmuPtwPmp as usize] = 3.0;
+
+    let e_c0 = p_exu.clone_for_test();
+    let e_c1 = p_mmu.clone_for_test();
+    let mut state = Schedule::new(vec![vec![p_exu, p_mmu], vec![e_c1]], feedback, true, Instant::now());
+    state.class_vector_gain[0] = e_c0.children_vector_gain;
+    state.class_vector_gain[1][UarchSubspace::MmuPtwPmp as usize] = 3.0;
+
+    // Within class 0, p_mmu (3 rare MMU discoveries, weighted 3.0) dominates p_exu (12 saturated Exu discoveries, weighted ~1.10).
+    assert_eq!(state.select_parent_entry(0, &[0, 1], None, false, true, false), Some(1));
+
+    // Across classes, class 1 (3 rare MMU discoveries) scores higher than if we replace it with 12 saturated Exu discoveries.
+    let mut state_cmp = Schedule::new(
+        vec![
+            vec![e_c0],
+            vec![CorpusEntry::new(super::super::tests::example_sample(), "m".into(), "initial", None, true)],
+        ],
+        {
+            let mut fb = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
+            fb.global_dim_discoveries[UarchSubspace::ExuArithFpVec as usize] = 99;
+            fb
+        },
+        true,
+        Instant::now(),
+    );
+    state_cmp.class_vector_gain[0][UarchSubspace::ExuArithFpVec as usize] = 12.0;
+    state_cmp.entries[1][0].children_vector_gain[UarchSubspace::MmuPtwPmp as usize] = 3.0;
+    state_cmp.class_vector_gain[1][UarchSubspace::MmuPtwPmp as usize] = 3.0;
+    state_cmp.update_scores(&classes);
+    let scores = &state_cmp.weighted.as_ref().unwrap().scores;
+    assert!(scores[1] > scores[0], "MMU class score {} should exceed saturated Exu score {}", scores[1], scores[0]);
+}
+
+#[test]
+fn ensure_class_grows_vector_gain_and_round_tracking_in_lockstep() {
+    use super::super::feedback::{FeedbackMode, UarchSubspace, CORE_SUBSPACE_COUNT};
+
+    let c0 = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "c0".into(),
+        path_signature: 1,
+        guard_vector: "0".into(),
+    };
+    let c1 = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "c1".into(),
+        path_signature: 2,
+        guard_vector: "1".into(),
+    };
+    let e0 = CorpusEntry::new(super::super::tests::example_sample(), "seed:0".into(), "initial", None, true);
+    let fb = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
+    let mut state = Schedule::new(vec![vec![e0]], fb, true, Instant::now());
+    state.init_classes(std::slice::from_ref(&c0));
+    state.rounds.completed = 3;
+
+    let (idx, newly_registered) = state.ensure_class(&c1);
+    assert_eq!(idx, 1);
+    assert!(newly_registered);
+    assert_eq!(state.classes.len(), 2);
+    assert_eq!(state.entries.len(), 2);
+    assert_eq!(state.hits.len(), 2);
+    assert_eq!(state.findings.len(), 2);
+    assert_eq!(state.class_vector_gain.len(), 2);
+    assert_eq!(state.last_vector_gain_round.len(), 2);
+    assert_eq!(state.last_vector_gain_round[1], 3);
+    assert_eq!(state.rounds.active.len(), 2);
+    assert_eq!(state.rounds.in_flight.len(), 2);
+    assert_eq!(state.rounds.served.len(), 2);
+
+    let mut gain = [0.0; CORE_SUBSPACE_COUNT];
+    gain[UarchSubspace::MmuPtwPmp as usize] = 4.0;
+    state.record_class_vector_gain(idx, &gain, false);
+    state.update_scores(&[c0]);
+    let scores = &state.weighted.as_ref().unwrap().scores;
+    assert_eq!(scores.len(), 2);
+    assert!(scores[1] > scores[0], "dynamically admitted class with vector gain should score higher");
+}
+
+#[test]
+fn shadow_born_entry_stays_smt_eligible_and_passes_shadow_spec_across_path_jump() {
+    use isla_lib::executor::samples::ShadowSpec;
+
+    let mut shadow_parent = super::super::tests::example_sample();
+    shadow_parent.shadow = Some(ShadowSpec {
+        topology: "fallthrough".into(),
+        prelude: vec![0x0000_000fu32.to_le_bytes().to_vec()],
+        fallthrough: vec![0x0000_0013u32.to_le_bytes().to_vec()],
+        untaken_target: Vec::new(),
+    });
+    assert!(!is_hardware_only_sample(&shadow_parent));
+
+    let entry = CorpusEntry::new(shadow_parent.clone(), "mutant:shadow".into(), "novel", None, true);
+    assert!(entry.smt_parent_eligible);
+
+    let mut jumped_child = super::super::tests::example_sample();
+    jumped_child.shadow = None;
+    let inherited = super::super::path_jump::inherit_compatible_shadow(&entry.sample, &mut jumped_child, None);
+    assert!(inherited, "Shadow-born SMT-eligible parent must pass ShadowSpec across PathJump");
+    let spec = jumped_child.shadow.as_ref().expect("child must inherit ShadowSpec");
+    assert_eq!(spec.prelude, vec![0x0000_000fu32.to_le_bytes().to_vec()]);
+    assert_eq!(spec.fallthrough, vec![0x0000_0013u32.to_le_bytes().to_vec()]);
 }

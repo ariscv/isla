@@ -88,7 +88,7 @@ mod traits;
 pub use divefuzz::DiveFuzzMode;
 #[cfg(feature = "fuzz-drvfuzz")]
 pub use drvfuzz::DrvFuzzMode;
-pub use feedback::FeedbackSelection;
+pub use feedback::{FeedbackMode, FeedbackSelection, UarchSubspace, CORE_SUBSPACE_COUNT};
 use isla_lib::executor::samples::{Sample, SampleChecker};
 #[cfg(feature = "fuzz-mab")]
 pub use mab::MabMode;

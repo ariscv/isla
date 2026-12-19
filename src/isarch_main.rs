@@ -620,7 +620,19 @@ fn isla_main() -> i32 {
         "投机冲刷阴影算子在具备冲刷槽位父本上的触发概率百分比（0..=100，缺省沿用既有权重）",
         "<0..100>",
     );
+    opts.optopt(
+        "",
+        "fuzz-mut-smt-timeout",
+        "跨路径 SMT 变异单次可中断看门超时（秒；启用 path-jump 时默认 3 秒）",
+        "<secs>",
+    );
     opts.optopt("", "fuzz-feedback", "campaign 反馈：all（默认）、none 或以逗号分隔的通道名", "<mode>");
+    opts.optopt(
+        "",
+        "fuzz-feedback-mode",
+        "反馈聚合与微架构解掩蔽模式：scalar（默认）、vector_uarch 或 fcov_isa",
+        "<scalar|vector_uarch|fcov_isa>",
+    );
     opts.optopt("", "judge-resident", "", "<mutants.jsonl>");
     opts.optopt("", "judge-resident-out", "", "<judged.jsonl>");
     opts.optflag("", "judge-resident-fast", "");
