@@ -195,7 +195,10 @@ impl Drop for ChildGuard {
     }
 }
 
-fn stop_process_inner(child: &mut std::process::Child, known_descendants: &[i32]) -> (Result<ExitStatus, String>, bool) {
+fn stop_process_inner(
+    child: &mut std::process::Child,
+    known_descendants: &[i32],
+) -> (Result<ExitStatus, String>, bool) {
     let pid = child.id() as i32;
     let mut owned = Vec::new();
     let enum_error = descendants(pid, &mut owned).err();
@@ -364,7 +367,14 @@ fn wait_for_child_with_mode(
             let status = ProcessOutcome::signed_status(guard.stop_and_reap()?);
             return Ok(ProcessOutcome { status: Some(status), cancelled: false, timed_out: true });
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let sleep_us = match polls {
+            1 => 500,
+            2 => 1_000,
+            3 => 2_000,
+            4 => 5_000,
+            _ => 10_000,
+        };
+        std::thread::sleep(Duration::from_micros(sleep_us));
     }
 }
 

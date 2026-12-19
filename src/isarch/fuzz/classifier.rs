@@ -352,6 +352,7 @@ fn classify_with<B: BV>(
         if !input.clause_id.is_empty() && input.clause_id != path.clause_id {
             continue;
         }
+        let mut candidate: Option<isla_lib::executor::samples::JudgedSample> = None;
         let mut visit =
             |solver: &mut Solver<B>| {
                 let consume = |sample: &mut Sample, model: &mut isla_lib::smt::Model<B>| {
@@ -395,32 +396,7 @@ fn classify_with<B: BV>(
                             row.sample.post_registers.get_mut(name).unwrap().clone_from(&input.post_registers[name]);
                         }
                     }
-                    if live {
-                        #[cfg(not(all(feature = "fuzz-shadow", feature = "fuzz-prelude")))]
-                        return Ok(());
-                        #[cfg(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))]
-                        {
-                            if !row.guard_unique
-                                || !row.post_unique
-                                || !super::shadow::prove_live_prefix(&row.sample, paths, shared, isa.unwrap())
-                            {
-                                return Ok(());
-                            }
-                            let spec = row.sample.shadow.as_mut().unwrap();
-                            spec.main_certified = true;
-                            spec.live_prefix_certified = true;
-                            spec.installed = false;
-                            spec.actual_certified = false;
-                            if replay.is_some_and(|isa| !isa.live_prefix_installable(&row.sample)) {
-                                return Ok(());
-                            }
-                            record_live_proof(&mut row.sample, replay.is_some());
-                        }
-                    }
-                    let mut row = serde_json::to_value(row).unwrap();
-                    row["clause_id"] = json!(path.clause_id);
-                    canonical_coordinates(&mut row);
-                    accepted = Some(row);
+                    candidate = Some(row);
                 }
                 Ok::<_, ExecError>(())
             };
@@ -428,6 +404,55 @@ fn classify_with<B: BV>(
             Solvers::Single(solver) => visit(solver),
             Solvers::Scan(context) => with_path_solver(context, path, visit),
         }?;
+        #[allow(unused_mut)]
+        if let Some(mut row) = candidate {
+            if live {
+                #[cfg(not(all(feature = "fuzz-shadow", feature = "fuzz-prelude")))]
+                continue;
+                #[cfg(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))]
+                {
+                    let live_ok = if !row.guard_unique || !row.post_unique {
+                        false
+                    } else {
+                        match &mut solvers {
+                            Solvers::Scan(context) => super::shadow::prove_live_prefix_with_context(
+                                &row.sample,
+                                paths,
+                                shared,
+                                isa.unwrap(),
+                                context,
+                            ),
+                            Solvers::Single(_) => {
+                                let mut ctx = ManagedContext::new(Config::for_model());
+                                super::shadow::prove_live_prefix_with_context(
+                                    &row.sample,
+                                    paths,
+                                    shared,
+                                    isa.unwrap(),
+                                    &mut ctx,
+                                )
+                            }
+                        }
+                    };
+                    if !live_ok {
+                        continue;
+                    }
+                    let spec = row.sample.shadow.as_mut().unwrap();
+                    spec.main_certified = true;
+                    spec.live_prefix_certified = true;
+                    spec.installed = false;
+                    spec.actual_certified = false;
+                    if replay.is_some_and(|isa| !isa.live_prefix_installable(&row.sample)) {
+                        continue;
+                    }
+                    record_live_proof(&mut row.sample, replay.is_some());
+                }
+            }
+            let mut row = serde_json::to_value(row).unwrap();
+            row["clause_id"] = json!(path.clause_id);
+            canonical_coordinates(&mut row);
+            accepted = Some(row);
+        }
     }
     Ok(accepted)
 }
@@ -665,11 +690,11 @@ pub fn run<B: BV>(
     let mut cache_timing = cache.loaded.as_mut().map(|loaded| std::mem::take(&mut loaded.timing)).unwrap_or_default();
     cache_timing.paths = paths.len();
     if cache.loaded.is_none() || cache.options.export_dag {
-        let mut context = ManagedContext::new(Config::new());
         let started = Instant::now();
-        cache_timing.dag_replay_seconds = super::dag::export(&paths, &mut context, shared, output);
-        cache_timing.dag_seconds = started.elapsed().as_secs_f64() - cache_timing.dag_replay_seconds;
-        cache.stages.record("dag", started.elapsed().as_secs_f64(), json!({"paths":paths.len(),"z3_replay_seconds":cache_timing.dag_replay_seconds,"export_seconds":cache_timing.dag_seconds}));
+        cache_timing.dag_replay_seconds = super::dag::export(&paths, shared, output, threads);
+        let wall_seconds = started.elapsed().as_secs_f64();
+        cache_timing.dag_seconds = (wall_seconds - cache_timing.dag_replay_seconds).max(0.0);
+        cache.stages.record("dag", wall_seconds, json!({"paths":paths.len(),"z3_replay_seconds":cache_timing.dag_replay_seconds,"export_seconds":cache_timing.dag_seconds}));
     }
     let facts_started = Instant::now();
     let facts = if let Some(loaded) = &cache.loaded {
@@ -726,22 +751,86 @@ pub fn run<B: BV>(
     let result = if lazy_prestate {
         Ok(Vec::new())
     } else {
-        let mut context = ManagedContext::new(Config::for_model());
-        let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
         let mode = if external { Classification::ExternalCorpus } else { Classification::Certified };
-        certify_corpus(&mut corpus, isolate_live, &mut rejected, |input| {
-            for path in &paths {
-                if input.clause_id.is_empty() || input.clause_id == path.clause_id {
-                    validate_input(input, &path.path.pre, shared, effective_isa, allow_prelude)?;
+        let workers = threads.max(1).min(corpus.len().max(1));
+        if workers <= 1 {
+            let mut context = ManagedContext::new(Config::for_model());
+            let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
+            certify_corpus(&mut corpus, isolate_live, &mut rejected, |input| {
+                for path in &paths {
+                    if input.clause_id.is_empty() || input.clause_id == path.clause_id {
+                        validate_input(input, &path.path.pre, shared, effective_isa, allow_prelude)?;
+                    }
                 }
-            }
-            let row = classify_with(input, mode, &paths, Solvers::Scan(&mut context), &facts, shared, target, replay)
-                .map_err(|error| incompatible(format!("样本 {} 认证失败：{error}", input.sample_id)))?;
-            if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
-                Directory::checked_identity(&options.scenario, input, &row, effective_isa)?;
-            }
-            Ok(row)
-        })
+                let row =
+                    classify_with(input, mode, &paths, Solvers::Scan(&mut context), &facts, shared, target, replay)
+                        .map_err(|error| incompatible(format!("样本 {} 认证失败：{error}", input.sample_id)))?;
+                if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
+                    Directory::checked_identity(&options.scenario, input, &row, effective_isa)?;
+                }
+                Ok(row)
+            })
+        } else {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let outcomes: std::sync::Mutex<Vec<Option<Result<Option<Value>, String>>>> =
+                std::sync::Mutex::new(vec![None; corpus.len()]);
+            std::thread::scope(|scope| {
+                let paths = &paths;
+                let facts = &facts;
+                let corpus_ref = &corpus;
+                let next = &next;
+                let outcomes = &outcomes;
+                let scenario = &options.scenario;
+                for _ in 0..workers {
+                    scope.spawn(move || {
+                        let mut context = ManagedContext::new(Config::for_model());
+                        let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
+                        loop {
+                            if isla_lib::executor::program_control::stopping() {
+                                break;
+                            }
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= corpus_ref.len() {
+                                break;
+                            }
+                            let input = &corpus_ref[idx];
+                            let res = (|| -> Result<Option<Value>, String> {
+                                for path in paths {
+                                    if input.clause_id.is_empty() || input.clause_id == path.clause_id {
+                                        validate_input(input, &path.path.pre, shared, effective_isa, allow_prelude)?;
+                                    }
+                                }
+                                let row = classify_with(
+                                    input,
+                                    mode,
+                                    paths,
+                                    Solvers::Scan(&mut context),
+                                    facts,
+                                    shared,
+                                    target,
+                                    replay,
+                                )
+                                .map_err(|error| incompatible(format!("样本 {} 认证失败：{error}", input.sample_id)))?;
+                                if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
+                                    Directory::checked_identity(scenario, input, &row, effective_isa)?;
+                                }
+                                Ok(row)
+                            })();
+                            outcomes.lock().unwrap()[idx] = Some(res);
+                        }
+                    });
+                }
+            });
+            let mut outcomes = outcomes.into_inner().unwrap().into_iter();
+            certify_corpus(&mut corpus, isolate_live, &mut rejected, |_| {
+                outcomes.next().flatten().unwrap_or_else(|| {
+                    Err(format!(
+                        "初始 corpus 认证因 {} 停止，未发布正式文件",
+                        isla_lib::executor::program_control::reason().unwrap_or("程序停止")
+                    ))
+                })
+            })
+        }
     };
     if isolate_live {
         write_json(&output.join("rejected-live-prefix.json"), &rejected.into_values().collect::<Vec<_>>());

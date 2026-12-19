@@ -181,6 +181,10 @@ impl Journal {
     }
 
     pub(super) fn checkpoint(&mut self, output: &Path) {
+        self.file.flush();
+        for stream in self.streams.values_mut() {
+            stream.flush();
+        }
         let mut record = FeedbackRecord::default();
         for (&name, stream) in &self.streams {
             record.stream_ends.insert(name.to_owned(), stream.len());
@@ -236,6 +240,13 @@ impl Journal {
         }
     }
 
+    #[cfg(test)]
+    fn flush_streams(&mut self) {
+        for name in &self.dirty {
+            self.streams.get_mut(name).unwrap().flush();
+        }
+    }
+
     pub(super) fn sync(&mut self) {
         self.publish(|file, pending| {
             file.record_batch(pending);
@@ -250,6 +261,9 @@ impl Journal {
         }
         // 部分写入或同步失败后无法确定已发布多少行，只允许重新打开并恢复。
         self.publishing = true;
+        for name in &self.dirty {
+            self.streams.get_mut(name).unwrap().flush();
+        }
         // 先保证本批数据持久化，避免掉电时提交行先于被引用的输出落盘。
         // 同时提交各文件的同步请求，避免在同一块盘上逐个等待写屏障。
         std::thread::scope(|scope| {

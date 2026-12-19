@@ -675,6 +675,61 @@ impl<B: BV> SamplePath<B> {
         ))
     }
 
+    /// 对已在当前路径 `solver` 上具体化完成的样本直接做原地认证（零 checkpoint 重放、零兄弟路径扫描）。
+    /// 当 `facts.is_complete()` 且前态内存无地址冲突、路径无写后读时，零额外 SAT 查询直接返回 `JudgedSample`；
+    /// 否则在当前活跃 `solver` 上执行 `judge` 认证，语义与全量认证完全等价。
+    pub fn certify_materialized(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        sample: Sample,
+        guard_vector: String,
+        records: &[super::RegionMergeRecord<B>],
+        signature: u64,
+        facts: &fast::FastFacts,
+        consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+    ) -> Result<JudgedSample, ExecError> {
+        let mut memory = BTreeMap::new();
+        let mut functional = true;
+        for cell in &sample.pre_memory {
+            if let Some(byte) = cell.value {
+                assert_eq!(cell.bytes, 1, "内部内存单元必须按字节规范化");
+                if let Some(previous) = memory.insert(cell.address, byte) {
+                    functional &= previous == byte;
+                }
+            }
+        }
+        let mut writes = false;
+        let reads_after_writes = self.memory.iter().any(|event| {
+            writes |= event.is_memory_write();
+            writes && event.is_memory_read()
+        });
+        if !matches!(self.terminal, Terminal::ExecutionError { .. })
+            && facts.is_complete()
+            && functional
+            && !reads_after_writes
+        {
+            let order = super::merge_record::guard_order(records);
+            assert_eq!(guard_vector.len(), order.len(), "原地认证守卫向量长度与路径记录不匹配");
+            return Ok(JudgedSample {
+                schema_version: 1,
+                sample_id: sample.sample_id,
+                path_signature: signature,
+                guard_order: order.iter().map(|index| records[*index].record_id).collect(),
+                guard_assignment: order
+                    .iter()
+                    .zip(guard_vector.bytes())
+                    .map(|(index, b)| (records[*index].record_id.to_string(), b == b'1'))
+                    .collect(),
+                guard_vector,
+                guard_unique: true,
+                post_unique: true,
+                sample,
+            });
+        }
+        Ok(self.judge(solver, shared, &sample, records, signature, consume)?.expect("原地生成的样本必须被当前路径接纳"))
+    }
+
     pub fn judge(
         &self,
         solver: &mut Solver<B>,

@@ -177,6 +177,7 @@ fn compact_journal_crashes_at_batch_boundaries() {
     for id in 1..=128 {
         append(&mut journal, id);
     }
+    journal.flush_streams();
     let mut half = snapshot(&root);
     half.get_mut(JOURNAL).unwrap().extend_from_slice(&journal.pending);
     for id in 129..=255 {

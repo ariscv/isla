@@ -88,6 +88,7 @@ pub struct ExecutionResult {
     pub submit_index: usize,
     pub observation: DifftestObservation,
     pub coverage_file: Option<PathBuf>,
+    pub parsed_coverage: Option<BTreeMap<String, u64>>,
     pub(super) execution_time: Duration,
     pub perf_counters: BTreeMap<String, u64>,
 }
@@ -108,6 +109,7 @@ impl ExecutionResult {
             submit_index,
             observation,
             coverage_file: None,
+            parsed_coverage: None,
             perf_counters: BTreeMap::new(),
             execution_time: Duration::ZERO,
         }
@@ -118,7 +120,7 @@ impl ExecutionResult {
         Self::new(submit_index, serde_json::from_value(observation).expect("差分观测协议无效"))
     }
 
-    pub(super) fn read_coverage(&mut self) -> Option<BTreeMap<String, u64>> {
+    fn parse_coverage_file(&mut self) -> Option<BTreeMap<String, u64>> {
         let path = self.coverage_file.take()?;
         assert!(path.is_absolute());
         if self.observation.status == super::platform::observation::RunStatus::Cancelled && !path.exists() {
@@ -137,6 +139,17 @@ impl ExecutionResult {
                 None
             }
         }
+    }
+
+    /// 在硬件 worker 线程并行解析 Verilator `coverage.dat`，避免阻塞单消费线程。
+    pub(super) fn prefetch_coverage(&mut self) {
+        if self.parsed_coverage.is_none() && self.coverage_file.is_some() {
+            self.parsed_coverage = self.parse_coverage_file();
+        }
+    }
+
+    pub(super) fn read_coverage(&mut self) -> Option<BTreeMap<String, u64>> {
+        self.parsed_coverage.take().or_else(|| self.parse_coverage_file())
     }
 }
 
@@ -187,6 +200,7 @@ impl DifftestExecutor {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let started = std::time::Instant::now();
                             let mut result = run(index, &sample, &stop);
+                            result.prefetch_coverage();
                             result.execution_time = started.elapsed();
                             result
                         }));

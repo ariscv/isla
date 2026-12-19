@@ -38,7 +38,8 @@ fn prepared_for_reassignment(sample_id: u64) -> Prepared {
     sample.sample_id = sample_id;
     let row = json!({"sample_id":sample_id,"sample":sample});
     Prepared {
-        sample: serde_json::from_value(row["sample"].clone()).unwrap(),
+        judged_sample: Some(sample.clone()),
+        sample,
         record: json!({"sample_id":sample_id}),
         judged: Some(row.clone()),
         certificate: Some(row),
@@ -281,6 +282,10 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
     let timing = execute();
     assert_eq!(timing["stop_reason"], "candidates-exhausted");
     assert_eq!(timing["exhausted_requests"], 1);
+    assert_eq!(timing["deferred_smt"], 0);
+    assert_eq!(timing["shadow_unknown"], 0);
+    assert_eq!(timing["shadow_uninstallable"], 0);
+    assert_eq!(timing["live_certify_rejected"], 0);
     assert_eq!(timing["cancelled"], false);
 
     let mut control = isla_lib::executor::program_control::ProgramControl::install();
@@ -488,9 +493,8 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
     let entries = classes.iter().map(|(identity, (_, id))| (*id, identity.clone())).collect();
     let directory = Directory { classes, entries };
     if shared_signature {
-        let mut managed = ManagedContext::new(Config::new());
         for _ in 0..2 {
-            super::super::dag::export(&paths, &mut managed, &shared, &options.output);
+            super::super::dag::export(&paths, &shared, &options.output, 2);
         }
         let manifest: Value =
             serde_json::from_reader(std::fs::File::open(options.output.join("dag-manifest.json")).unwrap()).unwrap();
@@ -626,6 +630,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
         let index = sample.sample_id as usize;
         let row = json!({"sample_id":sample.sample_id,"sample":sample,"clause_id":sample.clause_id,"path_signature":123,"guard_vector":"0"});
         let input = Prepared {
+            judged_sample: Some(sample.clone()),
             sample,
             record: json!({"operator":"given","actual_certified":true,"actual_identity":identity}),
             judged: Some(row.clone()),
@@ -1333,6 +1338,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         sender
             .send(Submission {
                 input: Prepared {
+                    judged_sample: Some(sample.clone()),
                     sample,
                     record,
                     judged: Some(row.clone()),
@@ -1851,6 +1857,50 @@ fn weighted_scheduler_keeps_service_bounded_with_twenty_high_rewards() {
     assert_eq!(longest, [3, 7, 8]);
 }
 
+#[test]
+fn feedback_scheduler_overdue_and_shared_last_served_stay_in_sync() {
+    let assert_matches_full_sort = |scheduler: &FeedbackScheduler| {
+        let mut expected: Vec<usize> = (0..scheduler.counts.len()).collect();
+        expected.sort_by(|&a, &b| scheduler.cmp_classes(a, b));
+        assert_eq!(scheduler.order(), expected);
+    };
+
+    let mut scheduler = FeedbackScheduler::new(vec![100.0, 1.0, 1.0]);
+    assert_matches_full_sort(&scheduler);
+
+    // 第 1 步调度 class 0（position = 1），随后同轮两次 grow() 产生共享 last_served == 1 的类 3、4。
+    let first = scheduler.order()[0];
+    assert_eq!(first, 0);
+    scheduler.scheduled(first);
+    assert_matches_full_sort(&scheduler);
+
+    scheduler.grow(1.0);
+    assert_matches_full_sort(&scheduler);
+    scheduler.grow(1.0);
+    assert_matches_full_sort(&scheduler);
+    assert_eq!(scheduler.last_served, vec![1, 0, 0, 1, 1]);
+
+    // 连续调度 25 步：覆盖 threshold == 0（pos=10）以及 pos=11 时过期类被调度且类 3、4 同时新晋过期。
+    let mut observed_overdue_with_shared_threshold = false;
+    for _ in 0..25 {
+        let len2 = 2 * scheduler.counts.len();
+        let next = scheduler.order()[0];
+        let next_was_overdue = scheduler.position.saturating_sub(scheduler.last_served[next]) >= len2;
+        let next_threshold = (scheduler.position + 1).checked_sub(len2);
+        let shared_newly_overdue = next_threshold
+            .filter(|&t| t > 0)
+            .map_or(0, |t| scheduler.last_served.iter().filter(|&&ls| ls == t).count());
+        if next_was_overdue && shared_newly_overdue >= 2 {
+            observed_overdue_with_shared_threshold = true;
+        }
+        scheduler.scheduled(next);
+        assert_matches_full_sort(&scheduler);
+    }
+    assert!(observed_overdue_with_shared_threshold);
+    assert_eq!(scheduler.counts, vec![18, 2, 2, 2, 2]);
+    assert_eq!(scheduler.order(), vec![0, 1, 2, 3, 4]);
+}
+
 pub(in crate::isarch::fuzz) fn record_sample_feedback(
     output: &Path,
     parent: &Sample,
@@ -1919,6 +1969,7 @@ fn record_feedback_cases(
             &schedule,
             Submission {
                 input: Prepared {
+                    judged_sample: Some(sample.clone()),
                     sample,
                     record,
                     judged: Some(row.clone()),
@@ -2549,9 +2600,9 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
     let (fb_guided, stats_guided, _) = run_fixture(PathJumpMode::Near75Far25Guided, "path-jump-near75-far25-guided");
     assert_eq!(fb_guided["path_jump"]["mode"], "near75_far25_guided");
     assert_eq!(fb_guided["path_jump"]["visited_paths_total"], 3);
-    assert_eq!(fb_guided["path_jump"]["hscheduler_throttled_pulls"], 48);
-    assert_eq!(stats_guided["dag-jump-test/near_jump"]["total"], 37);
-    assert_eq!(stats_guided["dag-jump-test/far_jump"]["total"], 23);
+    assert_eq!(fb_guided["path_jump"]["hscheduler_throttled_pulls"], 47);
+    assert_eq!(stats_guided["dag-jump-test/near_jump"]["total"], 38);
+    assert_eq!(stats_guided["dag-jump-test/far_jump"]["total"], 22);
 }
 
 #[test]

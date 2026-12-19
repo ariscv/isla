@@ -993,6 +993,21 @@ fn 活前导独立严格退休与完整路径反例() {
     let restored: Sample = serde_json::from_slice(&bytes).unwrap();
     assert!(!restored.shadow.as_ref().unwrap().live_prefix_is_certified());
     assert!(prove_live_prefix(&restored, &paths, &shared, &isa));
+    {
+        // 验证静态 `$encoding` 位掩码预过滤：追加 10 条固定编码不兼容的路径，with_solver 调用次数仍严格等于活前导长度 * 1。
+        let mut mixed_paths = paths.clone();
+        for idx in 1u64..=10 {
+            let mut decoy = paths[0].clone();
+            decoy.clause_id = format!("zDECOY_{idx}");
+            decoy.signature = 1000 + idx;
+            decoy.path.pre.insert("$encoding".into(), Val::Bits(B64::new(0x0000_0073 | ((idx as u64) << 20), 32)));
+            mixed_paths.push(decoy);
+        }
+        live::LIVE_SOLVER_CHECKS.with(|c| c.set(0));
+        assert!(prove_live_prefix(&restored, &mixed_paths, &shared, &isa));
+        let checks = live::LIVE_SOLVER_CHECKS.with(|c| c.get());
+        assert_eq!(checks, restored.shadow.as_ref().unwrap().live_prefix.len());
+    }
     use crate::isarch::fuzz::classifier::{classify_input, Classification};
     let facts = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
     let target = crate::isarch::target::RV64::default();

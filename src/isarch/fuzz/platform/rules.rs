@@ -71,23 +71,28 @@ impl MismatchEntries {
                         .iter()
                         .all(|name| key.contains_key(*name)));
                     if ptes.is_empty() {
+                        static HEX8: std::sync::LazyLock<Regex> =
+                            std::sync::LazyLock::new(|| Regex::new(r"^0x[0-9a-f]{8}$").unwrap());
+                        static HEX16: std::sync::LazyLock<Regex> =
+                            std::sync::LazyLock::new(|| Regex::new(r"^0x[0-9a-f]{16}$").unwrap());
                         let instruction = exact_key["instruction"].as_str().unwrap();
                         let effective_address = exact_key["effective_address"].as_str().unwrap();
-                        assert!(Regex::new(r"^0x[0-9a-f]{8}$").unwrap().is_match(instruction));
-                        assert!(Regex::new(r"^0x[0-9a-f]{16}$").unwrap().is_match(effective_address));
+                        assert!(HEX8.is_match(instruction));
+                        assert!(HEX16.is_match(effective_address));
                     }
                     assert!(exact_key["dut_cause"].is_number() && exact_key["ref_cause"].is_number());
                     assert!(matches!(
                         exact_key["isla_consistent_side"].as_str().unwrap(),
                         "dut" | "ref" | "both" | "neither"
                     ));
-                    let hex = Regex::new(r"^0x[0-9a-f]{16}$").unwrap();
+                    static HEX16_PTE: std::sync::LazyLock<Regex> =
+                        std::sync::LazyLock::new(|| Regex::new(r"^0x[0-9a-f]{16}$").unwrap());
                     for pte in ptes {
                         assert_eq!(pte.as_object().unwrap().len(), 3);
                         assert!(
                             pte["level"].is_u64()
                                 && pte["address"].is_u64()
-                                && hex.is_match(pte["value"].as_str().unwrap())
+                                && HEX16_PTE.is_match(pte["value"].as_str().unwrap())
                         );
                     }
                 }
