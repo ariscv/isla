@@ -701,8 +701,8 @@ fn isla_main() -> i32 {
     };
     let campaign = fuzz_options.as_ref().is_some_and(|options| matches!(options.mode, isarch::fuzz::Mode::Campaign));
     let mut control = (matches!(subcommand, Subcommand::SolveState { .. }) || campaign).then(ProgramControl::install);
-    if control.is_none() && matches.opt_present("program-timeout") {
-        eprintln!("--program-timeout 只适用于 solve-state 和 fuzz campaign");
+    if control.is_none() && (matches.opt_present("program-timeout") || matches.opt_present("program-cpu-timeout")) {
+        eprintln!("--program-timeout 与 --program-cpu-timeout 只适用于 solve-state 和 fuzz campaign");
         return 1;
     }
     isla_lib::smt::configure_z3_timeout(smt_timeout);
@@ -716,23 +716,24 @@ fn isla_main() -> i32 {
         opts::parse_with_arch(&mut hasher, &opts, &matches, &arch);
 
     if let Some(control) = &mut control {
-        if let Some(cpu_raw) = matches.opt_str("program-cpu-timeout") {
-            match program_timeout(Some(cpu_raw), None) {
-                Ok(limit) => control.set_cpu_timeout(program_started, limit, num_threads),
+        let wall_limit = match program_timeout(matches.opt_str("program-timeout"), merged_config.get("run_control")) {
+            Ok(limit) => limit,
+            Err(error) => {
+                eprintln!("{error}");
+                return 1;
+            }
+        };
+        let cpu_limit = match matches.opt_str("program-cpu-timeout") {
+            Some(cpu_raw) => match program_timeout(Some(cpu_raw), None) {
+                Ok(limit) => Some((limit, num_threads)),
                 Err(error) => {
                     eprintln!("{error}");
                     return 1;
                 }
-            }
-        } else {
-            match program_timeout(matches.opt_str("program-timeout"), merged_config.get("run_control")) {
-                Ok(limit) => control.set_timeout(program_started, limit),
-                Err(error) => {
-                    eprintln!("{error}");
-                    return 1;
-                }
-            }
-        }
+            },
+            None => None,
+        };
+        control.set_timeouts(program_started, wall_limit, cpu_limit);
     }
     let witness_randomization_seed = match subcommand {
         Subcommand::SolveState { .. } => resolve_witness_randomization(

@@ -17,18 +17,23 @@ fn clock_ticks_per_second() -> u64 {
     })
 }
 
-fn single_process_cpu_ticks(pid: i32) -> Option<(u64, u64)> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+fn single_process_cpu_ticks(pid: i32) -> Result<Option<(u64, u64)>, std::io::Error> {
+    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if is_process_gone(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, format!("解析 /proc/{pid}/stat 失败"));
     // 进程名 comm 可能包含空格或括号，必须从最后一个 ')' 之后解析字段（第 3 项 state 对应索引 0）。
-    let after_comm = stat.rsplit_once(')')?.1;
+    let after_comm = stat.rsplit_once(')').ok_or_else(invalid)?.1;
     let mut fields = after_comm.split_whitespace();
-    let utime = fields.nth(11)?.parse::<u64>().ok()?;
-    let stime = fields.next()?.parse::<u64>().ok()?;
-    let cutime = fields.next()?.parse::<u64>().ok()?;
-    let cstime = fields.next()?.parse::<u64>().ok()?;
+    let utime = fields.nth(11).ok_or_else(invalid)?.parse::<u64>().map_err(|_| invalid())?;
+    let stime = fields.next().ok_or_else(invalid)?.parse::<u64>().map_err(|_| invalid())?;
+    let cutime = fields.next().ok_or_else(invalid)?.parse::<u64>().map_err(|_| invalid())?;
+    let cstime = fields.next().ok_or_else(invalid)?.parse::<u64>().map_err(|_| invalid())?;
     // 第 20 项 num_threads 位于 cstime（第 17 项）之后第 3 个字段（索引跳过 priority/nice）。
-    let num_threads = fields.nth(2)?.parse::<u64>().ok().unwrap_or(1).max(1);
-    Some((utime.saturating_add(stime).saturating_add(cutime).saturating_add(cstime), num_threads))
+    let num_threads = fields.nth(2).ok_or_else(invalid)?.parse::<u64>().map_err(|_| invalid())?.max(1);
+    Ok(Some((utime.saturating_add(stime).saturating_add(cutime).saturating_add(cstime), num_threads)))
 }
 
 /// 统计子进程及其整个后代进程树按峰值活跃线程数折算的 CPU 时间（用户态 + 内核态），
@@ -40,7 +45,7 @@ fn process_tree_cpu_time(root_pid: i32, peak_threads: &mut u64) -> Result<Option
     let mut current_threads = 0u64;
     let mut any = false;
     for pid in pids {
-        if let Some((ticks, threads)) = single_process_cpu_ticks(pid) {
+        if let Some((ticks, threads)) = single_process_cpu_ticks(pid)? {
             total_ticks = total_ticks.saturating_add(ticks);
             current_threads = current_threads.saturating_add(threads);
             any = true;
@@ -123,15 +128,15 @@ impl Drop for ChildGuard {
     }
 }
 
-pub(in crate::isarch::fuzz) fn stop_process(child: &mut std::process::Child) -> ExitStatus {
+pub(in crate::isarch::fuzz) fn stop_process(child: &mut std::process::Child) -> Result<ExitStatus, String> {
     let mut owned = Vec::new();
-    let _ = descendants(child.id() as i32, &mut owned);
+    let enum_error = descendants(child.id() as i32, &mut owned).err();
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }
     let grace = Instant::now();
     while grace.elapsed() < Duration::from_millis(500) {
-        if child.try_wait().unwrap().is_some() {
+        if child.try_wait().map_err(|e| format!("查询子进程退出状态失败：{e}"))?.is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -144,7 +149,7 @@ pub(in crate::isarch::fuzz) fn stop_process(child: &mut std::process::Child) -> 
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
-    let status = child.wait().expect("回收差分子进程失败");
+    let status = child.wait().map_err(|e| format!("回收差分子进程失败：{e}"))?;
     let started = Instant::now();
     for pid in owned {
         loop {
@@ -156,7 +161,10 @@ pub(in crate::isarch::fuzz) fn stop_process(child: &mut std::process::Child) -> 
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    status
+    if let Some(error) = enum_error {
+        return Err(format!("停止子进程时枚举后代进程树失败（已完成直接子进程与进程组清理）：{error}"));
+    }
+    Ok(status)
 }
 
 pub(in crate::isarch::fuzz) struct ProcessOutcome {
@@ -234,8 +242,9 @@ fn wait_for_child_with_mode(
             });
         }
         if stop.is_some_and(|stop| stop.load(Ordering::SeqCst) || cancelled_requested()) {
-            let status = ProcessOutcome::signed_status(stop_process(guard.as_mut()));
+            let status = stop_process(guard.as_mut());
             guard.disarm();
+            let status = ProcessOutcome::signed_status(status?);
             return Ok(ProcessOutcome { status: Some(status), cancelled: true, timed_out: false });
         }
         polls = polls.wrapping_add(1);
@@ -247,8 +256,9 @@ fn wait_for_child_with_mode(
             false
         };
         if cpu_exceeded || started.elapsed() > wall_limit {
-            let status = ProcessOutcome::signed_status(stop_process(guard.as_mut()));
+            let status = stop_process(guard.as_mut());
             guard.disarm();
+            let status = ProcessOutcome::signed_status(status?);
             return Ok(ProcessOutcome { status: Some(status), cancelled: false, timed_out: true });
         }
         std::thread::sleep(Duration::from_millis(10));

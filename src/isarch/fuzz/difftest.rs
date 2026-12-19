@@ -157,6 +157,10 @@ impl DifftestExecutor {
         self.cancellation.reason()
     }
 
+    pub(super) fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
     fn spawn(
         workers: usize,
         run: impl Fn(usize, &Sample, &AtomicBool) -> ExecutionResult + Send + Sync + 'static,

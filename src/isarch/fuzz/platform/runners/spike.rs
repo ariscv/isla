@@ -307,7 +307,9 @@ pub(super) fn finish_pair(
         let outcome = match dut_failure.unwrap() {
             Failure::CycleLimit => ObservedSideOutcome::Hang,
             Failure::Assertion => ObservedSideOutcome::AssertionCrash {
-                reason: dut_evidence["log"].as_str().unwrap_or("assertion").into(),
+                reason: extract_assertion_line(dut_evidence["log"].as_str().unwrap_or(""))
+                    .unwrap_or("assertion")
+                    .into(),
             },
             _ => unreachable!(),
         };
@@ -718,12 +720,14 @@ pub(super) fn parse_hardware_evidence(log: &str) -> Option<Vec<u64>> {
             return None;
         }
         let mut words = vec![0u64; count];
+        let mut prev_idx: Option<usize> = None;
         for entry in sparse.as_bytes()[4..].chunks_exact(20) {
             let idx = usize::from_str_radix(std::str::from_utf8(&entry[..4]).unwrap(), 16).ok()?;
             let val = u64::from_str_radix(std::str::from_utf8(&entry[4..]).unwrap(), 16).ok()?;
-            if idx >= count {
+            if idx >= count || prev_idx.is_some_and(|prev| idx <= prev) {
                 return None;
             }
+            prev_idx = Some(idx);
             words[idx] = val;
         }
         return Some(words);
@@ -924,17 +928,27 @@ evidence_done:
 9:  li t1, 10
     sb t1, 0(s7)
     addi s7, s7, 1
-    la t0, evidence_text
+    la t5, evidence_text
+    sub t6, s7, t5
     la t1, evidence_write
-    sd t0, 16(t1)
-    sub t2, s7, t0
-    sd t2, 24(t1)
     la t0, tohost
+90: li t3, 64
+    sd t3, 0(t1)
+    sd t5, 16(t1)
+    sd t6, 24(t1)
     fence rw, rw
     sd t1, 0(t0)
-91: ld t1, 8(t0)
-    beqz t1, 91b
+91: ld t3, 8(t0)
+    beqz t3, 91b
     sd zero, 8(t0)
+    ld t3, 0(t1)
+    blez t3, 92f
+    bgtu t3, t6, 92f
+    add t5, t5, t3
+    sub t6, t6, t3
+    bnez t6, 90b
+    j evidence_done
+92: li a0, 0x7fff
 evidence_done:
 ",
             );
@@ -963,17 +977,27 @@ evidence_done:
     li t1, 10
     sb t1, 0(s7)
     addi s7, s7, 1
-    la t0, evidence_text
+    la t5, evidence_text
+    sub t6, s7, t5
     la t1, evidence_write
-    sd t0, 16(t1)
-    sub t2, s7, t0
-    sd t2, 24(t1)
     la t0, tohost
+40: li t3, 64
+    sd t3, 0(t1)
+    sd t5, 16(t1)
+    sd t6, 24(t1)
     fence rw, rw
     sd t1, 0(t0)
-4:  ld t1, 8(t0)
-    beqz t1, 4b
+4:  ld t3, 8(t0)
+    beqz t3, 4b
     sd zero, 8(t0)
+    ld t3, 0(t1)
+    blez t3, 42f
+    bgtu t3, t6, 42f
+    add t5, t5, t3
+    sub t6, t6, t3
+    bnez t6, 40b
+    j evidence_done
+42: li a0, 0x7fff
 evidence_done:
 ",
             );
@@ -1248,6 +1272,20 @@ pub(super) fn run_side(
     Ok((observed, evidence, counters))
 }
 
+fn assertion_regex() -> &'static Regex {
+    static ASSERTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?m)^[ \t]*(?:\[[0-9]+\][ \t]+)?(?:%Error(?:-[A-Z][A-Z0-9_]*)?:[^\r\n]*Assertion failed[^\r\n]*|Assertion failed(?::| in )[^\r\n]+)",
+        )
+        .unwrap()
+    });
+    &ASSERTION
+}
+
+fn extract_assertion_line(log: &str) -> Option<&str> {
+    assertion_regex().find(log).map(|m| m.as_str().trim())
+}
+
 pub(super) fn decode_exit(log: &str, stderr: &str, status: i64, backend: Backend, serial: Option<&str>) -> Outcome {
     static ARA_EXIT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)Core Test \*\*\* (SUCCESS|FAILED) \*\*\* \(tohost =\s*(\d+)\)\r?$").unwrap());
@@ -1257,10 +1295,7 @@ pub(super) fn decode_exit(log: &str, stderr: &str, status: i64, backend: Backend
     });
     static SPIKE_EXIT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)^\*\*\* (FAILED) \*\*\* \(tohost = (\d+)\)\r?$").unwrap());
-    static ASSERTION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)^[ \t]*(?:\[[0-9]+\][ \t]+)?(?:%Error(?:-[A-Z][A-Z0-9_]*)?:[^\r\n]*Assertion failed|Assertion failed(?::| in |\r?$))")
-            .unwrap()
-    });
+    let assertion = assertion_regex();
     static RUNTIME_ERROR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?m)^[ \t]*(?:\[[0-9]+\][ \t]+)?%Error(?:-[A-Z][A-Z0-9_]*)?:").unwrap()
     });
@@ -1296,7 +1331,7 @@ pub(super) fn decode_exit(log: &str, stderr: &str, status: i64, backend: Backend
     });
     let stop = if matches!(backend, Backend::Tsi { .. }) && status == 255 { TSI_STOP.find(log) } else { None };
     let log = stop.as_ref().map_or(log, |suffix| &log[..suffix.start()]);
-    if ASSERTION.is_match(log) || ASSERTION.is_match(stderr) {
+    if assertion.is_match(log) || assertion.is_match(stderr) {
         return Outcome::Unobserved(Failure::Assertion);
     }
     if RUNTIME_ERROR.is_match(log) || RUNTIME_ERROR.is_match(stderr) {

@@ -593,7 +593,11 @@ impl<'a> CampaignOutput<'a> {
                     if options.control_percent < 100 {
                         state.rounds.active[class] = true;
                     }
-                    state.admitted += 1;
+                    if is_hw_only {
+                        state.hw_only_admitted += 1;
+                    } else {
+                        state.admitted += 1;
+                    }
                     #[cfg(feature = "fuzz-divefuzz")]
                     if divefuzz_novel > 0 {
                         state.divefuzz_cache.record_admitted();
@@ -625,7 +629,7 @@ impl<'a> CampaignOutput<'a> {
         let mut rows = self.report.rows(&input.sample, &input.record, input.judged.as_ref());
         if let Some((sample, id, origin, is_hw_only)) = added {
             if is_hw_only {
-                // 硬件专用变异样本写入独立文件，严禁污染正式 SMT corpus.jsonl。
+                // 硬件专用变异样本仅归档写入独立文件，不参与正式 SMT 恢复，严禁污染 corpus.jsonl。
                 rows.insert(HW_ONLY_CORPUS, json!(sample));
             } else {
                 rows.insert(CORPUS, json!(sample));

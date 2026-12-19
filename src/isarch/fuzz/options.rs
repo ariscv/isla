@@ -350,12 +350,46 @@ impl Options {
             return Err("--fuzz-generic-mut 为硬件专用差分变异模式，需要 --executor difftest".into());
         }
         #[cfg(feature = "fuzz-drvfuzz")]
-        if options.drvfuzz_mode.is_only() && options.difftest.is_none() {
-            return Err("--fuzz-drvfuzz-mode only 为硬件专用差分变异模式，需要 --executor difftest".into());
+        if options.drvfuzz_mode.is_enabled() && options.difftest.is_none() {
+            return Err("--fuzz-drvfuzz-mode 需要 --executor difftest（纯模型模式不支持硬件反馈与 SDModel 变异）".into());
         }
         #[cfg(feature = "fuzz-simfuzz")]
-        if options.simfuzz_mode.is_only() && options.difftest.is_none() {
-            return Err("--fuzz-simfuzz-mode only 为硬件专用差分变异模式，需要 --executor difftest".into());
+        if options.simfuzz_mode.is_enabled() && options.difftest.is_none() {
+            return Err("--fuzz-simfuzz-mode 需要 --executor difftest（纯模型模式不支持硬件反馈与块级变异）".into());
+        }
+        {
+            #[allow(unused_mut)]
+            let mut exclusive_modes: Vec<&'static str> = Vec::new();
+            #[cfg(feature = "fuzz-ablation")]
+            if options.ablation.generic_mut {
+                exclusive_modes.push("--fuzz-generic-mut");
+            }
+            #[cfg(feature = "fuzz-drvfuzz")]
+            if options.drvfuzz_mode.is_only() {
+                exclusive_modes.push("--fuzz-drvfuzz-mode only");
+            }
+            #[cfg(feature = "fuzz-divefuzz")]
+            if options.divefuzz_mode.is_only() {
+                exclusive_modes.push("--fuzz-divefuzz-mode only");
+            }
+            #[cfg(feature = "fuzz-simfuzz")]
+            if options.simfuzz_mode.is_only() {
+                exclusive_modes.push("--fuzz-simfuzz-mode only");
+            }
+            if exclusive_modes.len() > 1 {
+                return Err(format!("互斥的单一策略模式不得同时启用：{}", exclusive_modes.join(" / ")));
+            }
+            #[allow(unused_variables)]
+            if let Some(&only_mode) = exclusive_modes.first() {
+                #[cfg(feature = "fuzz-drvfuzz")]
+                if options.drvfuzz_mode.is_hybrid() {
+                    return Err(format!("{only_mode} 不得与 --fuzz-drvfuzz-mode hybrid 同时启用"));
+                }
+                #[cfg(feature = "fuzz-simfuzz")]
+                if options.simfuzz_mode.is_hybrid() {
+                    return Err(format!("{only_mode} 不得与 --fuzz-simfuzz-mode hybrid 同时启用"));
+                }
+            }
         }
         #[cfg(feature = "fuzz-mab")]
         if options.mab_mode.is_enabled() {

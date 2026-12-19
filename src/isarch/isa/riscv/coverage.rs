@@ -2,6 +2,7 @@
 use super::{
     sample::{
         bits, csr_value, decode_trap, effective_data_privilege, instruction_csr, instruction_encoding, is_canonical,
+        EncodingError,
         memory, privilege, pte_address, pte_ppn, read_word, register_index, scalar_access, ScalarAccess, CSR_REGISTERS,
     },
     Privilege, RiscvPte, RiscvReplayConfig, ValueCoverage,
@@ -248,7 +249,7 @@ pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>, xle
     let encoding = pre.get("$encoding").and_then(|_| match instruction_encoding(sample) {
         Ok(bytes) => Some(bytes),
         // 明确允许非法指令编码长度标记不匹配（如全零 32 位编码 0x00000000），其余格式/位宽损坏继续报错。
-        Err(ref err) if err == "$encoding 的指令长度标记不一致" => None,
+        Err(EncodingError::LengthTagMismatch) => None,
         Err(err) => panic!("认证样本的 $encoding 格式无效: {err}"),
     });
     let access =

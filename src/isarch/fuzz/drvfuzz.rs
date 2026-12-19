@@ -107,19 +107,6 @@ pub const SD_FLOAT_BOUNDARIES: &[u64] = &[
 /// DRVFuzz 访存未对齐偏移集合。
 const SD_MISALIGNED_OFFSETS: &[u64] = &[1, 2, 3];
 
-/// DRVFuzz 访存边界与高位非规范地址集合。
-const SD_MEMORY_EDGE_ADDRESSES: &[u64] = &[
-    0x8000_0000,           // RAM 下边界
-    0x8000_0fff,           // 页内上边界（跨页）
-    0x8000_1ff8,           // 相邻页末尾
-    0x8000_3ff8,           // 典型测试区边缘
-    0x87ff_fff8,           // 128MB RAM 上边界
-    0x0000_8000_0000_0000, // Sv48 高位非规范地址
-    0x7fff_ffff_ffff_fff8, // 正地址空间极大值
-    0xffff_7fff_ffff_fff8, // 负高位非规范地址
-    0xffff_ffff_ffff_fff8, // 全 1 附近地址
-];
-
 /// DRVFuzz 指令语义大类（复用 ISA 能力层 `FuzzInsnClass`）。
 pub type InstructionClass = FuzzInsnClass;
 
@@ -313,22 +300,28 @@ pub fn apply_sdmodel_mutation(
             }
         }
         InstructionClass::MemoryLoad | InstructionClass::MemoryStore | InstructionClass::Atomic => {
+            let mem_profile = isa.drvfuzz_memory_profile();
             if let Some(base_reg) = pick_gpr(decoded.rs1.as_deref(), &gprs, rng) {
                 let cur = sample.pre_registers.get(&base_reg).and_then(read_bitvec).map(|(v, _, _)| v);
                 let (addr, op_name) = match rng.next_u64() % 3 {
                     0 => {
                         let offset = *pick_from(SD_MISALIGNED_OFFSETS, rng);
-                        let anchor = cur.filter(|&v| v >= 0x8000_0000).unwrap_or(0x8000_1000) & !0x7u64;
+                        let anchor = cur.filter(|&v| v >= mem_profile.ram_base).unwrap_or(mem_profile.default_anchor) & !0x7u64;
                         let target_base = anchor.wrapping_add(offset).wrapping_sub(decoded.mem_imm as u64);
                         (target_base, "mem_misaligned")
                     }
-                    1 => {
-                        let edge = SD_MEMORY_EDGE_ADDRESSES[(rng.next_u64() as usize) % 5];
+                    1 if !mem_profile.ram_edges.is_empty() => {
+                        let edge = *pick_from(&mem_profile.ram_edges, rng);
                         (edge.wrapping_sub(decoded.mem_imm as u64), "mem_ram_edge")
                     }
-                    _ => {
-                        let hi = SD_MEMORY_EDGE_ADDRESSES[5 + ((rng.next_u64() as usize) % 4)];
+                    _ if !mem_profile.non_canonical_addrs.is_empty() => {
+                        let hi = *pick_from(&mem_profile.non_canonical_addrs, rng);
                         (hi.wrapping_sub(decoded.mem_imm as u64), "mem_non_canonical")
+                    }
+                    _ => {
+                        let offset = *pick_from(SD_MISALIGNED_OFFSETS, rng);
+                        let target_base = mem_profile.default_anchor.wrapping_add(offset).wrapping_sub(decoded.mem_imm as u64);
+                        (target_base, "mem_misaligned")
                     }
                 };
                 if set_reg_u64(sample, &base_reg, addr) {
@@ -346,9 +339,10 @@ pub fn apply_sdmodel_mutation(
         }
         InstructionClass::FloatOp | InstructionClass::FloatMem => {
             if decoded.class == InstructionClass::FloatMem {
+                let mem_profile = isa.drvfuzz_memory_profile();
                 if let Some(base_reg) = pick_gpr(decoded.rs1.as_deref(), &gprs, rng) {
                     let offset = *pick_from(SD_MISALIGNED_OFFSETS, rng);
-                    let addr = 0x8000_1000u64.wrapping_add(offset).wrapping_sub(decoded.mem_imm as u64);
+                    let addr = mem_profile.default_anchor.wrapping_add(offset).wrapping_sub(decoded.mem_imm as u64);
                     if set_reg_u64(sample, &base_reg, addr) {
                         ops.push(json!({"sd_op": "fp_mem_misaligned", "reg": base_reg, "value": addr}));
                     }
@@ -602,10 +596,10 @@ pub fn label_sample_state(sample: &Sample, isa: &dyn Isa) -> ExecutionState {
                     predicates.insert("exception_trigger:misaligned-memory".to_owned());
                 }
             }
-            if eff == 0x8000_0000 || (eff & 0xfff) == 0 || (eff & 0xfff) >= 0xff8 {
+            if isa.is_drvfuzz_memory_edge(eff) {
                 predicates.insert("boundary_value:memory-edge".to_owned());
             }
-            if eff >= 0x0000_8000_0000_0000 {
+            if isa.is_drvfuzz_non_canonical_addr(eff) {
                 predicates.insert("exception_trigger:non-canonical-addr".to_owned());
             }
         }

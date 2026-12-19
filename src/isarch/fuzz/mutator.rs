@@ -4,7 +4,10 @@ use crate::isarch::{resident::ResidentPath, target::Target};
 use isla_lib::{
     bitvector::BV,
     error::ExecError,
-    executor::samples::{mutation::PathMutator, Sample},
+    executor::samples::{
+        mutation::{ExhaustionReason, MutationOutcome, PathMutator},
+        Sample,
+    },
     ir::SharedState,
     smt::{Context, Model, Solver},
 };
@@ -51,12 +54,24 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         record: &Value,
         rng: &mut ChaCha8Rng,
     ) -> Result<Option<Sample>, ExecError> {
+        match self.generate_with_reason(parent, record, rng)? {
+            Ok(sample) => Ok(Some(sample)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub(super) fn generate_with_reason(
+        &self,
+        parent: &Sample,
+        record: &Value,
+        rng: &mut ChaCha8Rng,
+    ) -> Result<Result<Sample, ExhaustionReason>, ExecError> {
         let identity: ClassIdentity = serde_json::from_value(record["target_identity"].clone()).unwrap();
         assert_eq!(identity.path_key(), (self.path.clause_id.as_str(), self.path.signature));
         assert_eq!(parent.clause_id, identity.clause_id);
         let mut solver = self.solver.borrow_mut();
         let mut mutator = self.mutator.borrow_mut();
-        let changed = mutator.generate(
+        let outcome = mutator.generate_with_reason(
             &self.path.path,
             &mut solver,
             self.shared,
@@ -68,8 +83,9 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         if std::env::var_os("ISLA_MUTATION_PROFILE").is_some() {
             eprintln!("[FUZZ_SOLVER_PROFILE] {}", serde_json::to_string(&mutator.profile).unwrap());
         }
-        let Some(changed) = changed else {
-            return Ok(None);
+        let changed = match outcome {
+            MutationOutcome::Mutated(changed) => changed,
+            MutationOutcome::Exhausted(reason) => return Ok(Err(reason)),
         };
         *self.changes.borrow_mut() = changed.changes;
         let mut sample = changed.sample;
@@ -83,7 +99,7 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         sample.post_memory.clear();
         sample.result = Value::Null;
         sample.ret_val.clear();
-        Ok(Some(sample))
+        Ok(Ok(sample))
     }
 }
 

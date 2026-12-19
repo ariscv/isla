@@ -454,7 +454,12 @@ mod classify {
         let false_good = good && reason.is_some();
         let hash_matches = elf_sha256.is_some() && elf_sha256 == expected_elf_sha256;
         let limit = Regex::new(r"EXCEEDING (?:CYCLE|INSTR|CYCLE/INSTR) LIMIT").unwrap().is_match(&text);
-        let assertion = Regex::new(r"(?i)Assertion failed(?::| in |\s|\r?$)").unwrap().is_match(&text);
+        let assertion_re = Regex::new(
+            r"(?m)^[ \t]*(?:\[[0-9]+\][ \t]+)?(?:%Error(?:-[A-Z][A-Z0-9_]*)?:[^\r\n]*Assertion failed[^\r\n]*|Assertion failed(?::| in )[^\r\n]+)",
+        )
+        .unwrap();
+        let assertion_detail = assertion_re.find(&text).map(|m| m.as_str().trim().to_string());
+        let assertion = assertion_detail.is_some();
         let abort = text.contains("ABORT");
         let agree = hash_matches
             && returncode == Some(0)
@@ -488,7 +493,7 @@ mod classify {
             "other-failure"
         };
         json!({"agree":agree,"bucket":bucket,"good_trap":good,"bad_trap":bad,
-            "abort":abort,"assertion":assertion,"trap_pc":pc,"trap_symbol":symbol,"bad_pc":if bad {pc} else {None},
+            "abort":abort,"assertion":assertion,"assertion_detail":assertion_detail,"trap_pc":pc,"trap_symbol":symbol,"bad_pc":if bad {pc} else {None},
             "bad_symbol":if bad {symbol} else {None},"false_good":false_good,"l2tlb_failed":l2,
             "reason":reason,"hit_count":hit_count,"elf_hash_matches":hash_matches,"limit":limit})
     }
@@ -996,9 +1001,13 @@ pub(super) mod observe {
         if classified["limit"] == true {
             dut = SideObservation::new(dut_name, ObservedSideOutcome::Hang);
         } else if classified["assertion"] == true {
+            let detail = classified["assertion_detail"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("dut assertion failure");
             dut = SideObservation::new(
                 dut_name,
-                ObservedSideOutcome::AssertionCrash { reason: "dut assertion failure".into() },
+                ObservedSideOutcome::AssertionCrash { reason: detail.into() },
             );
         } else if classified["abort"] == true {
             let ansi = Regex::new(r"\x1b\[[0-9;]*m").unwrap();

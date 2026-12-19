@@ -1070,10 +1070,10 @@ fn analyze_single_path<B: BV>(
         }
         if let Some((&bank, &votes)) = bank_votes.iter().max_by_key(|(_, count)| *count) {
             if votes >= 2 {
-                // 对 GPR 源槽位，若存在硬连线零寄存器且 0 在合法值域内，补齐零寄存器编码映射。
-                if bank == RegBank::Gpr && allowed.contains(&0) {
-                    if let Some(zero_reg) = isa.zero_register_name() {
-                        let zero_bits = format!("{:0width$b}", 0, width = leaf.width as usize);
+                // 由 ISA 能力接口决定该寄存器槽位是否应补齐硬连线零寄存器映射
+                // （压缩寄存器域的零编码可能对应其他寄存器，绝不盲目补零寄存器）。
+                if let Some((zero_reg, zero_bits)) = isa.zero_register_encoding(bank, leaf.width, &domain) {
+                    if allowed.contains(&0) {
                         domain.entry(zero_reg.into()).or_insert(zero_bits);
                     }
                 }
@@ -1104,12 +1104,15 @@ fn analyze_single_path<B: BV>(
                 if role.sym == leaf.sym {
                     if let Some(reg) = role.reverse_domain.get(&bits_str) {
                         chosen_explicit_regs.insert(reg.clone());
-                        // 向量多寄存器组（LMUL > 1）一并排除同 bank 相邻寄存器。
-                        if let Some((RegBank::Vr, base_idx)) = isa.classify_register(reg) {
-                            for candidate_reg in resident.path.pre.keys() {
-                                if let Some((RegBank::Vr, idx)) = isa.classify_register(candidate_reg) {
-                                    if idx > base_idx && idx < base_idx.saturating_add(8) {
-                                        chosen_explicit_regs.insert(candidate_reg.clone());
+                        // 向量多寄存器组一并排除同 bank 相邻寄存器（分组上界由 ISA 能力提供）。
+                        let vec_group_max = isa.vector_register_group_max();
+                        if vec_group_max > 1 {
+                            if let Some((RegBank::Vr, base_idx)) = isa.classify_register(reg) {
+                                for candidate_reg in resident.path.pre.keys() {
+                                    if let Some((RegBank::Vr, idx)) = isa.classify_register(candidate_reg) {
+                                        if idx > base_idx && idx < base_idx.saturating_add(vec_group_max) {
+                                            chosen_explicit_regs.insert(candidate_reg.clone());
+                                        }
                                     }
                                 }
                             }
@@ -1125,7 +1128,9 @@ fn analyze_single_path<B: BV>(
 
     let touches_mem_or_control = !resident.path.memory.is_empty()
         || resident.path.register_write_guards.iter().any(|(name, g)| {
-            *g != Exp::Bool(false) && isa.classify_register(name).is_none() && name != "PC" && name != "nextPC"
+            *g != Exp::Bool(false)
+                && isa.classify_register(name).is_none()
+                && !isa.is_program_counter_register(name)
         })
         || !resident.records.is_empty();
     let uses_float = srcs.iter().chain(dsts.iter()).any(|r| r.bank == RegBank::Fpr)
@@ -1138,6 +1143,10 @@ fn analyze_single_path<B: BV>(
             .iter()
             .chain(implicit_dsts.iter())
             .any(|r| isa.classify_register(r).map(|(b, _)| b) == Some(RegBank::Vr));
+
+    // 立即数候选排除已由数据流证明为寄存器角色的叶子，保留未知角色叶子。
+    let proven_reg_syms: HashSet<Sym> = srcs.iter().chain(dsts.iter()).map(|r| r.sym).collect();
+    imm_leaves.retain(|(sym, _)| !proven_reg_syms.contains(sym));
 
     ClauseIoSignature {
         path_index,
@@ -1327,7 +1336,9 @@ impl<B: BV> ShadowCatalog<B> {
         let mut needs_encoding = vec![false; signatures.len()];
         for (index, sig) in signatures.iter().enumerate() {
             by_key.insert((sig.clause_id.clone(), sig.path_signature), index);
-            if sig.is_normal_terminal && matches!(sig.encoding_bits, Some(16 | 32)) {
+            if sig.is_normal_terminal
+                && sig.encoding_bits.is_some_and(|w| isa.is_valid_shadow_encoding_width(w))
+            {
                 needs_encoding[index] = true;
                 if sig.can_retire {
                     candidate_nodes.push(index);
@@ -1487,8 +1498,8 @@ impl<B: BV> ShadowCatalog<B> {
         MainIo { srcs, dsts, preserved, allow_compressed, allow_float, allow_vector }
     }
 
-    fn node_allowed(&self, sig: &ClauseIoSignature, io: &MainIo) -> bool {
-        if !io.allow_compressed && sig.encoding_bits == Some(16) {
+    fn node_allowed(&self, sig: &ClauseIoSignature, io: &MainIo, isa: &dyn Isa) -> bool {
+        if !io.allow_compressed && sig.encoding_bits.is_some_and(|w| isa.is_compressed_encoding_width(w)) {
             return false;
         }
         if !io.allow_float && sig.uses_float {
@@ -1509,7 +1520,7 @@ impl<B: BV> ShadowCatalog<B> {
         bank_hint: RegBank,
         imm_variant: u8,
         isa: &dyn Isa,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
         context: &'ctx Context,
         shadow_solvers: &mut [Option<Solver<'ctx, B>>],
@@ -1614,14 +1625,24 @@ impl<B: BV> ShadowCatalog<B> {
         let imm_hint = if variant_tag == 0 || sig.imm_leaves.is_empty() {
             None
         } else {
-            let (imm_sym, imm_w) = sig.imm_leaves[(variant_tag as usize) % sig.imm_leaves.len()];
-            let mask = if imm_w == 64 { u64::MAX } else { (1u64 << imm_w) - 1 };
-            let val = match variant_tag {
-                1 => 1 & mask,
-                2 => 4u64.min(mask) & mask,
-                _ => (mask >> 1).max(1) & mask,
-            };
-            Some((imm_sym, imm_w, val))
+            let unpinned: Vec<(Sym, u32)> = sig
+                .imm_leaves
+                .iter()
+                .copied()
+                .filter(|(sym, _)| !bound_by_sym.contains_key(&sym.as_u32()))
+                .collect();
+            if unpinned.is_empty() {
+                None
+            } else {
+                let (imm_sym, imm_w) = unpinned[(variant_tag as usize) % unpinned.len()];
+                let mask = if imm_w == 64 { u64::MAX } else { (1u64 << imm_w) - 1 };
+                let val = match variant_tag {
+                    1 => 1 & mask,
+                    2 => 4u64.min(mask) & mask,
+                    _ => (mask >> 1).max(1) & mask,
+                };
+                Some((imm_sym, imm_w, val))
+            }
         };
 
         let resident = &paths[sig.path_index];
@@ -1639,8 +1660,8 @@ impl<B: BV> ShadowCatalog<B> {
                 self.encoding_cache.lock().unwrap().insert(cache_key, None);
                 None
             }
-            MaterializeOutcome::TransientFailure => {
-                // 暂时性 UNKNOWN / 求解异常不得写入缓存，防止永久抑制合法候选。
+            MaterializeOutcome::Cancelled | MaterializeOutcome::Unknown | MaterializeOutcome::SolverError(_) => {
+                // 取消 / UNKNOWN / 求解执行错误不得写入 UNSAT 缓存，防止永久抑制合法候选。
                 None
             }
         }
@@ -1655,7 +1676,7 @@ impl<B: BV> ShadowCatalog<B> {
         bank: RegBank,
         prefer_mem_or_control: bool,
         isa: &dyn Isa,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
         context: &'ctx Context,
         shadow_solvers: &mut [Option<Solver<'ctx, B>>],
@@ -1667,7 +1688,7 @@ impl<B: BV> ShadowCatalog<B> {
             .copied()
             .filter(|&idx| {
                 let sig = &self.signatures[idx];
-                if !self.node_allowed(sig, io) {
+                if !self.node_allowed(sig, io, isa) {
                     return false;
                 }
                 if required_srcs > 0
@@ -1749,7 +1770,7 @@ impl<B: BV> ShadowCatalog<B> {
         candidate: &mut Sample,
         slots: FlushSlots,
         isa: &dyn Isa,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
         context: &'ctx Context,
         shadow_solvers: &mut [Option<Solver<'ctx, B>>],
@@ -1828,18 +1849,29 @@ impl<B: BV> ShadowCatalog<B> {
             solver.assert(e);
         }
         let new_enc = match solver.check_sat(SourceLoc::unknown()) {
-            SmtResult::Sat => extract_encoding_bytes(&resident.path, solver, isa),
-            SmtResult::Unsat => None,
-            SmtResult::Unproven(_) | SmtResult::Error(_) => None,
+            SmtResult::Sat => match extract_encoding_bytes(&resident.path, solver, isa) {
+                Ok(bytes) => MaterializeOutcome::Sat(bytes),
+                Err(ExtractError::Cancelled) => MaterializeOutcome::Cancelled,
+                Err(ExtractError::MissingEncoding | ExtractError::InvalidEncoding) => {
+                    MaterializeOutcome::SolverError("早陷入重求解未能提取有效指令编码".into())
+                }
+                Err(ExtractError::SolverError(e)) => MaterializeOutcome::SolverError(e),
+            },
+            SmtResult::Unsat => MaterializeOutcome::Unsat,
+            SmtResult::Unproven(_) => MaterializeOutcome::Unknown,
+            SmtResult::Error(isla_lib::error::SmtError::ProgramStopped) => MaterializeOutcome::Cancelled,
+            SmtResult::Error(e) => MaterializeOutcome::SolverError(e.to_string()),
         };
         solver.rollback_transaction(tx);
-        let Some(enc_bytes) = new_enc else {
-            return false;
+        let enc_bytes = match new_enc {
+            MaterializeOutcome::Sat(bytes) => bytes,
+            MaterializeOutcome::Unsat
+            | MaterializeOutcome::Cancelled
+            | MaterializeOutcome::Unknown
+            | MaterializeOutcome::SolverError(_) => return false,
         };
-        let enc_bits = match enc_bytes.len() {
-            2 => format!("{:016b}", u16::from_le_bytes([enc_bytes[0], enc_bytes[1]])),
-            4 => format!("{:032b}", u32::from_le_bytes([enc_bytes[0], enc_bytes[1], enc_bytes[2], enc_bytes[3]])),
-            _ => return false,
+        let Some(enc_bits) = isa.encoding_le_bytes_to_bitstring(&enc_bytes) else {
+            return false;
         };
         if let Some(inst_mut) = candidate.pre_registers.get_mut("$instruction") {
             if set_json_bits(inst_mut, &dst_role.field_path, new_bits) {
@@ -1858,7 +1890,7 @@ impl<B: BV> ShadowCatalog<B> {
         novelty_credit: usize,
         config: ShadowGrowthConfig,
         isa: &dyn Isa,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
         context: &'ctx Context,
         shadow_solvers: &mut [Option<Solver<'ctx, B>>],
@@ -1874,7 +1906,7 @@ impl<B: BV> ShadowCatalog<B> {
         let fallback_anchor = || -> Option<(RegBank, String)> {
             for &idx in &self.candidate_nodes {
                 let sig = &self.signatures[idx];
-                if !self.node_allowed(sig, &io) {
+                if !self.node_allowed(sig, &io, isa) {
                     continue;
                 }
                 for role in sig.dsts.iter().chain(sig.srcs.iter()) {
@@ -1894,16 +1926,7 @@ impl<B: BV> ShadowCatalog<B> {
             .or_else(|| io.preserved.first().cloned())
             .or_else(fallback_anchor)?;
 
-        let max_len = if config.allow_incremental_grow {
-            (config.initial_max_len + novelty_credit.saturating_mul(2)).min(config.max_len).max(2)
-        } else {
-            config.initial_max_len.min(config.max_len).max(2)
-        };
-        let max_prefix = if config.allow_incremental_grow {
-            (config.initial_max_prefix + novelty_credit.saturating_mul(2)).min(config.max_prefix)
-        } else {
-            config.initial_max_prefix.min(config.max_prefix)
-        };
+        let (max_len, max_prefix) = compute_growth_limits(config, novelty_credit);
 
         // 若父本已带阴影、允许增量生长且未触达上限，优先按 1/2 概率在原阴影上做反馈驱动的增量生长。
         if config.allow_incremental_grow {
@@ -2237,7 +2260,7 @@ impl<B: BV> ShadowCatalog<B> {
                 break;
             }
             let pick = self.candidate_nodes[(rng.next_u64() as usize) % self.candidate_nodes.len()];
-            if !self.node_allowed(&self.signatures[pick], &io) {
+            if !self.node_allowed(&self.signatures[pick], &io, isa) {
                 continue;
             }
             if let Some((bytes, _)) =
@@ -2253,15 +2276,15 @@ impl<B: BV> ShadowCatalog<B> {
         }
         let spec = ShadowSpec {
             topology: topology.as_str().to_owned(),
-            prelude: Vec::new(),
+            prelude: parent.shadow.as_ref().map(|s| s.prelude.clone()).unwrap_or_default(),
             fallthrough: if slots.fallthrough { sequence.clone() } else { Vec::new() },
             untaken_target: if slots.untaken_target { sequence } else { Vec::new() },
         };
         Some((candidate, spec, rematerialized))
     }
 
-    /// 消融对照（RandomShadow）：严格复用相同的节点合法性筛选（`node_allowed`）、槽位与长度分布，
-    /// 仅去掉 Sail 原生操作数依赖图与早陷入目的寄存器重求解，以纯随机合法节点作为对照。
+    /// 消融对照（RandomShadow）：严格复用相同的节点合法性筛选（`node_allowed`）、槽位、增量生长决策、
+    /// 前导保留与长度分布，仅去掉 Sail 原生操作数依赖图与早陷入目的寄存器重求解，以纯随机合法节点作为对照。
     #[cfg(feature = "fuzz-ablation")]
     pub fn synthesize_random<'ctx>(
         &self,
@@ -2283,22 +2306,18 @@ impl<B: BV> ShadowCatalog<B> {
             .candidate_nodes
             .iter()
             .copied()
-            .filter(|&idx| self.node_allowed(&self.signatures[idx], &io))
+            .filter(|&idx| self.node_allowed(&self.signatures[idx], &io, isa))
             .collect();
         if allowed_nodes.is_empty() {
             return None;
         }
-        let allowed_len = if config.allow_incremental_grow {
-            (config.initial_max_len + novelty_credit.saturating_mul(2)).min(config.max_len).max(2)
-        } else {
-            config.initial_max_len.min(config.max_len).max(2)
-        };
-        let target_len = 2 + ((rng.next_u64() as usize) % (allowed_len - 1).max(1));
-        let mut sequence = Vec::with_capacity(target_len);
-        for _ in 0..target_len {
+        let (max_len, max_prefix) = compute_growth_limits(config, novelty_credit);
+        let pick_random_node = |rng: &mut dyn RngCore,
+                                    shadow_solvers: &mut [Option<Solver<'ctx, B>>]|
+         -> Option<Vec<u8>> {
             let sig_idx = allowed_nodes[(rng.next_u64() as usize) % allowed_nodes.len()];
             let imm_variant = (rng.next_u64() % 4) as u8;
-            if let Some((bytes, _)) = self.materialize_node(
+            self.materialize_node(
                 sig_idx,
                 &[],
                 None,
@@ -2310,7 +2329,80 @@ impl<B: BV> ShadowCatalog<B> {
                 paths,
                 context,
                 shadow_solvers,
-            ) {
+            )
+            .map(|(bytes, _)| bytes)
+        };
+
+        // 与原生 synthesize_or_grow 共享相同的增量生长决策与前导保留逻辑。
+        if config.allow_incremental_grow {
+            if let Some(prev) = parent.shadow.as_ref() {
+                let base_seq = if slots.fallthrough && !prev.fallthrough.is_empty() {
+                    prev.fallthrough.clone()
+                } else if slots.untaken_target && !prev.untaken_target.is_empty() {
+                    prev.untaken_target.clone()
+                } else {
+                    Vec::new()
+                };
+                if !base_seq.is_empty() && base_seq.len() < config.max_len && rng.next_u64() & 1 == 0 {
+                    let mut grown = base_seq;
+                    let grow_cap = (grown.len() + 2 + ((rng.next_u64() & 1) as usize)).min(config.max_len);
+                    match rng.next_u64() % 3 {
+                        0 => {
+                            let add = 1 + ((rng.next_u64() & 1) as usize);
+                            let mut prefix = Vec::with_capacity(add);
+                            for _ in 0..add {
+                                if grown.len() + prefix.len() >= grow_cap {
+                                    break;
+                                }
+                                if let Some(bytes) = pick_random_node(rng, shadow_solvers) {
+                                    prefix.push(bytes);
+                                }
+                            }
+                            if !prefix.is_empty() {
+                                prefix.extend(grown);
+                                grown = prefix;
+                            }
+                        }
+                        1 => {
+                            let add = 1 + ((rng.next_u64() & 1) as usize);
+                            for _ in 0..add {
+                                if grown.len() >= grow_cap {
+                                    break;
+                                }
+                                if let Some(bytes) = pick_random_node(rng, shadow_solvers) {
+                                    grown.push(bytes);
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Some(bytes) = pick_random_node(rng, shadow_solvers) {
+                                grown.push(bytes);
+                            }
+                        }
+                    }
+                    grown.truncate(config.max_len);
+                    let spec = ShadowSpec {
+                        topology: "random_shadow".to_owned(),
+                        prelude: prev.prelude.clone(),
+                        fallthrough: if slots.fallthrough { grown.clone() } else { Vec::new() },
+                        untaken_target: if slots.untaken_target { grown } else { Vec::new() },
+                    };
+                    return Some((parent.clone(), spec, false));
+                }
+            }
+        }
+
+        // 共享与原生路径一致的前缀间距 + 主体深度长度分布。
+        let prefix_spacing = if max_prefix == 0 { 0 } else { (rng.next_u64() as usize) % (max_prefix + 1) };
+        let capped_prefix = prefix_spacing.min(max_len.saturating_sub(2));
+        let remaining = max_len.saturating_sub(capped_prefix).max(2);
+        let depth_span = remaining.min(6).saturating_sub(1).max(1);
+        let body_len = 2 + ((rng.next_u64() as usize) % depth_span);
+        let target_len = (capped_prefix + body_len).min(max_len).max(2);
+
+        let mut sequence = Vec::with_capacity(target_len);
+        for _ in 0..target_len {
+            if let Some(bytes) = pick_random_node(rng, shadow_solvers) {
                 sequence.push(bytes);
             }
         }
@@ -2319,7 +2411,7 @@ impl<B: BV> ShadowCatalog<B> {
         }
         let spec = ShadowSpec {
             topology: "random_shadow".to_owned(),
-            prelude: Vec::new(),
+            prelude: parent.shadow.as_ref().map(|s| s.prelude.clone()).unwrap_or_default(),
             fallthrough: if slots.fallthrough { sequence.clone() } else { Vec::new() },
             untaken_target: if slots.untaken_target { sequence } else { Vec::new() },
         };
@@ -2333,7 +2425,7 @@ impl<B: BV> ShadowCatalog<B> {
         parent: &Sample,
         slots: FlushSlots,
         isa: &dyn Isa,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
         context: &'ctx Context,
         shadow_solvers: &mut [Option<Solver<'ctx, B>>],
@@ -2353,36 +2445,77 @@ impl<B: BV> ShadowCatalog<B> {
     }
 }
 
+fn compute_growth_limits(config: ShadowGrowthConfig, novelty_credit: usize) -> (usize, usize) {
+    let max_len = if config.allow_incremental_grow {
+        (config.initial_max_len + novelty_credit.saturating_mul(2)).min(config.max_len).max(2)
+    } else {
+        config.initial_max_len.min(config.max_len).max(2)
+    };
+    let max_prefix = if config.allow_incremental_grow {
+        (config.initial_max_prefix + novelty_credit.saturating_mul(2)).min(config.max_prefix)
+    } else {
+        config.initial_max_prefix.min(config.max_prefix)
+    };
+    (max_len, max_prefix)
+}
+
 enum MaterializeOutcome {
     Sat(Vec<u8>),
     Unsat,
-    TransientFailure,
+    Cancelled,
+    Unknown,
+    #[allow(dead_code)]
+    SolverError(String),
 }
 
-fn extract_encoding_bytes<B: BV>(path: &SamplePath<B>, solver: &mut Solver<B>, isa: &dyn Isa) -> Option<Vec<u8>> {
-    let enc_val = path.pre.get("$encoding")?;
+enum ExtractError {
+    Cancelled,
+    MissingEncoding,
+    InvalidEncoding,
+    SolverError(String),
+}
+
+fn extract_encoding_bytes<B: BV>(
+    path: &SamplePath<B>,
+    solver: &mut Solver<B>,
+    isa: &dyn Isa,
+) -> Result<Vec<u8>, ExtractError> {
+    let enc_val = path.pre.get("$encoding").ok_or(ExtractError::MissingEncoding)?;
     if let Val::Bits(bits) = enc_val {
-        return isa.encoding_word_to_le_bytes(bits.lower_u64(), bits.len());
+        return isa.encoding_word_to_le_bytes(bits.lower_u64(), bits.len()).ok_or(ExtractError::InvalidEncoding);
     }
     let mut model = Model::new(solver);
     model.set_complete_model(true);
+    let map_exec_err = |err: isla_lib::error::ExecError| match err {
+        isla_lib::error::ExecError::ProgramStopped
+        | isla_lib::error::ExecError::Smt(isla_lib::error::SmtError::ProgramStopped) => ExtractError::Cancelled,
+        other => ExtractError::SolverError(other.to_string()),
+    };
     let exp = match enc_val {
         Val::Guarded(..) | Val::SymBits { .. } => {
-            let concrete = model.get_val(enc_val).ok()?;
+            let concrete = model.get_val(enc_val).map_err(map_exec_err)?;
             if let Val::Bits(bits) = concrete {
-                return isa.encoding_word_to_le_bytes(bits.lower_u64(), bits.len());
+                return isa
+                    .encoding_word_to_le_bytes(bits.lower_u64(), bits.len())
+                    .ok_or(ExtractError::InvalidEncoding);
             }
-            model.get_exp(&smt_value(&concrete, SourceLoc::unknown()).ok()?).ok()?.unwrap_exp()
+            let sym_exp = smt_value(&concrete, SourceLoc::unknown()).map_err(map_exec_err)?;
+            model.get_exp(&sym_exp).map_err(map_exec_err)?.unwrap_exp()
         }
-        _ => model.get_exp(&smt_value(enc_val, SourceLoc::unknown()).ok()?).ok()?.unwrap_exp(),
+        _ => {
+            let sym_exp = smt_value(enc_val, SourceLoc::unknown()).map_err(map_exec_err)?;
+            model.get_exp(&sym_exp).map_err(map_exec_err)?.unwrap_exp()
+        }
     };
     match &exp {
-        Exp::Bits64(bits) => isa.encoding_word_to_le_bytes(bits.lower_u64(), bits.len()),
-        Exp::Bits(bits) if matches!(bits.len(), 16 | 32) => {
-            let word = bits.iter().enumerate().fold(0u64, |acc, (i, &b)| acc | (u64::from(b) << i));
-            isa.encoding_word_to_le_bytes(word, bits.len() as u32)
+        Exp::Bits64(bits) => {
+            isa.encoding_word_to_le_bytes(bits.lower_u64(), bits.len()).ok_or(ExtractError::InvalidEncoding)
         }
-        _ => None,
+        Exp::Bits(bits) if isa.is_valid_shadow_encoding_width(bits.len() as u32) => {
+            let word = bits.iter().enumerate().fold(0u64, |acc, (i, &b)| acc | (u64::from(b) << i));
+            isa.encoding_word_to_le_bytes(word, bits.len() as u32).ok_or(ExtractError::InvalidEncoding)
+        }
+        _ => Err(ExtractError::InvalidEncoding),
     }
 }
 
@@ -2402,22 +2535,43 @@ fn materialize_on_solver<B: BV>(
         if let Some((imm_sym, imm_w, imm_v)) = imm_hint {
             let sub = solver.start_transaction();
             solver.assert(Exp::Eq(Box::new(Exp::Var(imm_sym)), Box::new(Exp::Bits64(B64::new(imm_v, imm_w)))));
-            let out = match solver.check_sat(SourceLoc::unknown()) {
-                SmtResult::Sat => extract_encoding_bytes(path, solver, isa),
-                SmtResult::Unsat | SmtResult::Unproven(_) | SmtResult::Error(_) => None,
+            let hint_outcome = match solver.check_sat(SourceLoc::unknown()) {
+                SmtResult::Sat => match extract_encoding_bytes(path, solver, isa) {
+                    Ok(bytes) => MaterializeOutcome::Sat(bytes),
+                    Err(ExtractError::Cancelled) => MaterializeOutcome::Cancelled,
+                    Err(ExtractError::MissingEncoding | ExtractError::InvalidEncoding) => {
+                        MaterializeOutcome::SolverError("阴影立即数偏好提取编码失败".into())
+                    }
+                    Err(ExtractError::SolverError(e)) => MaterializeOutcome::SolverError(e),
+                },
+                SmtResult::Unsat => MaterializeOutcome::Unsat,
+                SmtResult::Unproven(_) => MaterializeOutcome::Unknown,
+                SmtResult::Error(isla_lib::error::SmtError::ProgramStopped) => MaterializeOutcome::Cancelled,
+                SmtResult::Error(e) => MaterializeOutcome::SolverError(e.to_string()),
             };
             solver.rollback_transaction(sub);
-            if let Some(bytes) = out {
-                return MaterializeOutcome::Sat(bytes);
+            match hint_outcome {
+                MaterializeOutcome::Sat(bytes) => return MaterializeOutcome::Sat(bytes),
+                MaterializeOutcome::Cancelled => return MaterializeOutcome::Cancelled,
+                MaterializeOutcome::Unknown => return MaterializeOutcome::Unknown,
+                MaterializeOutcome::SolverError(e) => return MaterializeOutcome::SolverError(e),
+                // 仅在确定 UNSAT 时回退到无立即数偏好的基础查询。
+                MaterializeOutcome::Unsat => {}
             }
         }
         match solver.check_sat(SourceLoc::unknown()) {
             SmtResult::Sat => match extract_encoding_bytes(path, solver, isa) {
-                Some(bytes) => MaterializeOutcome::Sat(bytes),
-                None => MaterializeOutcome::TransientFailure,
+                Ok(bytes) => MaterializeOutcome::Sat(bytes),
+                Err(ExtractError::Cancelled) => MaterializeOutcome::Cancelled,
+                Err(ExtractError::MissingEncoding | ExtractError::InvalidEncoding) => {
+                    MaterializeOutcome::SolverError("阴影基础查询提取编码失败".into())
+                }
+                Err(ExtractError::SolverError(e)) => MaterializeOutcome::SolverError(e),
             },
             SmtResult::Unsat => MaterializeOutcome::Unsat,
-            SmtResult::Unproven(_) | SmtResult::Error(_) => MaterializeOutcome::TransientFailure,
+            SmtResult::Unproven(_) => MaterializeOutcome::Unknown,
+            SmtResult::Error(isla_lib::error::SmtError::ProgramStopped) => MaterializeOutcome::Cancelled,
+            SmtResult::Error(e) => MaterializeOutcome::SolverError(e.to_string()),
         }
     })();
     solver.rollback_transaction(tx);

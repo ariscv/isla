@@ -143,4 +143,28 @@ fn parse_hardware_evidence_supports_sparse_encoding() {
     assert_eq!(parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S000200020000000000000001\n")), None);
     assert_eq!(parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S0000\n")), None);
     assert_eq!(parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S00021234\n")), None);
+    // Duplicate index rejected
+    assert_eq!(
+        parse_hardware_evidence(&format!(
+            "{EVIDENCE_PREFIX}S0004000100000000000000aa000100000000000000bb\n"
+        )),
+        None
+    );
+    // Reverse / non-increasing index rejected
+    assert_eq!(
+        parse_hardware_evidence(&format!(
+            "{EVIDENCE_PREFIX}S0004000200000000000000aa000100000000000000bb\n"
+        )),
+        None
+    );
+    // Truncated entry rejected (19 hex chars instead of 20)
+    assert_eq!(
+        parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S00040000000000000000004\n")),
+        None
+    );
+    // Highest bit (MSB=1) preserved losslessly
+    let msb = format!(
+        "{EVIDENCE_PREFIX}S0003000080000000000000000002ffffffffffffffff\n"
+    );
+    assert_eq!(parse_hardware_evidence(&msb), Some(vec![0x8000_0000_0000_0000, 0, u64::MAX]));
 }

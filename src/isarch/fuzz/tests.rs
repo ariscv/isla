@@ -474,12 +474,12 @@ fn corpus_rejects_changed_pma_count_and_record_fields() {
     ] {
         sample.pre_registers = value.map(|value| BTreeMap::from([("pma_regions".into(), value)])).unwrap_or_default();
         assert_eq!(
-            super::corpus::validate_input(&sample, &pre, &shared, Some(&Riscv64Isa::new())),
+            super::corpus::validate_input(&sample, &pre, &shared, Some(&Riscv64Isa::new()), true),
             Err(format!("语料与当前 IR 不兼容，请使用当前 IR 重新导出 corpus：{expected}"))
         );
     }
     sample.pre_registers.insert("pma_regions".into(), json!({"list":[{"struct":{"readable":{"bool":true}}}]}));
-    assert_eq!(super::corpus::validate_input(&sample, &pre, &shared, Some(&Riscv64Isa::new())), Ok(()));
+    assert_eq!(super::corpus::validate_input(&sample, &pre, &shared, Some(&Riscv64Isa::new()), true), Ok(()));
 }
 
 #[test]
@@ -853,24 +853,7 @@ fn simfuzz_mode_cli_flag_defaults_to_off_and_parses_all_modes() {
     let parsed_default = Options::parse(&m_default).unwrap();
     assert_eq!(parsed_default.simfuzz_mode, SimFuzzMode::Off);
 
-    for (flag, expected) in [("off", SimFuzzMode::Off), ("hybrid", SimFuzzMode::Hybrid)] {
-        let args = [
-            "--fuzz-mode",
-            "campaign",
-            "--fuzz-scenario",
-            "test-scen",
-            "--fuzz-output",
-            "/tmp/simfuzz-cli-test",
-            "--fuzz-simfuzz-mode",
-            flag,
-        ];
-        let matches = opts.parse(&args).unwrap();
-        let parsed = Options::parse(&matches).unwrap();
-        assert_eq!(parsed.simfuzz_mode, expected);
-    }
-
-    // P1-9: 硬件专用变异模式 `only` 在缺少 --executor difftest 时必须被拒绝。
-    let only_no_diff = [
+    let off_args = [
         "--fuzz-mode",
         "campaign",
         "--fuzz-scenario",
@@ -878,11 +861,28 @@ fn simfuzz_mode_cli_flag_defaults_to_off_and_parses_all_modes() {
         "--fuzz-output",
         "/tmp/simfuzz-cli-test",
         "--fuzz-simfuzz-mode",
-        "only",
+        "off",
     ];
-    let only_matches = opts.parse(&only_no_diff).unwrap();
-    let only_err = Options::parse(&only_matches).unwrap_err();
-    assert!(only_err.contains("difftest"), "unexpected error: {only_err}");
+    let matches = opts.parse(&off_args).unwrap();
+    let parsed = Options::parse(&matches).unwrap();
+    assert_eq!(parsed.simfuzz_mode, SimFuzzMode::Off);
+
+    // P1-5: 硬件专用/混合策略模式 `hybrid` 与 `only` 在纯模型模式下（缺少 --executor difftest）必须被拒绝。
+    for mode in ["hybrid", "only"] {
+        let no_diff = [
+            "--fuzz-mode",
+            "campaign",
+            "--fuzz-scenario",
+            "test-scen",
+            "--fuzz-output",
+            "/tmp/simfuzz-cli-test",
+            "--fuzz-simfuzz-mode",
+            mode,
+        ];
+        let no_diff_matches = opts.parse(&no_diff).unwrap();
+        let err = Options::parse(&no_diff_matches).unwrap_err();
+        assert!(err.contains("difftest"), "mode={mode} unexpected error: {err}");
+    }
 
     let bad_args = [
         "--fuzz-mode",

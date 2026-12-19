@@ -1747,18 +1747,61 @@ fn sdmodel_hardware_only_entries_are_excluded_from_smt_parent_selection() {
 
     let targets = [0usize];
     // SMT parent selection MUST pick entry 0 (certified), never entry 1 (SDModel).
-    assert_eq!(state.select_parent_entry(0, &targets, None, true, true, false), Some(0));
+    assert_eq!(state.select_parent_entry(0, &targets, MutationOperator::Smt, None, true, false), Some(0));
     assert!(!state.shadow_eligible(0, 1, true));
 
     // Concrete/SDModel parent selection CAN pick entry 1 (lower selections).
-    assert_eq!(state.select_parent_entry(0, &targets, None, false, false, false), Some(1));
+    #[cfg(feature = "fuzz-drvfuzz")]
+    assert_eq!(state.select_parent_entry(0, &targets, MutationOperator::DrvFuzz, None, false, false), Some(1));
 
     // When all SMT-eligible entries are exhausted, SMT parent selection returns None instead of
     // falling back to the SDModel entry (preventing sample_mutation.rs invariant panics).
-    state.exhausted.insert((0, 0, 0));
-    assert_eq!(state.select_parent_entry(0, &targets, None, true, true, false), None);
-    assert!(!state.has_eligible(0, &targets, None, true, false));
-    assert!(state.has_eligible(0, &targets, None, false, true));
+    state.exhausted.insert((0, 0, 0, MutationOperator::Smt));
+    assert_eq!(state.select_parent_entry(0, &targets, MutationOperator::Smt, None, true, false), None);
+    assert!(!state.has_eligible(0, &targets, None, true, &[MutationOperator::Smt]));
+    #[cfg(feature = "fuzz-drvfuzz")]
+    assert!(state.has_eligible(0, &targets, None, false, &[MutationOperator::DrvFuzz]));
+}
+
+#[test]
+fn campaign_deadline_uses_soft_stop_without_internal_error() {
+    let _guard = program_control::SoftStopGuard::new();
+    let schedule = CampaignSchedule {
+        state: Mutex::new(Schedule::new(
+            vec![Vec::new()],
+            FeedbackState::new(&FeedbackSelection::None),
+            false,
+            Instant::now(),
+        )),
+        changed: Condvar::new(),
+        producer_stop: ProducerStop::default(),
+        deadline_reached: std::sync::atomic::AtomicBool::new(false),
+        campaign_started: Instant::now() - Duration::from_secs(5),
+    };
+    schedule.trigger_deadline();
+    assert!(schedule.producer_stop.requested());
+    assert_eq!(schedule.producer_stop.reason(), Some("time-limit"));
+    assert!(program_control::soft_stop_active());
+    // 正常时间预算截止不得污染全局 program_control::reason()（避免被判为 internal-error / exit 124）。
+    assert_eq!(program_control::reason(), None);
+    assert!(!difftest::cancelled_requested());
+    // 首次停止原因保留：先发生其他停止原因时，后续截止不覆盖。
+    let schedule2 = CampaignSchedule {
+        state: Mutex::new(Schedule::new(
+            vec![Vec::new()],
+            FeedbackState::new(&FeedbackSelection::None),
+            false,
+            Instant::now(),
+        )),
+        changed: Condvar::new(),
+        producer_stop: ProducerStop::default(),
+        deadline_reached: std::sync::atomic::AtomicBool::new(false),
+        campaign_started: Instant::now() - Duration::from_secs(5),
+    };
+    schedule2.stop("stop-on-bugs");
+    schedule2.trigger_deadline();
+    assert_eq!(schedule2.producer_stop.reason(), Some("stop-on-bugs"));
+    assert_eq!(program_control::reason(), None);
 }
 
 #[cfg(feature = "fuzz-drvfuzz")]

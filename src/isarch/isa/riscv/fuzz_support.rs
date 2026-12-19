@@ -2,9 +2,14 @@
 //! 所有 RISC-V 架构知识集中在此，通用 fuzz 引擎仅通过 `FuzzIsa` trait 访问。
 
 use super::{RiscvIsa, RiscvReplayConfig};
-use crate::isarch::isa::{DecodedFuzzInsn, DecodedSimInsn, ExpectedOutcome, FuzzInsnClass, GeneratedCase, RegBank};
+#[cfg(feature = "fuzz-drvfuzz")]
+use crate::isarch::isa::{DecodedFuzzInsn, DrvFuzzMemoryProfile, FuzzInsnClass};
+#[cfg(feature = "fuzz-simfuzz")]
+use crate::isarch::isa::{DecodedSimInsn, SimInsnField};
+use crate::isarch::isa::{ExpectedOutcome, GeneratedCase, RegBank};
 use isla_lib::executor::samples::Sample;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 pub(crate) fn classify_register(name: &str) -> Option<(RegBank, u8)> {
     if let Some(rest) = name.strip_prefix("vr") {
@@ -92,26 +97,94 @@ pub(crate) fn serialization_prelude_candidates(
     let mstatus = sample.pre_registers.get("mstatus").and_then(parse_register_u64).unwrap_or(1 << 20);
     let is_supervisor_no_tvm = matches!(priv_str, Some("Supervisor")) && (mstatus & (1 << 20)) == 0;
     let paging_supported = replay.is_some_and(|cfg| cfg.paging.is_some());
+    let zifencei_supported = replay.map_or(true, |cfg| cfg.zifencei);
 
-    let mut choices = vec![
-        0x0000_100fu32.to_le_bytes().to_vec(), // fence.i
-        0x0330_000fu32.to_le_bytes().to_vec(), // fence rw, rw
-    ];
+    let mut choices = vec![0x0330_000fu32.to_le_bytes().to_vec()]; // fence rw, rw
+    if zifencei_supported {
+        choices.push(0x0000_100fu32.to_le_bytes().to_vec()); // fence.i
+    }
     if paging_supported && (is_machine || is_supervisor_no_tvm) {
         choices.push(0x1200_0073u32.to_le_bytes().to_vec()); // sfence.vma x0, x0
     }
     choices
 }
 
+pub(crate) fn validate_riscv_prelude_instructions(seq: &[Vec<u8>]) -> Result<(), String> {
+    for insn in seq {
+        if insn.len() != 4 {
+            return Err("前导指令必须为 4 字节架构透明序列化屏障".into());
+        }
+        let word = u32::from_le_bytes([insn[0], insn[1], insn[2], insn[3]]);
+        let is_fence_i = word == 0x0000_100f;
+        // fence pred, succ (fm=0, rs1=0, funct3=0, rd=0, opcode=0x0f)
+        let is_fence = (word & 0xf00f_ffff) == 0x0000_000f;
+        let is_sfence_vma = word == 0x1200_0073;
+        if !is_fence_i && !is_fence && !is_sfence_vma {
+            return Err(format!("前导指令 0x{word:08x} 非架构透明序列化屏障，禁止进入认证或回放"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "fuzz-drvfuzz")]
+fn drvfuzz_memory_profile(replay: Option<&RiscvReplayConfig>, xlen: usize) -> DrvFuzzMemoryProfile {
+    let ram = replay.and_then(|cfg| cfg.regions.iter().find(|r| r.attributes.readable && r.attributes.writable));
+    let (ram_base, ram_size) = ram.map_or((0x8000_0000u64, 0x0800_0000u64), |r| (r.base, r.size));
+    let ram_end_word = ram_base.saturating_add(ram_size).saturating_sub(8);
+    let ram_edges = vec![
+        ram_base,
+        ram_base.saturating_add(0x0fff),
+        ram_base.saturating_add(0x1ff8),
+        ram_base.saturating_add(0x3ff8),
+        ram_end_word,
+    ];
+    let non_canonical_addrs = if xlen == 64 {
+        vec![
+            0x0000_8000_0000_0000,
+            0x7fff_ffff_ffff_fff8,
+            0xffff_7fff_ffff_fff8,
+            0xffff_ffff_ffff_fff8,
+        ]
+    } else {
+        vec![0x7fff_fff8, 0xffff_fff8]
+    };
+    DrvFuzzMemoryProfile {
+        ram_base,
+        default_anchor: ram_base.saturating_add(0x1000),
+        ram_edges,
+        non_canonical_addrs,
+    }
+}
+
+#[cfg(feature = "fuzz-drvfuzz")]
+fn is_drvfuzz_memory_edge(addr: u64, replay: Option<&RiscvReplayConfig>) -> bool {
+    let ram_base = replay
+        .and_then(|cfg| cfg.regions.iter().find(|r| r.attributes.readable && r.attributes.writable))
+        .map_or(0x8000_0000u64, |r| r.base);
+    addr == ram_base || (addr & 0xfff) == 0 || (addr & 0xfff) >= 0xff8
+}
+
+#[cfg(feature = "fuzz-drvfuzz")]
+fn is_drvfuzz_non_canonical_addr(addr: u64, xlen: usize) -> bool {
+    if xlen == 64 {
+        addr >= 0x0000_8000_0000_0000 && addr < 0xffff_8000_0000_0000
+    } else {
+        false
+    }
+}
+
+#[cfg(feature = "fuzz-drvfuzz")]
 fn sign_extend(val: u32, bits: u32) -> i64 {
     let shift = 64 - bits;
     ((val as i64) << shift) >> shift
 }
 
+#[cfg(feature = "fuzz-drvfuzz")]
 fn reg_name(idx: u8) -> Option<String> {
     (idx != 0).then(|| format!("x{idx}"))
 }
 
+#[cfg(feature = "fuzz-drvfuzz")]
 pub(crate) fn decode_rv32_drvfuzz(word: u32) -> DecodedFuzzInsn {
     let opcode = word & 0x7f;
     let funct3 = (word >> 12) & 0x7;
@@ -318,6 +391,7 @@ pub(crate) fn decode_rv32_drvfuzz(word: u32) -> DecodedFuzzInsn {
     }
 }
 
+#[cfg(feature = "fuzz-drvfuzz")]
 pub(crate) fn classify_riscv_clause(clause_id: &str) -> FuzzInsnClass {
     let upper = clause_id.trim_start_matches('z').to_ascii_uppercase();
     // 优先匹配分支/跳转，避免 C_JALR 因含 "LR" 被误归入 Atomic。
@@ -352,6 +426,7 @@ pub(crate) fn classify_riscv_clause(clause_id: &str) -> FuzzInsnClass {
     }
 }
 
+#[cfg(feature = "fuzz-drvfuzz")]
 pub(crate) fn decode_drvfuzz_sample(sample: &Sample) -> DecodedFuzzInsn {
     if let Some(bits) = sample.pre_registers.get("$encoding").and_then(parse_register_u64) {
         let is_32 = sample
@@ -378,6 +453,7 @@ pub(crate) fn decode_drvfuzz_sample(sample: &Sample) -> DecodedFuzzInsn {
     }
 }
 
+#[cfg(feature = "fuzz-drvfuzz")]
 pub(crate) fn classify_raw_bytes(bytes: &[u8]) -> FuzzInsnClass {
     if bytes.len() >= 4 {
         let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
@@ -389,15 +465,24 @@ pub(crate) fn classify_raw_bytes(bytes: &[u8]) -> FuzzInsnClass {
 }
 
 // SimFuzz RISC-V 32-bit decoder and non-CTI templates.
+#[cfg(feature = "fuzz-simfuzz")]
 const FMT_R: u8 = 0;
+#[cfg(feature = "fuzz-simfuzz")]
 const FMT_I: u8 = 1;
+#[cfg(feature = "fuzz-simfuzz")]
 const FMT_S: u8 = 2;
+#[cfg(feature = "fuzz-simfuzz")]
 const FMT_B: u8 = 3;
+#[cfg(feature = "fuzz-simfuzz")]
 const FMT_U: u8 = 4;
+#[cfg(feature = "fuzz-simfuzz")]
 const FMT_J: u8 = 5;
+#[cfg(feature = "fuzz-simfuzz")]
 const FMT_R4: u8 = 6;
+#[cfg(feature = "fuzz-simfuzz")]
 const FMT_OTHER: u8 = 7;
 
+#[cfg(feature = "fuzz-simfuzz")]
 fn format_field_mask(fmt: u8) -> u8 {
     match fmt {
         FMT_R => 0b01_1111,
@@ -411,11 +496,13 @@ fn format_field_mask(fmt: u8) -> u8 {
     }
 }
 
+#[cfg(feature = "fuzz-simfuzz")]
 pub(crate) fn is_riscv_cti(word: u32) -> bool {
     let opcode = (word & 0x7f) as u8;
     matches!(opcode, 0x63 | 0x67 | 0x6f | 0x73)
 }
 
+#[cfg(feature = "fuzz-simfuzz")]
 fn extract_imm20(word: u32, fmt: u8) -> u32 {
     match fmt {
         FMT_I => (word >> 20) & 0xfff,
@@ -439,6 +526,7 @@ fn extract_imm20(word: u32, fmt: u8) -> u32 {
     }
 }
 
+#[cfg(feature = "fuzz-simfuzz")]
 pub(crate) fn decode_simfuzz_rv32(word: u32) -> DecodedSimInsn {
     let opcode = (word & 0x7f) as u8;
     let rd = ((word >> 7) & 0x1f) as u8;
@@ -505,15 +593,18 @@ pub(crate) fn decode_simfuzz_rv32(word: u32) -> DecodedSimInsn {
         sub_op_id,
         is_word_or_single,
         is_cti: is_riscv_cti(word),
-        rd,
-        rs1,
-        rs2,
-        funct3,
-        funct7,
-        imm20: extract_imm20(word, format_id),
+        fields: vec![
+            SimInsnField { value: funct3 as u32, bits: 3, weight_milli: 200 },
+            SimInsnField { value: funct7 as u32, bits: 7, weight_milli: 200 },
+            SimInsnField { value: rd as u32, bits: 5, weight_milli: 150 },
+            SimInsnField { value: rs1 as u32, bits: 5, weight_milli: 150 },
+            SimInsnField { value: rs2 as u32, bits: 5, weight_milli: 150 },
+            SimInsnField { value: extract_imm20(word, format_id), bits: 20, weight_milli: 150 },
+        ],
     }
 }
 
+#[cfg(feature = "fuzz-simfuzz")]
 const NON_CTI_TEMPLATES: &[(u8, u8, u8, u8)] = &[
     (0x33, 0, 0x00, FMT_R),
     (0x33, 0, 0x20, FMT_R),
@@ -562,6 +653,7 @@ const NON_CTI_TEMPLATES: &[(u8, u8, u8, u8)] = &[
     (0x0f, 0, 0x00, FMT_I),
 ];
 
+#[cfg(feature = "fuzz-simfuzz")]
 fn synthesize_non_cti_from_rng(rng_a: u64, rng_b: u64, rng_c: u64) -> u32 {
     let idx = (rng_a as usize) % NON_CTI_TEMPLATES.len();
     let (opcode, funct3, funct7, fmt) = NON_CTI_TEMPLATES[idx];
@@ -593,6 +685,7 @@ fn synthesize_non_cti_from_rng(rng_a: u64, rng_b: u64, rng_c: u64) -> u32 {
     }
 }
 
+#[cfg(feature = "fuzz-simfuzz")]
 pub(crate) fn mutate_simfuzz_rv32(word: u32, rng_a: u64, rng_b: u64, rng_c: u64) -> u32 {
     if is_riscv_cti(word) {
         return word;
@@ -637,6 +730,32 @@ impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
         Some("x0")
     }
 
+    fn zero_register_encoding(
+        &self,
+        bank: RegBank,
+        field_width: u32,
+        _domain: &BTreeMap<String, String>,
+    ) -> Option<(&'static str, String)> {
+        // 仅 5 位完整 GPR 编码域的 00000 对应 x0；3 位压缩寄存器域（rvc_rs1'/rvc_rs2'）的 000 对应 x8，绝不补 x0。
+        (bank == RegBank::Gpr && field_width == 5).then(|| ("x0", "00000".to_owned()))
+    }
+
+    fn vector_register_group_max(&self) -> u8 {
+        8
+    }
+
+    fn is_program_counter_register(&self, name: &str) -> bool {
+        matches!(name, "PC" | "nextPC")
+    }
+
+    fn is_valid_shadow_encoding_width(&self, width: u32) -> bool {
+        matches!(width, 16 | 32)
+    }
+
+    fn is_compressed_encoding_width(&self, width: u32) -> bool {
+        width == 16
+    }
+
     fn is_generically_mutable_register(&self, name: &str) -> bool {
         is_generically_mutable_register(name)
     }
@@ -661,18 +780,56 @@ impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
         serialization_prelude_candidates(sample, self.replay.as_deref())
     }
 
+    fn validate_prelude(&self, prelude: &[Vec<u8>]) -> Result<(), String> {
+        validate_riscv_prelude_instructions(prelude)?;
+        if let Some(replay) = self.replay.as_deref() {
+            if !replay.zifencei
+                && prelude
+                    .iter()
+                    .any(|b| b.len() == 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0x0000_100f)
+            {
+                return Err("当前平台未启用 Zifencei 扩展，禁止使用 fence.i 前导".into());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "fuzz-drvfuzz")]
     fn decode_drvfuzz_insn(&self, sample: &Sample) -> DecodedFuzzInsn {
         decode_drvfuzz_sample(sample)
     }
 
+    #[cfg(feature = "fuzz-drvfuzz")]
     fn classify_raw_insn_bytes(&self, bytes: &[u8]) -> FuzzInsnClass {
         classify_raw_bytes(bytes)
     }
 
+    #[cfg(feature = "fuzz-drvfuzz")]
+    fn drvfuzz_memory_profile(&self) -> DrvFuzzMemoryProfile {
+        drvfuzz_memory_profile(self.replay.as_deref(), XLEN)
+    }
+
+    #[cfg(feature = "fuzz-drvfuzz")]
+    fn is_drvfuzz_memory_edge(&self, addr: u64) -> bool {
+        is_drvfuzz_memory_edge(addr, self.replay.as_deref())
+    }
+
+    #[cfg(feature = "fuzz-drvfuzz")]
+    fn is_drvfuzz_non_canonical_addr(&self, addr: u64) -> bool {
+        is_drvfuzz_non_canonical_addr(addr, XLEN)
+    }
+
+    #[cfg(feature = "fuzz-simfuzz")]
+    fn simfuzz_insn_width_bits(&self) -> u32 {
+        32
+    }
+
+    #[cfg(feature = "fuzz-simfuzz")]
     fn decode_simfuzz_word(&self, word: u32) -> Option<DecodedSimInsn> {
         Some(decode_simfuzz_rv32(word))
     }
 
+    #[cfg(feature = "fuzz-simfuzz")]
     fn mutate_simfuzz_word(&self, word: u32, rng_a: u64, rng_b: u64, rng_c: u64) -> u32 {
         mutate_simfuzz_rv32(word, rng_a, rng_b, rng_c)
     }

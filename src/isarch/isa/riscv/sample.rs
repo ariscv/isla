@@ -53,6 +53,8 @@ pub struct RiscvReplayConfig {
     /// 平台没有可写 menvcfg，零值由复位提供。
     pub menvcfg_reset_zero: bool,
     pub misaligned_access: bool,
+    /// 平台是否支持 Zifencei（允许 fence.i 序列化前导）。
+    pub zifencei: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -431,15 +433,38 @@ pub(crate) fn register_index(name: &str, prefix: &str) -> Option<u32> {
     name.strip_prefix(prefix)?.parse().ok().filter(|index| *index < 32)
 }
 
-pub(crate) fn instruction_encoding(sample: &Sample) -> Result<Vec<u8>, String> {
-    let value = sample.pre_registers.get("$encoding").ok_or("缺少认证机器码 $encoding")?;
-    let width = value["bits"].as_str().ok_or("$encoding 必须为位串")?.len();
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EncodingError {
+    Missing,
+    InvalidFormat(String),
+    LengthTagMismatch,
+}
+
+impl std::fmt::Display for EncodingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => f.write_str("缺少认证机器码 $encoding"),
+            Self::InvalidFormat(msg) => f.write_str(msg),
+            Self::LengthTagMismatch => f.write_str("$encoding 的指令长度标记不一致"),
+        }
+    }
+}
+
+impl From<EncodingError> for CaseGenerationError {
+    fn from(error: EncodingError) -> Self {
+        Self::from(error.to_string())
+    }
+}
+
+pub(crate) fn instruction_encoding(sample: &Sample) -> Result<Vec<u8>, EncodingError> {
+    let value = sample.pre_registers.get("$encoding").ok_or(EncodingError::Missing)?;
+    let width = value["bits"].as_str().ok_or_else(|| EncodingError::InvalidFormat("$encoding 必须为位串".into()))?.len();
     let word = match width {
-        16 | 32 => bits(value, width)? as u32,
-        _ => return Err("$encoding 必须恰好为 16 或 32 位".into()),
+        16 | 32 => bits(value, width).map_err(EncodingError::InvalidFormat)? as u32,
+        _ => return Err(EncodingError::InvalidFormat("$encoding 必须恰好为 16 或 32 位".into())),
     };
     if (word & 3 != 3) != (width == 16) || word & 31 == 31 {
-        return Err("$encoding 的指令长度标记不一致".into());
+        return Err(EncodingError::LengthTagMismatch);
     }
     Ok(word.to_le_bytes()[..width / 8].to_vec())
 }
@@ -925,15 +950,14 @@ pub(super) fn generate_case(
         if !seq.is_empty() {
             return Err("当前构建未启用 fuzz-prelude，拒绝携带外部前导的样本".into());
         }
+        super::fuzz_support::validate_riscv_prelude_instructions(seq).map_err(CaseGenerationError::from)?;
         for insn in seq {
-            if insn.len() != 4 {
-                return Err("前导指令必须为 4 字节架构透明序列化屏障".into());
-            }
             let word = u32::from_le_bytes([insn[0], insn[1], insn[2], insn[3]]);
             let is_fence_i = word == 0x0000_100f;
-            // fence pred, succ (fm=0, rs1=0, funct3=0, rd=0, opcode=0x0f)
-            let is_fence = (word & 0xf00f_ffff) == 0x0000_000f;
             let is_sfence_vma = word == 0x1200_0073;
+            if is_fence_i && !platform.zifencei {
+                return Err("当前平台未启用 Zifencei 扩展，禁止使用 fence.i 前导".into());
+            }
             if is_sfence_vma {
                 let s_mode_ok = platform.paging.is_some()
                     && (privilege == Privilege::Machine
@@ -941,8 +965,6 @@ pub(super) fn generate_case(
                 if !s_mode_ok {
                     return Err("当前特权级或分页扩展配置下不允许 sfence.vma 前导".into());
                 }
-            } else if !is_fence_i && !is_fence {
-                return Err(format!("前导指令 0x{word:08x} 非架构透明序列化屏障，禁止进入回放").into());
             }
         }
         Ok(seq.to_vec())

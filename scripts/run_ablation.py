@@ -277,6 +277,21 @@ def load_assets_manifest(
             benchmarks[name] = overrides
 
 
+def sha256_path(path: pathlib.Path) -> Optional[str]:
+    if path.is_file():
+        return sha256_file(path)
+    if path.is_dir():
+        h = hashlib.sha256()
+        for child in sorted(p for p in path.rglob("*") if p.is_file()):
+            rel = child.relative_to(path).as_posix()
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(sha256_file(child).encode("ascii"))
+            h.update(b"\n")
+        return h.hexdigest()
+    return None
+
+
 def validate_inputs(
     isarch_bin: pathlib.Path,
     benchmarks: Dict[str, dict],
@@ -286,8 +301,35 @@ def validate_inputs(
     seeds_arg: str,
     overwrite: bool,
     freeze_only: bool,
+    budget_override: Optional[int] = None,
+    time_limit: Optional[int] = None,
+    workers_override: Optional[int] = None,
+    stop_on_bugs: int = 1,
+    cov_checkpoints: Optional[List[int]] = None,
 ) -> dict:
     errors: List[str] = []
+    if not selected_benches:
+        errors.append("benchmarks 列表不能为空")
+    if not freeze_only and not selected_variants:
+        errors.append("variants 列表不能为空")
+    if budget_override is not None and budget_override <= 0:
+        errors.append(f"--budget 必须为正整数: {budget_override}")
+    if time_limit is not None and time_limit < 0:
+        errors.append(f"--time-limit 不能为负数: {time_limit}")
+    if workers_override is not None and workers_override <= 0:
+        errors.append(f"--workers 必须为正整数: {workers_override}")
+    if stop_on_bugs < 0:
+        errors.append(f"--stop-on-bugs 不能为负数: {stop_on_bugs}")
+    if cov_checkpoints is not None and any(cp <= 0 for cp in cov_checkpoints):
+        errors.append(f"--cov-checkpoints 必须全为正整数: {cov_checkpoints}")
+    parsed_seeds: Optional[List[int]] = None
+    if seeds_arg:
+        try:
+            parsed_seeds = [int(s) for s in seeds_arg.split(",") if s.strip()]
+            if not parsed_seeds:
+                errors.append("--seeds 不能为空")
+        except ValueError:
+            errors.append(f"--seeds 含非法整数: {seeds_arg}")
     for b in selected_benches:
         if b not in benchmarks:
             errors.append(f"未知 benchmark: {b}")
@@ -319,13 +361,34 @@ def validate_inputs(
                 errors.append(f"[{b}] 缺少 IR 文件: {ir_path}")
             if not cfg.get("config") or not cfg_path.is_file():
                 errors.append(f"[{b}] 缺少配置文件: {cfg_path}")
+            if cfg.get("platform_dir") and not pathlib.Path(cfg["platform_dir"]).is_dir():
+                errors.append(f"[{b}] 缺少 platform_dir: {cfg['platform_dir']}")
+            if not cfg.get("clauses"):
+                errors.append(f"[{b}] clauses 不能为空")
+            eff_budget = budget_override if budget_override is not None else cfg.get("budget")
+            eff_workers = workers_override if workers_override is not None else cfg.get("workers")
+            prog_timeout = cfg.get("program_timeout")
+            if not isinstance(eff_budget, int) or eff_budget <= 0:
+                errors.append(f"[{b}] budget 必须为正整数: {eff_budget}")
+            if not isinstance(eff_workers, int) or eff_workers <= 0:
+                errors.append(f"[{b}] workers 必须为正整数: {eff_workers}")
+            if not isinstance(prog_timeout, (int, float)) or prog_timeout <= 0:
+                errors.append(f"[{b}] program_timeout 必须为正数: {prog_timeout}")
+            if cfg.get("collect_rtl_cov") and cov_checkpoints is not None and not cov_checkpoints:
+                errors.append(f"[{b}] 启用 RTL 覆盖采集时 cov_checkpoints 不能为空")
+            path_cache_digests: Dict[str, Optional[str]] = {}
             for pc in cfg.get("path_caches", []):
-                if not pathlib.Path(pc).exists():
+                pc_path = pathlib.Path(pc)
+                if not pc_path.exists():
                     errors.append(f"[{b}] 缺少路径缓存: {pc}")
+                else:
+                    path_cache_digests[str(pc_path)] = sha256_path(pc_path)
             if not cfg.get("path_caches"):
                 errors.append(f"[{b}] path_caches 为空，请提供 --assets-root 或 --assets-manifest")
-            seeds = [int(s) for s in seeds_arg.split(",") if s.strip()] if seeds_arg else [cfg["default_seed"]]
-            if not overwrite:
+            seeds = parsed_seeds if parsed_seeds is not None else [cfg.get("default_seed")]
+            if not seeds or any(not isinstance(s, int) for s in seeds):
+                errors.append(f"[{b}] 缺少有效 seed: {seeds}")
+            if not overwrite and all(isinstance(s, int) for s in seeds):
                 for v in selected_variants:
                     if v not in VARIANTS:
                         continue
@@ -341,6 +404,7 @@ def validate_inputs(
                 "source_corpus": str(src),
                 "source_corpus_sha256": sha256_file(src) if src.is_file() else None,
                 "path_caches": list(cfg.get("path_caches", [])),
+                "path_cache_digests": path_cache_digests,
             }
 
     if errors:
@@ -352,6 +416,7 @@ def freeze_corpora(
     out_root: pathlib.Path,
     selected: List[str],
     benchmarks: Optional[Dict[str, dict]] = None,
+    overwrite: bool = False,
 ) -> Dict[str, pathlib.Path]:
     bm = benchmarks if benchmarks is not None else BENCHMARKS
     frozen_dir = out_root / "frozen-corpora"
@@ -364,7 +429,17 @@ def freeze_corpora(
         dst_dir = frozen_dir / name
         dst_dir.mkdir(parents=True, exist_ok=True)
         dst = dst_dir / "initial-corpus.jsonl"
-        if not dst.exists():
+        src_sha = sha256_file(src)
+        if dst.exists():
+            dst_sha = sha256_file(dst)
+            if dst_sha != src_sha:
+                if overwrite:
+                    shutil.copy2(src, dst)
+                else:
+                    raise ValueError(
+                        f"[{name}] 已存在的冻结 corpus 摘要 ({dst_sha}) 与当前源 ({src_sha}) 不一致，拒绝静默复用（需 --overwrite）: {dst}"
+                    )
+        else:
             shutil.copy2(src, dst)
         result[name] = dst
     return result
@@ -375,15 +450,27 @@ def match_target_bug(bench_name: str, r: dict, run_sample_dir: pathlib.Path) -> 
     if bucket not in ("dut!=ref", "dut!=expected"):
         return False
     if bench_name == "xs_7215":
-        # 仅接受可复核的 MemRegCache 取消访存断言/日志签名，拒绝无关断言误报。
+        # 仅接受可复核的 MemRegCache 取消访存断言/非法读失败签名，拒绝仅含初始化等无关日志。
+        dut_o = (r.get("dut") or {}).get("outcome") or {}
+        ref_o = (r.get("reference") or {}).get("outcome") or {}
+        if ref_o and ref_o.get("kind") not in ("retired", "sync_trap", "interrupt"):
+            return False
         log_path = run_sample_dir / "difftest.log"
         text = log_path.read_text(errors="ignore") if log_path.exists() else ""
         dut_ev = (r.get("dut") or {}).get("evidence") or {}
+        reason_text = str(dut_o.get("reason") or "")
         ev_text = json.dumps(dut_ev, ensure_ascii=False)
-        combined = text + "\n" + ev_text
-        return ("MemRegCache" in combined) or (
-            "Invalid read" in combined and ("RegCache" in combined or "MemBlock" in combined)
+        combined = "\n".join([reason_text, text, ev_text])
+        has_assertion_failure = (
+            dut_o.get("kind") == "assertion_crash"
+            or "Assertion failed" in combined
+            or "Invalid read" in combined
         )
+        has_mem_regcache_root = (
+            ("MemRegCache" in combined and ("Assertion failed" in combined or "Invalid read" in combined or dut_o.get("kind") == "assertion_crash"))
+            or ("Invalid read" in combined and ("RegCache" in combined or "MemBlock" in combined))
+        )
+        return has_assertion_failure and has_mem_regcache_root
     if bench_name == "xs_7258":
         log_path = run_sample_dir / "difftest.log"
         return log_path.exists() and ("vtype different" in log_path.read_text(errors="ignore"))
@@ -535,6 +622,8 @@ def parse_run_result(
     runner_subdir = b.get("runner_subdir", "vexiiriscv")
     results_jsonl = run_dir / "difftest-results.jsonl"
     rows: List[Tuple[int, dict, pathlib.Path]] = []
+    corrupt_rows = 0
+    invalid_rows = 0
     if results_jsonl.is_file():
         for line in results_jsonl.read_text(errors="ignore").splitlines():
             if not line.strip():
@@ -542,19 +631,33 @@ def parse_run_result(
             try:
                 r = json.loads(line)
             except Exception:
+                corrupt_rows += 1
                 continue
-            sid = int(r.get("sample_id", 0))
-            sample_dir = run_dir / "difftest" / f"input-{sid:06d}"
-            rows.append((sid, r, sample_dir))
+            if not isinstance(r, dict):
+                corrupt_rows += 1
+                continue
+            sid_raw = r.get("sample_id")
+            if not isinstance(sid_raw, int) or isinstance(sid_raw, bool):
+                invalid_rows += 1
+                continue
+            sample_dir = run_dir / "difftest" / f"input-{sid_raw:06d}"
+            rows.append((sid_raw, r, sample_dir))
     else:
         for fpath in sorted(glob.glob(str(run_dir / "difftest/input-*/result.json"))):
             p = pathlib.Path(fpath)
             try:
                 r = json.loads(p.read_text())
             except Exception:
+                corrupt_rows += 1
                 continue
-            sid = int(r.get("sample_id", 0))
-            rows.append((sid, r, p.parent))
+            if not isinstance(r, dict):
+                corrupt_rows += 1
+                continue
+            sid_raw = r.get("sample_id")
+            if not isinstance(sid_raw, int) or isinstance(sid_raw, bool):
+                invalid_rows += 1
+                continue
+            rows.append((sid_raw, r, p.parent))
 
     first_valid_mtb: Optional[int] = None
     first_total_mtb: Optional[int] = None
@@ -582,16 +685,19 @@ def parse_run_result(
             continue
         total_evals += 1
         bucket = r.get("bucket")
-        status_kind = (r.get("status") or {}).get("kind")
+        status_obj = r.get("status")
+        status_kind = status_obj.get("kind") if isinstance(status_obj, dict) else None
         if status_kind == "infra_error":
             infra += 1
             continue
         if status_kind in ("unreplayable", "cancelled"):
             unreplayable += 1
             continue
+        if status_kind != "completed" or bucket not in ("agree", "dut!=ref", "dut!=expected"):
+            invalid_rows += 1
+            continue
         # 仅将有效评估纳入 RTL 覆盖率时间序列。
-        if elapsed is not None:
-            ordered_samples.append((sid, float(elapsed)))
+        ordered_samples.append((sid, float(elapsed) if elapsed is not None else 0.0))
         if bucket in ("dut!=ref", "dut!=expected") and match_target_bug(bench_name, r, sample_dir):
             valid_evals += 1
             any_bugs += 1
@@ -621,9 +727,32 @@ def parse_run_result(
         except Exception:
             pass
 
+    rtl_cov = None
+    coverage_evidence_valid = True
+    if b.get("collect_rtl_cov"):
+        cps = cov_checkpoints or [30, 60, 120, 180, 240, 300]
+        rtl_cov = parse_rtl_coverage_curve(
+            run_dir, runner_subdir, ordered_samples, cps, cleanup_cov=cleanup_cov
+        )
+        coverage_evidence_valid = valid_evals > 0 and rtl_cov["cov_files"] >= valid_evals
+
+    invalid_reason = None
+    if corrupt_rows > 0:
+        invalid_reason = "corrupt-results"
+    elif invalid_rows > 0:
+        invalid_reason = "invalid-record"
+    elif total_evals == 0:
+        invalid_reason = "no-valid-results"
+    elif valid_evals == 0:
+        invalid_reason = "no-valid-evals"
+    elif not coverage_evidence_valid:
+        invalid_reason = "missing-coverage-evidence"
+
     out = {
         "total_evals": total_evals,
         "valid_evals": valid_evals,
+        "corrupt_rows": corrupt_rows,
+        "invalid_rows": invalid_rows,
         "agree": agree,
         "any_bugs": any_bugs,
         "unique_rtl_bugs": len(unique_rtl_bug_sigs),
@@ -637,19 +766,26 @@ def parse_run_result(
         "campaign_seconds": campaign_seconds,
         "stop_reason": stop_reason,
         "wall_seconds": round(wall_seconds, 2),
-        "has_results": results_jsonl.is_file() or total_evals > 0,
+        "has_results": total_evals > 0 and corrupt_rows == 0 and invalid_rows == 0,
+        "coverage_evidence_valid": coverage_evidence_valid,
+        "invalid_reason": invalid_reason,
     }
 
-    if b.get("collect_rtl_cov"):
-        cps = cov_checkpoints or [30, 60, 120, 180, 240, 300]
-        out["rtl_cov"] = parse_rtl_coverage_curve(
-            run_dir, runner_subdir, ordered_samples, cps, cleanup_cov=cleanup_cov
-        )
+    if rtl_cov is not None:
+        out["rtl_cov"] = rtl_cov
     return out
 
 
 def is_valid_run(r: dict) -> bool:
-    return r.get("exit_code", 0) == 0 and bool(r.get("has_results", True))
+    return (
+        r.get("exit_code", 0) == 0
+        and bool(r.get("has_results", False))
+        and int(r.get("valid_evals", 0)) > 0
+        and int(r.get("corrupt_rows", 0)) == 0
+        and int(r.get("invalid_rows", 0)) == 0
+        and bool(r.get("coverage_evidence_valid", True))
+        and r.get("invalid_reason") is None
+    )
 
 
 def vargha_delaney_a12(xs: List[float], ys: List[float], higher_is_better: bool = False) -> Optional[float]:
@@ -736,6 +872,34 @@ def run_one(
         raise KeyError(f"未知 variant: {variant_name}")
 
     b = bm[bench_name]
+    exe = isarch_bin if isarch_bin is not None else _default_isarch()
+    budget = budget_override if budget_override is not None else b.get("budget")
+    workers = workers_override if workers_override is not None else b.get("workers")
+    # 显式覆盖删除旧目录前，先完成所有参数与资产预检。
+    if not exe.is_file():
+        raise FileNotFoundError(f"缺少 isarch 可执行文件: {exe}")
+    if not frozen_corpus.is_file():
+        raise FileNotFoundError(f"缺少冻结 corpus 文件: {frozen_corpus}")
+    if not b.get("ir") or not pathlib.Path(b["ir"]).is_file():
+        raise FileNotFoundError(f"[{bench_name}] 缺少 IR 文件: {b.get('ir')}")
+    if not b.get("config") or not pathlib.Path(b["config"]).is_file():
+        raise FileNotFoundError(f"[{bench_name}] 缺少配置文件: {b.get('config')}")
+    if not b.get("clauses"):
+        raise ValueError(f"[{bench_name}] clauses 不能为空")
+    if not isinstance(budget, int) or budget <= 0:
+        raise ValueError(f"[{bench_name}] budget 必须为正整数: {budget}")
+    if not isinstance(workers, int) or workers <= 0:
+        raise ValueError(f"[{bench_name}] workers 必须为正整数: {workers}")
+    if time_limit is not None and time_limit < 0:
+        raise ValueError(f"[{bench_name}] time_limit 不能为负数: {time_limit}")
+    if stop_on_bugs < 0:
+        raise ValueError(f"[{bench_name}] stop_on_bugs 不能为负数: {stop_on_bugs}")
+    if not isinstance(b.get("program_timeout"), (int, float)) or b["program_timeout"] <= 0:
+        raise ValueError(f"[{bench_name}] program_timeout 必须为正数: {b.get('program_timeout')}")
+    for pc in b.get("path_caches", []):
+        if not pathlib.Path(pc).exists():
+            raise FileNotFoundError(f"[{bench_name}] 缺少路径缓存: {pc}")
+
     run_dir = out_root / "runs" / bench_name / variant_name / f"seed-{seed}"
     if run_dir.exists():
         if not overwrite:
@@ -743,7 +907,6 @@ def run_one(
         shutil.rmtree(run_dir)
     run_dir.parent.mkdir(parents=True, exist_ok=True)
 
-    exe = isarch_bin if isarch_bin is not None else _default_isarch()
     cmd = [
         str(exe),
         "-T",
@@ -759,9 +922,6 @@ def run_one(
         cmd += ["--path-cache-encoding", b["cache_encoding"]]
     for pc in b.get("path_caches", []):
         cmd += ["--path-cache-read", pc]
-
-    budget = budget_override or b["budget"]
-    workers = workers_override or b["workers"]
     cmd += [
         "--difftest-workers",
         str(workers),
@@ -982,12 +1142,20 @@ def main():
         args.seeds,
         overwrite=args.overwrite,
         freeze_only=args.freeze_only,
+        budget_override=args.budget,
+        time_limit=args.time_limit,
+        workers_override=args.workers,
+        stop_on_bugs=args.stop_on_bugs,
+        cov_checkpoints=cov_cps,
     )
 
     out_root.mkdir(parents=True, exist_ok=True)
+    frozen = freeze_corpora(out_root, benches, benchmarks=benchmarks, overwrite=args.overwrite)
+    for b_name, f_path in frozen.items():
+        if b_name in provenance["benchmarks"]:
+            provenance["benchmarks"][b_name]["frozen_corpus"] = str(f_path)
+            provenance["benchmarks"][b_name]["frozen_corpus_sha256"] = sha256_file(f_path)
     (out_root / "provenance.json").write_text(json.dumps(provenance, indent=2))
-
-    frozen = freeze_corpora(out_root, benches, benchmarks=benchmarks)
     print(f"[ablation] frozen corpora ready in {out_root / 'frozen-corpora'}")
     if args.freeze_only:
         return

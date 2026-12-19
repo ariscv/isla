@@ -37,13 +37,6 @@ const W_SUBSEM: f64 = 0.30;
 const W_FIELD: f64 = 0.25;
 
 /// Eq. (2) field weights: $\sum_{i \in F} w_i = 1.0$.
-const W_FUNCT3: f64 = 0.20;
-const W_FUNCT7: f64 = 0.20;
-const W_RD: f64 = 0.15;
-const W_RS1: f64 = 0.15;
-const W_RS2: f64 = 0.15;
-const W_IMM: f64 = 0.15;
-
 /// Bounded anchor bank limits for O(1)-amortized similarity lookup.
 const MAX_ANCHORS_PER_CLASS: usize = 64;
 const MAX_GLOBAL_ANCHORS: usize = 256;
@@ -166,14 +159,24 @@ fn norm_hamming_sim(x: u32, y: u32, bits: u32) -> f64 {
     1.0 - (dist as f64 / bits as f64)
 }
 
-/// Field-level similarity $S_F(I_a, I_b)$ (SimFuzz Eq. 2).
+/// Field-level similarity $S_F(I_a, I_b)$ (SimFuzz Eq. 2), computed over ISA-provided field descriptors.
 fn field_similarity(a: &DecodedSimInsn, b: &DecodedSimInsn) -> f64 {
-    W_FUNCT3 * norm_hamming_sim(a.funct3 as u32, b.funct3 as u32, 3)
-        + W_FUNCT7 * norm_hamming_sim(a.funct7 as u32, b.funct7 as u32, 7)
-        + W_RD * norm_hamming_sim(a.rd as u32, b.rd as u32, 5)
-        + W_RS1 * norm_hamming_sim(a.rs1 as u32, b.rs1 as u32, 5)
-        + W_RS2 * norm_hamming_sim(a.rs2 as u32, b.rs2 as u32, 5)
-        + W_IMM * norm_hamming_sim(a.imm20, b.imm20, 20)
+    if a.fields.is_empty() || a.fields.len() != b.fields.len() {
+        return norm_hamming_sim(a.raw, b.raw, 32);
+    }
+    let mut weight_sum = 0u32;
+    let mut weighted_sim = 0.0;
+    for (fa, fb) in a.fields.iter().zip(&b.fields) {
+        let bits = fa.bits.min(fb.bits).max(1) as u32;
+        let w = u32::from(fa.weight_milli);
+        weight_sum = weight_sum.saturating_add(w);
+        weighted_sim += (w as f64) * norm_hamming_sim(fa.value, fb.value, bits);
+    }
+    if weight_sum == 0 {
+        norm_hamming_sim(a.raw, b.raw, 32)
+    } else {
+        weighted_sim / (weight_sum as f64)
+    }
 }
 
 /// 4-component instruction similarity $S(I_a, I_b) \in [0.0, 1.0]$ (SimFuzz Eq. 1).
@@ -331,28 +334,34 @@ fn write_bitvec(val: u64, width: usize, wrapped_struct: bool) -> Value {
     }
 }
 
-fn decode_le_word(bytes: &[u8]) -> Option<u32> {
-    (bytes.len() >= 4).then(|| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+fn decode_le_word(bytes: &[u8], expected_bytes: usize) -> Option<u32> {
+    (bytes.len() == expected_bytes && expected_bytes <= 4).then(|| {
+        let mut buf = [0u8; 4];
+        buf[..expected_bytes].copy_from_slice(bytes);
+        u32::from_le_bytes(buf)
+    })
 }
 
-/// Extracts the ordered 32-bit instruction stream from a `Sample`
+/// Extracts the ordered instruction stream from a `Sample` using the ISA's SimFuzz word width
 /// (primary `$encoding` + `shadow.fallthrough` + `shadow.untaken_target`).
 /// `shadow.prelude` is intentionally excluded so SimFuzz never mutates validated prelude barriers.
-pub fn extract_sample_insns(sample: &Sample) -> Vec<u32> {
+pub fn extract_sample_insns(sample: &Sample, isa: &dyn Isa) -> Vec<u32> {
+    let target_bits = isa.simfuzz_insn_width_bits();
+    let target_bytes = (target_bits / 8) as usize;
     let mut insns = Vec::new();
     if let Some((bits, width, _)) = sample.pre_registers.get("$encoding").and_then(read_bitvec) {
-        if width == 32 {
+        if width == target_bits as usize {
             insns.push(bits as u32);
         }
     }
     if let Some(spec) = &sample.shadow {
         for bytes in &spec.fallthrough {
-            if let Some(w) = decode_le_word(bytes) {
+            if let Some(w) = decode_le_word(bytes, target_bytes) {
                 insns.push(w);
             }
         }
         for bytes in &spec.untaken_target {
-            if let Some(w) = decode_le_word(bytes) {
+            if let Some(w) = decode_le_word(bytes, target_bytes) {
                 insns.push(w);
             }
         }
@@ -397,7 +406,7 @@ fn perturb_gpr_operands(sample: &mut Sample, isa: &dyn Isa, rng: &mut impl RngCo
 /// - Mutates non-CTI instructions up to `retries` attempts until `block_similarity < threshold`;
 /// - Writes mutated instructions back into `shadow` and `$encoding`;
 /// - When `switch_hardware_only == true`, switches the sample to hardware-only differential mode
-///   (`Ext_CSR_Check_Failure(())`, cleared `post_registers`/`checks`) so DUT vs REF validates it.
+///   (`Terminal::SailException { throw_location: "hardware_only" }`, cleared `post_registers`/`checks`) so DUT vs REF validates it.
 pub fn apply_simfuzz_block_mutation(
     sample: &mut Sample,
     isa: &dyn Isa,
@@ -406,7 +415,9 @@ pub fn apply_simfuzz_block_mutation(
     retries: usize,
     switch_hardware_only: bool,
 ) -> (Value, SimFuzzMutationStats) {
-    let orig_insns = extract_sample_insns(sample);
+    let target_bits = isa.simfuzz_insn_width_bits();
+    let target_bytes = (target_bits / 8) as usize;
+    let orig_insns = extract_sample_insns(sample, isa);
     let mut stats = SimFuzzMutationStats::default();
     let mut ops = Vec::new();
 
@@ -436,13 +447,13 @@ pub fn apply_simfuzz_block_mutation(
         // (leaving `shadow.prelude` untouched to preserve ISA-validated transparency).
         let mut cursor = 0usize;
         if let Some((old_bits, width, wrapped)) = sample.pre_registers.get("$encoding").and_then(read_bitvec) {
-            if width == 32 && cursor < mutated_stream.len() {
+            if width == target_bits as usize && cursor < mutated_stream.len() {
                 let new_word = mutated_stream[cursor];
                 cursor += 1;
                 if new_word as u64 != old_bits {
                     sample
                         .pre_registers
-                        .insert("$encoding".to_owned(), write_bitvec(new_word as u64, 32, wrapped));
+                        .insert("$encoding".to_owned(), write_bitvec(new_word as u64, width, wrapped));
                     ops.push(json!({
                         "simfuzz_encoding": true,
                         "old": format!("0x{:08x}", old_bits as u32),
@@ -454,16 +465,16 @@ pub fn apply_simfuzz_block_mutation(
         }
         if let Some(spec) = sample.shadow.as_mut() {
             for bytes in &mut spec.fallthrough {
-                if bytes.len() >= 4 && cursor < mutated_stream.len() {
+                if bytes.len() == target_bytes && target_bytes <= 4 && cursor < mutated_stream.len() {
                     let w = mutated_stream[cursor];
-                    bytes[..4].copy_from_slice(&w.to_le_bytes());
+                    bytes.copy_from_slice(&w.to_le_bytes()[..target_bytes]);
                     cursor += 1;
                 }
             }
             for bytes in &mut spec.untaken_target {
-                if bytes.len() >= 4 && cursor < mutated_stream.len() {
+                if bytes.len() == target_bytes && target_bytes <= 4 && cursor < mutated_stream.len() {
                     let w = mutated_stream[cursor];
-                    bytes[..4].copy_from_slice(&w.to_le_bytes());
+                    bytes.copy_from_slice(&w.to_le_bytes()[..target_bytes]);
                     cursor += 1;
                 }
             }
@@ -559,7 +570,7 @@ impl SimFuzzTracker {
 
     /// Evaluates an executed `Sample` for coverage-free similarity novelty.
     pub fn observe(&mut self, sample: &Sample, class_idx: Option<usize>, isa: &dyn Isa) -> SimFuzzOutcome {
-        let block = extract_sample_insns(sample);
+        let block = extract_sample_insns(sample, isa);
         self.evaluated += 1;
 
         let max_sim = if block.is_empty() {
@@ -815,7 +826,7 @@ mod tests {
         assert!(stats.blocks_mutated >= 1);
 
         assert_eq!(sample.shadow.as_ref().unwrap().prelude, vec![fence_i.to_le_bytes().to_vec()]);
-        let after = extract_sample_insns(&sample);
+        let after = extract_sample_insns(&sample, &isa);
         assert_eq!(after.len(), 2);
         assert_eq!(after[1], jalr, "CTI instruction must never be mutated");
         assert_ne!(after[0], addi, "non-CTI primary instruction must mutate");

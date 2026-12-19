@@ -34,6 +34,20 @@ struct Field {
 struct History {
     remaining: Sym,
     unseen: Vec<Option<Sym>>,
+    generated: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExhaustionReason {
+    /// 目标类相对父本在未排除任何历史样本前即无可变自由度（例如唯一模型类）。
+    ZeroDegreesOfFreedom,
+    /// 目标类曾存在合法变异，但已生成集合耗尽了剩余候选。
+    HistoryExhausted,
+}
+
+pub enum MutationOutcome {
+    Mutated(Mutation),
+    Exhausted(ExhaustionReason),
 }
 
 pub struct Mutation {
@@ -415,6 +429,22 @@ impl<B: BV> PathMutator<B> {
         neighbor: bool,
         random: &mut impl FnMut() -> u64,
     ) -> Result<Option<Mutation>, ExecError> {
+        match self.generate_with_reason(path, solver, shared, parent, target, neighbor, random)? {
+            MutationOutcome::Mutated(m) => Ok(Some(m)),
+            MutationOutcome::Exhausted(_) => Ok(None),
+        }
+    }
+
+    pub fn generate_with_reason(
+        &mut self,
+        path: &SamplePath<B>,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        parent: &Sample,
+        target: &str,
+        neighbor: bool,
+        random: &mut impl FnMut() -> u64,
+    ) -> Result<MutationOutcome, ExecError> {
         QUERY_PROFILE.with(|p| *p.borrow_mut() = MutationProfile::default());
         let started = Instant::now();
         let result = self.generate_inner(path, solver, shared, parent, target, neighbor, random);
@@ -432,7 +462,7 @@ impl<B: BV> PathMutator<B> {
         target: &str,
         neighbor: bool,
         random: &mut impl FnMut() -> u64,
-    ) -> Result<Option<Mutation>, ExecError> {
+    ) -> Result<MutationOutcome, ExecError> {
         assert!(Arc::ptr_eq(&self.solver_identity, solver.identity()), "变异器必须复用创建时的求解器");
         assert_eq!(solver.transaction_depth(), 0);
         assert_eq!(target.len(), self.guards.len(), "目标守卫长度与路径不同");
@@ -468,6 +498,7 @@ impl<B: BV> PathMutator<B> {
             History {
                 remaining: solver.define_const(class, SourceLoc::unknown()),
                 unseen: vec![None; self.fields.len()],
+                generated: 0,
             }
         });
         let mut candidates = Vec::new();
@@ -798,9 +829,15 @@ impl<B: BV> PathMutator<B> {
                 };
                 history.unseen[index] = Some(solver.define_const(unseen, SourceLoc::unknown()));
             }
-            return Ok(Some(Mutation { sample, changes }));
+            history.generated += 1;
+            return Ok(MutationOutcome::Mutated(Mutation { sample, changes }));
         }
-        Ok(None)
+        let reason = if !neighbor && history.generated == 0 {
+            ExhaustionReason::ZeroDegreesOfFreedom
+        } else {
+            ExhaustionReason::HistoryExhausted
+        };
+        Ok(MutationOutcome::Exhausted(reason))
     }
 }
 

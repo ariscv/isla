@@ -210,12 +210,23 @@ pub(super) fn classify_input<'ctx, B: BV>(
     shared: &SharedState<B>,
     target: &dyn Target<B>,
 ) -> Result<Option<Value>, ExecError> {
-    #[cfg(not(feature = "fuzz-prelude"))]
-    if input.shadow.as_ref().is_some_and(|s| !s.prelude.is_empty()) {
-        return Err(ExecError::Type(
-            "当前构建未启用 fuzz-prelude，拒绝携带外部前导的样本".into(),
-            SourceLoc::unknown(),
-        ));
+    if let Some(prelude) = input.shadow.as_ref().map(|s| s.prelude.as_slice()).filter(|p| !p.is_empty()) {
+        #[cfg(not(feature = "fuzz-prelude"))]
+        {
+            let _ = prelude;
+            return Err(ExecError::Type(
+                "当前构建未启用 fuzz-prelude，拒绝携带外部前导的样本".into(),
+                SourceLoc::unknown(),
+            ));
+        }
+        #[cfg(feature = "fuzz-prelude")]
+        {
+            let isa = target.sample_isa().ok_or_else(|| {
+                ExecError::Type("当前目标缺少 ISA 前导校验能力，拒绝携带前导的样本".into(), SourceLoc::unknown())
+            })?;
+            isa.validate_prelude(prelude)
+                .map_err(|error| ExecError::Type(format!("样本前导校验失败：{error}"), SourceLoc::unknown()))?;
+        }
     }
     let mut accepted = None;
     for ((path, solver_slot), fact) in paths.iter().zip(solvers).zip(facts) {
@@ -470,10 +481,14 @@ pub fn run<B: BV>(
     let started = Instant::now();
     let mut corpus_rows = match (|| -> Result<Vec<Option<Value>>, String> {
         // 外部语料的兼容性及认证错误在主线程返回；变异工作线程接收的父本均已认证。
+        #[cfg(feature = "fuzz-ablation")]
+        let allow_prelude = options.ablation.prelude_enabled;
+        #[cfg(not(feature = "fuzz-ablation"))]
+        let allow_prelude = true;
         for sample in &corpus {
             for path in &paths {
                 if sample.clause_id.is_empty() || sample.clause_id == path.clause_id {
-                    validate_input(sample, &path.path.pre, shared, target.sample_isa())?;
+                    validate_input(sample, &path.path.pre, shared, target.sample_isa(), allow_prelude)?;
                 }
             }
         }
