@@ -1,4 +1,4 @@
-//! 按路径恢复求解器。每条路径判定结束即释放求解器，线程内复用托管上下文。
+//! 分类最多持有一个求解器。单路径生产批次复用该求解器，多路径扫描按路径释放。
 use super::corpus::{incompatible, validate_input, Directory};
 use super::io::{canonical_coordinates, write_json, write_lines};
 use super::{Executor, Mode, ReplayScheduler, Scheduler, Session};
@@ -8,7 +8,7 @@ use isla_lib::bitvector::BV;
 use isla_lib::error::{ExecError, SmtError};
 use isla_lib::executor::samples::{fast::FastFacts, Sample};
 use isla_lib::ir::SharedState;
-use isla_lib::smt::{Config, ManagedContext};
+use isla_lib::smt::{Config, ManagedContext, Solver};
 use isla_lib::source_loc::SourceLoc;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -202,8 +202,54 @@ impl Classification {
 
 #[cfg(test)]
 thread_local! {
-    // 单次扫描的当前求解器数、峰值和已访问路径数。
+    // 分类的当前求解器数、峰值和恢复检查点次数。
     pub(super) static TEST_SCAN: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+fn with_path_solver<B: BV, R>(
+    context: &mut ManagedContext,
+    path: &ResidentPath<B>,
+    run: impl FnOnce(&mut Solver<B>) -> R,
+) -> R {
+    let result = context.with_solver(&path.checkpoint, |solver| {
+        #[cfg(test)]
+        {
+            let (active, peak, opened) = TEST_SCAN.get();
+            TEST_SCAN.set((active + 1, peak.max(active + 1), opened + 1));
+        }
+        run(solver)
+    });
+    #[cfg(test)]
+    {
+        let (active, peak, opened) = TEST_SCAN.get();
+        TEST_SCAN.set((active - 1, peak, opened));
+    }
+    result
+}
+
+pub(super) type Classify<'a> = dyn FnMut(&Sample, Classification) -> Result<Option<Value>, ExecError> + 'a;
+
+/// 只有整批恰好一条路径时，才能把 with_solver 的借用延长到整批而不增加分类峰值。
+pub(super) fn with_campaign_classifier<B: BV, R>(
+    paths: &[ResidentPath<B>],
+    facts: &[FastFacts],
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+    run: impl FnOnce(&mut Classify<'_>) -> R,
+) -> R {
+    let mut context = ManagedContext::new(Config::for_model());
+    if let [path] = paths {
+        with_path_solver(&mut context, path, |solver| {
+            run(&mut |input, mode| classify_with(input, mode, paths, Solvers::Single(solver), facts, shared, target))
+        })
+    } else {
+        run(&mut |input, mode| classify_input(input, mode, paths, &mut context, facts, shared, target))
+    }
+}
+
+enum Solvers<'a, 'ctx, B: BV> {
+    Single(&'a mut Solver<'ctx, B>),
+    Scan(&'a mut ManagedContext),
 }
 
 pub(super) fn classify_input<B: BV>(
@@ -211,6 +257,18 @@ pub(super) fn classify_input<B: BV>(
     mode: Classification,
     paths: &[ResidentPath<B>],
     context: &mut ManagedContext,
+    facts: &[FastFacts],
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+) -> Result<Option<Value>, ExecError> {
+    classify_with(input, mode, paths, Solvers::Scan(context), facts, shared, target)
+}
+
+fn classify_with<B: BV>(
+    input: &Sample,
+    mode: Classification,
+    paths: &[ResidentPath<B>],
+    mut solvers: Solvers<'_, '_, B>,
     facts: &[FastFacts],
     shared: &SharedState<B>,
     target: &dyn Target<B>,
@@ -239,13 +297,8 @@ pub(super) fn classify_input<B: BV>(
         if !input.clause_id.is_empty() && input.clause_id != path.clause_id {
             continue;
         }
-        let result =
-            context.with_solver(&path.checkpoint, |solver| {
-                #[cfg(test)]
-                {
-                    let (active, peak, visited) = TEST_SCAN.get();
-                    TEST_SCAN.set((active + 1, peak.max(active + 1), visited + 1));
-                }
+        let mut visit =
+            |solver: &mut Solver<B>| {
                 let consume = |sample: &mut Sample, model: &mut isla_lib::smt::Model<B>| {
                     sample.clause_id.clone_from(&path.clause_id);
                     sample.shadow.clone_from(&input.shadow);
@@ -293,13 +346,11 @@ pub(super) fn classify_input<B: BV>(
                     accepted = Some(row);
                 }
                 Ok::<_, ExecError>(())
-            });
-        #[cfg(test)]
-        {
-            let (active, peak, visited) = TEST_SCAN.get();
-            TEST_SCAN.set((active - 1, peak, visited));
-        }
-        result?;
+            };
+        match &mut solvers {
+            Solvers::Single(solver) => visit(solver),
+            Solvers::Scan(context) => with_path_solver(context, path, visit),
+        }?;
     }
     Ok(accepted)
 }

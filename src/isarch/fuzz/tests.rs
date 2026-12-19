@@ -298,6 +298,24 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
         }
     }
 
+    // 单路径在一批内只恢复一次检查点，快档和认证交替绑定不同的输入。
+    use super::classifier::{with_campaign_classifier, Classification, TEST_SCAN};
+    TEST_SCAN.set((0, 0, 0));
+    for round in 1..=2 {
+        with_campaign_classifier(&paths, &facts, &shared, &RV64::default(), |classify| {
+            for bit in ["0", "1", "0"] {
+                sample.pre_registers.insert("high".into(), json!({"bits":bit}));
+                for mode in [Classification::Fast, Classification::Certified] {
+                    let row = classify(&sample, mode).unwrap().unwrap();
+                    let value = row["sample"]["post_registers"]["a"]["bits"].as_str().unwrap();
+                    assert!(value.starts_with(bit));
+                    assert_eq!(TEST_SCAN.get(), (1, 1, round));
+                }
+            }
+        });
+        assert_eq!(TEST_SCAN.get(), (0, 1, round));
+    }
+
     // 两条路径都接纳此输入。第二次判定必须在第一个求解器释放后进行。
     let [first] = paths;
     let second = ResidentPath {
@@ -324,6 +342,13 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
             matches!(result, Err(ExecError::Type(message, _)) if message == format!("输入 {} 被多条路径接纳", sample.sample_id))
         );
         assert_eq!(super::classifier::TEST_SCAN.get(), (0, 1, 2));
+        TEST_SCAN.set((0, 0, 0));
+        with_campaign_classifier(&paths, &facts, &shared, &RV64::default(), |classify| {
+            assert!(
+                matches!(classify(&sample, mode), Err(ExecError::Type(message, _)) if message == format!("输入 {} 被多条路径接纳", sample.sample_id))
+            );
+        });
+        assert_eq!(TEST_SCAN.get(), (0, 1, 2));
     }
 }
 
