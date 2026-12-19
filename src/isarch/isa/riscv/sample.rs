@@ -958,7 +958,7 @@ pub(super) fn generate_case(
         if !seq.is_empty() {
             return Err("当前构建未启用 fuzz-prelude，拒绝携带外部前导的样本".into());
         }
-        super::fuzz_support::validate_riscv_prelude_with_state(sample, seq, xlen, Some(platform))
+        super::fuzz_support::validate_riscv_prelude_with_state(sample, seq, xlen, Some(platform), Some(status))
             .map_err(CaseGenerationError::from)?;
         Ok(seq.to_vec())
     };

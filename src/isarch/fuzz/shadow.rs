@@ -878,6 +878,7 @@ fn analyze_single_path<B: BV>(
                 continue;
             }
             let mut domain = BTreeMap::new();
+            let mut inactive_bits = BTreeSet::new();
             for &v in &allowed {
                 let bindings = HashMap::from([(leaf.sym, B64::new(v, leaf.width))]);
                 let (subst, _) = build_leaf_subst(&bindings, &dependent_defs);
@@ -890,12 +891,13 @@ fn analyze_single_path<B: BV>(
                     let reg_name = &active[0].1;
                     domain.entry(reg_name.clone()).or_insert(bits_str);
                 } else if active.is_empty() {
-                    // 未写回也可能是压缩槽位的守卫失效，只有 ISA 确认的编码才代表零寄存器。
-                    if let Some((zero_reg, zero_bits)) = isa.zero_register_encoding(bank, leaf.width, &domain) {
-                        if bits_str == zero_bits {
-                            domain.insert(zero_reg.into(), bits_str);
-                        }
-                    }
+                    inactive_bits.insert(bits_str);
+                }
+            }
+            // 未写回也可能是压缩槽位的守卫失效；收集完整已观测域后再交由 ISA 判定零寄存器编码。
+            if let Some((zero_reg, zero_bits)) = isa.zero_register_encoding(bank, leaf.width, &domain) {
+                if zero_bits.len() == leaf.width as usize && inactive_bits.contains(&zero_bits) {
+                    domain.entry(zero_reg.into()).or_insert(zero_bits);
                 }
             }
             if domain.len() >= 2 {
@@ -1753,6 +1755,8 @@ impl<B: BV> ShadowCatalog<B> {
         }
     }
 
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     fn pick_and_materialize(
         &self,
         sample: &Sample,
@@ -1767,11 +1771,49 @@ impl<B: BV> ShadowCatalog<B> {
         paths: &[ResidentPath<B>],
         context: &mut ManagedContext,
     ) -> NodeOutcome<(Vec<u8>, Option<String>)> {
+        let min_srcs = desired_srcs.iter().filter(|s| s.is_some()).count();
+        let require_dst = desired_dst.is_some();
+        self.pick_and_materialize_with_shape(
+            sample,
+            io,
+            window,
+            desired_srcs,
+            desired_dst,
+            avoid_dsts,
+            min_srcs,
+            require_dst,
+            prefer_mem_or_control,
+            isa,
+            rng,
+            paths,
+            context,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pick_and_materialize_with_shape(
+        &self,
+        sample: &Sample,
+        io: &MainIo,
+        window: &mut Window,
+        desired_srcs: &[Option<&str>],
+        desired_dst: Option<&str>,
+        avoid_dsts: &[&str],
+        min_srcs: usize,
+        require_dst: bool,
+        prefer_mem_or_control: bool,
+        isa: &dyn Isa,
+        rng: &mut (impl RngCore + ?Sized),
+        paths: &[ResidentPath<B>],
+        context: &mut ManagedContext,
+    ) -> NodeOutcome<(Vec<u8>, Option<String>)> {
         let mut saw_unknown = false;
         let independent = desired_srcs.is_empty() && desired_dst.is_none();
         let matches = |idx: usize| {
             let sig = &self.signatures[idx];
             self.node_allowed(sig, io, isa)
+                && sig.srcs.len().saturating_add(sig.implicit_srcs.len()) >= min_srcs
+                && (!require_dst || !sig.dsts.is_empty() || !sig.implicit_dsts.is_empty())
                 && desired_dst.is_none_or(|reg| {
                     sig.dsts
                         .first()
@@ -2066,8 +2108,24 @@ impl<B: BV> ShadowCatalog<B> {
             io.dsts.first().or_else(|| io.srcs.first()).or_else(|| io.preserved.first()).map(|(_, reg)| reg.as_str());
         let mut saw_unknown = false;
         let mut pick = |srcs: &[Option<&str>], dst: Option<&str>, avoid: &[&str], special: bool, rng: &mut R| {
+            let min_srcs = srcs.iter().filter(|s| s.is_some()).count();
+            let require_dst = dst.is_some();
             let (srcs, dst, avoid) = if random_operands { (&[][..], None, &[][..]) } else { (srcs, dst, avoid) };
-            self.pick_and_materialize(&candidate, &io, &mut window, srcs, dst, avoid, special, isa, rng, paths, context)
+            self.pick_and_materialize_with_shape(
+                &candidate,
+                &io,
+                &mut window,
+                srcs,
+                dst,
+                avoid,
+                min_srcs,
+                require_dst,
+                special,
+                isa,
+                rng,
+                paths,
+                context,
+            )
         };
         macro_rules! try_pick {
             ($expr:expr) => {
@@ -2110,15 +2168,20 @@ impl<B: BV> ShadowCatalog<B> {
                     sequence.push(bytes);
                     current = dst.filter(|r| !isa.is_zero_register(r));
                 }
-                if !sequence.is_empty() {
-                    inherited = base.len();
-                    // 父窗口没有可恢复的路径编号与依赖边，拼接后不得继续声称 linear/diamond 等拓扑。
-                    topology = "unverified_incremental";
-                    if mode == 0 {
-                        sequence.extend_from_slice(base);
+                if sequence.is_empty() {
+                    return if saw_unknown {
+                        ShadowSynthesizeOutcome::Unknown
                     } else {
-                        sequence.splice(0..0, base.iter().cloned());
-                    }
+                        ShadowSynthesizeOutcome::NoCandidate
+                    };
+                }
+                inherited = base.len();
+                // 父窗口没有可恢复的路径编号与依赖边，拼接后不得继续声称 linear/diamond 等拓扑。
+                topology = "unverified_incremental";
+                if mode == 0 {
+                    sequence.extend_from_slice(base);
+                } else {
+                    sequence.splice(0..0, base.iter().cloned());
                 }
             }
         }
@@ -2135,11 +2198,12 @@ impl<B: BV> ShadowCatalog<B> {
                 sequence.push(bytes);
             }
 
+            // 在物化主体前锁定共同的拓扑、主体长度预算与尾节点总长度，避免 RandomShadow 与原生模式长度分布漂移。
+            let body_target = length_plan.target_len.saturating_sub(sequence.len());
             if let Some(reg) = anchor {
                 match plan {
                     HazardTopology::LinearRaw | HazardTopology::DiamondRaw => {
-                        let capacity = (max_len - sequence.len()).min(6);
-                        let depth = if capacity == 1 { 1 } else { 2 + rng.next_u64() as usize % (capacity - 1) };
+                        let depth = body_target.min(6);
                         let mut current = reg.to_owned();
                         for step in 0..depth {
                             let diamond = step == 1 && plan == HazardTopology::DiamondRaw && current != reg;
@@ -2172,7 +2236,7 @@ impl<B: BV> ShadowCatalog<B> {
                             }
                         }
                         for target in targets {
-                            if sequence.len() == max_len {
+                            if sequence.len() >= length_plan.target_len {
                                 break;
                             }
                             if let Some((bytes, _)) = try_pick!(pick(&[], Some(target), &[], false, rng)) {
@@ -2183,19 +2247,21 @@ impl<B: BV> ShadowCatalog<B> {
                     }
                     HazardTopology::WarAndControl => {
                         let target = io.srcs.first().map_or(reg, |(_, src)| src.as_str());
-                        if let Some((bytes, _)) = try_pick!(pick(&[Some(target)], None, &[target], false, rng)) {
-                            sequence.push(bytes);
-                            if io.dsts.iter().any(|(_, reg)| reg == target) {
-                                topology = HazardTopology::LinearRaw.as_str();
-                            }
-                            if sequence.len() < max_len {
-                                if let Some((bytes, _)) = try_pick!(pick(&[], Some(target), &[], false, rng)) {
-                                    sequence.push(bytes);
-                                    topology = plan.as_str();
+                        if sequence.len() < length_plan.target_len {
+                            if let Some((bytes, _)) = try_pick!(pick(&[Some(target)], None, &[target], false, rng)) {
+                                sequence.push(bytes);
+                                if io.dsts.iter().any(|(_, reg)| reg == target) {
+                                    topology = HazardTopology::LinearRaw.as_str();
+                                }
+                                if sequence.len() < length_plan.target_len {
+                                    if let Some((bytes, _)) = try_pick!(pick(&[], Some(target), &[], false, rng)) {
+                                        sequence.push(bytes);
+                                        topology = plan.as_str();
+                                    }
                                 }
                             }
                         }
-                        if sequence.len() < max_len {
+                        if sequence.len() < length_plan.target_len {
                             if let Some((bytes, _)) = try_pick!(pick(&[], None, &[], true, rng)) {
                                 sequence.push(bytes);
                             }
@@ -3305,5 +3371,39 @@ mod tests {
         }
         assert!(saw_unverified_incremental, "固定种子必须覆盖增量拼接后的未验证拓扑标签");
         assert!(max_seen_len > 6, "自动生长后的阴影长度应突破初始 6 条上限，实际最大={max_seen_len}");
+    }
+
+    #[test]
+    fn incremental_grow_returns_unknown_when_no_node_added_under_no_smt() {
+        let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+        let (shared, paths) = build_fixture_paths();
+        let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+        let mut parent = crate::isarch::fuzz::tests::example_sample();
+        parent.checks.written_registers.insert("x5".into());
+        parent.shadow = Some(ShadowSpec {
+            topology: "linear_raw".into(),
+            prelude: vec![],
+            fallthrough: vec![0x0011_0093u32.to_le_bytes().to_vec()],
+            untaken_target: vec![],
+        });
+        let slots = FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: false };
+        let grow_cfg = ShadowGrowthConfig { allow_incremental_grow: true, max_len: 8, ..Default::default() };
+        let mut no_smt = Config::for_model();
+        no_smt.solver_options.no_smt = true;
+        let mut ctx = ManagedContext::new(no_smt);
+        // 找到一个会进入增量生长分支的确定性种子，验证未新增节点且 saw_unknown 时返回 Unknown 而非原样 Synthesized。
+        let mut saw_unproven_or_err = false;
+        for seed in 0..32u64 {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let outcome = catalog.synthesize_or_grow(&parent, slots, 1, grow_cfg, &isa, &mut rng, &paths, &mut ctx);
+            assert!(
+                !matches!(outcome, ShadowSynthesizeOutcome::Synthesized(..) | ShadowSynthesizeOutcome::NoCandidate),
+                "增量生长在 no_smt 未新增节点时绝不能原样返回 Synthesized 或误报 NoCandidate"
+            );
+            if matches!(outcome, ShadowSynthesizeOutcome::Unknown | ShadowSynthesizeOutcome::SolverError(_)) {
+                saw_unproven_or_err = true;
+            }
+        }
+        assert!(saw_unproven_or_err, "应观察到增量生长返回 Unknown 或 SolverError");
     }
 }

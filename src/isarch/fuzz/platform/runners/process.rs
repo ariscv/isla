@@ -38,9 +38,19 @@ fn single_process_cpu_ticks(pid: i32) -> Result<Option<(u64, u64)>, std::io::Err
 
 /// 统计子进程及其整个后代进程树按峰值活跃线程数折算的 CPU 时间（用户态 + 内核态），
 /// 既避免多线程仿真器（如默认 EMU_THREADS=4）按总核时被提前截断，也避免退出析构回收工作线程时分母回落导致误判超时。
-fn process_tree_cpu_time(root_pid: i32, peak_threads: &mut u64) -> Result<Option<Duration>, std::io::Error> {
+fn process_tree_cpu_time(
+    root_pid: i32,
+    peak_threads: &mut u64,
+    observed_descendants: &mut Vec<i32>,
+) -> Result<Option<Duration>, std::io::Error> {
     let mut pids = vec![root_pid];
-    descendants(root_pid, &mut pids)?;
+    let desc_result = descendants(root_pid, &mut pids);
+    for &pid in &pids {
+        if pid != root_pid && !observed_descendants.contains(&pid) {
+            observed_descendants.push(pid);
+        }
+    }
+    desc_result?;
     let mut total_ticks = 0u64;
     let mut current_threads = 0u64;
     let mut any = false;
@@ -66,58 +76,83 @@ fn is_process_gone(error: &std::io::Error) -> bool {
 }
 
 // 子进程可能自行 setsid；只杀 worker 所在进程组不能覆盖 emu。
-// 仅忽略进程/线程消失导致的 NotFound/ESRCH，其余 I/O 错误向上返回。
+// 发现后代 PID 后立即登记再递归枚举；仅忽略进程/线程消失导致的 NotFound/ESRCH，
+// 其余 I/O 错误保留首次错误并继续枚举其余已知后代。
 fn descendants(pid: i32, out: &mut Vec<i32>) -> Result<(), std::io::Error> {
     let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
         Ok(tasks) => tasks,
         Err(error) if is_process_gone(&error) => return Ok(()),
         Err(error) => return Err(error),
     };
+    let mut first_error: Option<std::io::Error> = None;
     for task in tasks {
         let task = match task {
             Ok(task) => task,
             Err(error) if is_process_gone(&error) => continue,
-            Err(error) => return Err(error),
+            Err(error) => {
+                first_error.get_or_insert(error);
+                continue;
+            }
         };
         let path = task.path().join("children");
         match std::fs::read_to_string(path) {
             Ok(children) => {
                 for child in children.split_whitespace() {
                     if let Ok(child) = child.parse::<i32>() {
-                        descendants(child, out)?;
-                        out.push(child);
+                        if !out.contains(&child) {
+                            out.push(child);
+                            if let Err(error) = descendants(child, out) {
+                                first_error.get_or_insert(error);
+                            }
+                        }
                     }
                 }
             }
             Err(error) if is_process_gone(&error) => {}
-            Err(error) => return Err(error),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
         }
     }
-    Ok(())
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// RAII 进程组回收守卫：任何错误返回或异常展开时，确保杀死已知后代、进程组并完成 `wait`。
 struct ChildGuard {
     child: Option<Child>,
+    known_descendants: Vec<i32>,
 }
 
 impl ChildGuard {
     fn new(child: Child) -> Self {
-        Self { child: Some(child) }
+        Self { child: Some(child), known_descendants: Vec::new() }
     }
 
     fn as_mut(&mut self) -> &mut Child {
         self.child.as_mut().expect("子进程句柄已被回收")
     }
 
+    fn record_descendants(&mut self, pids: &[i32]) {
+        let root_pid = self.child.as_ref().map(|c| c.id() as i32);
+        for &pid in pids {
+            if Some(pid) != root_pid && !self.known_descendants.contains(&pid) {
+                self.known_descendants.push(pid);
+            }
+        }
+    }
+
     fn disarm(&mut self) {
         self.child = None;
+        self.known_descendants.clear();
     }
 
     /// 停止并回收子进程、已知后代与进程组；仅在确认直接子进程已回收后解除守卫。
     fn stop_and_reap(&mut self) -> Result<ExitStatus, String> {
         let child = self.child.as_mut().expect("子进程句柄已被回收");
-        let (result, reaped) = stop_process_inner(child);
+        let (result, reaped) = stop_process_inner(child, &self.known_descendants);
         if reaped {
             self.disarm();
         }
@@ -129,7 +164,7 @@ impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let pid = child.id() as i32;
-            let mut owned = Vec::new();
+            let mut owned = std::mem::take(&mut self.known_descendants);
             let _ = descendants(pid, &mut owned);
             for dpid in &owned {
                 unsafe {
@@ -155,9 +190,9 @@ impl Drop for ChildGuard {
     }
 }
 
-fn stop_process_inner(child: &mut std::process::Child) -> (Result<ExitStatus, String>, bool) {
+fn stop_process_inner(child: &mut std::process::Child, known_descendants: &[i32]) -> (Result<ExitStatus, String>, bool) {
     let pid = child.id() as i32;
-    let mut owned = Vec::new();
+    let mut owned = known_descendants.to_vec();
     let enum_error = descendants(pid, &mut owned).err();
     unsafe {
         libc::kill(pid, libc::SIGTERM);
@@ -219,7 +254,7 @@ fn stop_process_inner(child: &mut std::process::Child) -> (Result<ExitStatus, St
 
 #[allow(dead_code)]
 pub(in crate::isarch::fuzz) fn stop_process(child: &mut std::process::Child) -> Result<ExitStatus, String> {
-    stop_process_inner(child).0
+    stop_process_inner(child, &[]).0
 }
 
 pub(in crate::isarch::fuzz) struct ProcessOutcome {
@@ -302,7 +337,10 @@ fn wait_for_child_with_mode(
         }
         polls = polls.wrapping_add(1);
         let cpu_exceeded = if use_cpu_timeout && (polls % 5 == 0) {
-            match process_tree_cpu_time(pid, &mut peak_threads) {
+            let mut sampled_descendants = Vec::new();
+            let cpu_res = process_tree_cpu_time(pid, &mut peak_threads, &mut sampled_descendants);
+            guard.record_descendants(&sampled_descendants);
+            match cpu_res {
                 Ok(cpu) => cpu.is_some_and(|cpu| cpu > timeout),
                 Err(error) => {
                     let _ = guard.stop_and_reap();

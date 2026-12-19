@@ -335,10 +335,14 @@ fn write_bitvec(val: u64, width: usize, wrapped_struct: bool) -> Value {
     }
 }
 
-/// Extracts the ordered instruction stream from a `Sample` using the ISA's SimFuzz word width
-/// (primary `$encoding` + `shadow.fallthrough` + `shadow.untaken_target`).
-/// `shadow.prelude` is intentionally excluded so SimFuzz never mutates validated prelude barriers.
-pub fn extract_sample_insns(sample: &Sample, isa: &dyn Isa) -> Vec<u64> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InsnSlot {
+    Encoding,
+    Fallthrough(usize),
+    UntakenTarget(usize),
+}
+
+fn extract_sample_insns_with_slots(sample: &Sample, isa: &dyn Isa) -> Vec<(InsnSlot, u64)> {
     let Some(target_bits) = isa.simfuzz_insn_width_bits() else {
         return Vec::new();
     };
@@ -346,26 +350,33 @@ pub fn extract_sample_insns(sample: &Sample, isa: &dyn Isa) -> Vec<u64> {
     let mut insns = Vec::new();
     if let Some((bits, width, _)) = sample.pre_registers.get("$encoding").and_then(read_bitvec) {
         if width == target_bits as usize {
-            insns.push(bits);
+            insns.push((InsnSlot::Encoding, bits));
         }
     }
     if let Some(spec) = &sample.shadow {
-        for bytes in &spec.fallthrough {
+        for (idx, bytes) in spec.fallthrough.iter().enumerate() {
             if bytes.len() == target_bytes {
                 if let Some(w) = isa.encoding_le_bytes_to_word(bytes) {
-                    insns.push(w);
+                    insns.push((InsnSlot::Fallthrough(idx), w));
                 }
             }
         }
-        for bytes in &spec.untaken_target {
+        for (idx, bytes) in spec.untaken_target.iter().enumerate() {
             if bytes.len() == target_bytes {
                 if let Some(w) = isa.encoding_le_bytes_to_word(bytes) {
-                    insns.push(w);
+                    insns.push((InsnSlot::UntakenTarget(idx), w));
                 }
             }
         }
     }
     insns
+}
+
+/// Extracts the ordered instruction stream from a `Sample` using the ISA's SimFuzz word width
+/// (primary `$encoding` + `shadow.fallthrough` + `shadow.untaken_target`).
+/// `shadow.prelude` is intentionally excluded so SimFuzz never mutates validated prelude barriers.
+pub fn extract_sample_insns(sample: &Sample, isa: &dyn Isa) -> Vec<u64> {
+    extract_sample_insns_with_slots(sample, isa).into_iter().map(|(_, w)| w).collect()
 }
 
 /// Perturbs 1–2 mutable GPRs in `sample.pre_registers` to diversify data-flow operands
@@ -415,12 +426,12 @@ pub fn apply_simfuzz_block_mutation(
     switch_hardware_only: bool,
 ) -> (Value, SimFuzzMutationStats) {
     let target_bits = isa.simfuzz_insn_width_bits();
-    let orig_insns = extract_sample_insns(sample, isa);
+    let slotted_insns = extract_sample_insns_with_slots(sample, isa);
+    let orig_insns: Vec<u64> = slotted_insns.iter().map(|&(_, w)| w).collect();
     let mut stats = SimFuzzMutationStats::default();
     let mut ops = Vec::new();
 
     if let (Some(target_bits), false) = (target_bits, orig_insns.is_empty()) {
-        let target_bytes = (target_bits / 8) as usize;
         let hex_width = (target_bits as usize).div_ceil(4);
         let blocks = segment_into_blocks(&orig_insns, isa);
         stats.blocks_total = blocks.len();
@@ -443,41 +454,39 @@ pub fn apply_simfuzz_block_mutation(
         }
         stats.mean_block_similarity = sim_sum / blocks.len() as f64;
 
-        // Write mutated instructions back in the exact same order as `extract_sample_insns`
-        // (leaving `shadow.prelude` untouched to preserve ISA-validated transparency).
-        let mut cursor = 0usize;
-        if let Some((old_bits, width, wrapped)) = sample.pre_registers.get("$encoding").and_then(read_bitvec) {
-            if width == target_bits as usize && cursor < mutated_stream.len() {
-                let new_word = mutated_stream[cursor];
-                cursor += 1;
-                if new_word != old_bits {
-                    sample.pre_registers.insert("$encoding".to_owned(), write_bitvec(new_word, width, wrapped));
-                    ops.push(json!({
-                        "simfuzz_encoding": true,
-                        "old": format!("0x{:0hex_width$x}", old_bits),
-                        "new": format!("0x{:0hex_width$x}", new_word),
-                        "mean_block_sim": stats.mean_block_similarity,
-                    }));
-                }
-            }
-        }
-        if let Some(spec) = sample.shadow.as_mut() {
-            for bytes in &mut spec.fallthrough {
-                if bytes.len() == target_bytes && cursor < mutated_stream.len() {
-                    let w = mutated_stream[cursor];
-                    if let Some(encoded) = isa.encoding_word_to_le_bytes(w, target_bits) {
-                        *bytes = encoded;
+        // 按提取时记录的原始槽位写回，确保解码失败被跳过的条目保持原值、不发生位置错配。
+        for (&(slot, old_word), &new_word) in slotted_insns.iter().zip(mutated_stream.iter()) {
+            match slot {
+                InsnSlot::Encoding => {
+                    if let Some((_, width, wrapped)) = sample.pre_registers.get("$encoding").and_then(read_bitvec) {
+                        if new_word != old_word {
+                            sample.pre_registers.insert("$encoding".to_owned(), write_bitvec(new_word, width, wrapped));
+                            ops.push(json!({
+                                "simfuzz_encoding": true,
+                                "old": format!("0x{:0hex_width$x}", old_word),
+                                "new": format!("0x{:0hex_width$x}", new_word),
+                                "mean_block_sim": stats.mean_block_similarity,
+                            }));
+                        }
                     }
-                    cursor += 1;
                 }
-            }
-            for bytes in &mut spec.untaken_target {
-                if bytes.len() == target_bytes && cursor < mutated_stream.len() {
-                    let w = mutated_stream[cursor];
-                    if let Some(encoded) = isa.encoding_word_to_le_bytes(w, target_bits) {
-                        *bytes = encoded;
+                InsnSlot::Fallthrough(idx) => {
+                    if let Some(spec) = sample.shadow.as_mut() {
+                        if let Some(bytes) = spec.fallthrough.get_mut(idx) {
+                            if let Some(encoded) = isa.encoding_word_to_le_bytes(new_word, target_bits) {
+                                *bytes = encoded;
+                            }
+                        }
                     }
-                    cursor += 1;
+                }
+                InsnSlot::UntakenTarget(idx) => {
+                    if let Some(spec) = sample.shadow.as_mut() {
+                        if let Some(bytes) = spec.untaken_target.get_mut(idx) {
+                            if let Some(encoded) = isa.encoding_word_to_le_bytes(new_word, target_bits) {
+                                *bytes = encoded;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -888,5 +897,107 @@ mod tests {
         assert_eq!(telem["simfuzz_mode"], "only");
         assert_eq!(telem["simfuzz_evaluated"], 12);
         assert_eq!(telem["simfuzz_admitted"], 1);
+    }
+
+    #[test]
+    fn undecodable_shadow_slot_is_preserved_in_place_without_shifting() {
+        use crate::isarch::isa::{
+            CaseGenerationError, DecodedSimInsn, ExpectedOutcome, FeedbackExtractor, FuzzIsa, GeneratedCase, RegBank,
+            SampleCodec, ValueCoverage,
+        };
+        use rand::SeedableRng;
+        use rand_chacha::ChaCha8Rng;
+
+        struct RejectZeroIsa(crate::isarch::isa::riscv::Riscv64Isa);
+
+        impl SampleCodec for RejectZeroIsa {
+            fn generate_case(&self, s: &Sample) -> Result<GeneratedCase, CaseGenerationError> {
+                self.0.generate_case(s)
+            }
+            fn expected_outcome(&self, s: &Sample) -> Result<ExpectedOutcome, CaseGenerationError> {
+                self.0.expected_outcome(s)
+            }
+            fn replay_fill_words(&self) -> &[u64] {
+                self.0.replay_fill_words()
+            }
+            fn align_replay_registers(
+                &self,
+                pre: &mut std::collections::BTreeMap<String, Value>,
+                isa_state: &mut std::collections::BTreeMap<String, String>,
+                parent: &Sample,
+            ) -> bool {
+                self.0.align_replay_registers(pre, isa_state, parent)
+            }
+            fn replay_patch_counter(&self) -> &'static str {
+                self.0.replay_patch_counter()
+            }
+        }
+
+        impl FeedbackExtractor for RejectZeroIsa {
+            fn extract_coverage(&self, s: &Sample) -> ValueCoverage {
+                self.0.extract_coverage(s)
+            }
+        }
+
+        impl FuzzIsa for RejectZeroIsa {
+            fn classify_register(&self, name: &str) -> Option<(RegBank, u8)> {
+                self.0.classify_register(name)
+            }
+            fn is_generically_mutable_register(&self, name: &str) -> bool {
+                self.0.is_generically_mutable_register(name)
+            }
+            fn outcome_ctor_can_retire(&self, ctor: &str) -> bool {
+                self.0.outcome_ctor_can_retire(ctor)
+            }
+            fn shadow_encoding_allowed(&self, sample: &Sample, bytes: &[u8]) -> bool {
+                self.0.shadow_encoding_allowed(sample, bytes)
+            }
+            fn is_valid_shadow_encoding_width(&self, width: u32) -> bool {
+                self.0.is_valid_shadow_encoding_width(width)
+            }
+            fn encoding_le_bytes_to_word(&self, bytes: &[u8]) -> Option<u64> {
+                if bytes == [0, 0, 0, 0] {
+                    None
+                } else {
+                    self.0.encoding_le_bytes_to_word(bytes)
+                }
+            }
+            fn encoding_word_to_le_bytes(&self, word: u64, width: u32) -> Option<Vec<u8>> {
+                self.0.encoding_word_to_le_bytes(word, width)
+            }
+            fn simfuzz_insn_width_bits(&self) -> Option<u32> {
+                self.0.simfuzz_insn_width_bits()
+            }
+            fn decode_simfuzz_word(&self, word: u64) -> Option<DecodedSimInsn> {
+                self.0.decode_simfuzz_word(word)
+            }
+            fn mutate_simfuzz_word(&self, word: u64, a: u64, b: u64, c: u64) -> u64 {
+                self.0.mutate_simfuzz_word(word, a, b, c)
+            }
+        }
+
+        let isa = RejectZeroIsa(crate::isarch::isa::riscv::Riscv64Isa::new());
+        let mut rng = ChaCha8Rng::seed_from_u64(0x51a0_0001);
+        let undecodable_word = 0x0000_0000u32;
+        let undecodable_bytes = undecodable_word.to_le_bytes().to_vec();
+        assert!(isa.encoding_le_bytes_to_word(&undecodable_bytes).is_none());
+        let valid_addi = 0x0011_0093u32; // addi x1, x2, 1
+        let valid_bytes = valid_addi.to_le_bytes().to_vec();
+        let jal = 0x0040_006fu32; // CTI 主指令，保持不变
+
+        let mut sample = sample_with_insns(jal, vec![], vec![undecodable_word, valid_addi]);
+        let (_, stats) = apply_simfuzz_block_mutation(
+            &mut sample,
+            &isa,
+            &mut rng,
+            DEFAULT_SIMILARITY_THRESHOLD,
+            DEFAULT_BLOCK_RETRIES,
+            false,
+        );
+        assert!(stats.blocks_mutated >= 1);
+        let shadow = sample.shadow.as_ref().unwrap();
+        assert_eq!(shadow.fallthrough.len(), 2);
+        assert_eq!(shadow.fallthrough[0], undecodable_bytes, "不可解码的首槽位必须保持原值且不被后续槽位覆盖");
+        assert_ne!(shadow.fallthrough[1], valid_bytes, "可解码的第二槽位必须在原槽位完成变异写回");
     }
 }

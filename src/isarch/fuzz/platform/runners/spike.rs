@@ -32,6 +32,7 @@ const RV32_FLAGS: &[&str] = &["-nostdlib", "-nostartfiles", "-static", "-fno-pic
 
 // 零退出码与 fesvr 收到 SIGTERM 的结果相同。非零邮箱码由宿主独立回显。
 const TSI_COMPLETION: u64 = 73;
+const TSI_EVIDENCE_WRITE_FAIL: u64 = 0x7fff;
 
 pub trait Dut: Send + Sync {
     const ENTRY_OFFSET: u64 = 0;
@@ -182,7 +183,7 @@ pub(super) fn prepare_case(case: &GeneratedCase, mut harness: riscv::Harness, ex
                 exits,
                 "    la t0, tohost\n    li a1, {}\n    sd a1, 0(t0)\n1:  j 1b\nevidence_write_fail:\n    la t0, tohost\n    li a1, {}\n    sd a1, 0(t0)\n2:  j 2b",
                 (TSI_COMPLETION << 1) | 1,
-                (0x7fffu64 << 1) | 1,
+                (TSI_EVIDENCE_WRITE_FAIL << 1) | 1,
             )
             .unwrap();
             (0, "chipyard.ld")
@@ -729,7 +730,7 @@ pub(super) fn parse_hardware_evidence(log: &str) -> Option<Vec<u64>> {
         for entry in sparse.as_bytes()[8..].chunks_exact(20) {
             let idx = usize::from_str_radix(std::str::from_utf8(&entry[..4]).unwrap(), 16).ok()?;
             let val = u64::from_str_radix(std::str::from_utf8(&entry[4..]).unwrap(), 16).ok()?;
-            if idx >= count || prev_idx.is_some_and(|prev| idx <= prev) {
+            if idx >= count || val == 0 || prev_idx.is_some_and(|prev| idx <= prev) {
                 return None;
             }
             prev_idx = Some(idx);
@@ -1085,6 +1086,7 @@ pub(super) enum Failure {
     Timeout,
     CycleLimit,
     Assertion,
+    EvidenceWriteFail,
     Signal,
     Spawn,
     Load,
@@ -1101,6 +1103,7 @@ impl Failure {
             Self::Timeout => "timeout",
             Self::CycleLimit => "cycle-limit",
             Self::Assertion => "assertion",
+            Self::EvidenceWriteFail => "evidence-write-fail",
             Self::Signal => "signal",
             Self::Spawn => "spawn-error",
             Self::Load => "argument-or-load-error",
@@ -1285,9 +1288,14 @@ pub(super) fn run_side(
         Some(file) => file.as_deref().ok().and_then(parse_hardware_evidence),
         None => parse_hardware_evidence(&log),
     };
-    let assertion_detail = extract_assertion_line(&stderr)
-        .map(|line| (line.to_owned(), "stderr"))
-        .or_else(|| extract_assertion_line(&log).map(|line| (line.to_owned(), "stdout")));
+    let log_source = if separate_stderr { "stdout" } else { "merged" };
+    let assertion_detail = if observed == Outcome::Unobserved(Failure::EvidenceWriteFail) {
+        None
+    } else {
+        extract_assertion_line(&stderr)
+            .map(|line| (line.to_owned(), "stderr"))
+            .or_else(|| extract_assertion_line(&log).map(|line| (line.to_owned(), log_source)))
+    };
     let mut evidence = json!({
         "command":arguments,"log":log_path,"process":process,"elapsed":elapsed,
         "reason":observed.reason(),"hardware_evidence":hardware_evidence,"perf_gauges":gauges
@@ -1364,6 +1372,33 @@ pub(super) fn decode_exit(log: &str, stderr: &str, status: i64, backend: Backend
         ))
         .unwrap()
     });
+    static TSI_WRITE_FAIL_STOP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            concat!(
+                r"(?m)^\[\d+\] %Error: TestHarness\.sv:\d+: Assertion failed in TestDriver\.testHarness: ",
+                r"Assertion failed: \*\*\* FAILED \*\*\* \(exit code = +{}\)\r?\n\r?\n",
+                r#"    at SimTSI\.scala:\d+ assert\(!error, "\*\*\* FAILED \*\*\* \(exit code = %%d\)\\n", exit >> 1\.U\)\r?\n\r?\n"#,
+                r"%Error: (?:[^\r\n]*/)?TestHarness\.sv:\d+: Verilog \$stop\r?\nAborting\.\.\.\r?\n\z"
+            ),
+            TSI_EVIDENCE_WRITE_FAIL
+        ))
+        .unwrap()
+    });
+    if matches!(backend, Backend::Tsi { .. }) && status == 255 {
+        if let Some(fail_stop) = TSI_WRITE_FAIL_STOP.find(log) {
+            let prefix = &log[..fail_stop.start()];
+            if !assertion.is_match(prefix) && !assertion.is_match(stderr) {
+                return Outcome::Unobserved(Failure::EvidenceWriteFail);
+            }
+        }
+    }
+    if matches!(backend, Backend::TsiSpike { .. })
+        && SPIKE_EXIT.captures(log).is_some_and(|cap| cap[2].parse::<u64>() == Ok(TSI_EVIDENCE_WRITE_FAIL))
+        && !assertion.is_match(log)
+        && !assertion.is_match(stderr)
+    {
+        return Outcome::Unobserved(Failure::EvidenceWriteFail);
+    }
     let stop = if matches!(backend, Backend::Tsi { .. }) && status == 255 { TSI_STOP.find(log) } else { None };
     let log = stop.as_ref().map_or(log, |suffix| &log[..suffix.start()]);
     if assertion.is_match(log) || assertion.is_match(stderr) {
