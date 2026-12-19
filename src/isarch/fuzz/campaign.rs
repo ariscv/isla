@@ -1396,23 +1396,62 @@ pub(super) fn run<B: BV>(
                 let guard = CampaignStopGuard::new(schedule, "producer-panic");
                 let _checks = program_control::CheckScope::enter(program_checks);
                 let mut preparation = Preparation::default();
-                let mut config = Config::new();
-                config.set_param_value("model", "true");
-                let context = Context::new(config);
-                let mut mutators = BTreeMap::new();
-                let mut solvers: Vec<Option<Solver<B>>> = (0..paths.len()).map(|_| None).collect();
-                let mut shadow_solvers = shadow_catalog.new_solver_cache();
-                let classify = |solvers: &mut _, sample: &Sample, certified| {
-                    #[cfg(test)]
-                    if paths.is_empty() {
-                        let mut executor = test_executor.lock().unwrap();
-                        executor.submit(vec![(sample.sample_id as usize, sample.clone(), certified)]);
-                        return Ok(executor.drain().pop().unwrap().1);
+                const MAX_CACHED_MUTATORS: usize = 4;
+                const MAX_CACHED_SOLVERS: usize = 4;
+                const CONTEXT_RECYCLE_OPS: usize = 4;
+                let trim_allocator = || {
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                    unsafe {
+                        extern "C" {
+                            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+                        }
+                        malloc_trim(0);
                     }
-                    let mode = super::classifier::Classification::for_mutant(certified);
-                    super::classifier::classify_input(sample, mode, paths, &context, solvers, facts, shared, target)
                 };
-                'produce: loop {
+                'epoch: loop {
+                    if schedule.producer_stop.requested() || difftest::cancelled_requested() {
+                        break 'epoch;
+                    }
+                    let mut recycle_context = false;
+                    {
+                        let mut config = Config::new();
+                        config.set_param_value("model", "true");
+                        let context = Context::new(config);
+                        let mut mutators = BTreeMap::new();
+                        let mut solvers: Vec<Option<Solver<B>>> = (0..paths.len()).map(|_| None).collect();
+                        let mut shadow_solvers = shadow_catalog.new_solver_cache();
+                        let mut epoch_ops: usize = 0;
+                        let classify = |solvers: &mut _, sample: &Sample, certified| {
+                            #[cfg(test)]
+                            if paths.is_empty() {
+                                let mut executor = test_executor.lock().unwrap();
+                                executor.submit(vec![(sample.sample_id as usize, sample.clone(), certified)]);
+                                return Ok(executor.drain().pop().unwrap().1);
+                            }
+                            let cached_solvers: &mut Vec<Option<Solver<_>>> = solvers;
+                            if cached_solvers.iter().filter(|s| s.is_some()).count() >= MAX_CACHED_SOLVERS {
+                                for slot in cached_solvers.iter_mut() {
+                                    *slot = None;
+                                }
+                            }
+                            let mode = super::classifier::Classification::for_mutant(certified);
+                            super::classifier::classify_input(
+                                sample,
+                                mode,
+                                paths,
+                                &context,
+                                cached_solvers,
+                                facts,
+                                shared,
+                                target,
+                            )
+                        };
+                        'produce: loop {
+                            if epoch_ops >= CONTEXT_RECYCLE_OPS {
+                                recycle_context = true;
+                                break 'produce;
+                            }
+                            epoch_ops += 1;
                     let (scheduled, cluster_id, mut reservation) = {
                         let mut state = schedule.state.lock().unwrap();
                         loop {
@@ -2317,12 +2356,27 @@ pub(super) fn run<B: BV>(
                                 let pidx = step.path_index();
                                 let resident = &paths[pidx];
                                 let key = (resident.clause_id.as_str(), resident.signature);
-                                let mutator = mutators.entry(key).or_insert_with(|| {
-                                    let m = super::mutator::SolverMutator::new(resident, &context, shared, target);
-                                    #[cfg(feature = "fuzz-ablation")]
-                                    m.set_structured_bitvec(options.ablation.structured_mut);
-                                    m
-                                });
+                                epoch_ops += 1;
+                                struct TrimOnDrop(bool);
+                                impl Drop for TrimOnDrop {
+                                    fn drop(&mut self) {
+                                        if self.0 {
+                                            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                                            unsafe {
+                                                extern "C" {
+                                                    fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+                                                }
+                                                malloc_trim(0);
+                                            }
+                                        }
+                                    }
+                                }
+                                // Ephemeral Context for CrossResidentPath so failed/cold path solves
+                                // immediately release 100% of Z3 C++ heap on step exit.
+                                let is_cross =
+                                    matches!(step, super::path_jump::PathJumpStep::CrossResidentPath { .. });
+                                // Declared before ephemeral_ctx so Drop runs AFTER ephemeral_ctx is dropped.
+                                let _trim_ephemeral = TrimOnDrop(is_cross);
                                 let avoid_gvs = {
                                     let state = schedule.state.lock().unwrap();
                                     state
@@ -2331,124 +2385,150 @@ pub(super) fn run<B: BV>(
                                         .cloned()
                                         .unwrap_or_default()
                                 };
-                                for _ in 0..2 {
-                                    let guard_target = match *step {
-                                        super::path_jump::PathJumpStep::SamePathGuardFlip {
-                                            min_dist,
-                                            max_dist,
-                                            only_unvisited,
-                                            ..
-                                        } => GuardTarget::HammingRange {
-                                            reference: &parent_gv,
-                                            min_dist,
-                                            max_dist,
-                                            avoid: &avoid_gvs,
-                                            only_unvisited,
-                                        },
-                                        super::path_jump::PathJumpStep::CrossResidentPath { .. } => {
-                                            GuardTarget::Any { avoid: &avoid_gvs }
-                                        }
-                                    };
-                                    let mut_smt_timeout = options
-                                        .mut_smt_timeout_secs
-                                        .or_else(|| options.path_jump_mode.is_enabled().then_some(3))
-                                        .map(Duration::from_secs);
-                                    let cross_res = match mutator.generate_cross_path(
-                                        &job.parent,
-                                        &options.scenario,
-                                        sample_id_hint,
-                                        guard_target,
-                                        mut_smt_timeout,
-                                        &mut job.rng,
-                                    ) {
-                                        Err(
-                                            isla_lib::error::ExecError::Unproven(_)
-                                            | isla_lib::error::ExecError::Smt(
-                                                isla_lib::error::SmtError::Z3Timeout(_)
-                                                | isla_lib::error::SmtError::DeferredQuery { .. }
-                                                | isla_lib::error::SmtError::Z3ResourceExhausted(_)
-                                                | isla_lib::error::SmtError::Z3Unknown(_),
-                                            ),
-                                        ) => Ok(None),
-                                        other => other,
-                                    };
-                                    let res = until_program_stop(cross_res, "跨路径语义求解变异失败");
-                                    let Some(res) = res else {
-                                        stopped = true;
-                                        break 'plan;
-                                    };
-                                    match res {
-                                        None => {
-                                            let mut state = schedule.state.lock().unwrap();
-                                            match *step {
-                                                super::path_jump::PathJumpStep::SamePathGuardFlip {
-                                                    path_index,
-                                                    min_dist: 1,
-                                                    max_dist: 2,
-                                                    only_unvisited: true,
-                                                    ..
-                                                } => {
-                                                    state
-                                                        .unvisited_near_exhausted
-                                                        .insert((path_index, parent_gv.clone()));
-                                                }
-                                                super::path_jump::PathJumpStep::SamePathGuardFlip {
-                                                    path_index,
-                                                    min_dist: 1,
-                                                    max_dist: 2,
-                                                    only_unvisited: false,
-                                                    ..
-                                                } => {
-                                                    state
-                                                        .unvisited_near_exhausted
-                                                        .insert((path_index, parent_gv.clone()));
-                                                    state.all_near_exhausted.insert((path_index, parent_gv.clone()));
-                                                }
-                                                super::path_jump::PathJumpStep::CrossResidentPath {
-                                                    path_index,
-                                                    ..
-                                                } => {
-                                                    state.path_exhausted[path_index] = true;
-                                                }
-                                                _ => (),
+                                let mut run_step = |mutator: &super::mutator::SolverMutator<'_, '_, '_, B>| {
+                                    for _ in 0..2 {
+                                        let guard_target = match *step {
+                                            super::path_jump::PathJumpStep::SamePathGuardFlip {
+                                                min_dist,
+                                                max_dist,
+                                                only_unvisited,
+                                                ..
+                                            } => GuardTarget::HammingRange {
+                                                reference: &parent_gv,
+                                                min_dist,
+                                                max_dist,
+                                                avoid: &avoid_gvs,
+                                                only_unvisited,
+                                            },
+                                            super::path_jump::PathJumpStep::CrossResidentPath { .. } => {
+                                                GuardTarget::Any { avoid: &avoid_gvs }
                                             }
-                                            break;
-                                        }
-                                        Some((mut sample, realized_identity)) => {
-                                            let inherited_shadow = super::path_jump::inherit_compatible_shadow(
-                                                &job.parent,
-                                                &mut sample,
-                                                replay_isa,
-                                            );
-                                            #[cfg(feature = "fuzz-prelude")]
-                                            if sample.shadow.is_none() {
-                                                #[cfg(feature = "fuzz-ablation")]
-                                                let allow_prelude = options.ablation.prelude_enabled;
-                                                #[cfg(not(feature = "fuzz-ablation"))]
-                                                let allow_prelude = true;
-                                                if allow_prelude
-                                                    && options.difftest.is_some()
-                                                    && job.rng.next_u64() % 5 == 0
-                                                {
-                                                    super::prelude::attach_serialization_prelude(
-                                                        &mut sample,
-                                                        &mut job.rng,
-                                                    );
+                                        };
+                                        let mut_smt_timeout = options
+                                            .mut_smt_timeout_secs
+                                            .or_else(|| options.path_jump_mode.is_enabled().then_some(3))
+                                            .map(Duration::from_secs);
+                                        let cross_res = match mutator.generate_cross_path(
+                                            &job.parent,
+                                            &options.scenario,
+                                            sample_id_hint,
+                                            guard_target,
+                                            mut_smt_timeout,
+                                            &mut job.rng,
+                                        ) {
+                                            Err(
+                                                isla_lib::error::ExecError::Unproven(_)
+                                                | isla_lib::error::ExecError::Smt(
+                                                    isla_lib::error::SmtError::Z3Timeout(_)
+                                                    | isla_lib::error::SmtError::DeferredQuery { .. }
+                                                    | isla_lib::error::SmtError::Z3ResourceExhausted(_)
+                                                    | isla_lib::error::SmtError::Z3Unknown(_),
+                                                ),
+                                            ) => Ok(None),
+                                            other => other,
+                                        };
+                                        let res = until_program_stop(cross_res, "跨路径语义求解变异失败");
+                                        let Some(res) = res else {
+                                            stopped = true;
+                                            return true;
+                                        };
+                                        match res {
+                                            None => {
+                                                let mut state = schedule.state.lock().unwrap();
+                                                match *step {
+                                                    super::path_jump::PathJumpStep::SamePathGuardFlip {
+                                                        path_index,
+                                                        min_dist: 1,
+                                                        max_dist: 2,
+                                                        only_unvisited: true,
+                                                        ..
+                                                    } => {
+                                                        state
+                                                            .unvisited_near_exhausted
+                                                            .insert((path_index, parent_gv.clone()));
+                                                    }
+                                                    super::path_jump::PathJumpStep::SamePathGuardFlip {
+                                                        path_index,
+                                                        min_dist: 1,
+                                                        max_dist: 2,
+                                                        only_unvisited: false,
+                                                        ..
+                                                    } => {
+                                                        state
+                                                            .unvisited_near_exhausted
+                                                            .insert((path_index, parent_gv.clone()));
+                                                        state.all_near_exhausted.insert((path_index, parent_gv.clone()));
+                                                    }
+                                                    super::path_jump::PathJumpStep::CrossResidentPath {
+                                                        path_index,
+                                                        ..
+                                                    } => {
+                                                        state.path_exhausted[path_index] = true;
+                                                    }
+                                                    _ => (),
                                                 }
+                                                break;
                                             }
-                                            if schedule.claim_candidate(&sample, realized_identity.path_signature) {
-                                                if inherited_shadow {
-                                                    schedule.state.lock().unwrap().shadow_inherits += 1;
+                                            Some((mut sample, realized_identity)) => {
+                                                let inherited_shadow = super::path_jump::inherit_compatible_shadow(
+                                                    &job.parent,
+                                                    &mut sample,
+                                                    replay_isa,
+                                                );
+                                                #[cfg(feature = "fuzz-prelude")]
+                                                if sample.shadow.is_none() {
+                                                    #[cfg(feature = "fuzz-ablation")]
+                                                    let allow_prelude = options.ablation.prelude_enabled;
+                                                    #[cfg(not(feature = "fuzz-ablation"))]
+                                                    let allow_prelude = true;
+                                                    if allow_prelude
+                                                        && options.difftest.is_some()
+                                                        && job.rng.next_u64() % 5 == 0
+                                                    {
+                                                        super::prelude::attach_serialization_prelude(
+                                                            &mut sample,
+                                                            &mut job.rng,
+                                                        );
+                                                    }
                                                 }
-                                                job.record["target_identity"] = json!(&realized_identity);
-                                                job.record["jump_kind"] = json!(step.kind());
-                                                job.record["inherited_shadow"] = json!(inherited_shadow);
-                                                job.record["changes"] = json!(*mutator.changes.borrow());
-                                                jumped = Some((sample, realized_identity));
-                                                break 'plan;
+                                                if schedule.claim_candidate(&sample, realized_identity.path_signature) {
+                                                    if inherited_shadow {
+                                                        schedule.state.lock().unwrap().shadow_inherits += 1;
+                                                    }
+                                                    job.record["target_identity"] = json!(&realized_identity);
+                                                    job.record["jump_kind"] = json!(step.kind());
+                                                    job.record["inherited_shadow"] = json!(inherited_shadow);
+                                                    job.record["changes"] = json!(*mutator.changes.borrow());
+                                                    jumped = Some((sample, realized_identity));
+                                                    return true;
+                                                }
                                             }
                                         }
                                     }
+                                    false
+                                };
+                                let done = if is_cross {
+                                    let mut cfg = Config::new();
+                                    cfg.set_param_value("model", "true");
+                                    let step_ctx = Context::new(cfg);
+                                    let m = super::mutator::SolverMutator::new(resident, &step_ctx, shared, target);
+                                    #[cfg(feature = "fuzz-ablation")]
+                                    m.set_structured_bitvec(options.ablation.structured_mut);
+                                    run_step(&m)
+                                } else {
+                                    if !mutators.contains_key(&key) && mutators.len() >= MAX_CACHED_MUTATORS {
+                                        mutators.clear();
+                                    }
+                                    let mutator = mutators.entry(key).or_insert_with(|| {
+                                        let m = super::mutator::SolverMutator::new(resident, &context, shared, target);
+                                        #[cfg(feature = "fuzz-ablation")]
+                                        m.set_structured_bitvec(options.ablation.structured_mut);
+                                        m
+                                    });
+                                    run_step(mutator)
+                                };
+                                if done {
+                                    break 'plan;
                                 }
                             }
 
@@ -2467,6 +2547,9 @@ pub(super) fn run<B: BV>(
                                     .expect("回退类路径必须存在");
                                 let resident = &paths[pidx];
                                 let key = (resident.clause_id.as_str(), resident.signature);
+                                if !mutators.contains_key(&key) && mutators.len() >= MAX_CACHED_MUTATORS {
+                                    mutators.clear();
+                                }
                                 let mutator = mutators.entry(key).or_insert_with(|| {
                                     let m = super::mutator::SolverMutator::new(
                                         resident,
@@ -2578,6 +2661,9 @@ pub(super) fn run<B: BV>(
                                 .expect("目标类路径必须存在");
                             let resident = &paths[pidx];
                             let key = (resident.clause_id.as_str(), resident.signature);
+                            if !mutators.contains_key(&key) && mutators.len() >= MAX_CACHED_MUTATORS {
+                                mutators.clear();
+                            }
                             let mutator = mutators.entry(key).or_insert_with(|| {
                                 let m = super::mutator::SolverMutator::new(resident, &context, shared, target);
                                 #[cfg(feature = "fuzz-ablation")]
@@ -2723,6 +2809,12 @@ pub(super) fn run<B: BV>(
                         mab_arm: chosen_mab_arm,
                     };
                     if !send_prepared(&prepared_tx, Submission { input, cluster_id, reservation }, schedule) { break; }
+                        }
+                    }
+                    trim_allocator();
+                    if !recycle_context {
+                        break 'epoch;
+                    }
                 }
                 guard.disarm();
                 preparation
