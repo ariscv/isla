@@ -149,11 +149,11 @@ pub(super) fn prepare_case(case: &GeneratedCase, mut harness: riscv::Harness, ex
             (words - 1) * 8
         )
         .unwrap();
-        if rv32 {
+        if rv32 || tsi {
+            let text_bytes = if tsi && !rv32 && hardware_only { words * 20 + 16 } else { words * 16 + 16 };
             writeln!(
                 harness.snapshot,
-                "evidence_write: .dword 64, 1, 0, 0, 0, 0, 0, 0\nevidence_text: .zero {}",
-                words * 16 + 2
+                ".balign 8\nevidence_write: .dword 64, 1, 0, 0, 0, 0, 0, 0\nevidence_text: .zero {text_bytes}"
             )
             .unwrap();
         }
@@ -703,11 +703,32 @@ pub(super) const EVIDENCE_PREFIX: &str = "49534c4133363700";
 pub(super) fn parse_hardware_evidence(log: &str) -> Option<Vec<u64>> {
     let mut records = log.lines().filter_map(|line| line.strip_prefix(EVIDENCE_PREFIX));
     let record = records.next()?;
-    if records.next().is_some()
-        || record.is_empty()
-        || record.len() % 16 != 0
-        || !record.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    if records.next().is_some() || record.is_empty() {
+        return None;
+    }
+    if let Some(sparse) = record.strip_prefix('S') {
+        if sparse.len() < 4
+            || (sparse.len() - 4) % 20 != 0
+            || !sparse.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let count = usize::from_str_radix(&sparse[..4], 16).ok()?;
+        if count == 0 {
+            return None;
+        }
+        let mut words = vec![0u64; count];
+        for entry in sparse.as_bytes()[4..].chunks_exact(20) {
+            let idx = usize::from_str_radix(std::str::from_utf8(&entry[..4]).unwrap(), 16).ok()?;
+            let val = u64::from_str_radix(std::str::from_utf8(&entry[4..]).unwrap(), 16).ok()?;
+            if idx >= count {
+                return None;
+            }
+            words[idx] = val;
+        }
+        return Some(words);
+    }
+    if record.len() % 16 != 0 || !record.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     record
@@ -831,6 +852,132 @@ evidence_print:",
 evidence_done:
 ",
         );
+        return;
+    }
+    if tsi {
+        // Chipyard SimTSI 每次逐字节 HTIF putchar 约耗时 ~1000 周期；改为单次 HTIF SYS_write(1, buf, len)
+        // 批量写出，并在 hardware_only 模式下采用无损稀疏十六进制编码跳过零字，消除 27x 吞吐瓶颈。
+        if hardware_only {
+            exits.push_str(
+                r"
+    la s7, evidence_text
+    li t1, 10
+    sb t1, 0(s7)
+    addi s7, s7, 1
+    ld s11, 0(s4)
+    li s10, 60
+1:  srl t1, s11, s10
+    andi t1, t1, 15
+    sltiu t2, t1, 10
+    bnez t2, 2f
+    addi t1, t1, 39
+2:  addi t1, t1, 48
+    sb t1, 0(s7)
+    addi s7, s7, 1
+    addi s10, s10, -4
+    bgez s10, 1b
+    addi s4, s4, 8
+    addi s5, s5, -1
+    li t1, 83
+    sb t1, 0(s7)
+    addi s7, s7, 1
+    li s10, 12
+3:  srl t1, s5, s10
+    andi t1, t1, 15
+    sltiu t2, t1, 10
+    bnez t2, 4f
+    addi t1, t1, 39
+4:  addi t1, t1, 48
+    sb t1, 0(s7)
+    addi s7, s7, 1
+    addi s10, s10, -4
+    bgez s10, 3b
+    li t4, 0
+5:  bgeu t4, s5, 9f
+    ld s11, 0(s4)
+    beqz s11, 8f
+    li s10, 12
+6:  srl t1, t4, s10
+    andi t1, t1, 15
+    sltiu t2, t1, 10
+    bnez t2, 7f
+    addi t1, t1, 39
+7:  addi t1, t1, 48
+    sb t1, 0(s7)
+    addi s7, s7, 1
+    addi s10, s10, -4
+    bgez s10, 6b
+    li s10, 60
+61: srl t1, s11, s10
+    andi t1, t1, 15
+    sltiu t2, t1, 10
+    bnez t2, 71f
+    addi t1, t1, 39
+71: addi t1, t1, 48
+    sb t1, 0(s7)
+    addi s7, s7, 1
+    addi s10, s10, -4
+    bgez s10, 61b
+8:  addi s4, s4, 8
+    addi t4, t4, 1
+    j 5b
+9:  li t1, 10
+    sb t1, 0(s7)
+    addi s7, s7, 1
+    la t0, evidence_text
+    la t1, evidence_write
+    sd t0, 16(t1)
+    sub t2, s7, t0
+    sd t2, 24(t1)
+    la t0, tohost
+    fence rw, rw
+    sd t1, 0(t0)
+91: ld t1, 8(t0)
+    beqz t1, 91b
+    sd zero, 8(t0)
+evidence_done:
+",
+            );
+        } else {
+            exits.push_str(
+                r"
+    la s7, evidence_text
+    li t1, 10
+    sb t1, 0(s7)
+    addi s7, s7, 1
+1:  ld s11, 0(s4)
+    li s10, 60
+2:  srl t1, s11, s10
+    andi t1, t1, 15
+    sltiu t2, t1, 10
+    bnez t2, 3f
+    addi t1, t1, 39
+3:  addi t1, t1, 48
+    sb t1, 0(s7)
+    addi s7, s7, 1
+    addi s10, s10, -4
+    bgez s10, 2b
+    addi s4, s4, 8
+    addi s5, s5, -1
+    bnez s5, 1b
+    li t1, 10
+    sb t1, 0(s7)
+    addi s7, s7, 1
+    la t0, evidence_text
+    la t1, evidence_write
+    sd t0, 16(t1)
+    sub t2, s7, t0
+    sd t2, 24(t1)
+    la t0, tohost
+    fence rw, rw
+    sd t1, 0(t0)
+4:  ld t1, 8(t0)
+    beqz t1, 4b
+    sd zero, 8(t0)
+evidence_done:
+",
+            );
+        }
         return;
     }
     exits.push_str(

@@ -131,3 +131,16 @@ fn hardware_only_skips_console_for_interrupts_and_failures() {
         assert!(assembly.contains("evidence_trap:\n    sd s1, 16(s4)"));
     }
 }
+
+#[test]
+fn parse_hardware_evidence_supports_sparse_encoding() {
+    let sparse = format!("{EVIDENCE_PREFIX}S00040000000000000000004000020000000080001004\n");
+    assert_eq!(parse_hardware_evidence(&sparse), Some(vec![0x40, 0, 0x8000_1004, 0]));
+    // Zero-only sparse payload (all words 0)
+    let all_zero = format!("{EVIDENCE_PREFIX}S0003\n");
+    assert_eq!(parse_hardware_evidence(&all_zero), Some(vec![0, 0, 0]));
+    // Out-of-bounds index or malformed length rejected
+    assert_eq!(parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S000200020000000000000001\n")), None);
+    assert_eq!(parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S0000\n")), None);
+    assert_eq!(parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S00021234\n")), None);
+}
