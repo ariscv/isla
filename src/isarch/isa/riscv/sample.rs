@@ -1002,6 +1002,7 @@ pub(super) fn generate_case(
             } else {
                 validate_prelude_seq(&shadow.prelude)?
             };
+            let lengths = if shadow.is_live_prefix() { 2..=6 } else { 1..=6 };
             let total_bytes: u64 = validated.iter().map(|i| i.len() as u64).sum();
             let start = pc.checked_sub(total_bytes);
             if start.is_some_and(|s| {
@@ -1009,7 +1010,7 @@ pub(super) fn generate_case(
                     && pc < end
                     && s % 4 == 0
                     && pc % 4 == 0
-                    && (2..=6).contains(&validated.len())
+                    && lengths.contains(&validated.len())
                     && platform.region(s, total_bytes).is_some_and(|r| r.is_ram() && r.attributes.executable)
                     && !memory_writes.iter().any(|w| w.address < pc && w.address.saturating_add(8) > s)
             }) {

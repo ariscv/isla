@@ -827,7 +827,7 @@ fn external_prelude_requires_architectural_transparency_and_privilege_legality()
     });
     assert!(platform.isa().generate_case(&u_sfence).is_err());
 
-    // 3. 合法屏障也要满足安装窗口长度。
+    // 3. 合法的单条 fence.i 可独立安装，屏障最多六条。
     let mut legal = addi();
     legal.shadow = Some(ShadowSpec {
         topology: "prelude_barrier".into(),
@@ -836,12 +836,27 @@ fn external_prelude_requires_architectural_transparency_and_privilege_legality()
         untaken_target: Vec::new(),
         ..Default::default()
     });
-    assert!(platform.isa().generate_case(&legal).is_err());
-    legal.shadow.as_mut().unwrap().prelude.push(0x0000_100fu32.to_le_bytes().to_vec());
     #[cfg(feature = "fuzz-prelude")]
-    assert!(platform.isa().generate_case(&legal).is_ok());
+    {
+        let fence_i = 0x0000_100fu32.to_le_bytes().to_vec();
+        assert_eq!(platform.isa().generate_case(&legal).unwrap().prelude, vec![fence_i.clone()]);
+        legal.shadow.as_mut().unwrap().prelude = vec![fence_i.clone(); 6];
+        assert_eq!(platform.isa().generate_case(&legal).unwrap().prelude, vec![fence_i.clone(); 6]);
+        legal.shadow.as_mut().unwrap().prelude.push(fence_i);
+        assert!(platform.isa().generate_case(&legal).is_err());
+    }
     #[cfg(not(feature = "fuzz-prelude"))]
     assert!(platform.isa().generate_case(&legal).is_err());
+}
+
+#[cfg(feature = "fuzz-prelude")]
+#[test]
+fn 序列化前导只生成一条屏障() {
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let mut sample = addi();
+    let mut rng = rand::rngs::mock::StepRng::new(1, 0);
+    crate::isarch::fuzz::prelude::attach_serialization_prelude(&mut sample, platform.isa(), &mut rng);
+    assert_eq!(sample.shadow.unwrap().prelude, vec![0x0000_100fu32.to_le_bytes().to_vec()]);
 }
 
 #[test]
@@ -999,7 +1014,10 @@ fn 活前导安装拒绝伪造混用计数器和保留编码() {
     assert!(isa.generate_case(&external).is_err());
     for len in [1, 7] {
         sample.shadow.as_mut().unwrap().live_prefix = vec![valid.clone(); len];
-        assert!(isa.generate_case(&sample).is_err());
+        assert_eq!(
+            isa.generate_case(&sample).unwrap_err(),
+            CaseGenerationError::UnobservableState("前导安装地址窗口不可用".into())
+        );
     }
     sample.shadow.as_mut().unwrap().live_prefix = vec![valid; 2];
     sample.shadow.as_mut().unwrap().prelude = vec![0x100fu32.to_le_bytes().to_vec()];

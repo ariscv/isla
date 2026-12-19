@@ -694,6 +694,9 @@ impl<'a> CampaignOutput<'a> {
                             entry.live_credit = entry.live_credit.saturating_add(new_coverage);
                             entry.configure_shadow(dead, limit, self.replay_isa);
                             live_gain = Some((entry.sample.sample_id, new_coverage));
+                            if entry.live_available && options.control_percent < 100 {
+                                state.rounds.active[class] = true;
+                            }
                         }
                     }
                 }

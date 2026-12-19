@@ -11,7 +11,7 @@ pub fn attach_serialization_prelude(sample: &mut Sample, isa: &dyn Isa, rng: &mu
         return;
     }
     let chosen = choices[(rng.next_u64() as usize) % choices.len()].clone();
-    let sequence = vec![chosen; 2];
+    let sequence = vec![chosen];
     match &mut sample.shadow {
         Some(spec) => {
             if spec.prelude.is_empty() && !spec.is_live_prefix() {

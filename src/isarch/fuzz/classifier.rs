@@ -391,11 +391,11 @@ pub(super) fn record_live_proof(sample: &mut Sample, installed: bool) {
 fn certify_corpus(
     corpus: &mut Vec<Sample>,
     isolate_live: bool,
-    rejected: &mut Vec<Value>,
+    rejected: &mut BTreeMap<u64, Value>,
     mut certify: impl FnMut(&Sample) -> Result<Option<Value>, String>,
 ) -> Result<Vec<Option<Value>>, String> {
     let mut rows = Vec::with_capacity(corpus.len());
-    let mut skipped = std::collections::BTreeSet::new();
+    let mut skipped = 0;
     for batch in corpus.chunks(MODEL_BATCH_SIZE) {
         for input in batch {
             let row = certify(input);
@@ -407,18 +407,21 @@ fn certify_corpus(
             }
             match row {
                 Err(error) if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) => {
-                    skipped.insert(input.sample_id);
-                    rejected.push(json!({"sample_id":input.sample_id,"reason":error}));
+                    skipped += 1;
+                    rejected.insert(input.sample_id, json!({"sample_id":input.sample_id,"reason":error}));
                 }
-                other => rows.push(other?),
+                other => {
+                    rows.push(other?);
+                    // 续跑可能不再包含上轮隔离的样本。仅撤销本轮重新通过认证的记录。
+                    rejected.remove(&input.sample_id);
+                }
             }
         }
-        eprintln!(
-            "[FUZZ_PROGRESS] {}",
-            json!({"certified":true,"completed":rows.len()+skipped.len(),"total":corpus.len()})
-        );
+        eprintln!("[FUZZ_PROGRESS] {}", json!({"certified":true,"completed":rows.len()+skipped,"total":corpus.len()}));
     }
-    corpus.retain(|s| !skipped.contains(&s.sample_id));
+    if skipped > 0 {
+        corpus.retain(|s| !rejected.contains_key(&s.sample_id));
+    }
     if corpus.is_empty() {
         return Err(incompatible("重认证后没有可用的语料条目"));
     }
@@ -630,9 +633,9 @@ pub fn run<B: BV>(
     let allow_prelude = options.ablation.prelude_enabled;
     #[cfg(not(feature = "fuzz-ablation"))]
     let allow_prelude = true;
-    let mut rejected = Vec::new();
     let external = options.corpus.is_some();
     let isolate_live = external && matches!(options.mode, Mode::Campaign);
+    let mut rejected = if isolate_live { super::report::rejected_live_prefixes(output) } else { BTreeMap::new() };
     let result = {
         let mut context = ManagedContext::new(Config::for_model());
         let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
@@ -658,7 +661,7 @@ pub fn run<B: BV>(
         })
     };
     if isolate_live {
-        write_json(&output.join("rejected-live-prefix.json"), &rejected);
+        write_json(&output.join("rejected-live-prefix.json"), &rejected.into_values().collect::<Vec<_>>());
     }
     let mut corpus_rows = match result {
         Ok(rows) => rows,
@@ -940,15 +943,15 @@ fn 初始_corpus_报告与正式语料共用规范类号() {
 #[test]
 fn 续跑隔离失效活前导并保留有效样本() {
     let mut valid = super::tests::example_sample();
-    valid.sample_id = 1;
+    valid.sample_id = 98;
     let mut invalid = valid.clone();
-    invalid.sample_id = 2;
+    invalid.sample_id = 99;
     invalid.shadow =
         Some(isla_lib::executor::samples::ShadowSpec { live_prefix: vec![vec![0]; 2], ..Default::default() });
-    let mut corpus = vec![invalid, valid];
-    let mut rejected = Vec::new();
+    let mut corpus = vec![invalid.clone(), valid];
+    let mut rejected = BTreeMap::new();
     let rows = certify_corpus(&mut corpus, true, &mut rejected, |sample| {
-        if sample.sample_id == 2 {
+        if sample.sample_id == 99 {
             Err("拒绝签发".into())
         } else {
             Ok(Some(json!(1)))
@@ -956,8 +959,21 @@ fn 续跑隔离失效活前导并保留有效样本() {
     })
     .unwrap();
     assert_eq!(rows, vec![Some(json!(1))]);
-    assert_eq!(corpus.iter().map(|s| s.sample_id).collect::<Vec<_>>(), [1]);
-    assert_eq!(rejected, vec![json!({"sample_id":2,"reason":"拒绝签发"})]);
+    assert_eq!(corpus.iter().map(|s| s.sample_id).collect::<Vec<_>>(), [98]);
+    assert_eq!(rejected, BTreeMap::from([(99, json!({"sample_id":99,"reason":"拒绝签发"}))]));
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let output = std::env::temp_dir().join(format!("rejected-live-prefix-{nonce}"));
+    std::fs::create_dir(&output).unwrap();
+    write_json(&output.join("rejected-live-prefix.json"), &rejected.values().collect::<Vec<_>>());
+    assert_eq!(super::report::next_sample_id(&output, &output.join("difftest"), &corpus, None), 100);
+    let mut previous = super::report::rejected_live_prefixes(&output);
+    certify_corpus(&mut corpus, true, &mut previous, |_| Ok(Some(json!(1)))).unwrap();
+    assert_eq!(previous, rejected);
+    corpus.push(invalid);
+    certify_corpus(&mut corpus, true, &mut previous, |_| Ok(Some(json!(1)))).unwrap();
+    assert!(previous.is_empty());
+    assert_eq!(corpus.iter().map(|s| s.sample_id).collect::<Vec<_>>(), [98, 99]);
+    std::fs::remove_dir_all(output).unwrap();
     assert_eq!(
         certify_corpus(&mut corpus, true, &mut rejected, |_| Err("主指令不兼容".into())),
         Err("主指令不兼容".into())

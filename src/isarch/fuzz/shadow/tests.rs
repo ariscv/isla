@@ -874,6 +874,12 @@ fn 活前导独立严格退休与完整路径反例() {
     let mut ctx = ManagedContext::new(Config::for_model());
     let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
     assert_eq!(catalog.live_candidates, vec![0]);
+    let profile = live::LivePrefixProfile::new(&paths[0], &shared, &isa);
+    let mut sig = catalog.signatures[0].clone();
+    for width in [None, Some(16), Some(24), Some(32), Some(64)] {
+        sig.encoding_bits = width;
+        assert_eq!(profile.candidate(&sig, &isa), width == Some(32));
+    }
     let mut rng = rand::rngs::mock::StepRng::new(1, 0);
     for expected in [2, 4, 6] {
         let (child, spec, _, _) = catalog

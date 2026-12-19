@@ -1510,7 +1510,8 @@ fn campaign_import_uses_history_maximum_and_attributes_control_to_mutant_parent(
     )) {
         return;
     }
-    let root = std::env::temp_dir().join(format!("imported-campaign-{}", std::process::id()));
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("imported-campaign-{nonce}"));
     let source = root.join("source");
     let output = root.join("run");
     std::fs::create_dir_all(&source).unwrap();
@@ -1528,6 +1529,8 @@ fn campaign_import_uses_history_maximum_and_attributes_control_to_mutant_parent(
         &[json!({"sample_id":7,"input_id":"mutant:7","origin":"novel"})],
     );
     io::write_lines(&source.join("ledger.jsonl"), &[json!({"sample_id":41})]);
+    assert_eq!(super::super::report::recorded_max_sample_id(&source, &source.join("difftest")), Some(41));
+    io::write_json(&source.join("rejected-live-prefix.json"), &[json!({"sample_id":99,"reason":"拒绝签发"})]);
     let inputs = root.join("control.jsonl");
     let mutations = root.join("control.json");
     let mut witness = parent.clone();
@@ -1582,7 +1585,7 @@ fn campaign_import_uses_history_maximum_and_attributes_control_to_mutant_parent(
     );
     assert_eq!(timing["completed_samples"], 1);
     let rows = lines(&output.join("mutations.jsonl"));
-    assert_eq!(rows[0]["sample_id"], 42);
+    assert_eq!(rows[0]["sample_id"], 100);
     assert_eq!(rows[0]["parent_sample_id"], 7);
     assert_eq!(rows[0]["parent_corpus_entry"], json!({"identity":identity,"input_id":"mutant:7"}));
     let lineage: Value = serde_json::from_slice(&std::fs::read(output.join("corpus-lineage.json")).unwrap()).unwrap();
@@ -1617,6 +1620,15 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
     let mut options = test_options(output);
     options.feedback = selection;
     options.known_bug_policy = KnownBugPolicy::Seed;
+    record_feedback_cases(&options, parent, cases, |_| {});
+}
+
+fn record_feedback_cases(
+    options: &Options,
+    parent: &Sample,
+    cases: Vec<(Sample, Option<ExecutionResult>)>,
+    configure: impl FnOnce(&mut Schedule),
+) -> Schedule {
     let classes = [ClassIdentity {
         scenario_config_id: options.scenario.clone(),
         clause_id: parent.clause_id.clone(),
@@ -1630,7 +1642,7 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
     };
     let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
     let (mut writer, mut state, _) = CampaignOutput::open(
-        &options,
+        options,
         Some(&isa),
         &directory,
         std::slice::from_ref(parent),
@@ -1639,8 +1651,9 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
         &options.feedback,
         (None, false),
         Instant::now(),
-        false,
+        options.difftest.is_some(),
     );
+    configure(&mut state);
     let initial = state.feedback.snapshot();
     state.pending = cases.len();
     state.rounds.in_flight[0] = cases.len();
@@ -1661,7 +1674,7 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
             .enabled("model_semantic")
             .then(|| super::super::feedback::extract(&sample, identity, &isa));
         writer.record(
-            &options,
+            options,
             &classes,
             &schedule,
             Submission {
@@ -1683,10 +1696,11 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
             result,
         );
     }
-    let state = schedule.state.lock().unwrap();
+    let state = Arc::into_inner(schedule).unwrap().state.into_inner().unwrap();
     assert_eq!(state.pending, 0);
-    write_corpus_lineage(output, &state.entries);
-    writer.finish(&options, &options.feedback, &initial, &state);
+    write_corpus_lineage(&options.output, &state.entries);
+    writer.finish(options, &options.feedback, &initial, &state);
+    state
 }
 
 #[test]
@@ -2696,6 +2710,55 @@ fn 活前导和死路径分别耗尽() {
     assert_eq!(entry.shadow_choices(), (false, true));
     entry.slots = ShadowSlots::Unreplayable;
     assert_eq!(entry.shadow_choices(), (false, false));
+}
+
+#[cfg(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))]
+#[test]
+fn 活前导重复执行获得信用只唤醒可继续生长的非纯对照类() {
+    use super::super::{
+        golden_regression::certify_fixture,
+        platform::{CliOverrides, Platform, PlatformConfig},
+    };
+    let config =
+        PlatformConfig::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml"), None)
+            .unwrap()
+            .unwrap();
+    let platform = Arc::new(Platform::from_config(config, &CliOverrides::default()).unwrap());
+    let fixture: Value = serde_json::from_str(include_str!("../../../../tests/difftest_fixtures/000.json")).unwrap();
+    let mut parent: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    certify_fixture(&mut parent, 0x0000b103);
+    parent.sample_id = 0;
+    parent.shadow = Some(isla_lib::executor::samples::ShadowSpec {
+        live_prefix: vec![0x33u32.to_le_bytes().to_vec(); 2],
+        ..Default::default()
+    });
+    super::super::classifier::record_live_proof(&mut parent, true);
+    for (limit, control, active) in [(6, 0, true), (6, 100, false), (2, 0, false)] {
+        let root = std::env::temp_dir().join(format!("live-wakeup-{}-{limit}-{control}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let mut options = test_options(&root);
+        options.control_percent = control;
+        options.feedback = "verilator_cov".parse().unwrap();
+        options.difftest = Some(Selection { platform: platform.clone(), workers: 1 });
+        let mut child = parent.clone();
+        child.sample_id = 1;
+        let mut result = ExecutionResult::new(1, difftest::tests::mock_comparison(1, 1, "agree"));
+        let coverage = root.join("1.dat");
+        std::fs::write(&coverage, "COVERAGE-3\nC 'A' 1\n").unwrap();
+        result.coverage_file = Some(coverage);
+        let state = record_feedback_cases(&options, &parent, vec![(child, Some(result))], |state| {
+            state.live_limit = limit;
+            state.rounds.active[0] = false;
+            let entry = &mut state.entries[0][0];
+            entry.configure_shadow(false, limit, Some(platform.isa()));
+            assert_eq!((entry.live_credit, entry.live_available), (0, false));
+        });
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(state.entries[0].len(), 1);
+        let entry = &state.entries[0][0];
+        assert_eq!((entry.live_credit, entry.shadow_choices()), (1, (false, limit > 2)));
+        assert_eq!(state.rounds.active, vec![active]);
+    }
 }
 
 #[cfg(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))]

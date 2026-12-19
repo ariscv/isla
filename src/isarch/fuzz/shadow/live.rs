@@ -70,7 +70,9 @@ impl LivePrefixProfile {
         self.must_retire
             && self.complete_effects
             && !self.writes.contains(&Exp::Bool(true))
-            && sig.encoding_bits == Some(32)
+            && sig.encoding_bits.is_some_and(|width| {
+                isa.is_valid_shadow_encoding_width(width) && !isa.is_compressed_encoding_width(width)
+            })
             && dst.bank == RegBank::Gpr
             && !sig.uses_float
             && !sig.uses_vector
