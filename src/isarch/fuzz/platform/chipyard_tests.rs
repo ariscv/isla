@@ -37,6 +37,36 @@ fn chipyard_dual_config() {
     }
 }
 
+#[test]
+fn chipyard_tsi_putchar_evidence_config_and_emit() {
+    let sample = addi();
+
+    // Default (omitted / false) emits HTIF SYS_write evidence_write/evidence_text.
+    let default_platform = Platform::from_config(config("boom"), &CliOverrides::default()).unwrap();
+    let default_case = default_platform.isa().generate_case(&sample).unwrap();
+    let default_asm = default_platform.runner.emit_case(&default_case).unwrap().assembly;
+    assert!(default_asm.contains("evidence_write:"));
+    assert!(default_asm.contains("evidence_text:"));
+    assert!(!default_asm.contains("0x0101000000000000"));
+
+    // tsi_putchar_evidence = true omits evidence_write/evidence_text and emits 0x0101 putchar loop + trailing poll.
+    let mut putchar_cfg = config("boom");
+    putchar_cfg.runner_config.insert("tsi_putchar_evidence".into(), toml::Value::Boolean(true));
+    let putchar_platform = Platform::from_config(putchar_cfg, &CliOverrides::default()).unwrap();
+    let putchar_case = putchar_platform.isa().generate_case(&sample).unwrap();
+    let putchar_asm = putchar_platform.runner.emit_case(&putchar_case).unwrap().assembly;
+    assert!(!putchar_asm.contains("evidence_write:"));
+    assert!(!putchar_asm.contains("evidence_text:"));
+    assert!(putchar_asm.contains("li s8, 0x0101000000000000"));
+    assert!(putchar_asm.contains("4:  ld t2, 0(s7)\n    bnez t2, 4b\nevidence_done:"));
+
+    // Non-boolean tsi_putchar_evidence must be rejected explicitly.
+    let mut bad_cfg = config("boom");
+    bad_cfg.runner_config.insert("tsi_putchar_evidence".into(), toml::Value::String("true".into()));
+    let err = Platform::from_config(bad_cfg, &CliOverrides::default()).err().unwrap();
+    assert!(err.contains("tsi_putchar_evidence"), "unexpected error: {err}");
+}
+
 fn addi() -> Sample {
     serde_json::from_value(json!({
         "schema_version":1,"sample_id":7,"mode":"test","path_signature":0,"class_id":null,"truncated":false,

@@ -70,8 +70,10 @@ impl RegisteredRunner for ChipyardRunner {
         if pmp_regions != 8 || pmp.entries != 16 || pmp.address_bits != 30 || pmp.grain != 0 {
             return Err("Chipyard 需要 16 个 PMP 槽、8 个有效条目、30 位 pmpaddr 和 4 字节粒度".into());
         }
-        let tsi_putchar_evidence =
-            config.runner_config.get("tsi_putchar_evidence").and_then(toml::Value::as_bool).unwrap_or(false);
+        let tsi_putchar_evidence = match config.runner_config.get("tsi_putchar_evidence") {
+            None => false,
+            Some(value) => value.as_bool().ok_or("Chipyard tsi_putchar_evidence 必须为布尔值")?,
+        };
         Ok(Self {
             config,
             entry_mode,

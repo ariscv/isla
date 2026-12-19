@@ -655,13 +655,13 @@ fn fcov_isa_with_dut_native_perf_rewards_delta_cycle_stall_tiers_on_duplicate_is
 
     // Without dut_native_perf, a duplicate ISA feature (e.g. LivePrefix on same path) gets 0 novelty.
     let mut no_perf = FeedbackState::with_mode(&"model_semantic".parse().unwrap(), FeedbackMode::FcovIsa);
-    assert!(no_perf.record_observation(Some(&f), None, None, Some(&baseline_perf)).admission_novelty > 0);
+    assert_eq!(no_perf.record_observation(Some(&f), None, None, Some(&baseline_perf)).admission_novelty, 3);
     assert_eq!(no_perf.record_observation(Some(&f), None, None, Some(&stalled_perf)).admission_novelty, 0);
 
     // With dut_native_perf, Δcycle >= 8 triggers a new stall tier -> admission_novelty > 0 (drives window growth).
     let mut with_perf =
         FeedbackState::with_mode(&"model_semantic,dut_native_perf".parse().unwrap(), FeedbackMode::FcovIsa);
-    assert!(with_perf.record_observation(Some(&f), None, None, Some(&baseline_perf)).admission_novelty > 0);
+    assert_eq!(with_perf.record_observation(Some(&f), None, None, Some(&baseline_perf)).admission_novelty, 3);
     // Small jitter (+5 cycles) is filtered out.
     assert_eq!(with_perf.record_observation(Some(&f), None, None, Some(&jitter_perf)).admission_novelty, 0);
     // Meaningful stall (+60 cycles) triggers stall_tier -> novelty == 1.

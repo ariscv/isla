@@ -55,8 +55,10 @@ pub(super) fn parse_perf(log: &str) -> (BTreeMap<String, u64>, BTreeMap<String, 
             .unwrap()
     });
     static TSI_ASSERTION_CYCLES: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)^\[([0-9]+)\]\s+%Error:\s+TestHarness\.sv:\d+:\s+Assertion failed in TestDriver\.testHarness:")
-            .unwrap()
+        Regex::new(
+            r"(?m)^\[([0-9]+)\]\s+%Error:\s+TestHarness\.sv:\d+:\s+Assertion failed in TestDriver\.testHarness:\s+Assertion failed:\s+\*\*\*\s+FAILED\s+\*\*\*\s+\(exit code = +73\)",
+        )
+        .unwrap()
     });
     let mut counters = BTreeMap::<String, u64>::new();
     let mut gauges = BTreeMap::<String, Vec<f64>>::new();

@@ -53,4 +53,8 @@ fn perf_parses_chipyard_spike_and_vexiiriscv_cycle_summaries() {
         let (counters, _) = parse_perf(log);
         assert_eq!(counters.get(key), Some(&expected), "log={log:?}");
     }
+    let (crash_counters, _) = parse_perf(
+        "[999] %Error: TestHarness.sv:1: Assertion failed in TestDriver.testHarness: Assertion failed: *** FAILED *** (exit code = 1)\n",
+    );
+    assert_eq!(crash_counters.get("simulation_cycles"), None);
 }
