@@ -85,10 +85,7 @@ pub(crate) fn encoding_word_to_le_bytes(word: u64, width: u32) -> Option<Vec<u8>
     }
 }
 
-pub(crate) fn serialization_prelude_candidates(
-    sample: &Sample,
-    replay: Option<&RiscvReplayConfig>,
-) -> Vec<Vec<u8>> {
+pub(crate) fn serialization_prelude_candidates(sample: &Sample, replay: Option<&RiscvReplayConfig>) -> Vec<Vec<u8>> {
     let priv_str = sample
         .pre_registers
         .get("cur_privilege")
@@ -139,21 +136,11 @@ fn drvfuzz_memory_profile(replay: Option<&RiscvReplayConfig>, xlen: usize) -> Dr
         ram_end_word,
     ];
     let non_canonical_addrs = if xlen == 64 {
-        vec![
-            0x0000_8000_0000_0000,
-            0x7fff_ffff_ffff_fff8,
-            0xffff_7fff_ffff_fff8,
-            0xffff_ffff_ffff_fff8,
-        ]
+        vec![0x0000_8000_0000_0000, 0x7fff_ffff_ffff_fff8, 0xffff_7fff_ffff_fff8, 0xffff_ffff_ffff_fff8]
     } else {
         vec![0x7fff_fff8, 0xffff_fff8]
     };
-    DrvFuzzMemoryProfile {
-        ram_base,
-        default_anchor: ram_base.saturating_add(0x1000),
-        ram_edges,
-        non_canonical_addrs,
-    }
+    DrvFuzzMemoryProfile { ram_base, default_anchor: ram_base.saturating_add(0x1000), ram_edges, non_canonical_addrs }
 }
 
 #[cfg(feature = "fuzz-drvfuzz")]
@@ -357,11 +344,8 @@ pub(crate) fn decode_rv32_drvfuzz(word: u32) -> DecodedFuzzInsn {
         },
         // SYSTEM
         0x73 => {
-            let class = if funct3 == 0 && (word >> 25) == 0x09 {
-                FuzzInsnClass::Fence
-            } else {
-                FuzzInsnClass::CsrSystem
-            };
+            let class =
+                if funct3 == 0 && (word >> 25) == 0x09 { FuzzInsnClass::Fence } else { FuzzInsnClass::CsrSystem };
             DecodedFuzzInsn {
                 class,
                 rs1: (funct3 != 0).then(|| reg_name(rs1)).flatten(),
@@ -395,7 +379,8 @@ pub(crate) fn decode_rv32_drvfuzz(word: u32) -> DecodedFuzzInsn {
 pub(crate) fn classify_riscv_clause(clause_id: &str) -> FuzzInsnClass {
     let upper = clause_id.trim_start_matches('z').to_ascii_uppercase();
     // 优先匹配分支/跳转，避免 C_JALR 因含 "LR" 被误归入 Atomic。
-    if upper.contains("BTYPE") || upper.contains("BRANCH") || upper.contains("JAL") || upper == "C_JR" || upper == "C_J" {
+    if upper.contains("BTYPE") || upper.contains("BRANCH") || upper.contains("JAL") || upper == "C_JR" || upper == "C_J"
+    {
         FuzzInsnClass::BranchJump
     } else if upper.contains("FLOAD") || upper.contains("FSTORE") {
         FuzzInsnClass::FloatMem
@@ -407,7 +392,12 @@ pub(crate) fn classify_riscv_clause(clause_id: &str) -> FuzzInsnClass {
         FuzzInsnClass::MemoryLoad
     } else if upper.contains("STORE") {
         FuzzInsnClass::MemoryStore
-    } else if upper.contains("AMO") || upper == "LOADRES" || upper == "STORECON" || upper.starts_with("LR_") || upper.starts_with("SC_") {
+    } else if upper.contains("AMO")
+        || upper == "LOADRES"
+        || upper == "STORECON"
+        || upper.starts_with("LR_")
+        || upper.starts_with("SC_")
+    {
         FuzzInsnClass::Atomic
     } else if upper.contains("DIV") || upper.contains("REM") {
         FuzzInsnClass::IntDivRem
@@ -442,15 +432,11 @@ pub(crate) fn decode_drvfuzz_sample(sample: &Sample) -> DecodedFuzzInsn {
         }
     }
     let class = classify_riscv_clause(&sample.clause_id);
-    let is_mem = matches!(class, FuzzInsnClass::MemoryLoad | FuzzInsnClass::MemoryStore | FuzzInsnClass::Atomic | FuzzInsnClass::FloatMem);
-    DecodedFuzzInsn {
+    let is_mem = matches!(
         class,
-        rs1: None,
-        rs2: None,
-        mem_width: is_mem.then_some(8),
-        mem_imm: 0,
-        is_word_op: false,
-    }
+        FuzzInsnClass::MemoryLoad | FuzzInsnClass::MemoryStore | FuzzInsnClass::Atomic | FuzzInsnClass::FloatMem
+    );
+    DecodedFuzzInsn { class, rs1: None, rs2: None, mem_width: is_mem.then_some(8), mem_imm: 0, is_word_op: false }
 }
 
 #[cfg(feature = "fuzz-drvfuzz")]
@@ -663,12 +649,7 @@ fn synthesize_non_cti_from_rng(rng_a: u64, rng_b: u64, rng_c: u64) -> u32 {
     let imm = rng_c as u32;
     match fmt {
         FMT_R => {
-            ((funct7 as u32) << 25)
-                | (rs2 << 20)
-                | (rs1 << 15)
-                | ((funct3 as u32) << 12)
-                | (rd << 7)
-                | (opcode as u32)
+            ((funct7 as u32) << 25) | (rs2 << 20) | (rs1 << 15) | ((funct3 as u32) << 12) | (rd << 7) | (opcode as u32)
         }
         FMT_I => {
             let imm12 = if opcode == 0x0f { 0x0ff } else { imm & 0xfff };
@@ -784,9 +765,7 @@ impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
         validate_riscv_prelude_instructions(prelude)?;
         if let Some(replay) = self.replay.as_deref() {
             if !replay.zifencei
-                && prelude
-                    .iter()
-                    .any(|b| b.len() == 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0x0000_100f)
+                && prelude.iter().any(|b| b.len() == 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0x0000_100f)
             {
                 return Err("当前平台未启用 Zifencei 扩展，禁止使用 fence.i 前导".into());
             }

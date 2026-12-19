@@ -338,6 +338,8 @@ mod tactic;
 pub use tactic::{Tactic, Z3Backend};
 mod dedup;
 mod deferred_assertions;
+mod managed;
+pub use managed::{ManagedContext, ScopeAction, ScopeBudget};
 pub(crate) mod memory_reclaim;
 pub(crate) use deferred_assertions::DeferredArmAssertions;
 #[cfg(test)]
@@ -1464,6 +1466,21 @@ impl Default for Config {
 }
 
 impl Config {
+    /// 随机见证与独立认证使用缺省求解选项，同时继承进程的内存策略。
+    pub fn for_sample(require_independent_smt: bool) -> Self {
+        let mut config = Self::new();
+        if require_independent_smt {
+            config.solver_options = SolverOptions { memory: config.solver_options.memory, ..SolverOptions::default() };
+        }
+        config
+    }
+
+    pub fn for_model() -> Self {
+        let mut config = Self::new();
+        config.set_param_value("model", "true");
+        config
+    }
+
     pub fn set_param_value(&mut self, id: &str, value: &str) {
         match id {
             _ if id.eq_ignore_ascii_case("rlimit") => {
@@ -1515,6 +1532,7 @@ pub fn global_set_param_value(id: &str, value: &str) {
 /// Context is a wrapper around `Z3_context`.
 pub struct Context {
     config: Rc<Config>,
+    peak_bytes: Option<Cell<u64>>,
     z3_ctx: Z3_context,
     enum_cache: RefCell<HashMap<EnumSortKey, Enum>>,
     join_selectors: RefCell<HashMap<Z3_ast, usize>>,
@@ -1572,6 +1590,7 @@ impl Context {
             Z3_set_error_handler(z3_ctx, Some(z3_error_handler));
             Context {
                 config,
+                peak_bytes: None,
                 z3_ctx,
                 enum_cache: RefCell::new(HashMap::new()),
                 join_selectors: RefCell::default(),
@@ -1602,7 +1621,7 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        let native_bytes = memory_reclaim::estimated_bytes();
+        let native_bytes = memory_reclaim::estimated_bytes().max(self.peak_bytes.as_ref().map_or(0, Cell::get));
         for (_, enumeration) in self.enum_cache.get_mut().drain() {
             enumeration.dec_refs(self.z3_ctx);
         }
@@ -2704,6 +2723,10 @@ enum ReplayMode {
 
 impl<B> Drop for Solver<'_, B> {
     fn drop(&mut self) {
+        // 也覆盖 with_context 内由调用方构造的求解器。释放原生引用后可能已看不到压力。
+        if let Some(peak) = &self.ctx.peak_bytes {
+            peak.set(peak.get().max(memory_reclaim::estimated_bytes()));
+        }
         unsafe {
             Z3_solver_dec_ref(self.ctx.z3_ctx, self.z3_solver);
             if let Some(model) = self.stashed_model.take() {

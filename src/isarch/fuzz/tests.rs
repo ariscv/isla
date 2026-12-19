@@ -1,5 +1,15 @@
+use super::classifier::{with_campaign_classifier, Classification, TEST_SCAN};
 use super::*;
 use crate::isarch::isa::riscv::Riscv64Isa;
+use crate::isarch::{resident::ResidentPath, target::RV64};
+use isla_lib::{
+    bitvector::b64::B64,
+    error::ExecError,
+    executor::samples::{fast::FastFacts, profile, SamplePath},
+    ir::{SharedState, Symtab, Val},
+    smt::{checkpoint, smtlib::Exp, Config, Context, Solver},
+    source_loc::SourceLoc,
+};
 use rand::RngCore;
 use serde_json::{json, Value};
 
@@ -226,15 +236,6 @@ fn reconfirm_拒绝未经复核的见证和被篡改的写守卫() {
 
 #[test]
 fn 外部语料拒绝非法单值及联合不可达的见证() {
-    use crate::isarch::{resident::ResidentPath, target::RV64};
-    use isla_lib::{
-        bitvector::b64::B64,
-        error::ExecError,
-        executor::samples::{fast::FastFacts, SamplePath},
-        ir::{SharedState, Symtab, Val},
-        smt::{checkpoint, smtlib::Exp, Config, Context, Solver},
-        source_loc::SourceLoc,
-    };
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&context);
@@ -250,6 +251,7 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
         memory_guards: Default::default(),
     };
     let facts = [FastFacts::analyze(&path, &mut solver, &[]).unwrap()];
+    assert!(!facts[0].is_complete());
     let paths = [ResidentPath {
         clause_id: String::new(),
         signature: 123,
@@ -258,6 +260,9 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
         records: Vec::new().into(),
         pure_definitions: vec![],
     }];
+    assert_eq!(solver.transaction_depth(), 0);
+    drop(solver);
+    drop(context);
     let shared = SharedState::empty(Symtab::new());
     let mut sample = example_sample();
     sample.pre_memory.clear();
@@ -274,13 +279,12 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
     ] {
         sample.post_registers.insert("a".into(), json!({"bits":a}));
         sample.post_registers.insert("b".into(), json!({"bits":b}));
-        let mut solver_slot = Some(Solver::from_checkpoint(&context, paths[0].checkpoint.clone()));
+        let mut managed = isla_lib::smt::ManagedContext::new(Config::for_model());
         let result = super::classifier::classify_input(
             &sample,
             super::classifier::Classification::ExternalCorpus,
             &paths,
-            &context,
-            std::slice::from_mut(&mut solver_slot),
+            &mut managed,
             &facts,
             &shared,
             &RV64::default(),
@@ -294,7 +298,118 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
                 "{a}, {b}"
             );
         }
-        assert_eq!(solver.transaction_depth(), 0);
+    }
+
+    // 单路径在一批内只恢复一次检查点，快档和认证交替绑定不同的输入。
+    TEST_SCAN.set((0, 0, 0));
+    for round in 1..=2 {
+        with_campaign_classifier(&paths, &facts, &shared, &RV64::default(), |classify| {
+            for bit in ["0", "1", "0"] {
+                sample.pre_registers.insert("high".into(), json!({"bits":bit}));
+                for mode in [Classification::Fast, Classification::Certified] {
+                    let row = classify(&sample, mode).unwrap().unwrap();
+                    let value = row["sample"]["post_registers"]["a"]["bits"].as_str().unwrap();
+                    assert!(value.starts_with(bit));
+                    assert_eq!(TEST_SCAN.get(), (1, 1, round));
+                }
+            }
+        });
+        assert_eq!(TEST_SCAN.get(), (0, 1, round));
+    }
+
+    check_duplicate_paths(&sample, paths, facts, &shared);
+}
+
+#[test]
+fn 快档与认证档跨批次绑定确定的后态并逐路径释放求解器() {
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let loc = SourceLoc::unknown();
+    let input = solver.declare_bitvector(2, loc);
+    let high = solver.define_bitvector(Exp::Extract(1, 1, Box::new(Exp::Var(input))), loc);
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: [("x".into(), Val::Symbolic(input))].into(),
+        post: [("high".into(), Val::Symbolic(high))].into(),
+        register_write_guards: [("high".into(), Exp::Bool(true))].into(),
+        result: Val::Symbolic(high),
+        memory: vec![],
+        memory_guards: Default::default(),
+    };
+    let facts = FastFacts::analyze(&path, &mut solver, &[]).unwrap();
+    assert!(facts.is_complete());
+    let facts = [facts];
+    let paths = [ResidentPath {
+        clause_id: String::new(),
+        signature: 123,
+        checkpoint: checkpoint(&mut solver),
+        path,
+        records: Vec::new().into(),
+        pure_definitions: vec![],
+    }];
+    drop(solver);
+    drop(context);
+    let shared = SharedState::empty(Symtab::new());
+    let mut sample = example_sample();
+    sample.pre_memory.clear();
+    TEST_SCAN.set((0, 0, 0));
+    for (round, inputs) in [(1, [("00", "0"), ("10", "1")]), (2, [("01", "0"), ("11", "1")])] {
+        with_campaign_classifier(&paths, &facts, &shared, &RV64::default(), |classify| {
+            for (bits, expected) in inputs {
+                sample.pre_registers.insert("x".into(), json!({"bits":bits}));
+                profile::reset();
+                let fast = classify(&sample, Classification::Fast).unwrap().unwrap();
+                assert_eq!(profile::take()["fast_bind"].calls, 1);
+                assert_eq!(TEST_SCAN.get(), (1, 1, round));
+                let certified = classify(&sample, Classification::Certified).unwrap().unwrap();
+                assert_eq!(fast, certified);
+                assert_eq!(fast["sample"]["pre_registers"], json!({"x":{"bits":bits}}));
+                assert_eq!(fast["sample"]["post_registers"], json!({"high":{"bits":expected}}));
+                assert_eq!(fast["sample"]["result"], json!({"bits":expected}));
+                assert_eq!(TEST_SCAN.get(), (1, 1, round));
+            }
+        });
+        assert_eq!(TEST_SCAN.get(), (0, 1, round));
+    }
+    check_duplicate_paths(&sample, paths, facts, &shared);
+}
+
+fn check_duplicate_paths(
+    sample: &Sample,
+    paths: [ResidentPath<B64>; 1],
+    facts: [FastFacts; 1],
+    shared: &SharedState<B64>,
+) {
+    // 两条路径都接纳此输入。第二次判定必须在第一个求解器释放后进行。
+    let [first] = paths;
+    let second = ResidentPath {
+        clause_id: first.clause_id.clone(),
+        signature: 124,
+        checkpoint: first.checkpoint.clone(),
+        path: first.path.clone(),
+        records: first.records.clone(),
+        pure_definitions: first.pure_definitions.clone(),
+    };
+    let paths = [first, second];
+    let [fact] = facts;
+    let facts = [fact.clone(), fact];
+    let mut managed = isla_lib::smt::ManagedContext::new(Config::for_model());
+    for mode in [Classification::Fast, Classification::Certified, Classification::ExternalCorpus] {
+        TEST_SCAN.set((0, 0, 0));
+        let result =
+            super::classifier::classify_input(sample, mode, &paths, &mut managed, &facts, shared, &RV64::default());
+        assert!(
+            matches!(result, Err(ExecError::Type(message, _)) if message == format!("输入 {} 被多条路径接纳", sample.sample_id))
+        );
+        assert_eq!(TEST_SCAN.get(), (0, 1, 2));
+        TEST_SCAN.set((0, 0, 0));
+        with_campaign_classifier(&paths, &facts, shared, &RV64::default(), |classify| {
+            assert!(
+                matches!(classify(sample, mode), Err(ExecError::Type(message, _)) if message == format!("输入 {} 被多条路径接纳", sample.sample_id))
+            );
+        });
+        assert_eq!(TEST_SCAN.get(), (0, 1, 2));
     }
 }
 

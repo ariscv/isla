@@ -306,7 +306,8 @@ pub fn apply_sdmodel_mutation(
                 let (addr, op_name) = match rng.next_u64() % 3 {
                     0 => {
                         let offset = *pick_from(SD_MISALIGNED_OFFSETS, rng);
-                        let anchor = cur.filter(|&v| v >= mem_profile.ram_base).unwrap_or(mem_profile.default_anchor) & !0x7u64;
+                        let anchor =
+                            cur.filter(|&v| v >= mem_profile.ram_base).unwrap_or(mem_profile.default_anchor) & !0x7u64;
                         let target_base = anchor.wrapping_add(offset).wrapping_sub(decoded.mem_imm as u64);
                         (target_base, "mem_misaligned")
                     }
@@ -320,7 +321,8 @@ pub fn apply_sdmodel_mutation(
                     }
                     _ => {
                         let offset = *pick_from(SD_MISALIGNED_OFFSETS, rng);
-                        let target_base = mem_profile.default_anchor.wrapping_add(offset).wrapping_sub(decoded.mem_imm as u64);
+                        let target_base =
+                            mem_profile.default_anchor.wrapping_add(offset).wrapping_sub(decoded.mem_imm as u64);
                         (target_base, "mem_misaligned")
                     }
                 };
@@ -350,7 +352,8 @@ pub fn apply_sdmodel_mutation(
             }
             let mut targets = Vec::new();
             for cand in [decoded.rs1.as_deref(), decoded.rs2.as_deref()].into_iter().flatten() {
-                if matches!(isa.classify_register(cand), Some((RegBank::Fpr, _))) && !targets.iter().any(|r| r == cand) {
+                if matches!(isa.classify_register(cand), Some((RegBank::Fpr, _))) && !targets.iter().any(|r| r == cand)
+                {
                     targets.push(cand.to_owned());
                 }
             }
@@ -790,7 +793,9 @@ mod tests {
         for _ in 0..16 {
             let mut s = sample_with_insn("zDIV", div_enc);
             let ops = apply_sdmodel_mutation(&mut s, &isa, &mut rng, true);
-            assert!(matches!(s.terminal, Terminal::SailException { ref throw_location } if throw_location == "hardware_only"));
+            assert!(
+                matches!(s.terminal, Terminal::SailException { ref throw_location } if throw_location == "hardware_only")
+            );
             assert!(ops.as_array().is_some_and(|a| !a.is_empty()));
             let state = label_sample_state(&s, &isa);
             assert_eq!(state.opcode_class, "div_rem");

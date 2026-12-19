@@ -274,22 +274,14 @@ SECTIONS {{
             );
             let verilator_cov = request.feedback.enabled("verilator_cov");
             let always_dump = crate::isarch::fuzz::difftest::env_flag_enabled("ISLA_ALWAYS_DUMP_COV");
-            let coverage_dump = (self.verilator_coverage
-                && matches!(self.host, EmuHost::Local)
-                && (verilator_cov || always_dump))
-            .then(|| directory.join("coverage.dat"));
+            let coverage_dump =
+                (self.verilator_coverage && matches!(self.host, EmuHost::Local) && (verilator_cov || always_dump))
+                    .then(|| directory.join("coverage.dat"));
             if verilator_cov {
                 coverage_file.clone_from(&coverage_dump);
             }
-            let probe = host::run(
-                &self.host,
-                &self.settings,
-                built,
-                &self.files,
-                directory,
-                stop,
-                coverage_dump.as_deref(),
-            )?;
+            let probe =
+                host::run(&self.host, &self.settings, built, &self.files, directory, stop, coverage_dump.as_deref())?;
             let mut evidence = probe.outcome.evidence().as_object().unwrap().clone();
             let log_path = directory.join("difftest.log");
             evidence.extend(
@@ -365,10 +357,7 @@ SECTIONS {{
                         && observation.status == RunStatus::Completed
                         && observation.dut.failed_check.is_none()
                         && observation.reference.failed_check.is_none()
-                        && matches!(
-                            observation.dut.outcome,
-                            super::super::observation::ObservedSideOutcome::Retired
-                        )
+                        && matches!(observation.dut.outcome, super::super::observation::ObservedSideOutcome::Retired)
                         && matches!(
                             observation.reference.outcome,
                             super::super::observation::ObservedSideOutcome::Retired
@@ -1001,14 +990,9 @@ pub(super) mod observe {
         if classified["limit"] == true {
             dut = SideObservation::new(dut_name, ObservedSideOutcome::Hang);
         } else if classified["assertion"] == true {
-            let detail = classified["assertion_detail"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("dut assertion failure");
-            dut = SideObservation::new(
-                dut_name,
-                ObservedSideOutcome::AssertionCrash { reason: detail.into() },
-            );
+            let detail =
+                classified["assertion_detail"].as_str().filter(|s| !s.is_empty()).unwrap_or("dut assertion failure");
+            dut = SideObservation::new(dut_name, ObservedSideOutcome::AssertionCrash { reason: detail.into() });
         } else if classified["abort"] == true {
             let ansi = Regex::new(r"\x1b\[[0-9;]*m").unwrap();
             let log = ansi.replace_all(log, "");

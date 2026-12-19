@@ -191,7 +191,9 @@ mod tests {
         parent.pre_registers.insert("x2".into(), write_bitvec(0x1234, 64, false));
         match mutate_generic_concrete(&parent, &isa, &mut rng) {
             GenericMutationResult::Mutated(mutated, ops) => {
-                assert!(matches!(mutated.terminal, Terminal::SailException { ref throw_location } if throw_location == "hardware_only"));
+                assert!(
+                    matches!(mutated.terminal, Terminal::SailException { ref throw_location } if throw_location == "hardware_only")
+                );
                 assert!(ops.as_array().is_some_and(|a| !a.is_empty()));
             }
             GenericMutationResult::Unmutable => panic!("应成功变异"),

@@ -475,8 +475,9 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
     let entries = classes.iter().map(|(identity, (_, id))| (*id, identity.clone())).collect();
     let directory = Directory { classes, entries };
     if shared_signature {
+        let mut managed = ManagedContext::new(Config::new());
         for _ in 0..2 {
-            super::super::dag::export(&paths, &context, &shared, &options.output);
+            super::super::dag::export(&paths, &mut managed, &shared, &options.output);
         }
         let manifest: Value =
             serde_json::from_reader(std::fs::File::open(options.output.join("dag-manifest.json")).unwrap()).unwrap();
@@ -1724,9 +1725,8 @@ fn sdmodel_hardware_only_entries_are_excluded_from_smt_parent_selection() {
     }
     #[cfg(not(feature = "fuzz-drvfuzz"))]
     {
-        sd_sample.terminal = isla_lib::executor::samples::Terminal::SailException {
-            throw_location: "hardware_only".to_owned(),
-        };
+        sd_sample.terminal =
+            isla_lib::executor::samples::Terminal::SailException { throw_location: "hardware_only".to_owned() };
         sd_sample.result = serde_json::Value::Null;
         sd_sample.ret_val.clear();
         sd_sample.post_registers.clear();

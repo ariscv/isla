@@ -2,8 +2,8 @@
 use super::{
     sample::{
         bits, csr_value, decode_trap, effective_data_privilege, instruction_csr, instruction_encoding, is_canonical,
-        EncodingError,
-        memory, privilege, pte_address, pte_ppn, read_word, register_index, scalar_access, ScalarAccess, CSR_REGISTERS,
+        memory, privilege, pte_address, pte_ppn, read_word, register_index, scalar_access, EncodingError, ScalarAccess,
+        CSR_REGISTERS,
     },
     Privilege, RiscvPte, RiscvReplayConfig, ValueCoverage,
 };

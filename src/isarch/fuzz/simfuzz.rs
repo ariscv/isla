@@ -451,9 +451,7 @@ pub fn apply_simfuzz_block_mutation(
                 let new_word = mutated_stream[cursor];
                 cursor += 1;
                 if new_word as u64 != old_bits {
-                    sample
-                        .pre_registers
-                        .insert("$encoding".to_owned(), write_bitvec(new_word as u64, width, wrapped));
+                    sample.pre_registers.insert("$encoding".to_owned(), write_bitvec(new_word as u64, width, wrapped));
                     ops.push(json!({
                         "simfuzz_encoding": true,
                         "old": format!("0x{:08x}", old_bits as u32),
@@ -579,10 +577,7 @@ impl SimFuzzTracker {
             let class_max = class_idx
                 .and_then(|c| self.per_class.get(&c))
                 .map(|st| {
-                    st.anchors
-                        .iter()
-                        .map(|anchor| corpus_block_similarity(&block, anchor, isa))
-                        .fold(0.0_f64, f64::max)
+                    st.anchors.iter().map(|anchor| corpus_block_similarity(&block, anchor, isa)).fold(0.0_f64, f64::max)
                 })
                 .unwrap_or(0.0);
             if class_max > 0.0 {
@@ -595,8 +590,7 @@ impl SimFuzzTracker {
             }
         };
 
-        let is_novel = !block.is_empty()
-            && (self.global_anchors.is_empty() || max_sim < self.threshold);
+        let is_novel = !block.is_empty() && (self.global_anchors.is_empty() || max_sim < self.threshold);
 
         self.sum_max_similarity += max_sim;
         let dissim = (1.0 - max_sim).clamp(0.0, 1.0);
@@ -667,11 +661,7 @@ impl SimFuzzTracker {
 
     /// Telemetry snapshot written to `feedback-summary.json`.
     pub fn telemetry_json(&self, mode: SimFuzzMode) -> Value {
-        let mean_max_sim = if self.evaluated == 0 {
-            0.0
-        } else {
-            self.sum_max_similarity / self.evaluated as f64
-        };
+        let mean_max_sim = if self.evaluated == 0 { 0.0 } else { self.sum_max_similarity / self.evaluated as f64 };
         json!({
             "simfuzz_mode": mode.as_str(),
             "simfuzz_threshold": self.threshold,
@@ -831,7 +821,9 @@ mod tests {
         assert_eq!(after[1], jalr, "CTI instruction must never be mutated");
         assert_ne!(after[0], addi, "non-CTI primary instruction must mutate");
 
-        assert!(matches!(sample.terminal, Terminal::SailException { ref throw_location } if throw_location == "hardware_only"));
+        assert!(
+            matches!(sample.terminal, Terminal::SailException { ref throw_location } if throw_location == "hardware_only")
+        );
         assert!(sample.post_registers.is_empty());
     }
 

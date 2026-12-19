@@ -838,10 +838,7 @@ impl<B: BV> MergeEnumeration<'_, B> {
                         let sample_seed = witness_seed.map(|seed| {
                             crate::smt::sample_witness_seed(seed, self.signature, class_id, solution_count)
                         });
-                        let mut solver_config = crate::smt::Config::new();
-                        if sample_seed.is_some() {
-                            solver_config.solver_options = Default::default();
-                        }
+                        let solver_config = crate::smt::Config::for_sample(sample_seed.is_some());
                         let context = crate::smt::Context::new(solver_config);
                         let mut representative_solver = match sample_seed {
                             Some(seed) => Solver::new_for_randomized_witness(&context, seed),

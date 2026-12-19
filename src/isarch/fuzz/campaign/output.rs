@@ -311,11 +311,8 @@ impl<'a> CampaignOutput<'a> {
                 || ("initial", format!("initial:{}", sample.sample_id)),
                 |&(origin, input_id)| (origin, input_id.to_owned()),
             );
-            let slots = if shadow_enabled {
-                crate::isarch::fuzz::shadow::flush_slots(sample, replay_isa)
-            } else {
-                None
-            };
+            let slots =
+                if shadow_enabled { crate::isarch::fuzz::shadow::flush_slots(sample, replay_isa) } else { None };
             let smt_parent_eligible = !super::is_hardware_only_sample(sample);
             entries[index].push(CorpusEntry::new(sample.clone(), input_id, origin, slots, smt_parent_eligible));
         }

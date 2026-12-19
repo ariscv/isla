@@ -1893,10 +1893,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                 samples.resident_batch_size,
             );
         } else if samples.writer.is_some() || samples.checker.is_some() {
-            let mut config = Config::new();
-            if judge_candidates {
-                config.solver_options = Default::default();
-            }
+            let config = Config::for_sample(judge_candidates);
             let context = Context::new(config);
             for path in paths {
                 if isla_lib::executor::program_control::reason().is_some() {
@@ -2327,8 +2324,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                             pure_definitions: frame.pure_definitions().to_vec(),
                         };
                         if let Some(checker) = &samples.checker {
-                            let mut config = Config::new();
-                            config.solver_options = Default::default();
+                            let config = Config::for_sample(true);
                             let context = Context::new(config);
                             let mut judge = Solver::from_checkpoint(&context, resident.checkpoint.clone());
                             checker

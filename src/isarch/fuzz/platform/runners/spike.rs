@@ -709,10 +709,7 @@ pub(super) fn parse_hardware_evidence(log: &str) -> Option<Vec<u64>> {
         return None;
     }
     if let Some(sparse) = record.strip_prefix('S') {
-        if sparse.len() < 4
-            || (sparse.len() - 4) % 20 != 0
-            || !sparse.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
+        if sparse.len() < 4 || (sparse.len() - 4) % 20 != 0 || !sparse.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
         let count = usize::from_str_radix(&sparse[..4], 16).ok()?;
@@ -1296,9 +1293,8 @@ pub(super) fn decode_exit(log: &str, stderr: &str, status: i64, backend: Backend
     static SPIKE_EXIT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)^\*\*\* (FAILED) \*\*\* \(tohost = (\d+)\)\r?$").unwrap());
     let assertion = assertion_regex();
-    static RUNTIME_ERROR: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)^[ \t]*(?:\[[0-9]+\][ \t]+)?%Error(?:-[A-Z][A-Z0-9_]*)?:").unwrap()
-    });
+    static RUNTIME_ERROR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^[ \t]*(?:\[[0-9]+\][ \t]+)?%Error(?:-[A-Z][A-Z0-9_]*)?:").unwrap());
     if matches!(backend, Backend::Ara)
         && log.lines().any(|line| {
             line.starts_with("Simulation timeout of ") && line.ends_with(" cycles reached, shutting down simulation.")

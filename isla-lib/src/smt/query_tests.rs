@@ -6569,3 +6569,49 @@ fn compound_branch_repairs_an_unsatisfied_term_after_a_wide_guard() {
         solver.rollback_transaction(tx);
     });
 }
+
+#[test]
+fn managed_context_releases_on_program_stop() {
+    in_default_process("managed_context_releases_on_program_stop", || {
+        use crate::executor::program_control::{self, CheckScope, ProgramControl};
+        let control = ProgramControl::install();
+        let checks = CheckScope::enter(true);
+        let (created, dropped) = TEST_CONTEXT_LIFETIMES.get();
+        let mut managed = ManagedContext::new(Config::new());
+        let result = managed.with_solver(&Checkpoint::<B64>::new(), |_| {
+            program_control::cancel_internal();
+            if program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(ExecError::ProgramStopped)));
+        assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (created + 1, dropped + 1));
+        drop(checks);
+        drop(control);
+    });
+}
+
+#[test]
+fn run_scopes_进程停止后释放且不再创建上下文() {
+    in_default_process("run_scopes_进程停止后释放且不再创建上下文", || {
+        use crate::executor::program_control::{self, CheckScope, ProgramControl};
+        let control = ProgramControl::install();
+        let checks = CheckScope::enter(true);
+        let mut managed = ManagedContext::new(Config::new());
+        let (created, dropped) = TEST_CONTEXT_LIFETIMES.get();
+        let result = managed.run_scopes::<()>(|ctx, budget| {
+            assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (created + 1, dropped));
+            let solver = Solver::<B64>::new(ctx);
+            assert!(!budget.record_job());
+            program_control::cancel_internal();
+            drop(solver);
+            ScopeAction::Recycle
+        });
+        assert_eq!(result, None);
+        assert_eq!(managed.run_scopes::<()>(|_, _| panic!("停止后不应进入回调")), None);
+        assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (created + 1, dropped + 1));
+        drop(checks);
+        drop(control);
+    });
+}
