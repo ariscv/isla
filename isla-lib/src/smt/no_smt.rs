@@ -776,6 +776,47 @@ mod tests {
     }
 
     #[test]
+    fn choice_fold_reuses_shared_prefix_across_distinct_roots() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let prefix = shared_choice_predicate(&ctx, 128);
+        for iteration in 0..32 {
+            let guard = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+            let test = solver.translate_exp(&Exp::Var(guard));
+            let mut root = prefix.mk_and(&test);
+            assert_eq!(root.structural_bool(), None);
+            assert_eq!(root.z3_ast, test.z3_ast);
+            assert_eq!(rewrite::choice::CHOICE_COMPARISONS.get(), if iteration == 0 { 389 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn choice_fold_preserves_join_when_a_symbol_is_rebound_and_rolled_back() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let guard = solver.declare_const(Ty::Bool, info);
+        let bits = |n| Exp::Bits64(B64::new(n, 8));
+        let value = solver.define_const(bits(1), info);
+        let joined = Exp::Ite(Box::new(Exp::Var(guard)), Box::new(Exp::Var(value)), Box::new(bits(2)));
+        let predicate = Exp::Eq(Box::new(joined), Box::new(bits(0)));
+        let prefix = shared_choice_predicate(&ctx, 16);
+        let check = |solver: &Solver<'_, B64>| {
+            let mut result = prefix.mk_and(&solver.translate_exp(&predicate));
+            let truth = result.structural_bool();
+            (truth, result.z3_ast == solver.translate_exp(&Exp::Var(guard)).z3_ast)
+        };
+        assert_eq!(check(&solver), (Some(false), false));
+        let tx = solver.start_transaction_with_guard(Some(Exp::Var(guard)));
+        solver.add(Def::DefineConst(value, bits(0)));
+        assert_eq!(check(&solver), (None, true));
+        solver.rollback_transaction(tx);
+        assert_eq!(check(&solver), (Some(false), false));
+    }
+
+    #[test]
     fn structural_bool_rejects_choice_unequal_to_itself_plus_zero() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());

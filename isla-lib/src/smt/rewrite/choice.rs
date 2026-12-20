@@ -7,7 +7,35 @@ use ahash::AHashMap;
 
 #[cfg(test)]
 thread_local! {
+    static VISITED_NODES: Cell<usize> = const { Cell::new(0) };
     pub(in crate::smt) static CHOICE_COMPARISONS: Cell<usize> = const { Cell::new(0) };
+}
+
+// 只复用分配等式这一步。键是本上下文中不可变的原生子式，不含符号编号、
+// 活动臂或路径事实。整根保活所有输入，避免给内部 ITE 逐个加引用影响原生化简。
+#[derive(Default)]
+pub(in crate::smt) struct ChoiceFolds {
+    entries: AHashMap<Z3_ast, Z3_ast>,
+    roots: VecDeque<(Z3_ast, Vec<Z3_ast>)>,
+}
+
+impl ChoiceFolds {
+    fn evict(&mut self, z3: Z3_context) {
+        let (root, nodes) = self.roots.pop_front().unwrap();
+        for node in nodes {
+            let output = self.entries.remove(&node).unwrap();
+            if node != output {
+                unsafe { Z3_dec_ref(z3, output) };
+            }
+        }
+        unsafe { Z3_dec_ref(z3, root) };
+    }
+
+    pub(in crate::smt) fn clear(&mut self, z3: Z3_context) {
+        while !self.roots.is_empty() {
+            self.evict(z3);
+        }
+    }
 }
 
 impl<'ctx> Ast<'ctx> {
@@ -23,7 +51,10 @@ impl<'ctx> Ast<'ctx> {
 
     unsafe fn fold_choice_equalities(&self) -> Option<Self> {
         #[cfg(test)]
-        CHOICE_COMPARISONS.set(0);
+        {
+            CHOICE_COMPARISONS.set(0);
+            VISITED_NODES.set(0);
+        }
         let ctx = self.ctx;
         let z3 = ctx.z3_ctx;
         let interruptible = crate::executor::program_control::active() || z3_timeout::partition_active();
@@ -31,7 +62,10 @@ impl<'ctx> Ast<'ctx> {
         let mut outputs = AHashMap::<Z3_ast, Option<Self>>::new();
         let mut folded_targets = AHashMap::new();
         let mut equalities = AHashMap::new();
-        let mut pending = vec![(self.z3_ast, false)];
+        let mut cache = ctx.choice_folds.borrow_mut();
+        let mut completed = Vec::new();
+        let mut pending = vec![(self.z3_ast, None)];
+        let mut children = Vec::new();
         let mut args = Vec::new();
         let literal = |node| {
             is_bitvector_numeral(z3, node) || is_enum_member_raw(z3, node) || Z3_get_bool_value(z3, node) != Z3_L_UNDEF
@@ -57,23 +91,38 @@ impl<'ctx> Ast<'ctx> {
             if interruptible && z3_timeout::rewrite_stopped() {
                 return None;
             }
-            if !ready && outputs.contains_key(&node) {
+            let Some((start, before)) = ready else {
+                if outputs.contains_key(&node) {
+                    continue;
+                }
+                if let Some(&output) = cache.entries.get(&node) {
+                    outputs.insert(node, (node != output).then(|| owned_ast(ctx, output)));
+                    continue;
+                }
+                if !Z3_is_app(z3, node) {
+                    continue;
+                }
+                let app = ast_as_app_unchecked(z3, node);
+                let count = Z3_get_app_num_args(z3, app);
+                if count != 0 {
+                    let start = children.len();
+                    children.extend((0..count).map(|i| Z3_get_app_arg(z3, app, i)));
+                    pending.push((node, Some((start, outputs.len()))));
+                    pending.extend(children[start..].iter().map(|&child| (child, None)));
+                }
                 continue;
+            };
+            #[cfg(test)]
+            VISITED_NODES.set(VISITED_NODES.get() + 1);
+            // 略过小子树，优先留下能截断深层遍历的节点。
+            if outputs.len() - before >= 8 {
+                completed.push(node);
             }
-            let Some((app, kind)) = application(z3, node) else { continue };
-            let count = Z3_get_app_num_args(z3, app);
-            if count == 0 {
-                continue;
-            }
-            let children = (0..count).map(|i| Z3_get_app_arg(z3, app, i));
-            if !ready {
-                pending.push((node, true));
-                pending.extend(children.map(|child| (child, false)));
-                continue;
-            }
+            let kind = decl_kind_raw(z3, Z3_get_app_decl(z3, ast_as_app_unchecked(z3, node)));
+            let count = (children.len() - start) as u32;
             args.clear();
             let mut changed = false;
-            for child in children {
+            for child in children.drain(start..) {
                 let arg = outputs.get(&child).and_then(Option::as_ref).map_or(child, |a| a.z3_ast);
                 changed |= arg != child;
                 args.push(arg);
@@ -142,6 +191,51 @@ impl<'ctx> Ast<'ctx> {
             });
             outputs.insert(node, result);
         }
+        // 完整结束才发布。超大输入保留后序末段，靠近根的命中能跳过整个前缀。
+        const MAX_ENTRIES: usize = 16_384;
+        if !completed.is_empty() {
+            if completed.len() > MAX_ENTRIES {
+                completed = completed.split_off(completed.len() - MAX_ENTRIES);
+            }
+            while cache.entries.len() + completed.len() > MAX_ENTRIES {
+                cache.evict(z3);
+            }
+            Z3_inc_ref(z3, self.z3_ast);
+            for &node in &completed {
+                let output = outputs[&node].as_ref().map_or(node, |ast| ast.z3_ast);
+                if node != output {
+                    Z3_inc_ref(z3, output);
+                }
+                assert!(cache.entries.insert(node, output).is_none());
+            }
+            cache.roots.push_back((self.z3_ast, completed));
+        }
         Some(outputs.remove(&self.z3_ast).flatten().unwrap_or_else(|| self.clone()))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn choice_fold_evicts_whole_roots_and_skips_unchanged_subtrees() {
+    let ctx = Context::new(Config::new());
+    let truth = Ast::mk_bool(&ctx, true);
+    let mut chain = truth.clone();
+    for _ in 0..16_400 {
+        chain = chain.mk_and(&truth);
+    }
+    let fold = |term: &Ast| unsafe { term.fold_choice_equalities().map(|result| result.z3_ast) };
+    assert_eq!(fold(&chain), Some(chain.z3_ast));
+    assert_eq!(ctx.choice_folds.borrow().entries.len(), 16_384);
+    let next = chain.mk_and(&truth);
+    assert_eq!(fold(&next), Some(next.z3_ast));
+    assert_eq!(VISITED_NODES.get(), 1);
+
+    let mut other = Ast::mk_bool(&ctx, false);
+    for _ in 0..12 {
+        other = other.mk_and(&truth);
+    }
+    assert_eq!(fold(&other), Some(other.z3_ast));
+    assert_eq!(ctx.choice_folds.borrow().entries.len(), 4);
+    assert_eq!(fold(&next), Some(next.z3_ast));
+    assert_eq!(VISITED_NODES.get(), 16_401);
 }

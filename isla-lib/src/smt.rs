@@ -1570,6 +1570,7 @@ pub struct Context {
     join_selectors: RefCell<HashMap<Z3_ast, usize>>,
     arm_entry_generation: Cell<usize>,
     structural_bools: RefCell<no_smt::StructuralBoolCache>,
+    choice_folds: RefCell<rewrite::choice::ChoiceFolds>,
     small_simplifications: RefCell<rewrite::SmallSimplifications>,
     sat_decl_kind_check: std::cell::OnceCell<()>,
     lowered_terms: RefCell<rewrite::narrow::LoweredTerms>,
@@ -1628,6 +1629,7 @@ impl Context {
                 join_selectors: RefCell::default(),
                 arm_entry_generation: Cell::new(0),
                 structural_bools: RefCell::default(),
+                choice_folds: RefCell::default(),
                 small_simplifications: RefCell::default(),
                 sat_decl_kind_check: std::cell::OnceCell::new(),
                 lowered_terms: RefCell::default(),
@@ -1658,6 +1660,7 @@ impl Drop for Context {
             enumeration.dec_refs(self.z3_ctx);
         }
         self.structural_bools.get_mut().clear(self.z3_ctx);
+        self.choice_folds.get_mut().clear(self.z3_ctx);
         self.small_simplifications.get_mut().clear(self.z3_ctx);
         self.lowered_terms.get_mut().clear(self.z3_ctx);
         unsafe { Z3_del_context(self.z3_ctx) }
