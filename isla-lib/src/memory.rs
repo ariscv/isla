@@ -1294,6 +1294,28 @@ pub fn smt_address_constraint<B: BV>(
         })
 }
 
+/// 过滤空区间、按起点排序，并将相邻或重叠的半开区间 `[start, end)` 合并为最少数量。
+fn coalesce_ranges(ranges: impl Iterator<Item = (u64, u64)>) -> Vec<(u64, u64)> {
+    let mut sorted: Vec<(u64, u64)> = ranges.filter(|(start, end)| start < end).collect();
+    if sorted.len() <= 1 {
+        return sorted;
+    }
+    sorted.sort_unstable_by_key(|&(start, end)| (start, end));
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(sorted.len());
+    for (start, end) in sorted {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                if end > last.1 {
+                    last.1 = end;
+                }
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
 /// 排除每个实际访问的字节，包括按地址位宽相加回绕后的字节。
 /// 使用模距离表达逐字节重叠条件，不随 bytes 增长约束规模。
 /// 区域仍按低 64 位地址匹配；没有排除区域时不加约束。
@@ -1337,6 +1359,10 @@ fn smt_disjoint_ranges<'a, B: BV>(
     if bytes == 0 {
         return Some(Bool(true));
     }
+    let coalesced = coalesce_ranges(ranges.map(|r| (r.start, r.end)));
+    if coalesced.is_empty() {
+        return Some(Bool(true));
+    }
     let addr_var = match address {
         Var(v) => *v,
         _ => solver.define_const(address.clone(), SourceLoc::unknown()),
@@ -1345,20 +1371,44 @@ fn smt_disjoint_ranges<'a, B: BV>(
     assert!(addr_size > 0, "排除检查地址位宽必须为正");
     let cmp_size = addr_size.min(Address::BITS);
     let addr_exp = project_address(Var(addr_var), addr_size, cmp_size);
-    let mut allowed = Bool(true);
-    for range in ranges {
-        let Some(in_range) = region_range_constraint(range, &addr_exp, cmp_size) else { continue };
-        let distance = Bvsub(Box::new(bits64(range.start, cmp_size)), Box::new(addr_exp.clone()));
-        // 起点在区域内，或某个字节回绕后首先触到区域起点。
-        let close = if u128::from(bytes) >= (1u128 << cmp_size) {
-            Bool(true)
+    let domain_end = 1u128 << cmp_size;
+    let bytes_u128 = u128::from(bytes);
+    let mut allowed: Option<Exp<Sym>> = None;
+    for (start, end) in coalesced {
+        let clause = if start == 0 {
+            // [0, end) 区间：排除起点落入 [0, end) 以及 addr + bytes 回绕触碰 0 的地址。
+            if u128::from(end) >= domain_end || bytes_u128 >= domain_end {
+                return Some(Bool(false));
+            }
+            let lower = Bvuge(Box::new(addr_exp.clone()), Box::new(bits64(end, cmp_size)));
+            if bytes == 1 {
+                lower
+            } else {
+                let max_valid = domain_end - bytes_u128;
+                if u128::from(end) > max_valid {
+                    return Some(Bool(false));
+                }
+                let upper = Bvule(Box::new(addr_exp.clone()), Box::new(bits64(max_valid as u64, cmp_size)));
+                And(Box::new(lower), Box::new(upper))
+            }
         } else {
-            Bvult(Box::new(distance), Box::new(bits64(u64::from(bytes), cmp_size)))
+            let range = start..end;
+            let Some(in_range) = region_range_constraint(&range, &addr_exp, cmp_size) else { continue };
+            if bytes_u128 >= domain_end {
+                return Some(Bool(false));
+            }
+            let distance = Bvsub(Box::new(bits64(start, cmp_size)), Box::new(addr_exp.clone()));
+            // 起点在区域内，或某个字节回绕后首先触到区域起点。
+            let close = Bvult(Box::new(distance), Box::new(bits64(u64::from(bytes), cmp_size)));
+            let overlap = Or(Box::new(in_range), Box::new(close));
+            Not(Box::new(overlap))
         };
-        let overlap = Or(Box::new(in_range), Box::new(close));
-        allowed = And(Box::new(allowed), Box::new(Not(Box::new(overlap))));
+        allowed = Some(match allowed {
+            None => clause,
+            Some(acc) => And(Box::new(acc), Box::new(clause)),
+        });
     }
-    Some(allowed)
+    Some(allowed.unwrap_or(Bool(true)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2139,6 +2189,94 @@ mod tests {
             WriteOpts::default(),
         );
         assert!(matches!(forced_res, Err(ExecError::Dead)));
+    }
+
+    #[test]
+    fn coalesce_ranges_过滤空区间并合并相邻或重叠区间() {
+        assert_eq!(coalesce_ranges(std::iter::empty()), Vec::<(u64, u64)>::new());
+        assert_eq!(coalesce_ranges([(0x100, 0x100), (0x200, 0x100)].into_iter()), Vec::<(u64, u64)>::new());
+        assert_eq!(
+            coalesce_ranges(
+                [
+                    (0x3000, 0x4000),
+                    (0x0, 0x1000),
+                    (0x1000, 0x2000),
+                    (0x1800, 0x3000),
+                    (0x6000, 0x7000),
+                    (0x6000, 0x6000),
+                ]
+                .into_iter()
+            ),
+            vec![(0x0, 0x4000), (0x6000, 0x7000)]
+        );
+    }
+
+    #[test]
+    fn 六段相邻排除区域合并为单区间约束且边界语义完全等价() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let loc = SourceLoc::unknown();
+        let addr = solver.declare_bitvector(64, loc);
+        let addr_exp = Exp::Var(addr);
+
+        let raw_ranges =
+            [0x2000..0x3000, 0x0000..0x1000, 0x5000..0x6000, 0x1000..0x2000, 0x4000..0x5000, 0x3000..0x4000];
+        let regions: Vec<Region<B64>> = raw_ranges.iter().cloned().map(Region::Excluded).collect();
+
+        // bytes = 1：合并为单条无符号比较 bvuge(addr, 0x6000)。
+        let single_byte = smt_excluded_constraint(&regions, &addr_exp, 1, &mut solver).unwrap();
+        assert_eq!(single_byte, Exp::Bvuge(Box::new(Exp::Var(addr)), Box::new(bits64(0x6000, 64))));
+
+        // bytes = 4：合并为单区间上下界（防止 addr + 4 回绕命中 0）。
+        let four_bytes = smt_excluded_constraint(&regions, &addr_exp, 4, &mut solver).unwrap();
+        assert_eq!(
+            four_bytes,
+            Exp::And(
+                Box::new(Exp::Bvuge(Box::new(Exp::Var(addr)), Box::new(bits64(0x6000, 64)))),
+                Box::new(Exp::Bvule(Box::new(Exp::Var(addr)), Box::new(bits64(u64::MAX - 3, 64)))),
+            )
+        );
+
+        // 与未合并原公式在全 64 位地址空间 100% 逻辑等价，并核验关键边界地址。
+        for bytes in [1u32, 4, 8] {
+            let merged = smt_excluded_constraint(&regions, &addr_exp, bytes, &mut solver).unwrap();
+            let mut unmerged = Exp::Bool(true);
+            for range in &raw_ranges {
+                let in_range = region_range_constraint(range, &addr_exp, 64).unwrap();
+                let distance = Exp::Bvsub(Box::new(bits64(range.start, 64)), Box::new(addr_exp.clone()));
+                let close = Exp::Bvult(Box::new(distance), Box::new(bits64(u64::from(bytes), 64)));
+                let overlap = Exp::Or(Box::new(in_range), Box::new(close));
+                unmerged = Exp::And(Box::new(unmerged), Box::new(Exp::Not(Box::new(overlap))));
+            }
+            let diff = Exp::Neq(Box::new(merged.clone()), Box::new(unmerged));
+            assert_eq!(solver.check_sat_with(&diff, loc), SmtResult::Unsat, "bytes={bytes} 合并前后必须逻辑等价");
+
+            let max_valid = ((1u128 << 64) - u128::from(bytes)) as u64;
+            let boundary_cases = [
+                (0u64, SmtResult::Unsat),
+                (0x5fff, SmtResult::Unsat),
+                (0x6000, SmtResult::Sat),
+                (max_valid, SmtResult::Sat),
+                (u64::MAX, if bytes == 1 { SmtResult::Sat } else { SmtResult::Unsat }),
+            ];
+            for (candidate, expected) in boundary_cases {
+                let probe = Exp::And(
+                    Box::new(merged.clone()),
+                    Box::new(Exp::Eq(Box::new(addr_exp.clone()), Box::new(bits64(candidate, 64)))),
+                );
+                assert_eq!(
+                    solver.check_sat_with(&probe, loc),
+                    expected,
+                    "bytes={bytes}, addr={candidate:#x} 边界判定不符"
+                );
+            }
+        }
+
+        // 写侧排除约束同时合并相邻的 Excluded 与 SymbolicCode。
+        let write_regions = vec![Region::<B64>::Excluded(0x0..0x1000), Region::<B64>::SymbolicCode(0x1000..0x2000)];
+        let write_single = smt_write_excluded_constraint(&write_regions, &addr_exp, 1, &mut solver).unwrap();
+        assert_eq!(write_single, Exp::Bvuge(Box::new(Exp::Var(addr)), Box::new(bits64(0x2000, 64))));
     }
 }
 
