@@ -2103,38 +2103,9 @@ fn rematerialized_early_trap_certifies_in_place_without_full_scan() {
     assert!(rematerialized);
     evolved.shadow = Some(spec);
 
-    // 1. 原地单路径认证必须通过，且仅在目标 ResidentPath 上求解，不扫描其余路径。
-    let (row, certified) = match certify_rematerialized_on_path(
-        trap_resident,
-        &evolved,
-        &shared,
-        &target,
-        &mut ctx,
-        Duration::from_secs(5),
-    ) {
-        RematerializeCertifyOutcome::Certified(row, sample) => (row, sample),
-        RematerializeCertifyOutcome::Rejected(reason) => panic!("期望原地单路径认证通过，实际被拒：{reason}"),
-        RematerializeCertifyOutcome::Unknown => panic!("期望原地单路径认证通过，实际返回 Unknown"),
-        RematerializeCertifyOutcome::Cancelled => panic!("期望原地单路径认证通过，实际返回 Cancelled"),
-    };
-    assert_eq!(certified.clause_id, "zLOAD");
-    assert_eq!(certified.path_signature, 105);
-    assert_eq!(row["clause_id"], json!("zLOAD"));
-    assert_eq!(row["guard_unique"], json!(true));
-    assert_eq!(row["post_unique"], json!(true));
-    let cert_rd = certified.pre_registers["$instruction"]["value"]["struct"]["rd"]["bits"].as_str().unwrap();
-    let cert_enc = certified.pre_registers["$encoding"]["bits"].as_str().unwrap();
-    assert_ne!(cert_rd, "00000");
-    assert_eq!(&cert_enc[20..25], cert_rd);
-
-    // 2. 零超时立即返回 Unknown，不阻塞。
-    assert!(matches!(
-        certify_rematerialized_on_path(trap_resident, &evolved, &shared, &target, &mut ctx, Duration::ZERO),
-        RematerializeCertifyOutcome::Unknown
-    ));
-
-    // 3. 若当前路径本身约束了 rd == 0，改写为非零 rd 后原地认证直接拒掉，绝不退回全路径扫描。
+    // 1. 原地单路径认证必须通过，复用 HotMutators 热槽且重复认证零冷重放。
     let mut rd_zero_resident = trap_resident.clone();
+    rd_zero_resident.signature = 9105;
     {
         let raw_ctx = Context::new(Config::for_model());
         let mut solver = Solver::<B64>::from_checkpoint(&raw_ctx, trap_resident.checkpoint.clone());
@@ -2147,10 +2118,94 @@ fn rematerialized_early_trap_certifies_in_place_without_full_scan() {
         ));
         rd_zero_resident.checkpoint = checkpoint(&mut solver);
     }
+    let histories = BTreeMap::from([
+        ((trap_resident.clause_id.as_str(), trap_resident.signature), Default::default()),
+        ((rd_zero_resident.clause_id.as_str(), rd_zero_resident.signature), Default::default()),
+    ]);
+    let schemas = BTreeMap::from([
+        ((trap_resident.clause_id.as_str(), trap_resident.signature), super::super::mutator::SchemaSlot::new()),
+        ((rd_zero_resident.clause_id.as_str(), rd_zero_resident.signature), super::super::mutator::SchemaSlot::new()),
+    ]);
+    let raw_ctx = Context::new(Config::for_model());
+    let mut mutators = super::super::mutator::HotMutators::new(&histories, &schemas);
+
+    let (row, certified) = match certify_rematerialized_on_path(
+        trap_resident,
+        None,
+        &evolved,
+        &shared,
+        &target,
+        &mut mutators,
+        &raw_ctx,
+        Duration::from_secs(5),
+    ) {
+        RematerializeCertifyOutcome::Certified(row, sample) => (row, sample),
+        RematerializeCertifyOutcome::Rejected(reason) => panic!("期望原地单路径认证通过，实际被拒：{reason}"),
+        RematerializeCertifyOutcome::Unknown => panic!("期望原地单路径认证通过，实际返回 Unknown"),
+        RematerializeCertifyOutcome::Cancelled => panic!("期望原地单路径认证通过，实际返回 Cancelled"),
+    };
+    assert_eq!(mutators.opens, 1);
+    assert_eq!(certified.clause_id, "zLOAD");
+    assert_eq!(certified.path_signature, 105);
+    assert_eq!(row["clause_id"], json!("zLOAD"));
+    assert_eq!(row["guard_unique"], json!(true));
+    assert_eq!(row["post_unique"], json!(true));
+    let cert_rd = certified.pre_registers["$instruction"]["value"]["struct"]["rd"]["bits"].as_str().unwrap();
+    let cert_enc = certified.pre_registers["$encoding"]["bits"].as_str().unwrap();
+    assert_ne!(cert_rd, "00000");
+    assert_eq!(&cert_enc[20..25], cert_rd);
+
+    // 重复认证同一路径必须命中热槽，opens 保持为 1 且结果完全一致。
+    let (row2, certified2) = match certify_rematerialized_on_path(
+        trap_resident,
+        None,
+        &evolved,
+        &shared,
+        &target,
+        &mut mutators,
+        &raw_ctx,
+        Duration::from_secs(5),
+    ) {
+        RematerializeCertifyOutcome::Certified(row, sample) => (row, sample),
+        other => {
+            panic!("期望热槽二次认证通过，实际返回状态异常：{}", matches!(other, RematerializeCertifyOutcome::Unknown))
+        }
+    };
+    assert_eq!(mutators.opens, 1);
+    assert_eq!(row2, row);
+    assert_eq!(serde_json::to_value(&certified2).unwrap(), serde_json::to_value(&certified).unwrap());
+
+    // 2. 零超时立即返回 Unknown，不阻塞且不打开新热槽。
     assert!(matches!(
-        certify_rematerialized_on_path(&rd_zero_resident, &evolved, &shared, &target, &mut ctx, Duration::from_secs(5)),
+        certify_rematerialized_on_path(
+            trap_resident,
+            None,
+            &evolved,
+            &shared,
+            &target,
+            &mut mutators,
+            &raw_ctx,
+            Duration::ZERO,
+        ),
+        RematerializeCertifyOutcome::Unknown
+    ));
+    assert_eq!(mutators.opens, 1);
+
+    // 3. 若当前路径本身约束了 rd == 0，改写为非零 rd 后原地认证直接拒掉，绝不退回全路径扫描。
+    assert!(matches!(
+        certify_rematerialized_on_path(
+            &rd_zero_resident,
+            None,
+            &evolved,
+            &shared,
+            &target,
+            &mut mutators,
+            &raw_ctx,
+            Duration::from_secs(5),
+        ),
         RematerializeCertifyOutcome::Rejected("path_unsat")
     ));
+    assert_eq!(mutators.opens, 2);
 }
 
 #[test]

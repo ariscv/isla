@@ -258,7 +258,14 @@ pub struct SamplePath<B: BV> {
     pub register_write_guards: BTreeMap<String, Exp<Sym>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SAT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn sat<B: BV>(solver: &mut Solver<B>) -> Result<bool, ExecError> {
+    #[cfg(test)]
+    TEST_SAT_CALLS.with(|c| c.set(c.get() + 1));
     solver.check_sat(SourceLoc::unknown()).is_sat()
 }
 
@@ -633,30 +640,19 @@ impl<B: BV> SamplePath<B> {
         true
     }
 
-    /// 在调用方的事务中绑定前态；与 J1 共用完全相同的读取绑定和可满足性检查。
-    fn bind(&self, solver: &mut Solver<B>, shared: &SharedState<B>, sample: &Sample) -> Result<bool, ExecError> {
-        if !self.accepts_encoding_input(sample) {
-            return Ok(false);
-        }
-        for (name, value) in &sample.pre_registers {
-            let Some(reg) = self.pre.get(name) else {
-                continue;
-            };
-            let expr = equal(reg, value, shared, solver)?;
-            match expr {
-                Exp::Bool(true) => (),
-                Exp::Bool(false) => return Ok(false),
-                expr => solver.assert(expr),
-            }
-        }
-        let accesses = self.accesses();
+    fn bind_memory_reads(
+        &self,
+        solver: &mut Solver<B>,
+        accesses: &[(Exp<Sym>, Exp<Sym>, Exp<Sym>, bool)],
+        pre_memory: &[MemoryCell],
+    ) {
         let mut writes = Vec::new();
-        for (address, value, commit, read) in &accesses {
+        for (address, value, commit, read) in accesses {
             if !read {
                 writes.push((address, value, commit));
                 continue;
             }
-            let condition = sample.pre_memory.iter().filter_map(|cell| cell.value.map(|byte| (cell, byte))).fold(
+            let condition = pre_memory.iter().filter_map(|cell| cell.value.map(|byte| (cell, byte))).fold(
                 Exp::Bool(false),
                 |condition, (cell, byte)| {
                     assert_eq!(cell.bytes, 1, "内部内存单元必须按字节规范化");
@@ -686,6 +682,26 @@ impl<B: BV> SamplePath<B> {
             });
             solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(condition)));
         }
+    }
+
+    /// 在调用方的事务中绑定前态；与 J1 共用完全相同的读取绑定和可满足性检查。
+    fn bind(&self, solver: &mut Solver<B>, shared: &SharedState<B>, sample: &Sample) -> Result<bool, ExecError> {
+        if !self.accepts_encoding_input(sample) {
+            return Ok(false);
+        }
+        for (name, value) in &sample.pre_registers {
+            let Some(reg) = self.pre.get(name) else {
+                continue;
+            };
+            let expr = equal(reg, value, shared, solver)?;
+            match expr {
+                Exp::Bool(true) => (),
+                Exp::Bool(false) => return Ok(false),
+                expr => solver.assert(expr),
+            }
+        }
+        let accesses = self.accesses();
+        self.bind_memory_reads(solver, &accesses, &sample.pre_memory);
         if !sat(solver)? {
             return Ok(false);
         }
@@ -694,6 +710,41 @@ impl<B: BV> SamplePath<B> {
             return Err(ExecError::ReachableExecutionError { message: message.clone(), location: location.clone() });
         }
         Ok(true)
+    }
+
+    /// 在已绑定 `input` 的同一事务中补齐 `judged` 物化出的增量前态约束，不再重跑 `sat`。
+    fn bind_incremental(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        input: &Sample,
+        judged: &Sample,
+    ) -> Result<(), ExecError> {
+        for (name, value) in &judged.pre_registers {
+            if input.pre_registers.contains_key(name) {
+                continue;
+            }
+            let Some(reg) = self.pre.get(name) else {
+                continue;
+            };
+            match equal(reg, value, shared, solver)? {
+                Exp::Bool(true) => (),
+                Exp::Bool(false) => panic!("judge 具体化的前态寄存器 {name} 必须与当前路径模型一致"),
+                expr => solver.assert(expr),
+            }
+        }
+        if self.memory.iter().any(Event::is_memory_read) {
+            let same_reads = input
+                .pre_memory
+                .iter()
+                .filter_map(|cell| cell.value.map(|byte| (cell.address, byte)))
+                .eq(judged.pre_memory.iter().filter_map(|cell| cell.value.map(|byte| (cell.address, byte))));
+            if !same_reads {
+                let accesses = self.accesses();
+                self.bind_memory_reads(solver, &accesses, &judged.pre_memory);
+            }
+        }
+        Ok(())
     }
 
     fn concretize_judged(
@@ -813,7 +864,7 @@ impl<B: BV> SamplePath<B> {
             if !accepted {
                 return Ok(None);
             }
-            let (judged, different) =
+            let (mut judged, different) =
                 self.concretize_judged(solver, shared, input.sample_id, records, signature, &mut consume)?;
             let timing = profile::Span::new("guard_unique");
             match solver.check_sat_with(&different, SourceLoc::unknown()) {
@@ -825,23 +876,18 @@ impl<B: BV> SamplePath<B> {
                 SmtResult::Error(error) => return Err(ExecError::Smt(error)),
             }
             drop(timing);
+            self.bind_incremental(solver, shared, input, &judged.sample)?;
+            let mut nondeterministic = BTreeSet::new();
+            if !self.check_post_bound(solver, shared, &judged.sample, &mut nondeterministic)? {
+                return Err(ExecError::Type("后态不唯一：同一前态存在不同结果或后态".into(), SourceLoc::unknown()));
+            }
+            judged.sample.checks.nondeterministic_registers = nondeterministic;
             Ok(Some(judged))
         })();
         let timing = profile::Span::new("rollback");
         solver.rollback_transaction(tx);
         drop(timing);
-        let mut judged = outcome?;
-        if let Some(judged) = &mut judged {
-            let mut nondeterministic = BTreeSet::new();
-            match self.check_post(solver, shared, &judged.sample, &mut nondeterministic)? {
-                Some(true) => judged.sample.checks.nondeterministic_registers = nondeterministic,
-                Some(false) => {
-                    return Err(ExecError::Type("后态不唯一：同一前态存在不同结果或后态".into(), SourceLoc::unknown()))
-                }
-                None => panic!("judge 具体化的样本必须被原路径接纳"),
-            }
-        }
-        Ok(judged)
+        outcome
     }
 
     pub fn check(
@@ -906,107 +952,117 @@ impl<B: BV> SamplePath<B> {
             if !accepted {
                 return Ok(None);
             }
-            let timing = profile::Span::new("post_prepare");
-            let accesses = self.accesses();
-            let mut checks = Vec::new();
-            checks.push((None, Exp::Bool(self.terminal == sample.terminal)));
-            checks.push((None, equal(&self.result, &sample.result, shared, solver)?));
-            let ExpectedStateChecks { written_registers, preserved_registers, .. } = &sample.checks;
-            if written_registers
-                .iter()
-                .chain(preserved_registers)
-                .any(|name| !self.register_write_guards.contains_key(name))
-            {
-                return Ok(Some(false));
-            }
-            for (name, guard) in &self.register_write_guards {
-                let written = written_registers.contains(name);
-                if preserved_registers.contains(name) != (!written && self.pre.contains_key(name)) {
-                    return Ok(Some(false));
-                }
-                checks.push((None, if written { guard.clone() } else { Exp::Not(Box::new(guard.clone())).eval() }));
-            }
-            for (name, value) in &sample.post_registers {
-                if self.pre.get(name) == self.post.get(name) && sample.pre_registers.get(name) == Some(value) {
-                    continue;
-                }
-                let Some(reg) = self.post.get(name) else { return Ok(Some(false)) };
-                let condition = equal(reg, value, shared, solver)?;
-                checks.push((Some(name), condition));
-            }
-            let mut written_memory = sample.checks.written_memory.clone();
-            for cell in &sample.post_memory {
-                let byte = cell.value.expect("后置内存必须具体");
-                let mut written = Exp::Bool(false);
-                let mut seen = Exp::Bool(false);
-                let mut final_value = Exp::Bits64(B64::new(0, 8));
-                for (address, value, commit, read) in &accesses {
-                    let hit = Exp::And(
-                        Box::new(commit.clone()),
-                        Box::new(Exp::Eq(Box::new(address.clone()), Box::new(Exp::Bits64(B64::new(cell.address, 64))))),
-                    );
-                    if !read {
-                        written = Exp::Or(Box::new(written), Box::new(hit.clone()));
-                    }
-                    seen = Exp::Or(Box::new(seen), Box::new(hit.clone()));
-                    final_value = Exp::Ite(Box::new(hit), Box::new(value.clone()), Box::new(final_value));
-                }
-                // 同值写入不会改变最终字节，仍须独立证明至少一次已提交写入的条件。
-                let expected_write = written_memory.remove(&cell.address);
-                checks.push((None, if expected_write { written } else { Exp::Not(Box::new(written)).eval() }));
-                checks.push((
-                    None,
-                    Exp::And(
-                        Box::new(seen),
-                        Box::new(Exp::Eq(Box::new(final_value), Box::new(Exp::Bits64(B64::new(byte as u64, 8))))),
-                    ),
-                ));
-            }
-            if !written_memory.is_empty() {
-                return Ok(Some(false));
-            }
-            // 后置足迹也必须相等；额外触碰样本之外的字节不能被漏报为一致。
-            for (address, _, commit, _) in &accesses {
-                let covered = sample.post_memory.iter().fold(Exp::Bool(false), |covered, cell| {
-                    Exp::Or(
-                        Box::new(covered),
-                        Box::new(Exp::Eq(Box::new(address.clone()), Box::new(Exp::Bits64(B64::new(cell.address, 64))))),
-                    )
-                });
-                checks.push((None, Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(covered))));
-            }
-            if checks.iter().any(|(_, condition)| matches!(condition, Exp::Bool(false))) {
-                return Ok(Some(false));
-            }
-            checks.retain(|(_, condition)| !matches!(condition, Exp::Bool(true)));
-            drop(timing);
-            while !checks.is_empty() {
-                let timing = profile::Span::new("post_unique");
-                let same = conjunction(checks.iter().map(|(_, condition)| condition.clone()));
-                if !solver.check_sat_with(&Exp::Not(Box::new(same)), SourceLoc::unknown()).is_sat()? {
-                    break;
-                }
-                let mut counterexample = Model::new(solver);
-                let count = checks.len();
-                let mut remaining = Vec::new();
-                for (register, condition) in checks {
-                    if counterexample.concretize_guard(&condition)? {
-                        remaining.push((register, condition));
-                    } else {
-                        let Some(name) = register else { return Ok(Some(false)) };
-                        nondeterministic.insert(name.clone());
-                    }
-                }
-                assert!(remaining.len() < count, "后态反例必须违反至少一个待证条件");
-                checks = remaining;
-                drop(timing);
-            }
-            Ok(Some(true))
+            self.check_post_bound(solver, shared, sample, nondeterministic).map(Some)
         })();
         let timing = profile::Span::new("rollback");
         solver.rollback_transaction(tx);
         drop(timing);
         outcome
+    }
+
+    fn check_post_bound(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        sample: &Sample,
+        nondeterministic: &mut BTreeSet<String>,
+    ) -> Result<bool, ExecError> {
+        let timing = profile::Span::new("post_prepare");
+        let accesses = self.accesses();
+        let mut checks = Vec::new();
+        checks.push((None, Exp::Bool(self.terminal == sample.terminal)));
+        checks.push((None, equal(&self.result, &sample.result, shared, solver)?));
+        let ExpectedStateChecks { written_registers, preserved_registers, .. } = &sample.checks;
+        if written_registers
+            .iter()
+            .chain(preserved_registers)
+            .any(|name| !self.register_write_guards.contains_key(name))
+        {
+            return Ok(false);
+        }
+        for (name, guard) in &self.register_write_guards {
+            let written = written_registers.contains(name);
+            if preserved_registers.contains(name) != (!written && self.pre.contains_key(name)) {
+                return Ok(false);
+            }
+            checks.push((None, if written { guard.clone() } else { Exp::Not(Box::new(guard.clone())).eval() }));
+        }
+        for (name, value) in &sample.post_registers {
+            if self.pre.get(name) == self.post.get(name) && sample.pre_registers.get(name) == Some(value) {
+                continue;
+            }
+            let Some(reg) = self.post.get(name) else { return Ok(false) };
+            let condition = equal(reg, value, shared, solver)?;
+            checks.push((Some(name), condition));
+        }
+        let mut written_memory = sample.checks.written_memory.clone();
+        for cell in &sample.post_memory {
+            let byte = cell.value.expect("后置内存必须具体");
+            let mut written = Exp::Bool(false);
+            let mut seen = Exp::Bool(false);
+            let mut final_value = Exp::Bits64(B64::new(0, 8));
+            for (address, value, commit, read) in &accesses {
+                let hit = Exp::And(
+                    Box::new(commit.clone()),
+                    Box::new(Exp::Eq(Box::new(address.clone()), Box::new(Exp::Bits64(B64::new(cell.address, 64))))),
+                );
+                if !read {
+                    written = Exp::Or(Box::new(written), Box::new(hit.clone()));
+                }
+                seen = Exp::Or(Box::new(seen), Box::new(hit.clone()));
+                final_value = Exp::Ite(Box::new(hit), Box::new(value.clone()), Box::new(final_value));
+            }
+            // 同值写入不会改变最终字节，仍须独立证明至少一次已提交写入的条件。
+            let expected_write = written_memory.remove(&cell.address);
+            checks.push((None, if expected_write { written } else { Exp::Not(Box::new(written)).eval() }));
+            checks.push((
+                None,
+                Exp::And(
+                    Box::new(seen),
+                    Box::new(Exp::Eq(Box::new(final_value), Box::new(Exp::Bits64(B64::new(byte as u64, 8))))),
+                ),
+            ));
+        }
+        if !written_memory.is_empty() {
+            return Ok(false);
+        }
+        // 后置足迹也必须相等；额外触碰样本之外的字节不能被漏报为一致。
+        for (address, _, commit, _) in &accesses {
+            let covered = sample.post_memory.iter().fold(Exp::Bool(false), |covered, cell| {
+                Exp::Or(
+                    Box::new(covered),
+                    Box::new(Exp::Eq(Box::new(address.clone()), Box::new(Exp::Bits64(B64::new(cell.address, 64))))),
+                )
+            });
+            checks.push((None, Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(covered))));
+        }
+        if checks.iter().any(|(_, condition)| matches!(condition, Exp::Bool(false))) {
+            return Ok(false);
+        }
+        checks.retain(|(_, condition)| !matches!(condition, Exp::Bool(true)));
+        drop(timing);
+        while !checks.is_empty() {
+            let timing = profile::Span::new("post_unique");
+            let same = conjunction(checks.iter().map(|(_, condition)| condition.clone()));
+            if !solver.check_sat_with(&Exp::Not(Box::new(same)), SourceLoc::unknown()).is_sat()? {
+                break;
+            }
+            let mut counterexample = Model::new(solver);
+            let count = checks.len();
+            let mut remaining = Vec::new();
+            for (register, condition) in checks {
+                if counterexample.concretize_guard(&condition)? {
+                    remaining.push((register, condition));
+                } else {
+                    let Some(name) = register else { return Ok(false) };
+                    nondeterministic.insert(name.clone());
+                }
+            }
+            assert!(remaining.len() < count, "后态反例必须违反至少一个待证条件");
+            checks = remaining;
+            drop(timing);
+        }
+        Ok(true)
     }
     #[cfg(test)]
     fn materialize_per_byte(
@@ -1746,12 +1802,12 @@ mod tests {
         };
         let timings = profile::take();
         assert_eq!(timings["bind"].calls, 1);
-        assert_eq!(timings["recheck_bind"].calls, 1);
+        assert!(!timings.contains_key("recheck_bind"));
         assert_eq!(timings["concretize"].calls, 1);
         assert_eq!(timings["guard_unique"].calls, 1);
         assert_eq!(timings["post_prepare"].calls, 1);
-        assert_eq!(timings["savepoint"].calls, 2);
-        assert_eq!(timings["rollback"].calls, 2);
+        assert_eq!(timings["savepoint"].calls, 1);
+        assert_eq!(timings["rollback"].calls, 1);
         assert_eq!(solver.transaction_depth(), 0);
     }
 
@@ -2177,6 +2233,148 @@ mod tests {
             solver.rollback_transaction(tx);
             drop(timing);
             assert_eq!(path.check(&mut solver, &shared, &sample).unwrap(), Some(true));
+        }
+    }
+
+    #[test]
+    fn samples_judge_single_tx_incremental_bind_and_exact_checks() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let shared = SharedState::empty(crate::ir::Symtab::new());
+
+        // 1. 输入缺失前态寄存器 y 与多余前态内存单元：增量绑定补齐且不再二次 bind sat。
+        {
+            let mut solver = Solver::<B64>::new(&context);
+            let x = solver.declare_bitvector(8, SourceLoc::unknown());
+            let y = solver.declare_bitvector(8, SourceLoc::unknown());
+            let out =
+                solver.define_const(Exp::Bvadd(Box::new(Exp::Var(x)), Box::new(Exp::Var(y))), SourceLoc::unknown());
+            let nondet = solver.declare_bitvector(8, SourceLoc::unknown());
+            let addr = solver.declare_bitvector(64, SourceLoc::unknown());
+            let mem_val = solver.declare_bitvector(8, SourceLoc::unknown());
+            let guard = solver.declare_const(crate::smt::smtlib::Ty::Bool, SourceLoc::unknown());
+            solver.assert(Exp::Eq(
+                Box::new(Exp::Var(guard)),
+                Box::new(Exp::Eq(Box::new(Exp::Var(x)), Box::new(Exp::Bits64(B64::new(3, 8))))),
+            ));
+            let path = SamplePath {
+                terminal: Default::default(),
+                pre: BTreeMap::from([("x".into(), Val::Symbolic(x)), ("y".into(), Val::Symbolic(y))]),
+                post: BTreeMap::from([
+                    ("x".into(), Val::Symbolic(x)),
+                    ("y".into(), Val::Symbolic(y)),
+                    ("out".into(), Val::Symbolic(out)),
+                    ("nd".into(), Val::Symbolic(nondet)),
+                ]),
+                result: Val::Symbolic(mem_val),
+                memory: vec![Event::ReadMem {
+                    value: Val::Symbolic(mem_val),
+                    read_kind: Val::Unit,
+                    address: Val::Symbolic(addr),
+                    bytes: 1,
+                    tag_value: None,
+                    opts: Default::default(),
+                    region: "mem",
+                }],
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::from([
+                    ("out".into(), Exp::Bool(true)),
+                    ("nd".into(), Exp::Bool(true)),
+                ]),
+            };
+            let record = judge_record(1, guard);
+            // 输入只提供 x，缺失 y，且携带 2 个候选内存单元（模型只会读其中 1 个）。
+            let input = Sample {
+                clause_id: String::new(),
+                terminal: Default::default(),
+                schema_version: 1,
+                sample_id: 7,
+                mode: "merge".into(),
+                path_signature: 11,
+                class_id: None,
+                truncated: false,
+                pre_registers: BTreeMap::from([("x".into(), json!({"bits": "00000011"}))]),
+                post_registers: BTreeMap::new(),
+                checks: Default::default(),
+                isa_state: BTreeMap::new(),
+                pre_memory: vec![
+                    MemoryCell { address: 0x1000, value: Some(0x11), bytes: 1 },
+                    MemoryCell { address: 0x2000, value: Some(0x22), bytes: 1 },
+                ],
+                post_memory: Vec::new(),
+                result: json!({"bits": "00000000"}),
+                ret_val: String::new(),
+                shadow: None,
+            };
+            profile::reset();
+            TEST_SAT_CALLS.with(|c| c.set(0));
+            let judged = path
+                .judge(&mut solver, &shared, &input, &[record], 11, |_, _| Ok(()))
+                .unwrap()
+                .expect("增量补齐 y 与收紧 pre_memory 后必须通过唯一性认证");
+            // judge 内 bind 阶段的 sat() 仅调用 1 次（消除双重 bind 后不再有第 2 次 sat()）。
+            assert_eq!(TEST_SAT_CALLS.with(|c| c.get()), 1);
+            let timings = profile::take();
+            assert_eq!(timings["bind"].calls, 1);
+            assert!(!timings.contains_key("recheck_bind"));
+            assert_eq!(timings["guard_unique"].calls, 1);
+            assert_eq!(timings["post_unique"].calls, 2);
+            assert_eq!(timings["savepoint"].calls, 1);
+            assert_eq!(timings["rollback"].calls, 1);
+            assert_eq!(judged.guard_vector, "1");
+            assert!(judged.sample.pre_registers.contains_key("y"));
+            assert_eq!(judged.sample.pre_memory.len(), 1);
+            assert_eq!(judged.sample.checks.nondeterministic_registers, ["nd".into()].into());
+            assert_eq!(solver.transaction_depth(), 0);
+            assert_eq!(path.check(&mut solver, &shared, &judged.sample).unwrap(), Some(true));
+            assert_eq!(solver.transaction_depth(), 0);
+        }
+
+        // 2. guard_unique 与 post_unique 失败时，均返回 Err 且事务深度归零。
+        {
+            let mut solver = Solver::<B64>::new(&context);
+            let free_guard = solver.declare_const(crate::smt::smtlib::Ty::Bool, SourceLoc::unknown());
+            let free_result = solver.declare_const(crate::smt::smtlib::Ty::Bool, SourceLoc::unknown());
+            let path = SamplePath {
+                terminal: Default::default(),
+                pre: BTreeMap::new(),
+                post: BTreeMap::new(),
+                result: Val::Symbolic(free_result),
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::new(),
+            };
+            let record = judge_record(1, free_guard);
+            let empty_input = Sample {
+                clause_id: String::new(),
+                terminal: Default::default(),
+                schema_version: 1,
+                sample_id: 8,
+                mode: "merge".into(),
+                path_signature: 12,
+                class_id: None,
+                truncated: false,
+                pre_registers: BTreeMap::new(),
+                post_registers: BTreeMap::new(),
+                checks: Default::default(),
+                isa_state: BTreeMap::new(),
+                pre_memory: Vec::new(),
+                post_memory: Vec::new(),
+                result: json!({"bool": true}),
+                ret_val: String::new(),
+                shadow: None,
+            };
+            let Err(err) = path.judge(&mut solver, &shared, &empty_input, &[record], 12, |_, _| Ok(())) else {
+                panic!("活动守卫不唯一时 judge 必须返回错误");
+            };
+            assert!(matches!(err, ExecError::Type(msg, _) if msg.contains("类不唯一")));
+            assert_eq!(solver.transaction_depth(), 0);
+
+            let Err(err) = path.judge(&mut solver, &shared, &empty_input, &[], 12, |_, _| Ok(())) else {
+                panic!("后态不唯一时 judge 必须返回错误");
+            };
+            assert!(matches!(err, ExecError::Type(msg, _) if msg.contains("后态不唯一")));
+            assert_eq!(solver.transaction_depth(), 0);
         }
     }
 }

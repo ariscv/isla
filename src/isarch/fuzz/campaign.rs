@@ -48,12 +48,14 @@ pub(super) enum RematerializeCertifyOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn certify_rematerialized_on_path<B: BV>(
-    resident: &ResidentPath<B>,
+pub(super) fn certify_rematerialized_on_path<'a, 'ctx, 'ir, B: BV>(
+    resident: &'a ResidentPath<B>,
+    facts: Option<&'a FastFacts>,
     candidate: &Sample,
-    shared: &SharedState<B>,
-    target: &dyn Target<B>,
-    context: &mut ManagedContext,
+    shared: &'a SharedState<'ir, B>,
+    target: &'a dyn Target<B>,
+    mutators: &mut super::mutator::HotMutators<'a, 'ctx, 'ir, B>,
+    context: &'ctx Context,
     smt_timeout: Duration,
 ) -> RematerializeCertifyOutcome {
     if smt_timeout.is_zero() {
@@ -62,7 +64,7 @@ pub(super) fn certify_rematerialized_on_path<B: BV>(
     // 与 prove_chain / solve_next_step 一致：以重求解后的 $encoding 为准，去掉 $instruction 由 judge 重新物化。
     let mut judge_input = candidate.clone();
     judge_input.pre_registers.remove("$instruction");
-    let query = context.with_solver(&resident.checkpoint, |solver| {
+    let query = mutators.with_path_solver(resident, facts, context, shared, target, |solver| {
         isla_lib::smt::with_interruptible_query(smt_timeout, || {
             let consume = |sample: &mut Sample, model: &mut isla_lib::smt::Model<B>| {
                 sample.clause_id.clone_from(&resident.clause_id);
@@ -2087,6 +2089,8 @@ pub(super) fn run<B: BV>(
                         true
                     };
                     let mut mutators = super::mutator::HotMutators::new(histories, schemas);
+                    #[cfg(feature = "fuzz-ablation")]
+                    mutators.set_structured_bitvec(options.ablation.structured_mut);
                     let mut completed_job = false;
                     'produce: loop {
                         if permit.as_mut().is_some_and(GatePermit::release_if_excess) {
@@ -2881,15 +2885,16 @@ pub(super) fn run<B: BV>(
                                     None
                                 } else if rematerialized {
                                     let started = Instant::now();
-                                    let resident = paths_by_key
-                                        .get(&(identity.clause_id.as_str(), identity.path_signature))
-                                        .expect("早陷入重求解父本必须对应常驻路径");
+                                    let key = (identity.clause_id.as_str(), identity.path_signature);
+                                    let resident = paths_by_key.get(&key).expect("早陷入重求解父本必须对应常驻路径");
                                     let certified = certify_rematerialized_on_path(
                                         resident,
+                                        facts_by_key.get(&key).copied(),
                                         &candidate,
                                         shared,
                                         target,
-                                        &mut context,
+                                        &mut mutators,
+                                        ctx,
                                         smt_timeout,
                                     );
                                     preparation.certify.record(started.elapsed());
