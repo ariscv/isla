@@ -14,11 +14,60 @@ use isla_lib::source_loc::SourceLoc;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(super) type Job = (usize, Sample, bool);
 pub(super) type Outcome = (usize, Option<Value>);
 const MODEL_BATCH_SIZE: usize = 256;
+
+fn stop_reason_label() -> &'static str {
+    isla_lib::executor::program_control::reason().unwrap_or_else(|| {
+        if isla_lib::executor::program_control::soft_stop_active() {
+            "time-limit"
+        } else {
+            "程序停止"
+        }
+    })
+}
+
+/// 保护初始语料枚举与认证启动阶段不受无限求解阻塞：
+/// 若启动阶段超出 `--fuzz-time-limit`，触发可复位软停止并持续打断在途 Z3 求解；
+/// 正常完成时先回收看门狗线程，再由 `SoftStopGuard` 清除软停止，不污染全局退出原因。
+struct StartupDeadlineWatchdog {
+    stop_tx: Option<crossbeam::channel::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    _soft_stop_guard: isla_lib::executor::program_control::SoftStopGuard,
+}
+
+impl StartupDeadlineWatchdog {
+    fn start(limit: Duration) -> Self {
+        let soft_stop_guard = isla_lib::executor::program_control::SoftStopGuard::new();
+        let (stop_tx, stop_rx) = crossbeam::channel::bounded::<()>(0);
+        let started = Instant::now();
+        let thread = std::thread::spawn(move || loop {
+            let remaining = limit.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                isla_lib::executor::program_control::request_soft_stop();
+                if stop_rx.recv_timeout(Duration::from_millis(20)) != Err(crossbeam::channel::RecvTimeoutError::Timeout)
+                {
+                    return;
+                }
+            } else if stop_rx.recv_timeout(remaining) != Err(crossbeam::channel::RecvTimeoutError::Timeout) {
+                return;
+            }
+        });
+        Self { stop_tx: Some(stop_tx), thread: Some(thread), _soft_stop_guard: soft_stop_guard }
+    }
+}
+
+impl Drop for StartupDeadlineWatchdog {
+    fn drop(&mut self) {
+        self.stop_tx.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 fn remaining_class_limit(class_limit: Option<usize>, exported: usize) -> Option<usize> {
     class_limit.map(|limit| limit.checked_sub(exported).expect("初始 corpus 守卫类数不得超过上限"))
@@ -480,10 +529,7 @@ fn certify_corpus(
         for input in batch {
             let row = certify(input);
             if isla_lib::executor::program_control::stopping() {
-                return Err(format!(
-                    "初始 corpus 认证因 {} 停止，未发布正式文件",
-                    isla_lib::executor::program_control::reason().unwrap_or("程序停止")
-                ));
+                return Err(format!("初始 corpus 认证因 {} 停止，未发布正式文件", stop_reason_label()));
             }
             match row {
                 Err(error) if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) => {
@@ -527,6 +573,8 @@ pub fn run<B: BV>(
         return super::campaign::finish_empty(options, &cache.summary, "no-paths", std::time::Duration::ZERO);
     }
     paths.sort_by(|a, b| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
+    let startup_watchdog =
+        options.time_limit_seconds.map(|secs| StartupDeadlineWatchdog::start(Duration::from_secs(secs as u64)));
     let output = &options.output;
     let lazy_prestate = matches!(options.mode, Mode::Campaign) && options.corpus.is_none();
     let mut lazy_seed_paths = Vec::new();
@@ -614,6 +662,11 @@ pub fn run<B: BV>(
             }
             let mut clause_exported = 0usize;
             for (position, &path_index) in ordered.iter().enumerate() {
+                if isla_lib::executor::program_control::stopping() {
+                    drop(writer);
+                    std::fs::remove_file(&temporary_path).expect("删除已取消的初始 corpus 临时文件失败");
+                    return Err(format!("初始 corpus 枚举因 {} 停止，未将未认证输出作为 corpus", stop_reason_label()));
+                }
                 let resident = &paths[path_index];
                 if let Some(budget) = clause_budget {
                     let remaining = budget.checked_sub(clause_exported).expect("子句初始 corpus 守卫类数不得超过配额");
@@ -643,7 +696,7 @@ pub fn run<B: BV>(
                         std::fs::remove_file(&temporary_path).expect("删除已取消的初始 corpus 临时文件失败");
                         return Err(format!(
                             "初始 corpus 枚举因 {} 停止，未将未认证输出作为 corpus",
-                            isla_lib::executor::program_control::reason().unwrap_or("程序停止")
+                            stop_reason_label()
                         ));
                     }
                     Err(error) => panic!("缓存初始 corpus 枚举失败：{error}"),
@@ -823,12 +876,10 @@ pub fn run<B: BV>(
             });
             let mut outcomes = outcomes.into_inner().unwrap().into_iter();
             certify_corpus(&mut corpus, isolate_live, &mut rejected, |_| {
-                outcomes.next().flatten().unwrap_or_else(|| {
-                    Err(format!(
-                        "初始 corpus 认证因 {} 停止，未发布正式文件",
-                        isla_lib::executor::program_control::reason().unwrap_or("程序停止")
-                    ))
-                })
+                outcomes
+                    .next()
+                    .flatten()
+                    .unwrap_or_else(|| Err(format!("初始 corpus 认证因 {} 停止，未发布正式文件", stop_reason_label())))
             })
         }
     };
@@ -917,6 +968,11 @@ pub fn run<B: BV>(
         json!({"entries":corpus.len(),"certified":!lazy_prestate,"skipped":lazy_prestate}),
     );
     if matches!(options.mode, Mode::Campaign) {
+        if isla_lib::executor::program_control::soft_stop_active() {
+            return Err(format!("启动阶段因 {} 停止，未进入 campaign 循环", stop_reason_label()));
+        }
+        // 启动阶段正常完成后先卸载启动看门狗并清除软停止，让 campaign 循环独享完整 --fuzz-time-limit。
+        drop(startup_watchdog);
         cache_timing.to_campaign_seconds = cache.started.elapsed().as_secs_f64();
         write_json(&output.join("path-cache-timing.json"), &cache_timing);
         eprintln!("[PATH_CACHE_READY] {}", serde_json::to_string(&cache_timing).unwrap());
@@ -1203,4 +1259,104 @@ fn 按需_prestate_符号路径队列按子句轮转且正常终态优先并遵�
     assert_eq!(order_lazy_seed_paths(&paths, None), vec![1, 3, 4, 0, 5]);
     assert_eq!(order_lazy_seed_paths(&paths, Some(3)), vec![1, 3, 4]);
     assert_eq!(order_lazy_seed_paths(&paths, Some(1)), vec![1]);
+}
+
+#[cfg(test)]
+#[test]
+fn startup_deadline_watchdog_triggers_soft_stop_and_clears_on_drop() {
+    if !super::campaign::tests::run_in_program_control_process(concat!(
+        module_path!(),
+        "::startup_deadline_watchdog_triggers_soft_stop_and_clears_on_drop"
+    )) {
+        return;
+    }
+    let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
+    {
+        let _watchdog = StartupDeadlineWatchdog::start(Duration::from_millis(25));
+        let wait_start = Instant::now();
+        while !isla_lib::executor::program_control::soft_stop_active() {
+            assert!(wait_start.elapsed() < Duration::from_secs(2), "启动看门狗超时未触发软停止");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(isla_lib::executor::program_control::stopping());
+        assert_eq!(isla_lib::executor::program_control::reason(), None);
+        assert_eq!(stop_reason_label(), "time-limit");
+    }
+    assert!(!isla_lib::executor::program_control::soft_stop_active());
+    assert!(!isla_lib::executor::program_control::stopping());
+}
+
+#[cfg(test)]
+#[test]
+fn startup_deadline_aborts_certify_corpus_with_time_limit_reason() {
+    if !super::campaign::tests::run_in_program_control_process(concat!(
+        module_path!(),
+        "::startup_deadline_aborts_certify_corpus_with_time_limit_reason"
+    )) {
+        return;
+    }
+    let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
+    let _watchdog = StartupDeadlineWatchdog::start(Duration::from_millis(20));
+    let mut corpus = vec![super::tests::example_sample(); 4];
+    for (idx, sample) in corpus.iter_mut().enumerate() {
+        sample.sample_id = idx as u64;
+    }
+    let mut rejected = BTreeMap::new();
+    let mut seen = 0usize;
+    let err = certify_corpus(&mut corpus, false, &mut rejected, |_| {
+        seen += 1;
+        std::thread::sleep(Duration::from_millis(30));
+        Ok(Some(json!(1)))
+    })
+    .unwrap_err();
+    assert_eq!(err, "初始 corpus 认证因 time-limit 停止，未发布正式文件");
+    assert!(seen < corpus.len(), "看门狗应在处理完全部样本前提前中止认证，实际已处理 {seen}");
+}
+
+#[cfg(test)]
+#[test]
+fn merge_enumeration_respects_soft_stop_during_unbounded_dfs() {
+    use isla_lib::{
+        bitvector::b64::B64,
+        config::MergeEnumerationMode,
+        executor::{ExecutionOptions, MergeEnumeration, TaskState},
+        ir::{Symtab, Val},
+        smt::{Config, Context, Solver},
+    };
+    if !super::campaign::tests::run_in_program_control_process(concat!(
+        module_path!(),
+        "::merge_enumeration_respects_soft_stop_during_unbounded_dfs"
+    )) {
+        return;
+    }
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
+    let _watchdog = StartupDeadlineWatchdog::start(Duration::ZERO);
+    let wait_start = Instant::now();
+    while !isla_lib::executor::program_control::soft_stop_active() {
+        assert!(wait_start.elapsed() < Duration::from_secs(2), "零时限看门狗未触发软停止");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let mut limits = ExecutionOptions::default();
+    limits.path_merge.merge_enumeration.enabled = true;
+    limits.path_merge.merge_enumeration.mode = MergeEnumerationMode::Samples;
+    limits.path_merge.merge_enumeration.class_cap = Some(1);
+    limits.path_merge.merge_enumeration.bounded_class_dfs = true;
+    limits.path_merge.merge_enumeration.path_cap = None;
+    limits.path_merge.merge_enumeration.sample_stride = 1;
+    let state = TaskState::new().with_execution_options(limits);
+    let result = MergeEnumeration { records: &[], pure_definitions: &[], signature: 7 }.enumerate_merges_output_with(
+        &mut solver,
+        &state,
+        &shared,
+        &Val::Unit,
+        &|_, _, _, _, _| Ok(()),
+        None,
+        false,
+        None,
+    );
+    assert!(matches!(result, Err(ExecError::ProgramStopped)), "软停止后初始语料枚举必须立即返回 ProgramStopped");
 }

@@ -212,7 +212,7 @@ fn bits_text(value: &Formula<Sym>) -> String {
 
 /// 假设只在本次查询生效；不增加路径断言或逐解阻断子句。
 fn satisfiable<B: BV>(solver: &mut Solver<B>, condition: &Formula<Sym>) -> Result<bool, ExecError> {
-    if crate::executor::program_control::reason().is_some() {
+    if crate::executor::program_control::reason().is_some() || crate::executor::program_control::stopping() {
         return Err(ExecError::ProgramStopped);
     }
     match solver.check_sat_with(condition, SourceLoc::unknown()) {
