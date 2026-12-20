@@ -2826,7 +2826,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     return Ok(result);
                 }
             }
-            if region_merge::preflight(frame, task_state, shared_state)? {
+            if region_merge::preflight(frame, task_state, shared_state, solver)? {
                 return Ok(Run::Suspended);
             }
         }
