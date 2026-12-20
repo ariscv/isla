@@ -1014,7 +1014,7 @@ pub fn run<B: BV>(
             &mut super::campaign::tests::NoModel,
             threads,
             enumeration + reconfirm,
-        );
+        )?;
         write_json(
             &output.join("timing.json"),
             &json!({"threads":threads,"exploration_seconds":exploration_seconds,

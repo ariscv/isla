@@ -131,10 +131,6 @@ impl ChildGuard {
         Self { child: Some(child), known_descendants: Vec::new() }
     }
 
-    fn as_mut(&mut self) -> &mut Child {
-        self.child.as_mut().expect("子进程句柄已被回收")
-    }
-
     fn record_descendants(&mut self, pids: &[i32]) {
         let root_pid = self.child.as_ref().map(|c| c.id() as i32);
         for &pid in pids {
@@ -150,7 +146,7 @@ impl ChildGuard {
     }
 
     /// 停止并回收子进程、已知后代与进程组；仅在确认直接子进程已回收后解除守卫。
-    fn stop_and_reap(&mut self) -> Result<ExitStatus, String> {
+    fn stop_and_reap(&mut self) -> Result<(ExitStatus, Option<f64>), String> {
         let child = self.child.as_mut().expect("子进程句柄已被回收");
         let (result, reaped) = stop_process_inner(child, &self.known_descendants);
         if reaped {
@@ -195,10 +191,55 @@ impl Drop for ChildGuard {
     }
 }
 
+fn rusage_cpu_secs(usage: &libc::rusage) -> f64 {
+    let user = usage.ru_utime.tv_sec as f64 + (usage.ru_utime.tv_usec as f64) * 1e-6;
+    let sys = usage.ru_stime.tv_sec as f64 + (usage.ru_stime.tv_usec as f64) * 1e-6;
+    (user + sys).max(0.0)
+}
+
+#[cfg(unix)]
+fn try_wait4(pid: i32) -> Result<Option<(ExitStatus, Option<f64>)>, std::io::Error> {
+    let mut raw_status: libc::c_int = 0;
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    loop {
+        let rc = unsafe { libc::wait4(pid, &mut raw_status, libc::WNOHANG, usage.as_mut_ptr()) };
+        if rc == 0 {
+            return Ok(None);
+        }
+        if rc == pid {
+            let usage = unsafe { usage.assume_init() };
+            return Ok(Some((ExitStatus::from_raw(raw_status), Some(rusage_cpu_secs(&usage)))));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(unix)]
+fn wait4_blocking(pid: i32) -> Result<(ExitStatus, Option<f64>), std::io::Error> {
+    let mut raw_status: libc::c_int = 0;
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    loop {
+        let rc = unsafe { libc::wait4(pid, &mut raw_status, 0, usage.as_mut_ptr()) };
+        if rc == pid {
+            let usage = unsafe { usage.assume_init() };
+            return Ok((ExitStatus::from_raw(raw_status), Some(rusage_cpu_secs(&usage))));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
 fn stop_process_inner(
     child: &mut std::process::Child,
     known_descendants: &[i32],
-) -> (Result<ExitStatus, String>, bool) {
+) -> (Result<(ExitStatus, Option<f64>), String>, bool) {
     let pid = child.id() as i32;
     let mut owned = Vec::new();
     let enum_error = descendants(pid, &mut owned).err();
@@ -211,12 +252,12 @@ fn stop_process_inner(
         libc::kill(pid, libc::SIGTERM);
     }
     let grace = Instant::now();
-    let mut reaped_status: Option<ExitStatus> = None;
+    let mut reaped_status: Option<(ExitStatus, Option<f64>)> = None;
     let mut try_wait_error: Option<std::io::Error> = None;
     while grace.elapsed() < Duration::from_millis(500) {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                reaped_status = Some(status);
+        match try_wait4(pid) {
+            Ok(Some(reaped)) => {
+                reaped_status = Some(reaped);
                 break;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
@@ -236,8 +277,8 @@ fn stop_process_inner(
     }
     let mut wait_error: Option<std::io::Error> = None;
     if reaped_status.is_none() {
-        match child.wait() {
-            Ok(status) => reaped_status = Some(status),
+        match wait4_blocking(pid) {
+            Ok(reaped) => reaped_status = Some(reaped),
             Err(error) => wait_error = Some(error),
         }
     }
@@ -267,13 +308,14 @@ fn stop_process_inner(
 
 #[allow(dead_code)]
 pub(in crate::isarch::fuzz) fn stop_process(child: &mut std::process::Child) -> Result<ExitStatus, String> {
-    stop_process_inner(child, &[]).0
+    stop_process_inner(child, &[]).0.map(|(status, _)| status)
 }
 
 pub(in crate::isarch::fuzz) struct ProcessOutcome {
     pub status: Option<i64>,
     pub cancelled: bool,
     pub timed_out: bool,
+    pub cpu_secs: Option<f64>,
 }
 
 impl ProcessOutcome {
@@ -312,7 +354,7 @@ pub(in crate::isarch::fuzz) fn run_command(
         });
     }
     if stop.is_some_and(|stop| stop.load(Ordering::SeqCst) || cancelled_requested()) {
-        return Ok(ProcessOutcome { status: None, cancelled: true, timed_out: false });
+        return Ok(ProcessOutcome { status: None, cancelled: true, timed_out: false, cpu_secs: None });
     }
     let child = command.spawn().map_err(|e| format!("启动外部进程失败：{e}"))?;
     wait_for_child(child, stop, timeout)
@@ -336,17 +378,23 @@ fn wait_for_child_with_mode(
     let mut polls = 0u32;
     let mut peak_threads = 1u64;
     loop {
-        if let Some(status) = guard.as_mut().try_wait().map_err(|e| format!("查询子进程状态失败：{e}"))? {
+        if let Some((status, cpu_secs)) = try_wait4(pid).map_err(|e| format!("查询子进程状态失败：{e}"))? {
             guard.disarm();
             return Ok(ProcessOutcome {
                 status: Some(ProcessOutcome::signed_status(status)),
                 cancelled: false,
                 timed_out: false,
+                cpu_secs,
             });
         }
         if stop.is_some_and(|stop| stop.load(Ordering::SeqCst) || cancelled_requested()) {
-            let status = ProcessOutcome::signed_status(guard.stop_and_reap()?);
-            return Ok(ProcessOutcome { status: Some(status), cancelled: true, timed_out: false });
+            let (status, cpu_secs) = guard.stop_and_reap()?;
+            return Ok(ProcessOutcome {
+                status: Some(ProcessOutcome::signed_status(status)),
+                cancelled: true,
+                timed_out: false,
+                cpu_secs,
+            });
         }
         polls = polls.wrapping_add(1);
         let cpu_exceeded = if use_cpu_timeout && (polls % 5 == 0) {
@@ -364,8 +412,13 @@ fn wait_for_child_with_mode(
             false
         };
         if cpu_exceeded || started.elapsed() > wall_limit {
-            let status = ProcessOutcome::signed_status(guard.stop_and_reap()?);
-            return Ok(ProcessOutcome { status: Some(status), cancelled: false, timed_out: true });
+            let (status, cpu_secs) = guard.stop_and_reap()?;
+            return Ok(ProcessOutcome {
+                status: Some(ProcessOutcome::signed_status(status)),
+                cancelled: false,
+                timed_out: true,
+                cpu_secs,
+            });
         }
         let sleep_us = match polls {
             1 => 500,
@@ -424,5 +477,15 @@ mod tests {
         let busy = Command::new("sh").args(["-c", "while :; do :; done"]).process_group(0).spawn().unwrap();
         let busy_outcome = wait_for_child_with_mode(busy, None, Duration::from_millis(120), true).unwrap();
         assert!(busy_outcome.timed_out, "持续消耗 CPU 的忙循环必须触发 CPU 时间超时");
+    }
+
+    #[test]
+    fn wait4_collects_child_cpu_seconds() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "i=0; while [ $i -lt 50000 ]; do i=$((i+1)); done"]);
+        let outcome = run_command(&mut cmd, None, Duration::from_secs(10)).unwrap();
+        assert_eq!(outcome.code(), Some(0));
+        let cpu_secs = outcome.cpu_secs.expect("Unix 平台 wait4 必须采集到子进程 CPU 时间");
+        assert!(cpu_secs.is_finite() && cpu_secs > 0.0, "短计算子进程 CPU 时间必须大于 0，实际={cpu_secs}");
     }
 }

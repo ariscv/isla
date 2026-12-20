@@ -176,6 +176,8 @@ impl PlatformRunner for Cva6Runner {
         let started = Instant::now();
         let verilator_cov = self.config.dut.verilator_coverage && request.feedback.enabled("verilator_cov");
         let mut coverage_file = None;
+        let mut dut_cpu_secs = None;
+        let mut dut_wall_secs = None;
         let mut run = || -> Result<DifftestObservation, String> {
             let dut_dir = directory.join("cva6");
             let spike_dir = directory.join("spike");
@@ -198,8 +200,10 @@ impl PlatformRunner for Cva6Runner {
             } else {
                 dut.env_remove("ISLA_COVERAGE_FILE");
             }
-            let (mut outcome, mut evidence, _) =
-                spike::run_side(&mut dut, &dut_dir, request.stop, self.timeout, Backend::Cva6, false)?;
+            let (mut outcome, mut evidence, _, cpu_secs, wall_secs) =
+                spike::run_side_with_rusage(&mut dut, &dut_dir, request.stop, self.timeout, Backend::Cva6, false)?;
+            dut_cpu_secs = cpu_secs;
+            dut_wall_secs = Some(wall_secs);
             if let Outcome::Observed { code, failed_check } = outcome {
                 let failed =
                     failed_check.map_or(0, |check| riscv::FAILURES.iter().find(|(name, _)| *name == check).unwrap().1);
@@ -237,7 +241,12 @@ impl PlatformRunner for Cva6Runner {
             )
         };
         let observation = run().unwrap_or_else(|reason| spike::worker_error(&self.config, sample, case, reason));
-        ExecutionResult { coverage_file, ..ExecutionResult::new(request.submit_index, observation) }
+        ExecutionResult {
+            coverage_file,
+            dut_cpu_secs,
+            dut_wall_secs,
+            ..ExecutionResult::new(request.submit_index, observation)
+        }
     }
 }
 

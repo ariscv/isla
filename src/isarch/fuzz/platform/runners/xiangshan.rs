@@ -238,6 +238,8 @@ SECTIONS {{
         let stop = request.stop;
         let mut coverage_file = None;
         let mut perf_counters = BTreeMap::new();
+        let mut dut_cpu_secs = None;
+        let mut dut_wall_secs = None;
         let failure = |bucket: &str, reason: &str, status| {
             let mut observation = DifftestObservation::from_sides(
                 sample.sample_id,
@@ -273,6 +275,10 @@ SECTIONS {{
             }
             let probe =
                 host::run(&self.host, &self.settings, built, &self.files, directory, stop, coverage_dump.as_deref())?;
+            if matches!(self.host, EmuHost::Local) {
+                dut_cpu_secs = probe.outcome.cpu_secs;
+                dut_wall_secs = Some(probe.elapsed);
+            }
             let mut evidence = probe.outcome.evidence().as_object().unwrap().clone();
             let log_path = directory.join("difftest.log");
             evidence.extend(
@@ -405,7 +411,13 @@ SECTIONS {{
             observation.evidence.extend([("phase".into(), json!("execute")), ("reason".into(), json!(reason))]);
             observation
         });
-        ExecutionResult { coverage_file, perf_counters, ..ExecutionResult::new(request.submit_index, observation) }
+        ExecutionResult {
+            coverage_file,
+            perf_counters,
+            dut_cpu_secs,
+            dut_wall_secs,
+            ..ExecutionResult::new(request.submit_index, observation)
+        }
     }
 }
 
@@ -702,7 +714,12 @@ mod host {
                 let timed_out = deadline || result["timed_out"] == true;
                 assert!(!timed_out || deadline || code == 124, "scheduler 超时证据与退出码不一致");
                 let mut probe = Probe {
-                    outcome: ProcessOutcome { status: None, cancelled: cancelled && !deadline, timed_out },
+                    outcome: ProcessOutcome {
+                        status: None,
+                        cancelled: cancelled && !deadline,
+                        timed_out,
+                        cpu_secs: None,
+                    },
                     command: json!(arguments),
                     elapsed: result["elapsed_seconds"].as_f64().unwrap_or_else(|| started.elapsed().as_secs_f64()),
                     paths: None,

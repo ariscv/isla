@@ -18,6 +18,49 @@ const EMA_ALPHA: f64 = 0.2;
 const MIN_OBS_SECS: f64 = 1e-4;
 const REBALANCE_INTERVAL_OBS: u64 = 4;
 const CONTROL_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const MIN_PRODUCE_CORES: f64 = 0.5;
+const MIN_EXECUTE_CORES: f64 = 0.25;
+const MAX_CORES_PER_SLOT: f64 = 64.0;
+pub(super) const MIN_CPU_GUARD_WALL_SECS: f64 = 3.0;
+pub(super) const MIN_CPU_GUARD_CONSECUTIVE_LIMIT: usize = 3;
+
+/// 运行期 DUT 并行度守卫：仅在启动初期检查前 3 次有效长仿真（`wall >= 3.0s`）。
+/// 任意 1 次达标即认定仿真器为多核并行版，后续整场不再报错停机；若前 3 次全部偏低则立即报错终止。
+#[derive(Clone, Debug)]
+pub(super) struct DutCpuParallelismGuard {
+    min_cpu_percent: f64,
+    checked_long_runs: usize,
+    passed: bool,
+}
+
+impl DutCpuParallelismGuard {
+    pub(super) fn new(min_cpu_percent: f64) -> Self {
+        assert!(min_cpu_percent.is_finite() && min_cpu_percent > 0.0, "min_cpu_percent 必须是大于 0 的有限浮点数");
+        Self { min_cpu_percent, checked_long_runs: 0, passed: false }
+    }
+
+    pub(super) fn observe(&mut self, wall_secs: f64, cpu_percent: Option<f64>) -> Result<(), String> {
+        if self.passed || !wall_secs.is_finite() || wall_secs < MIN_CPU_GUARD_WALL_SECS {
+            return Ok(());
+        }
+        let Some(actual) = cpu_percent.filter(|v| v.is_finite() && *v >= 0.0) else {
+            return Ok(());
+        };
+        if actual >= self.min_cpu_percent {
+            self.passed = true;
+            return Ok(());
+        }
+        self.checked_long_runs += 1;
+        if self.checked_long_runs >= MIN_CPU_GUARD_CONSECUTIVE_LIMIT {
+            return Err(format!(
+                "DUT 仿真 CPU 占用在前 {} 次长仿真中全部低于配置的 min_cpu_percent={:.0}%（最近一次 {:.1}%，wall={:.2}s），\
+                 请确认使用多核并行编译的仿真器（如 4 核并行 emu）",
+                self.checked_long_runs, self.min_cpu_percent, actual, wall_secs
+            ));
+        }
+        Ok(())
+    }
+}
 
 struct GateState {
     limit: usize,
@@ -138,7 +181,7 @@ impl ControlMode {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawControlFile {
-    core_budget: Option<usize>,
+    core_budget: Option<i64>,
     producers: Option<usize>,
     workers: Option<usize>,
 }
@@ -152,15 +195,22 @@ enum ControlDirective {
 fn parse_control_toml(content: &str) -> Result<ControlDirective, String> {
     let raw: RawControlFile = toml::from_str(content).map_err(|e| format!("TOML 解析失败：{e}"))?;
     match (raw.core_budget, raw.producers, raw.workers) {
-        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
-            Err("core_budget 与 producers/workers 互斥，请只指定其一".into())
-        }
-        (Some(budget), None, None) => {
-            if budget < 2 {
-                return Err(format!("core_budget 必须大于等于 2，收到 {budget}"));
+        (Some(budget), producers, workers) if budget < 0 => {
+            if producers == Some(0) {
+                return Err("producers 必须大于 0".into());
             }
-            Ok(ControlDirective::AutoBalance { core_budget: budget })
+            if workers == Some(0) {
+                return Err("workers 必须大于 0".into());
+            }
+            Ok(ControlDirective::Manual { producers, workers })
         }
+        (Some(budget), _, _) if budget < 2 => {
+            Err(format!("core_budget 必须大于等于 2，或为负数（如 -1）表示关闭自平衡，收到 {budget}"))
+        }
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+            Err("core_budget >= 2 与 producers/workers 互斥，请只指定其一".into())
+        }
+        (Some(budget), None, None) => Ok(ControlDirective::AutoBalance { core_budget: budget as usize }),
         (None, None, None) => Err("控制文件为空，必须指定 core_budget 或 producers/workers".into()),
         (None, producers, workers) => {
             if producers == Some(0) {
@@ -184,11 +234,14 @@ pub(super) struct AutoBalanceSummary {
     pub(super) hot_reloads: u64,
     pub(super) ema_produce_ms: Option<f64>,
     pub(super) ema_execute_ms: Option<f64>,
+    pub(super) ema_produce_cores: f64,
+    pub(super) ema_execute_cores: f64,
+    pub(super) min_cpu_percent: Option<f64>,
 }
 
 impl AutoBalanceSummary {
     pub(super) fn to_json(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "mode": self.mode.as_str(),
             "core_budget": self.core_budget,
             "final_producers": self.final_producers,
@@ -197,11 +250,17 @@ impl AutoBalanceSummary {
             "hot_reloads": self.hot_reloads,
             "ema_produce_ms": self.ema_produce_ms,
             "ema_execute_ms": self.ema_execute_ms,
-        })
+            "ema_produce_cores": self.ema_produce_cores,
+            "ema_execute_cores": self.ema_execute_cores,
+        });
+        if let Some(min_cpu_percent) = self.min_cpu_percent {
+            obj["min_cpu_percent"] = json!(min_cpu_percent);
+        }
+        obj
     }
 }
 
-/// 纯控制逻辑：EMA 耗时跟踪 + 供需比例目标 + 队列背压微调 + 步长防抖 + 手动覆盖切换。
+/// 纯控制逻辑：EMA 耗时与核数跟踪 + 多核预算供需匹配 + 队列背压微调 + 步长防抖 + 手动覆盖切换。
 #[derive(Debug)]
 pub(super) struct BalancerCore {
     mode: ControlMode,
@@ -210,6 +269,9 @@ pub(super) struct BalancerCore {
     target_workers: usize,
     ema_produce_secs: Option<f64>,
     ema_execute_secs: Option<f64>,
+    ema_produce_cores: f64,
+    ema_execute_cores: f64,
+    min_cpu_percent: Option<f64>,
     obs_since_rebalance: u64,
     rebalances: u64,
     hot_reloads: u64,
@@ -223,11 +285,79 @@ fn update_ema(slot: &mut Option<f64>, obs_secs: f64) {
     });
 }
 
+fn update_cores_ema(slot: &mut f64, obs_cores: f64, min_cores: f64) {
+    if !obs_cores.is_finite() || obs_cores <= 0.0 {
+        return;
+    }
+    let clamped = obs_cores.clamp(min_cores, MAX_CORES_PER_SLOT);
+    *slot = (EMA_ALPHA * clamped + (1.0 - EMA_ALPHA) * *slot).clamp(min_cores, MAX_CORES_PER_SLOT);
+}
+
+fn initial_execute_cores(min_cpu_percent: Option<f64>) -> f64 {
+    match min_cpu_percent {
+        Some(pct) if pct.is_finite() && pct > 0.0 => {
+            (pct / 100.0).ceil().max(1.0).clamp(MIN_EXECUTE_CORES, MAX_CORES_PER_SLOT)
+        }
+        _ => 1.0,
+    }
+}
+
+fn max_producers_for_budget(budget: usize, c_p: f64, c_w: f64) -> usize {
+    let b = budget as f64;
+    if b < c_p + c_w {
+        1
+    } else {
+        ((b - c_w) / c_p).floor().max(1.0) as usize
+    }
+}
+
+fn workers_for_producers(budget: usize, producers: usize, c_p: f64, c_w: f64) -> usize {
+    let b = budget as f64;
+    let rem = b - (producers as f64) * c_p;
+    if rem < c_w {
+        1
+    } else {
+        (rem / c_w).floor().max(1.0) as usize
+    }
+}
+
+fn split_for_rates(budget: usize, tp: f64, te: f64, c_p: f64, c_w: f64) -> (usize, usize) {
+    let max_p = max_producers_for_budget(budget, c_p, c_w);
+    let denom = c_p * tp + c_w * te;
+    let p = (((budget as f64) * tp) / denom).round().clamp(1.0, max_p as f64) as usize;
+    let w = workers_for_producers(budget, p, c_p, c_w);
+    (p, w)
+}
+
 impl BalancerCore {
+    #[cfg(test)]
     pub(super) fn new(core_budget: usize) -> Self {
+        Self::new_auto(core_budget, None, None, None)
+    }
+
+    pub(super) fn new_auto(
+        core_budget: usize,
+        min_cpu_percent: Option<f64>,
+        initial_producers: Option<usize>,
+        initial_workers: Option<usize>,
+    ) -> Self {
         assert!(core_budget >= 2, "自平衡总核数预算必须大于等于 2");
-        let target_producers = core_budget / 2;
-        let target_workers = core_budget - target_producers;
+        let ema_produce_cores = 1.0;
+        let ema_execute_cores = initial_execute_cores(min_cpu_percent);
+        let (target_producers, target_workers) = match (initial_producers, initial_workers) {
+            (Some(p), Some(w)) => (p.max(1), w.max(1)),
+            (Some(p), None) => {
+                let p = p.max(1);
+                (p, workers_for_producers(core_budget, p, ema_produce_cores, ema_execute_cores))
+            }
+            (None, Some(w)) => {
+                let w = w.max(1);
+                let rem = (core_budget as f64) - (w as f64) * ema_execute_cores;
+                let p = if rem < ema_produce_cores { 1 } else { (rem / ema_produce_cores).floor().max(1.0) as usize };
+                (p, w)
+            }
+            (None, None) => split_for_rates(core_budget, 1.0, 1.0, ema_produce_cores, ema_execute_cores),
+        };
         Self {
             mode: ControlMode::AutoBalance,
             core_budget,
@@ -235,13 +365,16 @@ impl BalancerCore {
             target_workers,
             ema_produce_secs: None,
             ema_execute_secs: None,
+            ema_produce_cores,
+            ema_execute_cores,
+            min_cpu_percent,
             obs_since_rebalance: 0,
             rebalances: 0,
             hot_reloads: 0,
         }
     }
 
-    pub(super) fn new_manual(producers: usize, workers: usize) -> Self {
+    pub(super) fn new_manual(producers: usize, workers: usize, min_cpu_percent: Option<f64>) -> Self {
         assert!(producers >= 1 && workers >= 1, "手动模式 producers 和 workers 必须大于等于 1");
         Self {
             mode: ControlMode::Manual,
@@ -250,6 +383,9 @@ impl BalancerCore {
             target_workers: workers,
             ema_produce_secs: None,
             ema_execute_secs: None,
+            ema_produce_cores: 1.0,
+            ema_execute_cores: initial_execute_cores(min_cpu_percent),
+            min_cpu_percent,
             obs_since_rebalance: 0,
             rebalances: 0,
             hot_reloads: 0,
@@ -264,24 +400,52 @@ impl BalancerCore {
         self.target_workers
     }
 
+    #[cfg(test)]
     pub(super) fn record_produce(
         &mut self,
         elapsed_secs: f64,
         ready_queue: usize,
         idle_workers: usize,
     ) -> Option<(usize, usize)> {
+        self.record_produce_with_cores(elapsed_secs, None, ready_queue, idle_workers)
+    }
+
+    pub(super) fn record_produce_with_cores(
+        &mut self,
+        elapsed_secs: f64,
+        obs_cores: Option<f64>,
+        ready_queue: usize,
+        idle_workers: usize,
+    ) -> Option<(usize, usize)> {
         update_ema(&mut self.ema_produce_secs, elapsed_secs);
+        if let Some(cores) = obs_cores {
+            update_cores_ema(&mut self.ema_produce_cores, cores, MIN_PRODUCE_CORES);
+        }
         self.obs_since_rebalance += 1;
         self.maybe_rebalance(ready_queue, idle_workers)
     }
 
+    #[cfg(test)]
     pub(super) fn record_execute(
         &mut self,
         elapsed_secs: f64,
         ready_queue: usize,
         idle_workers: usize,
     ) -> Option<(usize, usize)> {
+        self.record_execute_with_cores(elapsed_secs, None, ready_queue, idle_workers)
+    }
+
+    pub(super) fn record_execute_with_cores(
+        &mut self,
+        elapsed_secs: f64,
+        obs_cores: Option<f64>,
+        ready_queue: usize,
+        idle_workers: usize,
+    ) -> Option<(usize, usize)> {
         update_ema(&mut self.ema_execute_secs, elapsed_secs);
+        if let Some(cores) = obs_cores {
+            update_cores_ema(&mut self.ema_execute_cores, cores, MIN_EXECUTE_CORES);
+        }
         self.obs_since_rebalance += 1;
         self.maybe_rebalance(ready_queue, idle_workers)
     }
@@ -291,14 +455,14 @@ impl BalancerCore {
             ControlDirective::AutoBalance { core_budget } => {
                 self.mode = ControlMode::AutoBalance;
                 self.core_budget = core_budget;
-                let next_p = match (self.ema_produce_secs, self.ema_execute_secs) {
+                let (next_p, next_w) = match (self.ema_produce_secs, self.ema_execute_secs) {
                     (Some(tp), Some(te)) => {
-                        (core_budget as f64 * (tp / (tp + te))).round().clamp(1.0, (core_budget - 1) as f64) as usize
+                        split_for_rates(core_budget, tp, te, self.ema_produce_cores, self.ema_execute_cores)
                     }
-                    _ => core_budget / 2,
+                    _ => split_for_rates(core_budget, 1.0, 1.0, self.ema_produce_cores, self.ema_execute_cores),
                 };
                 self.target_producers = next_p;
-                self.target_workers = core_budget - next_p;
+                self.target_workers = next_w;
                 self.obs_since_rebalance = 0;
             }
             ControlDirective::Manual { producers, workers } => {
@@ -328,7 +492,10 @@ impl BalancerCore {
         };
         self.obs_since_rebalance = 0;
 
-        let base_p = (self.core_budget as f64 * (tp / (tp + te))).round() as isize;
+        let c_p = self.ema_produce_cores;
+        let c_w = self.ema_execute_cores;
+        let max_p = max_producers_for_budget(self.core_budget, c_p, c_w);
+        let base_p = (((self.core_budget as f64) * tp) / (c_p * tp + c_w * te)).round() as isize;
         let high_water = self.target_workers.max(2);
         let tilt: isize = if ready_queue == 0 && idle_workers > 0 {
             1
@@ -337,22 +504,24 @@ impl BalancerCore {
         } else {
             0
         };
-        let desired_p = (base_p + tilt).clamp(1, (self.core_budget - 1) as isize) as usize;
+        let desired_p = (base_p + tilt).clamp(1, max_p as isize) as usize;
 
         let max_step = (self.core_budget / 8).clamp(1, 4);
-        let next_p = if desired_p > self.target_producers {
+        let stepped_p = if desired_p > self.target_producers {
             self.target_producers + (desired_p - self.target_producers).min(max_step)
         } else if desired_p < self.target_producers {
             self.target_producers - (self.target_producers - desired_p).min(max_step)
         } else {
             self.target_producers
         };
+        let next_p = stepped_p.clamp(1, max_p);
+        let next_w = workers_for_producers(self.core_budget, next_p, c_p, c_w);
 
-        if next_p == self.target_producers {
+        if next_p == self.target_producers && next_w == self.target_workers {
             return None;
         }
         self.target_producers = next_p;
-        self.target_workers = self.core_budget - next_p;
+        self.target_workers = next_w;
         self.rebalances += 1;
         Some((self.target_producers, self.target_workers))
     }
@@ -367,6 +536,9 @@ impl BalancerCore {
             hot_reloads: self.hot_reloads,
             ema_produce_ms: self.ema_produce_secs.map(|s| (s * 1_000_000.0).round() / 1000.0),
             ema_execute_ms: self.ema_execute_secs.map(|s| (s * 1_000_000.0).round() / 1000.0),
+            ema_produce_cores: (self.ema_produce_cores * 1000.0).round() / 1000.0,
+            ema_execute_cores: (self.ema_execute_cores * 1000.0).round() / 1000.0,
+            min_cpu_percent: self.min_cpu_percent,
         }
     }
 }
@@ -423,12 +595,31 @@ pub(super) struct AutoBalancer {
 }
 
 impl AutoBalancer {
-    pub(super) fn new(core_budget: usize, control_file: Option<PathBuf>) -> Arc<Self> {
-        Self::from_core(BalancerCore::new(core_budget), control_file)
+    pub(super) fn new_auto(
+        core_budget: usize,
+        min_cpu_percent: Option<f64>,
+        initial_producers: Option<usize>,
+        initial_workers: Option<usize>,
+        control_file: Option<PathBuf>,
+    ) -> Arc<Self> {
+        Self::from_core(
+            BalancerCore::new_auto(core_budget, min_cpu_percent, initial_producers, initial_workers),
+            control_file,
+        )
     }
 
-    pub(super) fn new_manual(producers: usize, workers: usize, control_file: PathBuf) -> Arc<Self> {
-        Self::from_core(BalancerCore::new_manual(producers, workers), Some(control_file))
+    #[cfg(test)]
+    pub(super) fn new(core_budget: usize, control_file: Option<PathBuf>) -> Arc<Self> {
+        Self::new_auto(core_budget, None, None, None, control_file)
+    }
+
+    pub(super) fn new_manual(
+        producers: usize,
+        workers: usize,
+        min_cpu_percent: Option<f64>,
+        control_file: PathBuf,
+    ) -> Arc<Self> {
+        Self::from_core(BalancerCore::new_manual(producers, workers, min_cpu_percent), Some(control_file))
     }
 
     fn from_core(core: BalancerCore, control_file: Option<PathBuf>) -> Arc<Self> {
@@ -449,11 +640,13 @@ impl AutoBalancer {
         })
     }
 
-    /// 初始每侧常驻线程池上限；自动平衡模式取 `B - 1`，手动模式取当前目标值。
+    /// 初始每侧常驻线程池上限；自动平衡模式至少覆盖 `B - 1` 与初始目标值，手动模式取当前目标值。
     pub(super) fn initial_pool_sizes(&self) -> (usize, usize) {
         let core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
         match core.mode {
-            ControlMode::AutoBalance => (core.core_budget - 1, core.core_budget - 1),
+            ControlMode::AutoBalance => {
+                ((core.core_budget - 1).max(core.target_producers), (core.core_budget - 1).max(core.target_workers))
+            }
             ControlMode::Manual => (core.target_producers, core.target_workers),
         }
     }
@@ -482,14 +675,14 @@ impl AutoBalancer {
         self.core.lock().unwrap_or_else(|poison| poison.into_inner()).target_workers()
     }
 
-    pub(super) fn record_produce(&self, elapsed: Duration, ready_queue: usize) {
+    pub(super) fn record_produce(&self, elapsed: Duration, obs_cores: Option<f64>, ready_queue: usize) {
         self.poll_control_file(false);
-        self.record_observation(true, elapsed.as_secs_f64(), ready_queue);
+        self.record_observation(true, elapsed.as_secs_f64(), obs_cores, ready_queue);
     }
 
-    pub(super) fn record_execute(&self, elapsed: Duration, ready_queue: usize) {
+    pub(super) fn record_execute(&self, elapsed: Duration, obs_cores: Option<f64>, ready_queue: usize) {
         self.poll_control_file(false);
-        self.record_observation(false, elapsed.as_secs_f64(), ready_queue);
+        self.record_observation(false, elapsed.as_secs_f64(), obs_cores, ready_queue);
     }
 
     /// 检查控制文件 `mtime` 并在变化时热重载。`force = false` 时按 `CONTROL_POLL_INTERVAL` 节流。
@@ -584,7 +777,7 @@ impl AutoBalancer {
         true
     }
 
-    fn record_observation(&self, is_produce: bool, elapsed_secs: f64, ready_queue: usize) {
+    fn record_observation(&self, is_produce: bool, elapsed_secs: f64, obs_cores: Option<f64>, ready_queue: usize) {
         // 先读取活跃执行数再持 core 锁，保持严格单向锁序（core -> gate）。
         let active_workers = self.worker_gate.active();
         let log_snapshot = {
@@ -592,9 +785,9 @@ impl AutoBalancer {
             let prev_workers = core.target_workers();
             let idle_workers = prev_workers.saturating_sub(active_workers);
             let changed = if is_produce {
-                core.record_produce(elapsed_secs, ready_queue, idle_workers)
+                core.record_produce_with_cores(elapsed_secs, obs_cores, ready_queue, idle_workers)
             } else {
-                core.record_execute(elapsed_secs, ready_queue, idle_workers)
+                core.record_execute_with_cores(elapsed_secs, obs_cores, ready_queue, idle_workers)
             };
             changed.map(|(new_p, new_w)| {
                 self.producer_gate.set_limit(new_p);
@@ -608,15 +801,28 @@ impl AutoBalancer {
                     new_w,
                     core.ema_produce_secs.unwrap() * 1000.0,
                     core.ema_execute_secs.unwrap() * 1000.0,
+                    core.ema_produce_cores,
+                    core.ema_execute_cores,
                 )
             })
         };
-        if let Some((budget, producers, workers, ema_produce_ms, ema_execute_ms)) = log_snapshot {
+        if let Some((
+            budget,
+            producers,
+            workers,
+            ema_produce_ms,
+            ema_execute_ms,
+            ema_produce_cores,
+            ema_execute_cores,
+        )) = log_snapshot
+        {
             log!(
                 log::SYM_EXEC,
                 &format!(
                     "[FUZZ_AUTOBALANCE] budget={budget} producers={producers} workers={workers} \
-                     ema_produce_ms={ema_produce_ms:.3} ema_execute_ms={ema_execute_ms:.3} ready_queue={ready_queue}"
+                     ema_produce_ms={ema_produce_ms:.3} ema_execute_ms={ema_execute_ms:.3} \
+                     ema_produce_cores={ema_produce_cores:.2} ema_execute_cores={ema_execute_cores:.2} \
+                     ready_queue={ready_queue}"
                 )
             );
         }
@@ -800,17 +1006,19 @@ mod tests {
         assert_eq!(balancer.summary_json()["mode"], "manual");
         assert_eq!(balancer.summary_json()["hot_reloads"], 3);
         for _ in 0..8 {
-            balancer.record_produce(Duration::from_secs(10), 1);
-            balancer.record_execute(Duration::from_secs(1), 1);
+            balancer.record_produce(Duration::from_secs(10), None, 1);
+            balancer.record_execute(Duration::from_secs(1), None, 1);
         }
         assert_eq!((balancer.target_producers(), balancer.target_workers()), (6, 18));
 
         // 4) 非法 TOML / 非法值：保持上次有效配置且不增加 hot_reloads
         for bad in [
+            "core_budget = 0\n",
             "core_budget = 1\n",
             "core_budget = 12\nproducers = 4\n",
             "producers = 0\n",
             "workers = 0\n",
+            "core_budget = -1\nproducers = 0\n",
             "unknown_key = 5\n",
             "core_budget = [invalid\n",
             "\n",
@@ -831,6 +1039,24 @@ mod tests {
         assert_eq!(balancer.summary_json()["hot_reloads"], 4);
         assert_eq!((balancer.target_producers(), balancer.target_workers()), (55, 5));
         assert_eq!(balancer.producer_spawn_rx().try_recv().unwrap(), 59);
+
+        // 6) core_budget = -1（不写 producers/workers）：关闭自平衡并保留当前核数 (55, 5)
+        std::thread::sleep(Duration::from_millis(10));
+        std::fs::write(&control_path, "core_budget = -1\n").unwrap();
+        assert!(balancer.poll_control_file(true));
+        assert_eq!(balancer.summary_json()["mode"], "manual");
+        assert_eq!(balancer.summary_json()["hot_reloads"], 5);
+        assert_eq!((balancer.target_producers(), balancer.target_workers()), (55, 5));
+
+        // 7) core_budget = -1 同时写 producers/workers：保持手动模式并生效新核数
+        std::thread::sleep(Duration::from_millis(10));
+        std::fs::write(&control_path, "core_budget = -1\nproducers = 3\nworkers = 9\n").unwrap();
+        assert!(balancer.poll_control_file(true));
+        assert_eq!(balancer.summary_json()["mode"], "manual");
+        assert_eq!(balancer.summary_json()["hot_reloads"], 6);
+        assert_eq!((balancer.target_producers(), balancer.target_workers()), (3, 9));
+        assert_eq!(balancer.producer_gate().limit(), 3);
+        assert_eq!(balancer.worker_gate().limit(), 9);
 
         let _ = std::fs::remove_file(&control_path);
     }
@@ -868,5 +1094,112 @@ mod tests {
         assert_eq!(balancer.summary_json()["hot_reloads"], 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dut_cpu_parallelism_guard_checks_first_three_long_runs_only() {
+        // 场景 1：短样本与缺失值忽略；前 3 次长仿真全部低于 350% 时在第 3 次精确报错。
+        let mut failing = DutCpuParallelismGuard::new(350.0);
+        for _ in 0..5 {
+            assert_eq!(failing.observe(2.99, Some(80.0)), Ok(()));
+            assert_eq!(failing.observe(10.0, None), Ok(()));
+        }
+        assert_eq!(failing.observe(3.0, Some(98.5)), Ok(()));
+        assert_eq!(failing.observe(6.0, Some(101.2)), Ok(()));
+        let err = failing.observe(4.25, Some(99.4)).unwrap_err();
+        assert_eq!(
+            err,
+            "DUT 仿真 CPU 占用在前 3 次长仿真中全部低于配置的 min_cpu_percent=350%（最近一次 99.4%，wall=4.25s），\
+             请确认使用多核并行编译的仿真器（如 4 核并行 emu）"
+        );
+
+        // 场景 2：前 3 次长仿真中有任意 1 次达标后，永久放行，后续即使连续偏低也不误杀。
+        let mut passing = DutCpuParallelismGuard::new(350.0);
+        assert_eq!(passing.observe(5.0, Some(100.0)), Ok(()));
+        assert_eq!(passing.observe(4.2, Some(120.0)), Ok(()));
+        assert_eq!(passing.observe(4.5, Some(350.0)), Ok(()));
+        for _ in 0..10 {
+            assert_eq!(passing.observe(8.0, Some(50.0)), Ok(()));
+        }
+    }
+
+    #[test]
+    fn multicore_emu_budget_never_oversubscribes_and_converges_for_both_bottlenecks() {
+        // 4 核 emu（min_cpu_percent = 350 -> 初始 c_w = 4.0, c_p = 1.0, B = 64）
+        let mut slow_produce = BalancerCore::new_auto(64, Some(350.0), None, None);
+        assert_eq!((slow_produce.target_producers(), slow_produce.target_workers()), (13, 12));
+        assert!(slow_produce.target_producers() as f64 * 1.0 + slow_produce.target_workers() as f64 * 4.0 <= 64.0);
+        for _ in 0..60 {
+            slow_produce.record_produce_with_cores(10.0, Some(1.0), 1, 0);
+            slow_produce.record_execute_with_cores(2.0, Some(4.0), 1, 0);
+            let p = slow_produce.target_producers();
+            let w = slow_produce.target_workers();
+            assert!(p >= 1 && w >= 1);
+            assert!((p as f64) * 1.0 + (w as f64) * 4.0 <= 64.0, "超发预算：P={p}, W={w}");
+        }
+        // B * Tp / (1*Tp + 4*Te) = 640 / 18 = 35.56 -> P* = 36, W* = floor((64 - 36) / 4) = 7
+        assert_eq!((slow_produce.target_producers(), slow_produce.target_workers()), (36, 7));
+        let summary = slow_produce.summary();
+        assert_eq!(summary.ema_produce_cores, 1.0);
+        assert_eq!(summary.ema_execute_cores, 4.0);
+        assert_eq!(summary.min_cpu_percent, Some(350.0));
+        assert_eq!(summary.to_json()["ema_execute_cores"], 4.0);
+        assert_eq!(summary.to_json()["min_cpu_percent"], 350.0);
+
+        // 慢执行场景（Tp = 1.0, Te = 20.0, c_p = 1.0, c_w = 4.0, B = 64）
+        let mut slow_execute = BalancerCore::new_auto(64, Some(350.0), None, None);
+        for _ in 0..60 {
+            slow_execute.record_produce_with_cores(1.0, Some(1.0), 1, 0);
+            slow_execute.record_execute_with_cores(20.0, Some(4.0), 1, 0);
+            let p = slow_execute.target_producers();
+            let w = slow_execute.target_workers();
+            assert!(p >= 1 && w >= 1);
+            assert!((p as f64) * 1.0 + (w as f64) * 4.0 <= 64.0, "超发预算：P={p}, W={w}");
+        }
+        // B * Tp / (1*Tp + 4*Te) = 64 / 81 = 0.79 -> P* = 1, W* = floor((64 - 1) / 4) = 15
+        assert_eq!((slow_execute.target_producers(), slow_execute.target_workers()), (1, 15));
+
+        // 极小预算 B < c_p + c_w 时保底 1/1 不饿死
+        let small = BalancerCore::new_auto(2, Some(350.0), None, None);
+        assert_eq!((small.target_producers(), small.target_workers()), (1, 1));
+    }
+
+    #[test]
+    fn auto_balancer_supports_initial_producers_workers_and_bidirectional_mode_switch() {
+        // 1) 自平衡模式支持指定起跑初值，并在观测后接管收敛
+        let mut core = BalancerCore::new_auto(64, Some(350.0), Some(8), Some(6));
+        assert_eq!((core.target_producers(), core.target_workers()), (8, 6));
+        for _ in 0..60 {
+            core.record_produce_with_cores(10.0, Some(1.0), 1, 0);
+            core.record_execute_with_cores(2.0, Some(4.0), 1, 0);
+        }
+        assert_eq!((core.target_producers(), core.target_workers()), (36, 7));
+
+        // 只指定 initial_producers 或只指定 initial_workers 时，另一侧按预算自动补全
+        let only_p = BalancerCore::new_auto(64, Some(350.0), Some(20), None);
+        assert_eq!((only_p.target_producers(), only_p.target_workers()), (20, 11));
+        let only_w = BalancerCore::new_auto(64, Some(350.0), None, Some(10));
+        assert_eq!((only_w.target_producers(), only_w.target_workers()), (24, 10));
+
+        // 2) 手动模式起步 -> 控制文件切到自平衡 -> 再用 core_budget = -1 切回手动
+        let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let control_path = std::env::temp_dir().join(format!("isla-fuzz-bidir-switch-{nonce}.toml"));
+        let balancer = AutoBalancer::new_manual(4, 4, Some(350.0), control_path.clone());
+        assert_eq!(balancer.summary_json()["mode"], "manual");
+        assert_eq!((balancer.target_producers(), balancer.target_workers()), (4, 4));
+
+        std::fs::write(&control_path, "core_budget = 64\n").unwrap();
+        assert!(balancer.poll_control_file(true));
+        assert_eq!(balancer.summary_json()["mode"], "auto");
+        assert_eq!((balancer.target_producers(), balancer.target_workers()), (13, 12));
+
+        std::thread::sleep(Duration::from_millis(10));
+        std::fs::write(&control_path, "core_budget = -1\nproducers = 2\nworkers = 2\n").unwrap();
+        assert!(balancer.poll_control_file(true));
+        assert_eq!(balancer.summary_json()["mode"], "manual");
+        assert_eq!((balancer.target_producers(), balancer.target_workers()), (2, 2));
+        assert_eq!(balancer.summary_json()["hot_reloads"], 2);
+
+        let _ = std::fs::remove_file(&control_path);
     }
 }

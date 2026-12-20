@@ -202,6 +202,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         random_seed: 0,
         budget: Some(4),
         fuzz_producers: None,
+        fuzz_init_workers: None,
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
@@ -277,7 +278,8 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
             &mut NoModel,
             1,
             Duration::ZERO,
-        );
+        )
+        .unwrap();
         assert_eq!(timing["mutants"], 0);
         timing
     };
@@ -405,6 +407,7 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         random_seed: 0,
         budget,
         fuzz_producers: Some(1),
+        fuzz_init_workers: None,
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
@@ -536,7 +539,8 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         &mut NoModel,
         1,
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     let samples = lines(&options.output.join("mutants.jsonl"));
     let records = lines(&options.output.join("mutations.jsonl"));
     if stop_on_model {
@@ -672,6 +676,7 @@ pub(super) fn test_options(output: &Path) -> Options {
         random_seed: 0,
         budget: None,
         fuzz_producers: None,
+        fuzz_init_workers: None,
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
@@ -1011,6 +1016,7 @@ sys.exit(7)
         random_seed: 0,
         budget: Some(if cancel.is_some() { 6 } else { 3 }),
         fuzz_producers,
+        fuzz_init_workers: None,
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
@@ -1074,7 +1080,8 @@ sys.exit(7)
         &mut model,
         threads,
         Duration::from_nanos(77),
-    );
+    )
+    .unwrap();
     let samples = lines(&output.join("mutants.jsonl"));
     let records = lines(&output.join("mutations.jsonl"));
     let judged = lines(&output.join("judged.jsonl"));
@@ -1379,7 +1386,7 @@ fn check_stub_campaign(stop_on_round: bool) {
     let stub = StubRunner { broken: broken.clone(), coverage: coverage.clone() };
     let mut hardware = Some(DifftestExecutor::stub_batch(6, move |index, sample| stub.execute(index, sample)));
     assert_eq!(
-        consume(&options, &classes, &schedule, &mut writer, &mut hardware, receiver, 6, None, 2).1.is_none(),
+        consume(&options, &classes, &schedule, &mut writer, &mut hardware, receiver, 6, None, None, 2).1.is_none(),
         true
     );
     drop(hardware);
@@ -1839,7 +1846,8 @@ fn campaign_import_uses_history_maximum_and_attributes_control_to_mutant_parent(
         &mut model,
         1,
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     assert_eq!(timing["completed_samples"], 1);
     let rows = lines(&output.join("mutations.jsonl"));
     assert_eq!(rows[0]["sample_id"], 100);
@@ -2523,7 +2531,8 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
             &mut NoModel,
             1,
             Duration::ZERO,
-        );
+        )
+        .unwrap();
 
         if mode.is_enabled() {
             let corpus: Vec<Sample> = super::super::io::read_lines(&output.join("corpus.jsonl")).collect();
@@ -3510,6 +3519,7 @@ fn campaign_lazy_prestate_zero_startup_smt_concurrent_producers_admit_corpus_and
         random_seed: 7,
         budget: Some(8),
         fuzz_producers: Some(4),
+        fuzz_init_workers: None,
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
@@ -3554,7 +3564,8 @@ fn campaign_lazy_prestate_zero_startup_smt_concurrent_producers_admit_corpus_and
         &mut NoModel,
         4,
         Duration::ZERO,
-    );
+    )
+    .unwrap();
 
     // 2. 验证启动零 SMT、多 producer 按需并发求 pre_state 并推进后续变异。
     assert_eq!(timing["stages"]["initial_corpus_solve"], json!({"count": 0, "total_ns": 0, "mean_ns": 0.0}));
@@ -3630,7 +3641,8 @@ fn campaign_lazy_prestate_zero_startup_smt_concurrent_producers_admit_corpus_and
         &mut NoModel,
         2,
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     assert_eq!(resumed_timing["lazy_prestate"]["enabled"], false);
     assert_eq!(resumed_timing["lazy_prestate"]["attempts"], 0);
     assert_eq!(resumed_timing["completed_samples"], 2);
@@ -3706,6 +3718,7 @@ fn campaign_lazy_prestate_with_control_percent_terminates_without_deadlock() {
         random_seed: 11,
         budget: Some(4),
         fuzz_producers: Some(2),
+        fuzz_init_workers: None,
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
@@ -3749,7 +3762,8 @@ fn campaign_lazy_prestate_with_control_percent_terminates_without_deadlock() {
         &mut NoModel,
         2,
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     assert_eq!(timing50["stop_reason"], "budget-exhausted");
     assert_eq!(timing50["completed_samples"], 4);
     assert_eq!(timing50["lazy_prestate"]["succeeded"], 2);
@@ -3778,7 +3792,8 @@ fn campaign_lazy_prestate_with_control_percent_terminates_without_deadlock() {
         &mut NoModel,
         2,
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     assert_eq!(timing100["stop_reason"], "candidates-exhausted");
     assert_eq!(timing100["completed_samples"], 0);
     assert_eq!(timing100["lazy_prestate"]["succeeded"], 0);
@@ -3855,6 +3870,7 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
         random_seed: 13,
         budget: Some(2),
         fuzz_producers: Some(1),
+        fuzz_init_workers: None,
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
@@ -3899,7 +3915,8 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
         &mut NoModel,
         1,
         Duration::ZERO,
-    );
+    )
+    .unwrap();
 
     assert_eq!(timing["stop_reason"], "budget-exhausted");
     assert_eq!(timing["completed_samples"], 2);
@@ -3983,7 +4000,8 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
         &mut NoModel,
         1,
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     assert_eq!(jump_timing["stop_reason"], "candidates-exhausted");
     assert_eq!(jump_timing["completed_samples"], 1);
     assert_eq!(jump_timing["lazy_prestate"]["succeeded"], 1);
@@ -4196,6 +4214,7 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
         random_seed: 29,
         budget: Some(1),
         fuzz_producers: Some(1),
+        fuzz_init_workers: None,
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
@@ -4240,7 +4259,8 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
         &mut NoModel,
         1,
         Duration::ZERO,
-    );
+    )
+    .unwrap();
 
     assert_eq!(timing["stop_reason"], "budget-exhausted");
     assert_eq!(timing["completed_samples"], 1);
@@ -4305,7 +4325,8 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
         &mut NoModel,
         1,
         Duration::ZERO,
-    );
+    )
+    .unwrap();
 
     assert_eq!(unsat_timing["stop_reason"], "candidates-exhausted");
     assert_eq!(unsat_timing["completed_samples"], 0);
@@ -4318,7 +4339,7 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
 }
 
 #[test]
-fn fuzz_core_budget_cli_validation_and_mutual_exclusion() {
+fn fuzz_core_budget_cli_validation_and_initial_values() {
     let mut opts = getopts::Options::new();
     for name in [
         "fuzz-mode",
@@ -4362,6 +4383,8 @@ fn fuzz_core_budget_cli_validation_and_mutual_exclusion() {
 
     let default_opts = Options::parse(&opts.parse(base).unwrap()).unwrap();
     assert_eq!(default_opts.fuzz_core_budget, None);
+    assert_eq!(default_opts.fuzz_producers, None);
+    assert_eq!(default_opts.fuzz_init_workers, None);
     assert_eq!(default_opts.fuzz_control_file, None);
 
     // 正常解析 >= 2 及自定义控制文件路径
@@ -4371,7 +4394,7 @@ fn fuzz_core_budget_cli_validation_and_mutual_exclusion() {
     assert_eq!(parsed.fuzz_core_budget, Some(12));
     assert_eq!(parsed.fuzz_control_file, Some(std::path::PathBuf::from("/tmp/custom-fuzz-control.toml")));
 
-    // < 2 或非数字报错
+    // 0、1 或非数字报错
     for bad in ["0", "1", "abc"] {
         let mut args = base.to_vec();
         args.extend(["--fuzz-core-budget", bad]);
@@ -4379,17 +4402,21 @@ fn fuzz_core_budget_cli_validation_and_mutual_exclusion() {
         assert!(err.contains("--fuzz-core-budget"), "预期报错包含 --fuzz-core-budget，实际：{err}");
     }
 
-    // 与 --fuzz-producers 互斥
-    let mut conflict_producers = base.to_vec();
-    conflict_producers.extend(["--fuzz-core-budget", "8", "--fuzz-producers", "4"]);
-    let err = Options::parse(&opts.parse(conflict_producers).unwrap()).unwrap_err();
-    assert!(err.contains("--fuzz-core-budget") && err.contains("--fuzz-producers"), "预期互斥报错，实际：{err}");
+    // < 0（如 -1）表示关闭自平衡，并可同时指定手动 producers / workers
+    let mut disabled = base.to_vec();
+    disabled.extend(["--fuzz-core-budget", "-1", "--fuzz-producers", "4", "--difftest-workers", "6"]);
+    let parsed_disabled = Options::parse(&opts.parse(disabled).unwrap()).unwrap();
+    assert_eq!(parsed_disabled.fuzz_core_budget, None);
+    assert_eq!(parsed_disabled.fuzz_producers, Some(4));
+    assert_eq!(parsed_disabled.fuzz_init_workers, Some(6));
 
-    // 与 --difftest-workers 互斥
-    let mut conflict_workers = base.to_vec();
-    conflict_workers.extend(["--fuzz-core-budget", "8", "--difftest-workers", "4"]);
-    let err = Options::parse(&opts.parse(conflict_workers).unwrap()).unwrap_err();
-    assert!(err.contains("--fuzz-core-budget") && err.contains("--difftest-workers"), "预期互斥报错，实际：{err}");
+    // >= 2 与 --fuzz-producers / --difftest-workers 同传：作为自平衡起跑初值正常生效
+    let mut with_inits = base.to_vec();
+    with_inits.extend(["--fuzz-core-budget", "12", "--fuzz-producers", "4", "--difftest-workers", "4"]);
+    let parsed_inits = Options::parse(&opts.parse(with_inits).unwrap()).unwrap();
+    assert_eq!(parsed_inits.fuzz_core_budget, Some(12));
+    assert_eq!(parsed_inits.fuzz_producers, Some(4));
+    assert_eq!(parsed_inits.fuzz_init_workers, Some(4));
 
     // scheduler 模式下，--fuzz-core-budget 与仅传 --fuzz-control-file 均须拒绝
     let config = format!("{}/configs/riscv64_xiangshan.toml", env!("CARGO_MANIFEST_DIR"));
@@ -4531,7 +4558,8 @@ sys.exit(7)
         &mut model,
         4,
         Duration::ZERO,
-    );
+    )
+    .unwrap();
 
     assert_eq!(timing["stop_reason"], "budget-exhausted");
     assert_eq!(timing["completed_samples"], 6);

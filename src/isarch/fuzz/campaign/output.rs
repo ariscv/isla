@@ -471,8 +471,17 @@ impl<'a> CampaignOutput<'a> {
             }
             None => options.difftest.is_none(),
         };
-        let PreparedFields { model, points, perf, observed, finding, new_bug, cancelled } =
-            self.feedback_inputs(&input, result);
+        let PreparedFields {
+            model,
+            points,
+            perf,
+            observed,
+            finding,
+            new_bug,
+            cancelled,
+            dut_cpu_secs,
+            dut_cpu_percent,
+        } = self.feedback_inputs(&input, result);
         let index = input.sample.sample_id as usize;
         let identity = input
             .judged
@@ -897,6 +906,12 @@ impl<'a> CampaignOutput<'a> {
             let mut row = observed.clone();
             row["sample"] = certified_row.map(|j| j["sample"].clone()).unwrap_or_else(|| json!(&input.sample));
             row["campaign_elapsed_seconds"] = json!(campaign_elapsed);
+            if let Some(cpu_secs) = dut_cpu_secs {
+                row["dut_cpu_secs"] = json!((cpu_secs * 1000.0).round() / 1000.0);
+            }
+            if let Some(cpu_percent) = dut_cpu_percent {
+                row["dut_cpu_percent"] = json!((cpu_percent * 10.0).round() / 10.0);
+            }
             rows.insert("difftest-results.jsonl", row);
             rows.insert(
                 "hardware-timing.jsonl",
@@ -937,6 +952,8 @@ impl<'a> CampaignOutput<'a> {
         let points = result.read_coverage();
         let cancelled = result.observation.status == RunStatus::Cancelled;
         let completed = result.observation.status == RunStatus::Completed;
+        let dut_cpu_secs = result.dut_cpu_secs;
+        let dut_cpu_percent = result.dut_cpu_percent();
         assert!(input.judged.is_some() || input.hardware_only, "非硬件专用差分执行必须有模型认证结果");
         let (observed, finding, new_bug) =
             self.hardware.classify(&result.observation, &input.record["actual_identity"], result.submit_index);
@@ -952,6 +969,8 @@ impl<'a> CampaignOutput<'a> {
             finding,
             new_bug,
             cancelled,
+            dut_cpu_secs,
+            dut_cpu_percent,
         }
     }
 
@@ -1044,6 +1063,8 @@ struct PreparedFields {
     finding: Option<Value>,
     new_bug: bool,
     cancelled: bool,
+    dut_cpu_secs: Option<f64>,
+    dut_cpu_percent: Option<f64>,
 }
 
 fn update_class_findings(state: &mut (bool, bool), finding: Option<&Value>) {

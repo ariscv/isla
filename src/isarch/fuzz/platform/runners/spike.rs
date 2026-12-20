@@ -418,11 +418,16 @@ pub(super) fn execute_pair(
     let stop = request.stop;
     let mut coverage_file = None;
     let mut perf_counters = BTreeMap::new();
+    let mut dut_cpu_secs = None;
+    let mut dut_wall_secs = None;
     let run = || -> Result<DifftestObservation, String> {
         let PairCommands { mut dut, mut spike, dut_dir, spike_dir, elf_sha256, coverage_file: coverage } = setup()?;
         coverage_file = coverage;
-        let (dut, dut_evidence, counters) = run_side(&mut dut, &dut_dir, stop, timeout, dut_backend, capture_perf)?;
+        let (dut, dut_evidence, counters, cpu_secs, wall_secs) =
+            run_side_with_rusage(&mut dut, &dut_dir, stop, timeout, dut_backend, capture_perf)?;
         perf_counters = counters;
+        dut_cpu_secs = cpu_secs;
+        dut_wall_secs = Some(wall_secs);
         let (reference, ref_evidence, _) = run_side(&mut spike, &spike_dir, stop, timeout, ref_backend, false)?;
         finish_pair(
             config,
@@ -436,7 +441,13 @@ pub(super) fn execute_pair(
         )
     };
     let observation = run().unwrap_or_else(|reason| worker_error(config, sample, case, reason));
-    ExecutionResult { coverage_file, perf_counters, ..ExecutionResult::new(request.submit_index, observation) }
+    ExecutionResult {
+        coverage_file,
+        perf_counters,
+        dut_cpu_secs,
+        dut_wall_secs,
+        ..ExecutionResult::new(request.submit_index, observation)
+    }
 }
 
 pub struct SpikeRunner<D> {
@@ -1245,6 +1256,19 @@ pub(super) fn run_side(
     side: impl Into<SideConfig>,
     capture_perf: bool,
 ) -> Result<(Outcome, Value, BTreeMap<String, u64>), String> {
+    let (observed, evidence, counters, _, _) =
+        run_side_with_rusage(command, directory, stop, timeout, side, capture_perf)?;
+    Ok((observed, evidence, counters))
+}
+
+pub(super) fn run_side_with_rusage(
+    command: &mut Command,
+    directory: &Path,
+    stop: &AtomicBool,
+    timeout: Duration,
+    side: impl Into<SideConfig>,
+    capture_perf: bool,
+) -> Result<(Outcome, Value, BTreeMap<String, u64>, Option<f64>, f64), String> {
     let SideConfig { backend, serial_log, separate_stderr } = side.into();
     let log_path: PathBuf = directory.join("run.log");
     let log_file = File::create(&log_path).map_err(|e| e.to_string())?;
@@ -1265,7 +1289,7 @@ pub(super) fn run_side(
     let stderr = String::from_utf8_lossy(stderr.as_deref().unwrap_or_default());
     let serial_path = serial_log.map(|name| directory.join(name));
     let serial = serial_path.as_ref().map(fs::read_to_string);
-    let (observed, process) = match process {
+    let (observed, process, cpu_secs) = match process {
         Ok(process) => {
             let observed = if process.cancelled {
                 Outcome::Unobserved(Failure::Cancelled)
@@ -1280,9 +1304,10 @@ pub(super) fn run_side(
                     serial.as_ref().and_then(|result| result.as_deref().ok()),
                 )
             };
-            (observed, process.evidence())
+            let cpu_secs = process.cpu_secs;
+            (observed, process.evidence(), cpu_secs)
         }
-        Err(error) => (Outcome::Unobserved(Failure::Spawn), json!({"spawn_error":error})),
+        Err(error) => (Outcome::Unobserved(Failure::Spawn), json!({"spawn_error":error}), None),
     };
     let (counters, gauges) = if capture_perf {
         if stderr.is_empty() {
@@ -1323,7 +1348,7 @@ pub(super) fn run_side(
             evidence["serial_error"] = json!(error.to_string());
         }
     }
-    Ok((observed, evidence, counters))
+    Ok((observed, evidence, counters, cpu_secs, elapsed))
 }
 
 fn assertion_regex() -> &'static Regex {

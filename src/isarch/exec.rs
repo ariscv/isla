@@ -3805,6 +3805,7 @@ mod tests {
                 random_seed: 0,
                 budget: Some(2),
                 fuzz_producers: None,
+                fuzz_init_workers: None,
                 fuzz_core_budget: None,
                 fuzz_control_file: None,
                 class_limit: None,
