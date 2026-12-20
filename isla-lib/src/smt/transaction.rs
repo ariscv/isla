@@ -1181,6 +1181,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     pub(crate) fn region_group_checkpoint(&self) -> Checkpoint<B> {
         assert!(self.savepoints.is_empty(), "普通任务检查点需要关闭全部保存点");
+        // 选组已封存投影。只有发布寄存器等操作追加事件后才需要再封存可写头。
+        if self.trace.head.is_empty() {
+            assert!(
+                self.trace.projected.is_none() && self.trace.head_prefix.is_none() && self.trace.sealed_head.is_none()
+            );
+            return Checkpoint {
+                num: self.trace.checkpoints,
+                trace: self.trace.tail.clone(),
+                next_var: self.next_var,
+                cycles: self.cycles,
+                witnesses: self.witness_pool(),
+            };
+        }
         let mut point = self.trace.clone().checkpoint(self.next_var);
         point.cycles = self.cycles;
         point.witnesses = self.witness_pool();

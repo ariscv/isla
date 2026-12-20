@@ -3688,7 +3688,12 @@ fn group_projection_shares_definitions_and_isolates_rebindings() {
     let mut points = Vec::new();
     for group in groups {
         solver.select_region_group(group);
-        points.push(solver.region_group_checkpoint());
+        let point = solver.region_group_checkpoint();
+        assert!(Arc::ptr_eq(&point.trace, &solver.trace().tail), "组迹封存后不能再派发空片段");
+        points.push(point);
+        solver.add_event(Event::Instr(Val::I64(30)));
+        let extended = solver.region_group_checkpoint();
+        assert!(matches!(extended.trace().as_ref().unwrap().events_rev().next(), Some(Event::Instr(Val::I64(30)))));
     }
     assert_eq!(smtlib::EXP_CLONES.get() - before, 0, "投影和检查点不得深拷贝公共定义");
     let mut addresses = Vec::new();
