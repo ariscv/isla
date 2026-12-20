@@ -295,8 +295,8 @@ fn 超宽读事件必须保留符号高位和相关长度排除约束() {
                                 }
                             }
                         }
-                        Err((ExecError::BadRead(_), _)) => assert!(reads.is_empty(), "失败访问不得提交事件"),
-                        _ => panic!("仅允许完成或排除区域错误"),
+                        Ok((Run::Dead, _)) => assert!(reads.is_empty(), "判死访问不得提交事件"),
+                        _ => panic!("仅允许完成或排除区域判死"),
                     }
                 },
             );

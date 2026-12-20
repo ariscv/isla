@@ -1053,7 +1053,7 @@ attr = "ram"
                 None,
                 WriteOpts::default()
             ),
-            Err(ExecError::BadWrite("read-only code memory region"))
+            Err(ExecError::Dead)
         ));
         assert!(matches!(
             memory.write(
@@ -1064,9 +1064,9 @@ attr = "ram"
                 None,
                 WriteOpts::default()
             ),
-            Err(ExecError::BadWrite(_))
+            Err(ExecError::Dead)
         ));
-        // 符号写指向 code 区必须被拦截（SMT UNSAT -> BadWrite）。
+        // 符号写指向 code 区必须被拦截（SMT UNSAT -> ExecError::Dead）。
         let mut code_write_solver = Solver::<B64>::new(&ctx);
         let mut mem_cw = MemoryBuilder::<B64>::from_memory_regions(&rv64, None).unwrap().build().unwrap();
         install_seq_memory(&mut mem_cw, 64, &mut code_write_solver);
@@ -1081,11 +1081,11 @@ attr = "ram"
                 None,
                 WriteOpts::default()
             ),
-            Err(ExecError::BadWrite(_))
+            Err(ExecError::Dead)
         ));
         assert_eq!(code_write_solver.check_sat(loc), SmtResult::Unsat);
 
-        // forbidden 与 backing="denied" 区：具体读/写与符号读/写全部 UNSAT（不是 Access Fault）。
+        // forbidden 与 backing="denied" 区：具体读/写与符号读/写全部 UNSAT（判死，不是 Access Fault）。
         for addr in [0x1000_0000u64, 0x2000_0000, 0x3000_0000] {
             let mut s_read = Solver::<B64>::new(&ctx);
             let mut mem_r = MemoryBuilder::<B64>::from_memory_regions(&rv64, None).unwrap().build().unwrap();
@@ -1099,13 +1099,13 @@ attr = "ram"
                     false,
                     ReadOpts::default()
                 ),
-                Err(ExecError::BadRead(_))
+                Err(ExecError::Dead)
             ));
             let sym_r = s_read.declare_const(Ty::BitVec(64), loc);
             s_read.assert(Exp::Eq(Box::new(Exp::Var(sym_r)), Box::new(bits64(addr, 64))));
             let sym_read_res =
                 mem_r.read(Val::Unit, Val::Symbolic(sym_r), Val::I128(4), &mut s_read, false, ReadOpts::default());
-            assert!(matches!(sym_read_res, Err(ExecError::BadRead(_))), "符号读 forbidden/denied {addr:#x} 必须被判死");
+            assert!(matches!(sym_read_res, Err(ExecError::Dead)), "符号读 forbidden/denied {addr:#x} 必须被判死");
             assert_eq!(s_read.check_sat(loc), SmtResult::Unsat, "符号读 forbidden/denied {addr:#x} 必须 UNSAT");
 
             let mut s_write = Solver::<B64>::new(&ctx);
@@ -1121,10 +1121,7 @@ attr = "ram"
                 None,
                 WriteOpts::default(),
             );
-            assert!(
-                matches!(sym_write_res, Err(ExecError::BadWrite(_))),
-                "符号写 forbidden/denied {addr:#x} 必须被判死"
-            );
+            assert!(matches!(sym_write_res, Err(ExecError::Dead)), "符号写 forbidden/denied {addr:#x} 必须被判死");
             assert_eq!(s_write.check_sat(loc), SmtResult::Unsat, "符号写 forbidden/denied {addr:#x} 必须 UNSAT");
         }
 

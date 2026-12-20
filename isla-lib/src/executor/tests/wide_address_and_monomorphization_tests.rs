@@ -29,7 +29,7 @@ fn 宽地址普通写独占写和带标签写必须一致检查排除区域() {
                             tag.clone(),
                             opts.clone()
                         ),
-                        Err(ExecError::BadWrite(_))
+                        Err(ExecError::Dead)
                     ));
                 }
                 let result = memory.write(Val::Unit, merged, Val::Bits(B129::new(42, 8)), &mut solver, tag, opts);
@@ -38,7 +38,7 @@ fn 宽地址普通写独占写和带标签写必须一致检查排除区域() {
         }
     }
     assert!(
-        observations.iter().all(|(_, _, _, result)| matches!(result, Err(ExecError::BadWrite(_)))),
+        observations.iter().all(|(_, _, _, result)| matches!(result, Err(ExecError::Dead))),
         "符号写不得绕过具体写已经命中的排除区域：{observations:?}"
     );
 }
@@ -204,6 +204,7 @@ fn 菱形长度边界与循环后继不能丢失可行路径() {
 fn 高位非零的宽地址不能因合并改变内存分派() {
     use crate::bitvector::b129::B129;
 
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let mut observations = Vec::new();
     for excluded in [false, true] {
         for width in [65, 128, 129] {
@@ -280,8 +281,9 @@ fn 高位非零的宽地址不能因合并改变内存分派() {
                                     .unwrap();
                                 Ok(wrong)
                             }
+                            Ok((Run::Dead, _)) => Err("Dead".to_string()),
                             Err((error, _)) => Err(format!("{error:?}")),
-                            _ => panic!("访存必须完成或报告访问错误"),
+                            _ => panic!("访存必须完成或判死"),
                         };
                         out.lock().unwrap().push((merged, outcome));
                     },
@@ -296,7 +298,7 @@ fn 高位非零的宽地址不能因合并改变内存分派() {
             !paths.is_empty()
                 && paths.iter().all(|(_, outcome)| {
                     if *excluded {
-                        matches!(outcome, Err(error) if error.contains("BadRead"))
+                        matches!(outcome, Err(error) if error == "Dead")
                     } else {
                         matches!(outcome, Ok(false))
                     }
@@ -422,8 +424,9 @@ fn 符号访存长度拆分必须覆盖每一个合法地址() {
                                 }
                             }
                         }
+                        Ok((Run::Dead, _)) => (),
                         Err((error, _)) => out.1.push(format!("{error:?}")),
-                        _ => panic!("访存路径必须正常完成或报告访问错误"),
+                        _ => panic!("访存路径必须正常完成、判死或报告访问错误"),
                     }
                 },
             );

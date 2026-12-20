@@ -7084,4 +7084,214 @@ mod tests {
         .expect_err("非位向量编码必须报错");
         assert!(err.to_string().contains("非位向量"), "实际: {}", err);
     }
+
+    /// 端到端回归：指令执行中分支命中 `Region::Excluded`（读/写）或
+    /// `Region::SymbolicCode`（写）时，仅对应死分支静默判死（`Run::Dead`），
+    /// 不计入 `summary.errors`、不标记 `partial`，合法分支正常完成且 `completeness == "complete"`。
+    #[test]
+    fn excluded_and_readonly_memory_dead_not_error() {
+        use super::super::target::{PreStateCtx, Target};
+        use isla_lib::ir::{Def, Exp, IRTypeInfo, Instr, Loc, SharedState, Symtab, Ty, UVal, Val, RETURN};
+        use isla_lib::memory::Memory;
+        use isla_lib::primop;
+
+        struct MemDeadTarget {
+            pre_state: PreStateCtx<B64>,
+        }
+        impl Target<B64> for MemDeadTarget {
+            fn instruction_union(&self) -> &'static str {
+                "zTestInstruction"
+            }
+            fn assembly_function(&self) -> &'static str {
+                "zTestAssembly"
+            }
+            fn instruction_codecs(&self) -> &'static [InstructionCodec] {
+                INSTRUCTION_CODECS
+            }
+            fn arch_name(&self) -> &'static str {
+                "riscv"
+            }
+            fn execution_function(&self, symtab: &Symtab) -> Option<Name> {
+                super::super::target::riscv::execution::entry(symtab)
+            }
+            fn xlen_name(&self) -> &'static str {
+                "rv64"
+            }
+            fn xlen(&self) -> &'static str {
+                "64"
+            }
+            fn reg_list(&self) -> Vec<String> {
+                vec!["mstatus".to_string()]
+            }
+            fn pre_state(&self) -> &PreStateCtx<B64> {
+                &self.pre_state
+            }
+            fn pre_state_mut(&mut self) -> &mut PreStateCtx<B64> {
+                &mut self.pre_state
+            }
+        }
+
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+
+        for path_merging in [false, true] {
+            let mut symtab = Symtab::new();
+            let source = SourceLoc::unknown();
+            let instruction = symtab.intern("zTestInstruction");
+            let clause = "zTEST_MEM_DEAD";
+            let requested = symtab.intern(clause);
+            let result_type = symtab.intern("zExecutionResult");
+            let retire = symtab.intern("zRetire_Success");
+            let execute = symtab.intern("zexecute");
+            let assembly = symtab.intern("zTestAssembly");
+            let normal = symtab.intern("zencdec_forwards");
+            let compressed = symtab.intern("zencdec_compressed_forwards");
+            let argument = symtab.intern("zarg");
+            let mstatus = symtab.intern("zmstatus");
+            let branch_a = symtab.intern("zbranch_a");
+            let branch_b = symtab.intern("zbranch_b");
+            let tmp_read = symtab.intern("ztmp_read");
+            let tmp_write = symtab.intern("ztmp_write");
+
+            // 3 条分支：
+            // - branch_a == true: 读 Excluded 区域 0x1000_0000 -> 判死 (Run::Dead)
+            // - branch_a == false && branch_b == true: 写 SymbolicCode 区域 0x4000_0000 -> 判死 (Run::Dead)
+            // - branch_a == false && branch_b == false: 读写合法 RAM 0x8000_0000 -> 正常完成
+            let execute_body = vec![
+                Instr::Decl(branch_a, Ty::Bool, source),
+                Instr::Decl(branch_b, Ty::Bool, source),
+                Instr::Decl(tmp_read, Ty::Bits(32), source),
+                Instr::Decl(tmp_write, Ty::Bool, source),
+                Instr::Jump(Exp::Id(branch_a), 9, source),
+                Instr::Jump(Exp::Id(branch_b), 11, source),
+                // 合法 RAM 读 + 写
+                Instr::PrimopVariadic(
+                    Loc::Id(tmp_read),
+                    primop::variadic_primops::<B64>()["read_mem"],
+                    vec![Exp::Unit, Exp::I128(64), Exp::Bits(B64::new(0x8000_0000, 64)), Exp::I128(4)],
+                    source,
+                ),
+                Instr::PrimopVariadic(
+                    Loc::Id(tmp_write),
+                    primop::variadic_primops::<B64>()["write_mem"],
+                    vec![
+                        Exp::Unit,
+                        Exp::I128(64),
+                        Exp::Bits(B64::new(0x8000_0000, 64)),
+                        Exp::I128(4),
+                        Exp::Bits(B64::new(0x1234_5678, 32)),
+                    ],
+                    source,
+                ),
+                Instr::Goto(13),
+                // Excluded 区域读 -> 判死
+                Instr::PrimopVariadic(
+                    Loc::Id(tmp_read),
+                    primop::variadic_primops::<B64>()["read_mem"],
+                    vec![Exp::Unit, Exp::I128(64), Exp::Bits(B64::new(0x1000_0000, 64)), Exp::I128(4)],
+                    source,
+                ),
+                Instr::Goto(13),
+                // SymbolicCode 区域写 -> 判死
+                Instr::PrimopVariadic(
+                    Loc::Id(tmp_write),
+                    primop::variadic_primops::<B64>()["write_mem"],
+                    vec![
+                        Exp::Unit,
+                        Exp::I128(64),
+                        Exp::Bits(B64::new(0x4000_0000, 64)),
+                        Exp::I128(4),
+                        Exp::Bits(B64::new(0xdead_beef, 32)),
+                    ],
+                    source,
+                ),
+                Instr::Goto(13),
+                Instr::Call(Loc::Id(RETURN), false, retire, vec![Exp::Bits(B64::new(0, 64))], source),
+                Instr::End,
+            ];
+            let assembly_body =
+                vec![Instr::Copy(Loc::Id(RETURN), Exp::String("test_mem_dead".to_string()), source), Instr::End];
+            let normal_body =
+                vec![Instr::Copy(Loc::Id(RETURN), Exp::Bits(B64::new(0x0000_0013, 32)), source), Instr::End];
+            let compressed_body = vec![Instr::Exit(ExitCause::MatchFailure, source)];
+
+            let mut defs = vec![
+                Def::Register(mstatus, Ty::Bits(64), vec![]),
+                Def::Union(instruction, vec![(requested, Ty::Unit)]),
+                Def::Union(result_type, vec![(retire, Ty::Bits(64))]),
+                Def::Val(execute, vec![Ty::Union(instruction)], Ty::Union(result_type)),
+                Def::Fn(execute, vec![argument], execute_body),
+                Def::Val(assembly, vec![Ty::Union(instruction)], Ty::String),
+                Def::Fn(assembly, vec![argument], assembly_body),
+                Def::Val(normal, vec![Ty::Union(instruction)], Ty::Bits(32)),
+                Def::Fn(normal, vec![argument], normal_body),
+                Def::Val(compressed, vec![Ty::Union(instruction)], Ty::Bits(16)),
+                Def::Fn(compressed, vec![argument], compressed_body),
+            ];
+            add_fixture_decoders(&mut symtab, &mut defs, instruction, requested);
+
+            let shared = SharedState::new(
+                symtab,
+                &defs,
+                IRTypeInfo::new(&defs),
+                HashSet::new(),
+                HashSet::new(),
+                HashSet::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+            let mut regs = RegisterBindings::new();
+            regs.insert(mstatus, false, UVal::Init(Val::Bits(B64::zeros(64))));
+            let lets = Bindings::default();
+
+            let mut memory = Memory::<B64>::new();
+            memory.add_excluded_region(0x1000_0000..0x2000_0000);
+            memory.add_symbolic_code_region(0x4000_0000..0x4000_1000);
+            memory.add_symbolic_region(0x8000_0000..0x9000_0000);
+
+            let mut target = MemDeadTarget { pre_state: PreStateCtx::new() };
+            let limits = ExecutionOptions::default().with_path_merging(path_merging);
+            let cache_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join(format!(".tmp/excluded-dead-not-error-{}-{path_merging}", std::process::id(),));
+            let mut options = super::super::samples::SampleOptions::default();
+            options.path_cache.write = Some(cache_dir.clone());
+            options.path_cache.format = vec![super::super::path_cache::Encoding::Bin];
+            options.path_cache.dag_only = true;
+            let sample_session = super::super::samples::SampleSession::new(&options, None).unwrap();
+
+            let execution = run_symbolic_execute_with_target(
+                &mut target,
+                clause,
+                &shared,
+                &regs,
+                &lets,
+                Some(memory),
+                1,
+                None,
+                None,
+                &limits,
+                None,
+                &FixedSolveInputs::default(),
+                None,
+                None,
+                None,
+                &sample_session,
+            )
+            .unwrap();
+
+            let manifest: serde_json::Value =
+                serde_json::from_reader(std::fs::File::open(cache_dir.join("manifest.json")).unwrap()).unwrap();
+            std::fs::remove_dir_all(&cache_dir).unwrap();
+
+            assert!(execution.error.is_none(), "path_merging={path_merging} 不得产生执行错误: {:?}", execution.error);
+            assert_eq!(execution.summary.errors, 0, "path_merging={path_merging} errors 必须为 0");
+            assert_eq!(execution.summary.unfinished_paths, 0, "path_merging={path_merging} unfinished_paths 必须为 0");
+            assert_eq!(execution.summary.status(), "finished");
+            assert_eq!(manifest["completeness"], "complete");
+            assert_eq!(manifest["normal_paths"], 1);
+            assert_eq!(manifest["execution_error_paths"], 0);
+            assert_eq!(manifest["errors"]["errors"], 0);
+            assert_eq!(exploration_exit_code(0, &shared), 0);
+        }
+    }
 }

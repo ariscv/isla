@@ -12,9 +12,9 @@
 //! - **判死区域（`region_type = "excluded"`）**：声明"这一段
 //!   不关心，遇到了是 unsat"。符号读写地址追加 NOT(与判死区域并集重叠)
 //!   约束（`smt_excluded_constraint`）。读在取初值前检查，写在添加约束后检查。
-//!   与路径既有断言联立 Unsat 时立即以 BadRead/BadWrite 判死且不发出访存事件。
+//!   与路径既有断言联立 Unsat 时立即以 `ExecError::Dead` 判死且不发出访存事件。
 //!   具体地址与判死区域
-//!   重叠时由 `Memory` 的具体地址分派直接 BadRead/BadWrite。判死对读和
+//!   重叠时由 `Memory` 的具体地址分派直接返回 `ExecError::Dead`。判死对读和
 //!   写一视同仁；零判死区域 = 零约束零开销，与默认一致。
 //!
 //! 范式来源：上游 isla-testgen 的 `SeqMemory`（esop22 谱系，与本仓 f06371f

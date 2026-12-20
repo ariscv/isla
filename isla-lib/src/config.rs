@@ -136,10 +136,10 @@ pub enum MemoryRegionType {
     Concrete,
     Symbolic,
     /// 只读代码区：允许读与取指，严禁任何写操作（防自修改）；
-    /// 具体写报 `BadWrite`，符号写由内存后端追加 `NOT(overlaps)` 约束。
+    /// 具体写返回 `ExecError::Dead` 判死，符号写由内存后端追加 `NOT(overlaps)` 约束。
     ReadOnly,
     /// 判死区域：声明"这一段不关心"，读写（符号或具体地址）落到区域内即把
-    /// 该执行路径判死（Unsat / BadRead/BadWrite），不产生任何访存事件。
+    /// 该执行路径判死（Unsat / `ExecError::Dead`），不产生任何访存事件。
     Excluded,
 }
 

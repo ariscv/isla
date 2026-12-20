@@ -393,6 +393,8 @@ pub enum ExecError {
     NoModel,
     Z3Error(String),
     Unproven(SmtError),
+    /// 执行循环据此丢弃当前路径并返回 Run::Dead（如命中排除区域或只读代码区写入）。
+    Dead,
     /// 执行循环据此丢弃当前路径并返回 Run::Dead。
     SolverDroppedPath,
     /// Execution stopped because this function is in the stop_functions set
@@ -440,6 +442,7 @@ impl IslaError for ExecError {
             | ProgramStopped
             | NoModel
             | Z3Error(_)
+            | Dead
             | SolverDroppedPath
             | SampleOutputStopped(_)
             | Stopped(_)
@@ -562,6 +565,7 @@ impl fmt::Display for ExecError {
             NoModel => write!(f, "No SMT model found"),
             Z3Error(msg) => write!(f, "SMT solver error: {}", msg),
             Unproven(error) => write!(f, "{error}"),
+            Dead => write!(f, "路径已判死"),
             SolverDroppedPath => write!(f, "求解器未判定，路径已丢弃"),
             SampleOutputStopped(reason) => write!(f, "样本输出会话正常停止：{reason}"),
             Stopped(func) => write!(f, "Execution stopped at {}", func),

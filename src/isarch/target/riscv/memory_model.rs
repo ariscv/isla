@@ -421,8 +421,8 @@ mod tests {
 
         let result = memory.read(Val::Unit, Val::Symbolic(addr), Val::I128(8), &mut solver, false, ReadOpts::default());
         assert!(
-            matches!(result, Err(isla_lib::error::ExecError::BadRead(_))),
-            "判死区域内的符号读应立即 BadRead，实际 {:?}",
+            matches!(result, Err(isla_lib::error::ExecError::Dead)),
+            "判死区域内的符号读应立即 Dead，实际 {:?}",
             result.map(|_| ())
         );
         assert!(
@@ -457,8 +457,8 @@ mod tests {
             WriteOpts::default(),
         );
         assert!(
-            matches!(result, Err(isla_lib::error::ExecError::BadWrite(_))),
-            "判死区域内的符号写应立即 BadWrite，实际 {:?}",
+            matches!(result, Err(isla_lib::error::ExecError::Dead)),
+            "判死区域内的符号写应立即 Dead，实际 {:?}",
             result.map(|_| ())
         );
         assert!(
@@ -534,8 +534,8 @@ mod tests {
 
         let result = memory.read(Val::Unit, Val::Symbolic(addr), Val::I128(4), &mut solver, false, ReadOpts::ifetch());
         assert!(
-            matches!(result, Err(isla_lib::error::ExecError::BadRead(_))),
-            "判死区域内的 ifetch 读应立即 BadRead，实际 {:?}",
+            matches!(result, Err(isla_lib::error::ExecError::Dead)),
+            "判死区域内的 ifetch 读应立即 Dead，实际 {:?}",
             result.map(|_| ())
         );
         assert!(
@@ -620,8 +620,8 @@ mod tests {
                 ReadOpts::default(),
             );
             assert!(
-                matches!(result, Err(isla_lib::error::ExecError::BadRead(_))),
-                "判死区域内的具体地址读应直接 BadRead，实际 {:?}",
+                matches!(result, Err(isla_lib::error::ExecError::Dead)),
+                "判死区域内的具体地址读应直接 Dead，实际 {:?}",
                 result.map(|_| ())
             );
             assert!(
@@ -639,8 +639,8 @@ mod tests {
                 ReadOpts::default(),
             );
             assert!(
-                matches!(straddle, Err(isla_lib::error::ExecError::BadRead(_))),
-                "跨入判死区域的具体读应 BadRead，实际 {:?}",
+                matches!(straddle, Err(isla_lib::error::ExecError::Dead)),
+                "跨入判死区域的具体读应 Dead，实际 {:?}",
                 straddle.map(|_| ())
             );
             // 恰好从区域末端之外开始：[0x2000,0x2004) 与区域无重叠
@@ -672,8 +672,8 @@ mod tests {
                 WriteOpts::default(),
             );
             assert!(
-                matches!(result, Err(isla_lib::error::ExecError::BadWrite(_))),
-                "判死区域内的具体地址写应直接 BadWrite，实际 {:?}",
+                matches!(result, Err(isla_lib::error::ExecError::Dead)),
+                "判死区域内的具体地址写应直接 Dead，实际 {:?}",
                 result.map(|_| ())
             );
             assert!(
@@ -1010,8 +1010,8 @@ mod tests {
 
         let result = memory.read(Val::Unit, Val::Symbolic(addr), Val::I128(8), &mut solver, false, ReadOpts::default());
         match result {
-            Err(isla_lib::error::ExecError::BadRead(_)) => (),
-            other => panic!("判死约束与 ROM 断言矛盾时符号读应立即 BadRead 判死，实际 {:?}", other),
+            Err(isla_lib::error::ExecError::Dead) => (),
+            other => panic!("判死约束与 ROM 断言矛盾时符号读应立即 Dead 判死，实际 {:?}", other),
         }
         // 事件不应进入 trace：死路径不产出访存事件
         assert!(
@@ -1047,8 +1047,8 @@ mod tests {
             WriteOpts::default(),
         );
         match result {
-            Err(isla_lib::error::ExecError::BadWrite(_)) => (),
-            other => panic!("判死约束与 ROM 断言矛盾时符号写应立即 BadWrite 判死，实际 {:?}", other),
+            Err(isla_lib::error::ExecError::Dead) => (),
+            other => panic!("判死约束与 ROM 断言矛盾时符号写应立即 Dead 判死，实际 {:?}", other),
         }
         assert!(
             !solver.trace().to_vec().iter().any(|event| matches!(event, Event::WriteMem { .. })),

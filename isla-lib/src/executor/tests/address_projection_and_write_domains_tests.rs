@@ -290,11 +290,11 @@ fn 写入拆分必须保留所有合法起始地址和数据值域() {
                             }
                         }
                     }
-                    Err((ExecError::BadWrite(_), _)) => {
+                    Ok((Run::Dead, _)) => {
                         assert!(!solver.trace().to_vec().iter().any(|event| matches!(event, Event::WriteMem { .. })));
                         out.1 += 1;
                     }
-                    _ => panic!("只允许完成或排除区域访问错误"),
+                    _ => panic!("只允许完成或排除区域判死"),
                 }
             },
         );

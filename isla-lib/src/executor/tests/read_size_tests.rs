@@ -203,7 +203,7 @@ fn read_with_finite_size(no_smt: bool, strategy: Option<MergeStrategy>, constrai
             paths += 1;
             continue;
         }
-        if excluded && matches!(run, Err(ExecError::BadRead(..))) {
+        if excluded && matches!(run, Ok(Run::Dead)) {
             let mut verify = Solver::from_checkpoint(&verification, checkpoint(&mut solver));
             assert!(verify.check_sat(info()).is_sat().unwrap());
             assert!(verify.check_sat_with(&Not(Box::new(equal(input, 8, 8))), info()).is_unsat().unwrap());
@@ -248,7 +248,7 @@ fn read_with_finite_size(no_smt: bool, strategy: Option<MergeStrategy>, constrai
         }
     }
     assert_eq!(paths, if constrained && strategy.is_none() { 3 - usize::from(excluded) } else { 1 });
-    assert_eq!(rejected, usize::from(excluded));
+    assert_eq!(rejected, usize::from(excluded && strategy.is_none()));
     assert_eq!(coverage, if constrained { [1, 0, 1, usize::from(!excluded)] } else { [0; 4] });
     if no_smt {
         assert_eq!(queries, 0);

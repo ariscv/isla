@@ -191,9 +191,9 @@ pub enum Region<B> {
     /// 具体内存的字节表按区域共享，写入时仅分离目标区域。
     Concrete(Range<Address>, Arc<HashMap<Address, u8>>),
     /// 判死区域：声明"这一段不关心"。任何访问（读或写，符号或
-    /// 具体地址）与该区域重叠即判死该执行路径——具体地址直接 BadRead/
-    /// BadWrite；符号地址由回调追加 NOT(与判死区域并集重叠) 约束，与路径
-    /// 既有断言联立 Unsat 时立即判死。区域内没有任何内容语义。
+    /// 具体地址）与该区域重叠即判死该执行路径——具体地址直接返回 `ExecError::Dead`；
+    /// 符号地址由回调追加 NOT(与判死区域并集重叠) 约束，与路径
+    /// 既有断言联立 Unsat 时立即返回 `ExecError::Dead` 判死。区域内没有任何内容语义。
     Excluded(Range<Address>),
     /// A custom region
     Custom(Range<Address>, Box<dyn Send + Sync + CustomRegion<B>>),
@@ -319,7 +319,7 @@ pub trait MemoryCallbacks<B>: fmt::Debug + MemoryCallbacksClone<B> + Send + Sync
     /// 读回调返回已知数据或为本次读取分配的符号。布尔值表示是否向 solver 追加了**读地址约束**
     /// （例如数组内存模型的判死区域 NOT 链）：为真时 `read_symbolic` 会在
     /// 回调返回后立即检查可满足性，约束与路径上更早的断言矛盾（例如模型侧
-    /// PMA/PMP 分支已把地址钉进判死区域）时直接以 BadRead 判死路径，而不是
+    /// PMA/PMP 分支已把地址钉进判死区域）时直接以 `ExecError::Dead` 判死路径，而不是
     /// 把 Unsat 留到路径终值查询。
     #[allow(clippy::too_many_arguments)]
     fn symbolic_read(
@@ -338,7 +338,7 @@ pub trait MemoryCallbacks<B>: fmt::Debug + MemoryCallbacksClone<B> + Send + Sync
     }
 
     /// 符号写回调。返回值语义与 `symbolic_read` 对称：为真表示追加了写地址
-    /// 约束，`write_symbolic` 随后立即做可满足性检查，矛盾时以 BadWrite 判死。
+    /// 约束，`write_symbolic` 随后立即做可满足性检查，矛盾时以 `ExecError::Dead` 判死。
     fn symbolic_write(
         &mut self,
         regions: &[Region<B>],
@@ -572,7 +572,7 @@ impl<B: BV> Memory<B> {
                 Concrete(range, contents) if range.contains(&address) => {
                     return Ok(contents.get(&address).copied().unwrap_or(0))
                 }
-                Excluded(range) if range.contains(&address) => return Err(ExecError::BadRead("Excluded initial byte")),
+                Excluded(range) if range.contains(&address) => return Err(ExecError::Dead),
                 Custom(range, contents) if range.contains(&address) => {
                     return contents
                         .initial_value(address, 1)
@@ -586,8 +586,11 @@ impl<B: BV> Memory<B> {
     }
 
     pub fn read_initial(&self, address: Address, bytes: u32) -> Result<Val<B>, ExecError> {
-        let mut byte_vec: Vec<u8> = Vec::with_capacity(bytes as usize);
         let mask = self.address_mask();
+        if excluded_concrete_hit(&self.regions, address & mask, bytes, mask) {
+            return Err(ExecError::Dead);
+        }
+        let mut byte_vec: Vec<u8> = Vec::with_capacity(bytes as usize);
         for offset in 0..bytes {
             byte_vec.push(self.read_initial_byte(address.wrapping_add(u64::from(offset)) & mask)?)
         }
@@ -657,7 +660,7 @@ impl<B: BV> Memory<B> {
             let access_address = self.address_exp(&Val::Symbolic(address), solver)?;
             let allowed = smt_excluded_constraint(&self.regions, &access_address, bytes, solver)
                 .expect("已选中的排除区域必须生成约束");
-            // 无合法候选时无需拆分地址，交给符号读写追加排除约束并返回访问错误。
+            // 无合法候选时无需拆分地址，交给符号读写追加排除约束并判死。
             match solver.structural_bool(&allowed) {
                 Some(true) => (),
                 Some(false) if self.client_info.is_none() => return Ok(Overlap::NoOverlap),
@@ -807,7 +810,7 @@ impl<B: BV> Memory<B> {
         };
 
         if excluded_concrete_hit(&self.regions, concrete_addr, bytes, self.address_mask()) {
-            return Err(ExecError::BadRead("excluded memory region"));
+            return Err(ExecError::Dead);
         }
         let Some(region) = self
             .regions
@@ -975,10 +978,10 @@ impl<B: BV> Memory<B> {
         let request = WriteRequest { kind, address, data, bytes, tag, opts };
         if let Some(address) = concrete_addr {
             if excluded_concrete_hit(&self.regions, address, access_bytes, self.address_mask()) {
-                return Err(ExecError::BadWrite("excluded memory region").into());
+                return Err(ExecError::Dead.into());
             }
             if read_only_concrete_hit(&self.regions, address, access_bytes, self.address_mask()) {
-                return Err(ExecError::BadWrite("read-only code memory region").into());
+                return Err(ExecError::Dead.into());
             }
             if let Some(Region::Custom(_, contents)) = self
                 .regions
@@ -1024,7 +1027,7 @@ impl<B: BV> Memory<B> {
             if let Some(allowed) = c.symbolic_read_address_constraint(&self.regions, solver, &address, bytes) {
                 solver.assert(allowed);
                 if solver.check_sat(SourceLoc::unknown()).is_unsat()? {
-                    return Err(ExecError::BadRead("symbolic address falls in excluded memory region"));
+                    return Err(ExecError::Dead);
                 }
             }
             c.symbolic_read(&self.regions, solver, &read_kind, &address, bytes, &tag_ir_value, &opts)
@@ -1045,7 +1048,7 @@ impl<B: BV> Memory<B> {
         // 判死的话路径会跑完整条指令、烧掉一次终值模型查询后才在 collector 被
         // 丢弃。
         if constrained && solver.check_sat(SourceLoc::unknown()).is_unsat()? {
-            return Err(ExecError::BadRead("symbolic address falls in excluded memory region"));
+            return Err(ExecError::Dead);
         }
         solver.add_memory_read_event(Event::ReadMem {
             value: value.clone(),
@@ -1088,19 +1091,14 @@ impl<B: BV> Memory<B> {
             let addr_exp = self.address_exp(&request.address, solver)?;
             smt_write_excluded_constraint(&self.regions, &addr_exp, access_bytes, solver)
         };
-        let bad_write_msg = if has_excluded {
-            "symbolic address falls in excluded memory region"
-        } else {
-            "symbolic address falls in read-only code memory region"
-        };
         if let Some(allowed) = exclusion {
             match solver.structural_bool(&allowed) {
-                Some(false) => return Err(ExecError::BadWrite(bad_write_msg).into()),
+                Some(false) => return Err(ExecError::Dead.into()),
                 Some(true) => (),
                 None => {
                     solver.add(Def::Assert(allowed));
                     if solver.check_sat(info).is_unsat()? {
-                        return Err(ExecError::BadWrite(bad_write_msg).into());
+                        return Err(ExecError::Dead.into());
                     }
                 }
             }
@@ -1112,7 +1110,7 @@ impl<B: BV> Memory<B> {
         let value = solver.declare_const(crate::smt::smtlib::Ty::Bool, info);
         if let Some(c) = &mut self.client_info {
             if c.symbolic_write(&self.regions, solver, value, &request)? && solver.check_sat(info).is_unsat()? {
-                return Err(ExecError::BadWrite("symbolic address falls in excluded memory region").into());
+                return Err(ExecError::Dead.into());
             }
         }
 
@@ -1564,9 +1562,10 @@ mod tests {
             let before = solver.trace().to_vec().len();
             let result =
                 memory.read(Val::Unit, Val::Bits(B64::new(0x1006, 64)), Val::I128(2), &mut solver, false, opts);
-            assert!(matches!(result, Err(ExecError::BadRead("excluded memory region"))));
+            assert!(matches!(result, Err(ExecError::Dead)));
             assert_eq!(solver.trace().to_vec().len(), before);
         }
+        assert!(matches!(memory.read_initial(0x1006, 2), Err(ExecError::Dead)));
     }
 
     #[test]
@@ -1787,7 +1786,7 @@ mod tests {
                 let result =
                     mem.read(Val::Unit, Val::Symbolic(addr), Val::I128(4), &mut solver, false, ReadOpts::ifetch());
                 if excluded {
-                    assert!(matches!(result, Err(ExecError::BadRead(_))), "回调不得绕过判死区域");
+                    assert!(matches!(result, Err(ExecError::Dead)), "回调不得绕过判死区域");
                     assert!(!solver.trace().to_vec().iter().any(|event| matches!(event, Event::ReadMem { .. })));
                 } else {
                     assert!(result.is_ok(), "回调不得把合法代码区误判为默认内存");
@@ -1915,7 +1914,7 @@ mod tests {
                     )
                 };
                 if excluded {
-                    assert!(matches!(result, Err(ExecError::BadRead(_)) | Err(ExecError::BadWrite(_))));
+                    assert!(matches!(result, Err(ExecError::Dead)));
                     assert!(!solver
                         .trace()
                         .to_vec()
@@ -1995,7 +1994,7 @@ mod tests {
 
         let result =
             memory.read(Val::Unit, Val::Symbolic(address), Val::I128(2), &mut solver, false, ReadOpts::default());
-        assert!(matches!(result, Err(ExecError::BadRead("symbolic address falls in excluded memory region"))));
+        assert!(matches!(result, Err(ExecError::Dead)));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(!solver.trace().to_vec().iter().any(|event| matches!(event, Event::ReadMem { .. })));
     }
@@ -2080,7 +2079,7 @@ mod tests {
             .read(Val::Unit, Val::Bits(B64::new(0x8000_1000, 64)), Val::I128(4), &mut solver, false, ReadOpts::ifetch())
             .is_ok());
 
-        // 2. 具体写落入只读区（含跨界重叠）报 BadWrite，且不产生 WriteMem 事件。
+        // 2. 具体写落入只读区（含跨界重叠）判死（ExecError::Dead），且不产生 WriteMem 事件。
         let before_events = solver.trace().to_vec().len();
         for bad_addr in [0x8000_0000u64, 0x8000_1000, 0x8000_1ffc, 0x7fff_fffc] {
             let res = memory.write(
@@ -2091,7 +2090,7 @@ mod tests {
                 None,
                 WriteOpts::default(),
             );
-            assert!(matches!(res, Err(ExecError::BadWrite("read-only code memory region"))), "addr={bad_addr:#x}");
+            assert!(matches!(res, Err(ExecError::Dead)), "addr={bad_addr:#x}");
         }
         assert_eq!(solver.trace().to_vec().len(), before_events);
 
@@ -2128,7 +2127,7 @@ mod tests {
             assert_eq!(chosen.lower_u64(), 0x8000_2000);
         }
 
-        // 5. 强行将符号写地址钉进只读区时直接判 BadWrite。
+        // 5. 强行将符号写地址钉进只读区时直接判死（ExecError::Dead）。
         let forced_ro_addr = solver.declare_bitvector(64, loc);
         solver.assert_eq(Exp::Var(forced_ro_addr), bits64(0x8000_0800, 64));
         let forced_res = memory.write(
@@ -2139,10 +2138,7 @@ mod tests {
             None,
             WriteOpts::default(),
         );
-        assert!(matches!(
-            forced_res,
-            Err(ExecError::BadWrite("symbolic address falls in read-only code memory region"))
-        ));
+        assert!(matches!(forced_res, Err(ExecError::Dead)));
     }
 }
 
