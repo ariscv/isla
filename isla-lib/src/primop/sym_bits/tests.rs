@@ -1036,3 +1036,58 @@ fn bitwise_and_uses_range_query_for_independent_width_inputs() -> Result<(), Exe
     assert_eq!(solver.check_sat_with(&binary(Exp::Or, different_width, different_data), info), SmtResult::Unsat);
     Ok(())
 }
+
+#[test]
+fn concretize_drops_unsat_deferred_arm_when_length_exceeds_cap_or_is_negative() {
+    fn check<B: BV>() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B>::new(&ctx);
+        let len = solver.declare_const(Ty::BitVec(128), info);
+        // 通过位掩码约束可行路径上 0 <= len <= 31，但 arm_facts 不会提前收窄该区间，
+        // 从而让延迟区域内的不可满足分支推导出单值 64 或 -8。
+        solver.assert(binary(Exp::Eq, binary(Exp::Bvand, Exp::Var(len), smt_i128(!31)), int(0)));
+        let data32 = solver.declare_bitvector(32, info);
+        let data64 = solver.declare_bitvector(64, info);
+
+        // 延迟区域内的不可满足分支若推导出超容量或负长度，必须按死路径丢弃而非 panic。
+        for impossible in [int(64), smt_i128(-8)] {
+            let dead = solver.start_transaction_with_guard(Some(binary(Exp::Eq, Exp::Var(len), impossible)));
+            let result = solver.with_deferred_region_queries(|solver| {
+                let mut val = Val::SymBits { data: data32, len, cap: 32 };
+                concretize(&mut val, solver, info)
+            });
+            assert!(matches!(result, Err(ExecError::SolverDroppedPath)), "{result:?}");
+            solver.rollback_transaction(dead);
+        }
+
+        // 共享长度缓存命中第二个更小容量时同样须检查死分支。
+        let dead = solver.start_transaction_with_guard(Some(binary(Exp::Eq, Exp::Var(len), int(64))));
+        let result = solver.with_deferred_region_queries(|solver| {
+            let mut args = [Val::SymBits { data: data64, len, cap: 64 }, Val::SymBits { data: data32, len, cap: 32 }];
+            concretize_args(&mut args, solver, info)
+        });
+        assert!(matches!(result, Err(ExecError::SolverDroppedPath)), "{result:?}");
+        solver.rollback_transaction(dead);
+    }
+    check::<B64>();
+    check::<B129>();
+}
+
+#[test]
+#[should_panic(expected = "符号长度超过容量")]
+fn concretize_still_panics_on_sat_deferred_arm_when_length_exceeds_cap() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let len = solver.declare_const(Ty::BitVec(128), info);
+    let data = solver.declare_bitvector(32, info);
+    let feasible = solver.start_transaction_with_guard(Some(binary(Exp::Eq, Exp::Var(len), int(64))));
+    let _ = solver.with_deferred_region_queries(|solver| {
+        let mut val = Val::SymBits { data, len, cap: 32 };
+        concretize(&mut val, solver, info)
+    });
+    solver.rollback_transaction(feasible);
+}
