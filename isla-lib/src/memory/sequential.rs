@@ -21,8 +21,8 @@
 //! 的 API 有差异，按本仓源码改写）。
 //!
 use super::{
-    project_address, smt_excluded_constraint, symbolic_region_matches, Memory, MemoryCallbacks, Region,
-    SymbolicMemorySlot, WriteEffect, WriteRequest,
+    project_address, smt_excluded_constraint, smt_write_excluded_constraint, symbolic_region_matches, Memory,
+    MemoryCallbacks, Region, SymbolicMemorySlot, WriteEffect, WriteRequest,
 };
 use crate::bitvector::{bzhi_u64, BV};
 use crate::error::ExecError;
@@ -304,7 +304,7 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         bytes: u32,
         solver: &mut Solver<B>,
     ) -> Option<Exp<Sym>> {
-        smt_excluded_constraint(regions, &self.array_address(address, solver), bytes, solver)
+        smt_write_excluded_constraint(regions, &self.array_address(address, solver), bytes, solver)
     }
 
     fn constrains_symbolic_reads(&self) -> bool {

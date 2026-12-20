@@ -6,7 +6,7 @@ use super::{RiscvIsa, RiscvReplayConfig};
 use crate::isarch::isa::{DecodedFuzzInsn, DrvFuzzMemoryProfile, FuzzInsnClass};
 #[cfg(feature = "fuzz-simfuzz")]
 use crate::isarch::isa::{DecodedSimInsn, SimInsnField};
-use crate::isarch::isa::{ExpectedOutcome, GeneratedCase, RegBank};
+use crate::isarch::isa::{ExpectedOutcome, GeneratedCase, MemoryLayoutConstraint, RegBank};
 use isla_lib::executor::samples::Sample;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -1027,11 +1027,26 @@ impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
         chain_memory_addr_allowed(addr, payload_start, payload_end, self.replay.as_deref())
     }
 
-    fn chain_ram_bounds(&self) -> Option<(u64, u64, u64, u64)> {
+    fn memory_layout_constraint(&self) -> Option<MemoryLayoutConstraint> {
         let cfg = self.replay.as_deref()?;
-        let ram = cfg.regions.iter().find(|r| r.is_ram() && r.attributes.readable && r.attributes.writable)?;
+        let allowed_ram_ranges: Vec<(u64, u64)> = cfg
+            .regions
+            .iter()
+            .filter(|r| r.is_ram() && r.attributes.readable && r.attributes.writable && r.size > 0)
+            .map(|r| (r.base, r.base.saturating_add(r.size)))
+            .collect();
+        let read_only_ranges: Vec<(u64, u64)> = cfg
+            .regions
+            .iter()
+            .filter(|r| r.attributes.readable && !r.attributes.writable && r.size > 0)
+            .map(|r| (r.base, r.base.saturating_add(r.size)))
+            .collect();
         let [res_start, res_end] = cfg.harness.reserved;
-        Some((ram.base, ram.base.saturating_add(ram.size), res_start, res_end))
+        let excluded_ranges = if res_start < res_end { vec![(res_start, res_end)] } else { Vec::new() };
+        if allowed_ram_ranges.is_empty() && read_only_ranges.is_empty() && excluded_ranges.is_empty() {
+            return None;
+        }
+        Some(MemoryLayoutConstraint { allowed_ram_ranges, read_only_ranges, excluded_ranges })
     }
 
     fn shadow_bank_enablement(&self, sample: &Sample) -> (bool, bool, bool) {

@@ -1270,9 +1270,14 @@ mod tests {
         };
 
         let target = AdaptTestTarget { payload_addr: None, csrs: Vec::new(), pre: Default::default() };
-        let ram_bounds = (0x8000_0000u64, 0x8010_0000u64, 0x8000_0000u64, 0x8000_2000u64);
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let layout = crate::isarch::isa::MemoryLayoutConstraint {
+            allowed_ram_ranges: vec![(0x8000_0000u64, 0x8010_0000u64)],
+            read_only_ranges: Vec::new(),
+            excluded_ranges: vec![(0x8000_0000u64, 0x8000_2000u64)],
+        };
         let mut paths = vec![path0, path1];
-        adapt_paths_to_target(&mut paths, &shared, &target, Some(ram_bounds));
+        adapt_paths_to_target(&mut paths, &shared, &target, Some(&layout));
 
         // 路径 0：模型必须落在 [0x8000_2000, 0x8010_0000 - 8]，且 0x0 / 保留区 / 越界均 UNSAT。
         let mut replayed0 = Solver::<B64>::from_checkpoint(&ctx, paths[0].checkpoint.clone());
@@ -1318,6 +1323,69 @@ mod tests {
         let mut model1 = Model::new(&replayed1);
         model1.set_complete_model(true);
         assert_eq!(model1.get_var(addr1).unwrap().unwrap_exp(), Exp::Bits64(B64::new(0, 64)));
+    }
+
+    #[test]
+    fn memory_layout_assertions_supports_multi_ram_and_read_only_protection() {
+        use isla_lib::{
+            bitvector::b64::B64,
+            smt::{
+                smtlib::{bits64, Exp, Ty},
+                Config, Context, Solver,
+            },
+            source_loc::SourceLoc,
+        };
+
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let layout = crate::isarch::isa::MemoryLayoutConstraint {
+            allowed_ram_ranges: vec![(0x8000_0000, 0x8001_0000), (0x9000_0000, 0x9001_0000)],
+            read_only_ranges: vec![(0x8000_4000, 0x8000_5000)],
+            excluded_ranges: vec![(0x8000_0000, 0x8000_2000)],
+        };
+        let ctx = Context::new(Config::new());
+        let loc = SourceLoc::unknown();
+
+        // 读约束：允许两段 RAM 及只读区，拒绝保留排除区与两段之间空洞。
+        let mut read_solver = Solver::<B64>::new(&ctx);
+        let r_addr = read_solver.declare_const(Ty::BitVec(64), loc);
+        read_solver.assert(memory_layout_assertions(&Exp::Var(r_addr), &Exp::Bool(true), 8, false, &layout));
+        assert!(read_solver
+            .check_sat_with(&Exp::Eq(Box::new(Exp::Var(r_addr)), Box::new(bits64(0x8000_4000, 64))), loc)
+            .is_sat()
+            .unwrap());
+        assert!(read_solver
+            .check_sat_with(&Exp::Eq(Box::new(Exp::Var(r_addr)), Box::new(bits64(0x9000_8000, 64))), loc)
+            .is_sat()
+            .unwrap());
+        assert!(read_solver
+            .check_sat_with(&Exp::Eq(Box::new(Exp::Var(r_addr)), Box::new(bits64(0x8000_1000, 64))), loc)
+            .is_unsat()
+            .unwrap());
+        assert!(read_solver
+            .check_sat_with(&Exp::Eq(Box::new(Exp::Var(r_addr)), Box::new(bits64(0x8500_0000, 64))), loc)
+            .is_unsat()
+            .unwrap());
+
+        // 写约束：允许两段 RAM 的非只读/非排除区，拒绝只读区与排除区。
+        let mut write_solver = Solver::<B64>::new(&ctx);
+        let w_addr = write_solver.declare_const(Ty::BitVec(64), loc);
+        write_solver.assert(memory_layout_assertions(&Exp::Var(w_addr), &Exp::Bool(true), 8, true, &layout));
+        assert!(write_solver
+            .check_sat_with(&Exp::Eq(Box::new(Exp::Var(w_addr)), Box::new(bits64(0x8000_4000, 64))), loc)
+            .is_unsat()
+            .unwrap());
+        assert!(write_solver
+            .check_sat_with(&Exp::Eq(Box::new(Exp::Var(w_addr)), Box::new(bits64(0x8000_3ffc, 64))), loc)
+            .is_unsat()
+            .unwrap());
+        assert!(write_solver
+            .check_sat_with(&Exp::Eq(Box::new(Exp::Var(w_addr)), Box::new(bits64(0x8000_5000, 64))), loc)
+            .is_sat()
+            .unwrap());
+        assert!(write_solver
+            .check_sat_with(&Exp::Eq(Box::new(Exp::Var(w_addr)), Box::new(bits64(0x9000_8000, 64))), loc)
+            .is_sat()
+            .unwrap());
     }
 }
 
@@ -2151,45 +2219,81 @@ pub fn restore_target<B: BV>(manifest: &Manifest<B>, target: &mut dyn Target<B>)
     target.restore_model_bindings(&bindings).expect("缓存模型绑定与当前 target 配置不匹配");
 }
 
-/// 为一条活跃访存事件构造 `commit => valid_ram`（落入平台共同 RAM、无回绕、不触碰保留区）SMT 约束。
-pub fn ram_bound_assertion(
+/// 为一条活跃访存事件构造 `commit => memory_layout_ok` SMT 约束：
+/// - 若 `allowed_ram_ranges` 非空，要求 `[addr, addr + count)` 完整落入其中任一段且无回绕；
+/// - 禁止与任意 `excluded_ranges` 重叠；
+/// - 当 `is_write == true` 时，禁止与任意 `read_only_ranges` 重叠。
+pub fn memory_layout_assertions(
     addr_exp: &isla_lib::smt::smtlib::Exp<Sym>,
     commit: &isla_lib::smt::smtlib::Exp<Sym>,
     count: u32,
-    ram_bounds: (u64, u64, u64, u64),
+    is_write: bool,
+    layout: &crate::isarch::isa::MemoryLayoutConstraint,
 ) -> isla_lib::smt::smtlib::Exp<Sym> {
     use isla_lib::{bitvector::b64::B64, smt::smtlib::Exp};
-    let (ram_base, ram_end, res_start, res_end) = ram_bounds;
+    if count == 0 {
+        return Exp::Bool(true);
+    }
     let end_addr = Exp::Bvadd(Box::new(addr_exp.clone()), Box::new(Exp::Bits64(B64::new(u64::from(count), 64))));
-    let in_ram = Exp::And(
-        Box::new(Exp::Bvuge(Box::new(addr_exp.clone()), Box::new(Exp::Bits64(B64::new(ram_base, 64))))),
-        Box::new(Exp::Bvule(Box::new(end_addr.clone()), Box::new(Exp::Bits64(B64::new(ram_end, 64))))),
-    );
     let no_wrap = Exp::Bvuge(Box::new(end_addr.clone()), Box::new(addr_exp.clone()));
-    let hits_reserved = Exp::And(
-        Box::new(Exp::Bvult(Box::new(addr_exp.clone()), Box::new(Exp::Bits64(B64::new(res_end, 64))))),
-        Box::new(Exp::Bvugt(Box::new(end_addr), Box::new(Exp::Bits64(B64::new(res_start, 64))))),
-    );
-    let valid_ram =
-        Exp::And(Box::new(Exp::And(Box::new(in_ram), Box::new(no_wrap))), Box::new(Exp::Not(Box::new(hits_reserved))));
-    Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(valid_ram))
+    let not_overlaps = |range_start: u64, range_end: u64| {
+        let hits = Exp::And(
+            Box::new(Exp::Bvult(Box::new(addr_exp.clone()), Box::new(Exp::Bits64(B64::new(range_end, 64))))),
+            Box::new(Exp::Bvugt(Box::new(end_addr.clone()), Box::new(Exp::Bits64(B64::new(range_start, 64))))),
+        );
+        Exp::Not(Box::new(hits))
+    };
+
+    let mut conjuncts: Vec<Exp<Sym>> = Vec::new();
+    let ram_ranges: Vec<(u64, u64)> =
+        layout.allowed_ram_ranges.iter().copied().filter(|&(base, end)| base < end).collect();
+    if !ram_ranges.is_empty() {
+        let in_ram_union = ram_ranges
+            .into_iter()
+            .map(|(base, end)| {
+                Exp::And(
+                    Box::new(Exp::Bvuge(Box::new(addr_exp.clone()), Box::new(Exp::Bits64(B64::new(base, 64))))),
+                    Box::new(Exp::Bvule(Box::new(end_addr.clone()), Box::new(Exp::Bits64(B64::new(end, 64))))),
+                )
+            })
+            .reduce(|acc, item| Exp::Or(Box::new(acc), Box::new(item)))
+            .unwrap();
+        conjuncts.push(in_ram_union);
+        conjuncts.push(no_wrap.clone());
+    }
+    for &(start, end) in &layout.excluded_ranges {
+        if start < end {
+            conjuncts.push(not_overlaps(start, end));
+        }
+    }
+    if is_write {
+        for &(start, end) in &layout.read_only_ranges {
+            if start < end {
+                conjuncts.push(not_overlaps(start, end));
+            }
+        }
+    }
+    let Some(valid) = conjuncts.into_iter().reduce(|acc, item| Exp::And(Box::new(acc), Box::new(item))) else {
+        return Exp::Bool(true);
+    };
+    Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(valid))
 }
 
 /// 将从通用缓存读回的路径按当前目标配置的 `payload_addr` 完成入口 PC 重定位或符号 PC 约束注入，
 /// 为当前目标 `[symbolic_registers]` 中带有 `pin_mask != 0` 的符号寄存器注入位级固定约束，
-/// 并在启用 `difftest`（提供 `ram_bounds`）时为活跃访存事件注入 `commit => valid_ram` 约束。
+/// 并在启用 `difftest`（提供 `memory_layout`）时为活跃访存事件注入 `commit => memory_layout_ok` 约束。
 /// 完全基于通用 IR/事件流数据流无关性，不硬编码任何 ISA 指令名或寄存器名。
 pub fn adapt_paths_to_target<B: BV>(
     paths: &mut [ResidentPath<B>],
     shared: &SharedState<B>,
     target: &dyn Target<B>,
-    ram_bounds: Option<(u64, u64, u64, u64)>,
+    memory_layout: Option<&crate::isarch::isa::MemoryLayoutConstraint>,
 ) {
     use isla_lib::{ir::Val, smt::smtlib::Exp};
     let pc_entry = target.instruction_entry_registers().and_then(|entry| entry.payload_addr.map(|pc| (entry, pc)));
     let pinned_csrs: Vec<&isla_lib::config::SymbolicRegisterConfig> =
         target.symbolic_csrs().iter().filter(|csr| csr.pin_mask.bits() != 0).collect();
-    if pc_entry.is_none() && pinned_csrs.is_empty() && ram_bounds.is_none() {
+    if pc_entry.is_none() && pinned_csrs.is_empty() && memory_layout.is_none() {
         return;
     }
 
@@ -2283,7 +2387,7 @@ pub fn adapt_paths_to_target<B: BV>(
             }
         }
 
-        let ram_mem_events = if ram_bounds.is_some() { resident.path.active_memory_events() } else { Vec::new() };
+        let ram_mem_events = if memory_layout.is_some() { resident.path.active_memory_events() } else { Vec::new() };
         if concrete_pc_candidate.is_none()
             && symbolic_pc.is_none()
             && pinned_targets.is_empty()
@@ -2374,9 +2478,9 @@ pub fn adapt_paths_to_target<B: BV>(
             extra_assertions.push(assertion);
             constrained_symbolic_registers += 1;
         }
-        if let Some(bounds) = ram_bounds {
-            for (addr_exp, commit, count, _) in &ram_mem_events {
-                extra_assertions.push(ram_bound_assertion(addr_exp, commit, *count, bounds));
+        if let Some(layout) = memory_layout {
+            for (addr_exp, commit, count, is_write) in &ram_mem_events {
+                extra_assertions.push(memory_layout_assertions(addr_exp, commit, *count, *is_write, layout));
                 constrained_ram_events += 1;
             }
         }

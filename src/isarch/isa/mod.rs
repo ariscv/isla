@@ -100,6 +100,17 @@ pub struct DecodedSimInsn {
     pub fields: Vec<SimInsnField>,
 }
 
+/// 模型无关的内存布局约束，用于在路径适配与链式求解阶段约束活跃访存落点。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemoryLayoutConstraint {
+    /// 允许提交访存（含 PTW）落入的多段 RAM 半开区间并集 [start, end)
+    pub allowed_ram_ranges: Vec<(u64, u64)>,
+    /// 只读代码/测试桩保护区间 [start, end)：允许读，严禁写（防自修改）
+    pub read_only_ranges: Vec<(u64, u64)>,
+    /// 彻底禁止读写访问的排除区间 [start, end)
+    pub excluded_ranges: Vec<(u64, u64)>,
+}
+
 /// 供通用 fuzz 引擎（Shadow / Prelude / 外部基线策略）按能力接口查询的 ISA 语义。
 /// 通用层禁止直接假设具体架构寄存器名、指令格式或编码位布局。
 pub trait FuzzIsa {
@@ -193,8 +204,9 @@ pub trait FuzzIsa {
         !(payload_start..payload_end).contains(&addr)
     }
 
-    /// 返回平台共同 RAM 与保留区边界 `(ram_base, ram_end, reserved_start, reserved_end)`，供链式求解直接约束访存落点。
-    fn chain_ram_bounds(&self) -> Option<(u64, u64, u64, u64)> {
+    /// 返回平台通用内存布局约束（多段可写 RAM 并集、只读保护区与排除区），
+    /// 供路径适配与链式求解直接约束访存落点。
+    fn memory_layout_constraint(&self) -> Option<MemoryLayoutConstraint> {
         None
     }
 

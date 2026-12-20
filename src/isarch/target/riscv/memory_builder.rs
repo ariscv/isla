@@ -11,6 +11,7 @@ use isla_lib::memory::{Memory, Region};
 enum PendingRegion {
     Concrete { base: u64, size: u64 },
     Symbolic { base: u64, size: u64 },
+    ReadOnly { base: u64, size: u64 },
     Excluded { base: u64, size: u64 },
 }
 
@@ -50,8 +51,9 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
                 builder = match region.region_type {
                     MemoryRegionType::Concrete => builder.add_concrete_region(region.base, region.size),
                     MemoryRegionType::Symbolic => builder.add_symbolic_region(region.base, region.size),
+                    MemoryRegionType::ReadOnly => builder.add_read_only_region(region.base, region.size),
                     MemoryRegionType::Excluded => builder.add_excluded_region(region.base, region.size),
-                    // MemoryRegionType 标了 non_exhaustive，穷举需要兜底臂；三个
+                    // MemoryRegionType 标了 non_exhaustive，穷举需要兜底臂；所有
                     // 已知变体都已处理，走到这里说明 isla 与 isla-lib 版本不一致。
                     _ => panic!("MemoryRegionType 出现未覆盖的变体（isla 与 isla-lib 版本不一致）"),
                 };
@@ -68,6 +70,11 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
 
     pub fn add_symbolic_region(mut self, base: u64, size: u64) -> Self {
         self.regions.push(PendingRegion::Symbolic { base, size });
+        self
+    }
+
+    pub fn add_read_only_region(mut self, base: u64, size: u64) -> Self {
+        self.regions.push(PendingRegion::ReadOnly { base, size });
         self
     }
 
@@ -163,6 +170,7 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
             let (label, base, size) = match region {
                 PendingRegion::Concrete { base, size } => ("concrete", *base, *size),
                 PendingRegion::Symbolic { base, size } => ("symbolic", *base, *size),
+                PendingRegion::ReadOnly { base, size } => ("read_only", *base, *size),
                 PendingRegion::Excluded { base, size } => ("excluded", *base, *size),
             };
             let end = base
@@ -212,6 +220,9 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
                 }
                 PendingRegion::Symbolic { base, size } => {
                     memory.add_symbolic_region(*base..base + size);
+                }
+                PendingRegion::ReadOnly { base, size } => {
+                    memory.add_symbolic_code_region(*base..base + size);
                 }
                 PendingRegion::Excluded { base, size } => {
                     memory.add_excluded_region(*base..base + size);

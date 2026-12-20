@@ -977,6 +977,9 @@ impl<B: BV> Memory<B> {
             if excluded_concrete_hit(&self.regions, address, access_bytes, self.address_mask()) {
                 return Err(ExecError::BadWrite("excluded memory region").into());
             }
+            if read_only_concrete_hit(&self.regions, address, access_bytes, self.address_mask()) {
+                return Err(ExecError::BadWrite("read-only code memory region").into());
+            }
             if let Some(Region::Custom(_, contents)) = self
                 .regions
                 .iter_mut()
@@ -1075,24 +1078,29 @@ impl<B: BV> Memory<B> {
     ) -> Result<Val<B>, MemoryWriteError> {
         let info = SourceLoc::unknown();
         let access_bytes = request.bytes.max(1);
-        let exclusion = if !self.regions.iter().any(|region| matches!(region, Region::Excluded(_))) {
+        let has_excluded = self.regions.iter().any(|region| matches!(region, Region::Excluded(_)));
+        let has_read_only = self.regions.iter().any(|region| matches!(region, Region::SymbolicCode(_)));
+        let exclusion = if !has_excluded && !has_read_only {
             None
         } else if let Some(c) = &self.client_info {
             c.symbolic_write_exclusion(&self.regions, &request.address, access_bytes, solver)
         } else {
             let addr_exp = self.address_exp(&request.address, solver)?;
-            smt_excluded_constraint(&self.regions, &addr_exp, access_bytes, solver)
+            smt_write_excluded_constraint(&self.regions, &addr_exp, access_bytes, solver)
+        };
+        let bad_write_msg = if has_excluded {
+            "symbolic address falls in excluded memory region"
+        } else {
+            "symbolic address falls in read-only code memory region"
         };
         if let Some(allowed) = exclusion {
             match solver.structural_bool(&allowed) {
-                Some(false) => {
-                    return Err(ExecError::BadWrite("symbolic address falls in excluded memory region").into())
-                }
+                Some(false) => return Err(ExecError::BadWrite(bad_write_msg).into()),
                 Some(true) => (),
                 None => {
                     solver.add(Def::Assert(allowed));
                     if solver.check_sat(info).is_unsat()? {
-                        return Err(ExecError::BadWrite("symbolic address falls in excluded memory region").into());
+                        return Err(ExecError::BadWrite(bad_write_msg).into());
                     }
                 }
             }
@@ -1207,6 +1215,14 @@ fn excluded_concrete_hit<B: BV>(regions: &[Region<B>], address: Address, bytes: 
     })
 }
 
+/// 具体写地址是否落在任一只读代码区域内。
+fn read_only_concrete_hit<B: BV>(regions: &[Region<B>], address: Address, bytes: u32, mask: Address) -> bool {
+    regions.iter().any(|region| match region {
+        Region::SymbolicCode(range) => access_overlaps(range, address, bytes, mask),
+        _ => false,
+    })
+}
+
 /// 写数据的字节长度。位长必须是 8 的倍数，否则返回类型错误。
 fn data_bytes<B: BV>(data: &Val<B>, solver: &mut Solver<B>) -> Result<u32, ExecError> {
     let data_length = crate::primop_util::length_bits(data, solver, SourceLoc::unknown())?;
@@ -1291,6 +1307,21 @@ pub fn smt_excluded_constraint<B: BV>(
 ) -> Option<Exp<Sym>> {
     let excluded = regions.iter().filter_map(|region| match region {
         Region::Excluded(range) => Some(range),
+        _ => None,
+    });
+    smt_disjoint_ranges(excluded, address, bytes, solver)
+}
+
+/// 写侧排除约束：同时排除 `Region::Excluded` 与只读代码区 `Region::SymbolicCode`，
+/// 仅用于写路径，不阻断读与取指。
+pub fn smt_write_excluded_constraint<B: BV>(
+    regions: &[Region<B>],
+    address: &Exp<Sym>,
+    bytes: u32,
+    solver: &mut Solver<B>,
+) -> Option<Exp<Sym>> {
+    let excluded = regions.iter().filter_map(|region| match region {
+        Region::Excluded(range) | Region::SymbolicCode(range) => Some(range),
         _ => None,
     });
     smt_disjoint_ranges(excluded, address, bytes, solver)
@@ -1487,7 +1518,7 @@ mod tests {
         ));
         memory.add_region(Region::Custom(0x1000..0x1004, Box::new(TestDevice(B64::new(0x4545, 16)))));
         memory.add_concrete_region(0x1000..0x1006, HashMap::from([(0x1004, 0x67), (0x1005, 0x89)]));
-        memory.add_symbolic_code_region(0x1000..0x1008);
+        memory.add_symbolic_code_region(0x1006..0x1008);
         memory.add_excluded_region(0x1007..0x1008);
         install_seq_memory(&mut memory, 64, &mut solver, false);
 
@@ -2015,6 +2046,103 @@ mod tests {
             Ok(Overlap::Unique(0xA0)) => (),
             _ => panic!("Unexpected result from check_concrete_overlap"),
         }
+    }
+
+    #[test]
+    fn 只读代码区允许读与取指并拦截具体写与符号写() {
+        use crate::config::MemoryRegionType;
+        use std::str::FromStr;
+
+        assert_eq!(MemoryRegionType::from_str("read_only").unwrap(), MemoryRegionType::ReadOnly);
+        assert_eq!(MemoryRegionType::from_str("code").unwrap(), MemoryRegionType::ReadOnly);
+
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let loc = SourceLoc::unknown();
+        let mut memory = Memory::<B64>::new();
+        memory.add_symbolic_code_region(0x8000_0000..0x8000_2000);
+        memory.add_symbolic_region(0x8000_2000..0x8001_0000);
+        install_seq_memory(&mut memory, 64, &mut solver, false);
+
+        // 1. 具体读与取指均放行。
+        assert!(memory
+            .read(
+                Val::Unit,
+                Val::Bits(B64::new(0x8000_1000, 64)),
+                Val::I128(4),
+                &mut solver,
+                false,
+                ReadOpts::default()
+            )
+            .is_ok());
+        assert!(memory
+            .read(Val::Unit, Val::Bits(B64::new(0x8000_1000, 64)), Val::I128(4), &mut solver, false, ReadOpts::ifetch())
+            .is_ok());
+
+        // 2. 具体写落入只读区（含跨界重叠）报 BadWrite，且不产生 WriteMem 事件。
+        let before_events = solver.trace().to_vec().len();
+        for bad_addr in [0x8000_0000u64, 0x8000_1000, 0x8000_1ffc, 0x7fff_fffc] {
+            let res = memory.write(
+                Val::Unit,
+                Val::Bits(B64::new(bad_addr, 64)),
+                Val::Bits(B64::new(0xdead_beef, 64)),
+                &mut solver,
+                None,
+                WriteOpts::default(),
+            );
+            assert!(matches!(res, Err(ExecError::BadWrite("read-only code memory region"))), "addr={bad_addr:#x}");
+        }
+        assert_eq!(solver.trace().to_vec().len(), before_events);
+
+        // 3. 符号读仍允许落入只读区。
+        let sym_read_addr = solver.declare_bitvector(64, loc);
+        solver.assert_eq(Exp::Var(sym_read_addr), bits64(0x8000_0100, 64));
+        assert!(memory
+            .read(Val::Unit, Val::Symbolic(sym_read_addr), Val::I128(4), &mut solver, false, ReadOpts::default())
+            .is_ok());
+        assert_eq!(solver.check_sat(loc), SmtResult::Sat);
+
+        // 4. 符号写自动避开只读区 [0x8000_0000, 0x8000_2000)。
+        let sym_write_addr = solver.declare_bitvector(64, loc);
+        // 把符号写地址限制在 [0x8000_1ff8, 0x8000_2008]，其中 0x8000_1ff8..0x8000_2000 与只读区重叠，
+        // 唯一合法的 8 字节写地址是 0x8000_2000。
+        solver.assert(Exp::Bvuge(Box::new(Exp::Var(sym_write_addr)), Box::new(bits64(0x8000_1ff8, 64))));
+        solver.assert(Exp::Bvule(Box::new(Exp::Var(sym_write_addr)), Box::new(bits64(0x8000_2000, 64))));
+        assert!(memory
+            .write(
+                Val::Unit,
+                Val::Symbolic(sym_write_addr),
+                Val::Bits(B64::new(0x1122_3344_5566_7788, 64)),
+                &mut solver,
+                None,
+                WriteOpts::default(),
+            )
+            .is_ok());
+        assert_eq!(solver.check_sat(loc), SmtResult::Sat);
+        {
+            let mut model = Model::new(&solver);
+            let Exp::Bits64(chosen) = model.get_var(sym_write_addr).unwrap().unwrap_exp() else {
+                panic!("sym_write_addr 必须为 64 位位向量");
+            };
+            assert_eq!(chosen.lower_u64(), 0x8000_2000);
+        }
+
+        // 5. 强行将符号写地址钉进只读区时直接判 BadWrite。
+        let forced_ro_addr = solver.declare_bitvector(64, loc);
+        solver.assert_eq(Exp::Var(forced_ro_addr), bits64(0x8000_0800, 64));
+        let forced_res = memory.write(
+            Val::Unit,
+            Val::Symbolic(forced_ro_addr),
+            Val::Bits(B64::new(0x1234_5678, 32)),
+            &mut solver,
+            None,
+            WriteOpts::default(),
+        );
+        assert!(matches!(
+            forced_res,
+            Err(ExecError::BadWrite("symbolic address falls in read-only code memory region"))
+        ));
     }
 }
 
