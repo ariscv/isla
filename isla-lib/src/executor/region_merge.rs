@@ -677,14 +677,18 @@ pub(super) fn preflight<B: BV>(
                     .get_or_init(|| super::region_summary::filtered_terminal_calls(shared, summaries, limits))
                     .contains(callee)
             {
-                if frame.region_execution.as_ref().unwrap().terminal_exits {
+                let execution = frame.region_execution.as_ref().unwrap();
+                if execution.terminal_exits {
                     frame.region_execution.as_mut().unwrap().ordinary_effect =
                         Some(ordinary_effect::Frontier::Terminal);
                     return Ok(true);
                 }
-                // 延后查询可能沿不可达的臂走到终止调用。只有无法交付终止前沿时，
-                // 才在调用前检查完整守卫。死臂仍由原事务保留先前的断言义务。
-                if solver.region_queries_deferred() {
+                // 局部控制量拆片和允许普通续行的前缀保留原切点，避免延长试跑后重走。
+                // 无法这样续行时才在逃逸前检查完整守卫，死臂仍保留先前的断言义务。
+                if solver.region_queries_deferred()
+                    && execution.local_control_slice.is_none()
+                    && !execution.verified_prefix.as_ref().is_some_and(|cut| cut.can_resume_normally)
+                {
                     let scope = stats::region_progress::QueryScope::enter("terminal_feasibility");
                     let checked = solver.check_active_arm(*info);
                     drop(scope);

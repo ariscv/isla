@@ -343,6 +343,30 @@ pub(super) fn segment_boundary_frame(flag: Sym) -> LocalFrame<'static, B64> {
 }
 
 #[test]
+fn local_control_slice_keeps_its_terminal_split_boundary() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let mut shared = SharedState::<B64>::empty(crate::ir::Symtab::new());
+    let terminal = shared.symtab.intern("zterminal");
+    let exit = Instr::Exit(crate::ir::ExitCause::Explicit, info);
+    shared.functions.insert(terminal, (vec![], &Ty::Unit, Box::leak(vec![exit].into_boxed_slice())));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
+    let flag = solver.declare_const(smtlib::Ty::Bool, info);
+    solver.assert(Not(Box::new(Var(flag))));
+    let mut frame = segment_boundary_frame(flag);
+    let body = [Instr::Call(Loc::Id(crate::ir::RETURN), false, terminal, vec![], info)];
+    frame.instrs = Box::leak(Box::new(body));
+    let tx = solver.start_transaction_with_guard(Some(Var(flag)));
+    solver.with_deferred_region_queries(|solver| {
+        let error = preflight(&mut frame, &state, &shared, solver).unwrap_err();
+        assert_eq!(error.rejection_reason(), Some(SpeculativeRejectReason::RegionEscaped));
+    });
+    solver.rollback_transaction(tx);
+}
+
+#[test]
 fn branch_shares_local_initials_across_call_scopes() {
     let mut frame = segment_boundary_frame(Sym::from_u32(1));
     let function = frame.function_name;
