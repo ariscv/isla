@@ -777,6 +777,7 @@ impl<B: BV> Memory<B> {
                                 }
                             }
                             if read_uses_backend(region, array_reads)
+                                && !solver.region_queries_deferred()
                                 && solver.check_sat_with(&Exp::Not(Box::new(choice.clone())), info).is_unsat()?
                             {
                                 return Ok(ReadSource::Backend(region.region_name()));
@@ -1025,20 +1026,33 @@ impl<B: BV> Memory<B> {
         let tag_ir_value = tag_value.map(Val::Symbolic);
         let (value, constrained) = if let Some(c) = &self.client_info {
             if let Some(allowed) = c.symbolic_read_address_constraint(&self.regions, solver, &address, bytes) {
-                solver.assert(allowed);
-                if solver.check_sat(SourceLoc::unknown()).is_unsat()? {
-                    return Err(ExecError::Dead);
+                match solver.structural_bool(&allowed) {
+                    Some(false) => return Err(ExecError::Dead),
+                    Some(true) => (),
+                    None => {
+                        solver.assert(allowed);
+                        if !solver.region_queries_deferred() && solver.check_sat(SourceLoc::unknown()).is_unsat()? {
+                            return Err(ExecError::Dead);
+                        }
+                    }
                 }
             }
             c.symbolic_read(&self.regions, solver, &read_kind, &address, bytes, &tag_ir_value, &opts)
         } else {
             let value = Val::Symbolic(solver.declare_bitvector(8 * bytes, SourceLoc::unknown()));
-            let constrained = self.regions.iter().any(|region| matches!(region, Region::Excluded(_)));
-            if constrained {
+            let mut constrained = false;
+            if self.regions.iter().any(|region| matches!(region, Region::Excluded(_))) {
                 let addr_exp = self.address_exp(&address, solver)?;
                 let not_overlap = smt_excluded_constraint(&self.regions, &addr_exp, bytes, solver)
                     .expect("存在排除区域时必须生成排除约束");
-                solver.add(Def::Assert(not_overlap));
+                match solver.structural_bool(&not_overlap) {
+                    Some(false) => return Err(ExecError::Dead),
+                    Some(true) => (),
+                    None => {
+                        solver.add(Def::Assert(not_overlap));
+                        constrained = true;
+                    }
+                }
             }
             (value, constrained)
         };
@@ -1046,8 +1060,9 @@ impl<B: BV> Memory<B> {
         // 满足性。真实访存路径在读之前已先经模型侧 PMA/PMP 检查，其
         // range_subset 分支可能已把地址断言进判死区域内的 PMA 区间；不在此处
         // 判死的话路径会跑完整条指令、烧掉一次终值模型查询后才在 collector 被
-        // 丢弃。
-        if constrained && solver.check_sat(SourceLoc::unknown()).is_unsat()? {
+        // 丢弃。延迟区域合并模式下约束已记入当前事务守卫，留到区域出口统一求值，
+        // 避免触发 DeferredQuery 打碎区域合并。
+        if constrained && !solver.region_queries_deferred() && solver.check_sat(SourceLoc::unknown()).is_unsat()? {
             return Err(ExecError::Dead);
         }
         solver.add_memory_read_event(Event::ReadMem {
@@ -1097,7 +1112,7 @@ impl<B: BV> Memory<B> {
                 Some(true) => (),
                 None => {
                     solver.add(Def::Assert(allowed));
-                    if solver.check_sat(info).is_unsat()? {
+                    if !solver.region_queries_deferred() && solver.check_sat(info).is_unsat()? {
                         return Err(ExecError::Dead.into());
                     }
                 }
@@ -1109,7 +1124,10 @@ impl<B: BV> Memory<B> {
         }
         let value = solver.declare_const(crate::smt::smtlib::Ty::Bool, info);
         if let Some(c) = &mut self.client_info {
-            if c.symbolic_write(&self.regions, solver, value, &request)? && solver.check_sat(info).is_unsat()? {
+            if c.symbolic_write(&self.regions, solver, value, &request)?
+                && !solver.region_queries_deferred()
+                && solver.check_sat(info).is_unsat()?
+            {
                 return Err(ExecError::Dead.into());
             }
         }
