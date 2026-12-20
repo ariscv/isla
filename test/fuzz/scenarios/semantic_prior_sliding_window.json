@@ -1,0 +1,13 @@
+{
+  "name": "semantic_prior_sliding_window",
+  "kind": "semantic_prior_sliding_window",
+  "description": "Tests SemanticPriorClass 7-tier strict static ordering and SemanticPriorTracker Laplace-smoothed FIFO sliding window: cold-start eff==1.0, positive floor under zero gain, dynamic overtake by productive low-prior class, rebound after recovery, and enabled=false unit weight.",
+  "window_size": 4,
+  "alpha": 1.0,
+  "beta": 4.0,
+  "high_class": "exception_trap",
+  "low_class": "plain_alu",
+  "productive_gains": [1.0, 1.0, 1.0, 1.0],
+  "stagnant_gains": [0.0, 0.0, 0.0, 0.0],
+  "recovery_gains": [1.0, 1.0]
+}

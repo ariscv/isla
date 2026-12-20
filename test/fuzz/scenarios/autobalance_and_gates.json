@@ -1,0 +1,15 @@
+{
+  "name": "autobalance_and_gates",
+  "kind": "autobalance_and_gates",
+  "description": "Tests BalancerCore, DynamicConcurrencyGate, DutCpuParallelismGuard, and AutoBalancer hot reload: non-yielding budget conservation, nominal core floor protection, waste accounting & smooth step, excess-only shrink + close() wakeup, 3-long-run guard rule, and invalid TOML rollback preservation.",
+  "core_budget": 16,
+  "host_total_cpus": 64,
+  "host_busy_cores": 60.0,
+  "self_busy_cores": 4.0,
+  "min_cpu_percent_floor": 350.0,
+  "preempted_obs_cores": 0.5,
+  "waste_budget": 32,
+  "gate_initial_limit": 3,
+  "gate_shrink_limit": 1,
+  "guard_min_cpu_percent": 200.0
+}

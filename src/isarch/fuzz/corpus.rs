@@ -327,7 +327,7 @@ pub(super) fn input_key(sample: &Sample) -> u128 {
     input_key_on_path(sample, sample.path_signature)
 }
 
-pub(super) fn input_key_on_path(sample: &Sample, signature: u64) -> u128 {
+pub fn input_key_on_path(sample: &Sample, signature: u64) -> u128 {
     fn hash_value(value: &Value, hash: &mut impl Hasher) {
         std::mem::discriminant(value).hash(hash);
         match value {

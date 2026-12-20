@@ -1,0 +1,21 @@
+{
+  "name": "lazy_seed_fair_ordering",
+  "kind": "lazy_seed_fair_ordering",
+  "description": "Tests order_lazy_seed_paths_in_scope: excludes ExecutionError, sorts clauses ascending by executable path count, round-robins all Normal paths across clauses before any non-Normal paths, and enforces fair class_limit truncation.",
+  "target_scope": ["op_small", "op_mid", "op_heavy"],
+  "class_limit": 3,
+  "paths": [
+    { "clause": "op_heavy", "sig": 30, "terminal": "normal" },
+    { "clause": "op_heavy", "sig": 31, "terminal": "normal" },
+    { "clause": "op_heavy", "sig": 32, "terminal": "normal" },
+    { "clause": "op_heavy", "sig": 33, "terminal": "trap" },
+    { "clause": "op_mid", "sig": 20, "terminal": "normal" },
+    { "clause": "op_mid", "sig": 21, "terminal": "trap" },
+    { "clause": "op_small", "sig": 10, "terminal": "normal" },
+    { "clause": "op_small", "sig": 11, "terminal": "exec_error" },
+    { "clause": "op_out", "sig": 40, "terminal": "normal" },
+    { "clause": "op_out", "sig": 41, "terminal": "normal" }
+  ],
+  "expected_full_sigs": [10, 20, 30, 31, 32, 21, 33],
+  "expected_limited_sigs": [10, 20, 30]
+}

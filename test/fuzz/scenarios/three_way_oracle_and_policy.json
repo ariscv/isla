@@ -1,0 +1,10 @@
+{
+  "name": "three_way_oracle_and_policy",
+  "kind": "three_way_oracle_and_policy",
+  "description": "Tests platform::observation::compare, ThreeWayOracle::compare, and KnownBugPolicy: three-way verdicts (source_priv mismatch, Hang, AssertionCrash), UnmodeledSailException hardware-only diff (empty retired_poststate rejected), and Filter/Guide/Seed policy differentiation.",
+  "dut_name": "dut_sim",
+  "ref_name": "ref_sim",
+  "trap_cause": 5,
+  "trap_tval": 4096,
+  "unmodeled_location": "spec_abstract:1"
+}

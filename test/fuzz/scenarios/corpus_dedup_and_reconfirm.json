@@ -1,0 +1,13 @@
+{
+  "name": "corpus_dedup_and_reconfirm",
+  "kind": "corpus_dedup_and_reconfirm",
+  "description": "Tests input_key_on_path, Directory::reconfirm, and recorded_max_sample_id/next_sample_id: metadata/post/key-order invariance vs pre/shadow sensitivity, subset class_id compaction & drift rejection, and narrow-scope in-place resume sample_id monotonicity.",
+  "scenario_id": "s_cfg",
+  "clause": "op_a",
+  "path_sig": 11,
+  "sparse_source_class_ids": [2, 5],
+  "disk_corpus_max_id": 10,
+  "disk_ledger_max_id": 25,
+  "disk_difftest_max_id": 40,
+  "narrow_in_memory_max_id": 3
+}
