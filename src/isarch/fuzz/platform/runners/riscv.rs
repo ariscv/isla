@@ -49,15 +49,26 @@ pub(in crate::isarch::fuzz) struct Harness {
 
 fn payload(case: &GeneratedCase) -> String {
     let comment = case.display_comment.split_whitespace().collect::<Vec<_>>().join(" ");
-    match case.instruction_bytes.as_slice() {
+    let mut out = match case.instruction_bytes.as_slice() {
         [a, b] => format!("    .2byte {:#06x} # {comment}\n", u16::from_le_bytes([*a, *b])),
         [a, b, c, d] => format!("    .4byte {:#010x} # {comment}\n", u32::from_le_bytes([*a, *b, *c, *d])),
         _ => unreachable!("机器码宽度必须已通过认证"),
+    };
+    for insn in &case.chained_suffix {
+        match insn.as_slice() {
+            [a, b] => writeln!(out, "    .2byte {:#06x} # chained", u16::from_le_bytes([*a, *b])).unwrap(),
+            [a, b, c, d] => {
+                writeln!(out, "    .4byte {:#010x} # chained", u32::from_le_bytes([*a, *b, *c, *d])).unwrap()
+            }
+            _ => unreachable!("链式指令宽度必须已通过认证"),
+        }
     }
+    out
 }
 
 pub(in crate::isarch) fn branch_target(case: &GeneratedCase) -> Option<u64> {
     let sys = case.riscv();
+    let payload_len = case.payload_len();
     let width = case.instruction_bytes.len();
     let next_pc = match case.expected {
         ExpectedOutcome::Retired { next_pc, .. } => next_pc,
@@ -83,21 +94,23 @@ pub(in crate::isarch) fn branch_target(case: &GeneratedCase) -> Option<u64> {
         }
         _ => return None,
     };
-    (next_pc != sys.pc.wrapping_add(width as u64)).then_some(next_pc)
+    (next_pc != sys.pc.wrapping_add(payload_len)).then_some(next_pc)
 }
 
 /// 识别顺序退休的条件分支（B-type / C.BEQZ / C.BNEZ）的未成立跳转目标虚拟地址。
 pub(in crate::isarch) fn untaken_branch_target(case: &GeneratedCase) -> Option<u64> {
     let sys = case.riscv();
-    let width = case.instruction_bytes.len();
-    let seq_next = sys.pc.wrapping_add(width as u64);
+    let last_bytes = case.last_instruction_bytes();
+    let last_pc = case.last_instruction_pc(sys.pc);
+    let width = last_bytes.len();
+    let seq_next = sys.pc.wrapping_add(case.payload_len());
     let ExpectedOutcome::Retired { next_pc, .. } = case.expected else {
         return None;
     };
     if next_pc != seq_next {
         return None;
     }
-    let word = match case.instruction_bytes.as_slice() {
+    let word = match last_bytes {
         [a, b] => {
             let w = u32::from(u16::from_le_bytes([*a, *b]));
             if !matches!((w & 3, w >> 13), (1, 6 | 7)) {
@@ -114,7 +127,7 @@ pub(in crate::isarch) fn untaken_branch_target(case: &GeneratedCase) -> Option<u
         }
         _ => return None,
     };
-    let target = super::elf::direct_target(sys.pc, word, width).ok().flatten()?;
+    let target = super::elf::direct_target(last_pc, word, width).ok().flatten()?;
     let masked = target & (u64::MAX >> (64 - sys.replay.xlen));
     let misa = sys.csrs.get("misa").copied().unwrap_or_else(|| {
         let init = sys.replay.csr_init.get("misa").expect("回放平台必须提供 misa 初值");
@@ -240,19 +253,20 @@ pub(super) fn payload_privilege(case: &GeneratedCase, mode: EntryMode) -> Privil
     if sys.privilege == Privilege::Machine {
         return Privilege::Machine;
     }
-    let csr = instruction_csr(&case.instruction_bytes);
-    let atomic = matches!(case.instruction_bytes.as_slice(), [a, _, _, _] if a & 127 == 0x2f);
+    let csr = case.all_instructions().find_map(instruction_csr);
+    let atomic = case.all_instructions().any(|b| matches!(b, [a, _, _, _] if a & 127 == 0x2f));
     let post_privilege = match case.expected {
         ExpectedOutcome::Retired { post_privilege, .. } => post_privilege,
         _ => sys.privilege,
     };
+    let any_float = case.all_instructions().any(|b| uses_float(b, instruction_csr(b), sys.replay.xlen));
     let mprv_proxy = sys.replay.xlen == 64
         && mode == EntryMode::Mprv
         && sys.scalar_access.is_some()
         && !atomic
         && csr.is_none()
         && sys.vector.is_none()
-        && !uses_float(&case.instruction_bytes, csr, sys.replay.xlen)
+        && !any_float
         && post_privilege == sys.privilege;
     if mprv_proxy {
         Privilege::Machine
@@ -398,7 +412,7 @@ fn branch_landing(
     };
     let error = || CaseGenerationError::UnplaceableBranchTarget(target);
     let reserved = sys.replay.harness.reserved;
-    if target & 1 != 0 || (sys.pc..sys.pc + case.instruction_bytes.len() as u64).contains(&target) {
+    if target & 1 != 0 || (sys.pc..sys.pc + case.payload_len()).contains(&target) {
         return Err(error());
     }
     let mut physical_address = target;
@@ -471,7 +485,7 @@ fn branch_landing(
     let shadow_len = case.fallthrough_shadow.iter().map(|i| i.len() as u64).sum::<u64>();
     if !region.is_ram()
         || !pmp_allows_fetch(end)
-        || (physical_address < sys.pc + case.instruction_bytes.len() as u64 + shadow_len + 4 && end > sys.pc)
+        || (physical_address < sys.pc + case.payload_len() + shadow_len + 4 && end > sys.pc)
         // 双侧回放的近跳转可落在 ELF 节间空隙，链接后由 elf::verify 排除与任何节重叠。
         || (physical_address < reserved[1]
             && end > reserved[0]
@@ -517,11 +531,13 @@ pub(in crate::isarch::fuzz) fn prepare(
 ",
         5 * slot
     );
-    let csr = instruction_csr(&case.instruction_bytes);
-    if rv32 && (sys.vector.is_some() || uses_float(&case.instruction_bytes, csr, xlen)) {
+    let any_vector = case.all_instructions().any(uses_vector);
+    let any_float = case.all_instructions().any(|b| uses_float(b, instruction_csr(b), xlen));
+    let csrs: Vec<(u16, bool)> = case.all_instructions().filter_map(instruction_csr).collect();
+    if rv32 && (sys.vector.is_some() || any_float) {
         return Err(unobservable("RV32IMC 测试桩无法装载该扩展"));
     }
-    if let Some((address, write)) = csr {
+    for &(address, write) in &csrs {
         let min_priv = (address >> 8) & 3;
         if matches!(case.expected, ExpectedOutcome::Retired { .. })
             && (u64::from(min_priv) > trap_source(sys.privilege) || write && address >> 10 == 3)
@@ -552,11 +568,14 @@ pub(in crate::isarch::fuzz) fn prepare(
             return Err(unobservable(resource));
         }
     }
-    let atomic = match case.instruction_bytes.as_slice() {
-        [a, b, c, d] if a & 127 == 0x2f => Some(u32::from_le_bytes([*a, *b, *c, *d])),
-        _ => None,
-    };
-    if let Some(word) = atomic {
+    let atomic_words: Vec<u32> = case
+        .all_instructions()
+        .filter_map(|b| match b {
+            [a, b, c, d] if a & 127 == 0x2f => Some(u32::from_le_bytes([*a, *b, *c, *d])),
+            _ => None,
+        })
+        .collect();
+    for &word in &atomic_words {
         if !atomics {
             return Err(unobservable("原子扩展"));
         }
@@ -564,7 +583,7 @@ pub(in crate::isarch::fuzz) fn prepare(
             return Err(CaseGenerationError::UnloadableReservation);
         }
     }
-    if uses_vector(&case.instruction_bytes) && sys.vector.is_none() {
+    if any_vector && sys.vector.is_none() {
         return Err(unobservable("向量前态"));
     }
     if let Some(vector) = &sys.vector {
@@ -644,12 +663,12 @@ pub(in crate::isarch::fuzz) fn prepare(
                 _ => 0,
             }
     };
-    let checked_csr = |number| csr.is_some_and(|(address, _)| number == address);
-    let writes_csr = |number| csr == Some((number, true));
+    let checked_csr = |number| csrs.iter().any(|&(address, _)| number == address);
+    let writes_csr = |number| csrs.iter().any(|&(address, write)| address == number && write);
     let writes_register =
         |name: &str| case.expected.checks().is_some_and(|checks| checks.written_registers.contains(name));
-    let mret = case.instruction_bytes == [0x73, 0, 0x20, 0x30];
-    let xret = mret || case.instruction_bytes == [0x73, 0, 0x20, 0x10];
+    let mret = case.all_instructions().any(|b| b == [0x73, 0, 0x20, 0x30]);
+    let xret = mret || case.all_instructions().any(|b| b == [0x73, 0, 0x20, 0x10]);
     if rv32 && mret {
         // 用 mret 进入 U 态会覆盖载荷自身依赖的 mepc。
         let mepc = *sys.csrs.get("mepc").ok_or_else(|| unobservable("mepc"))?;
@@ -665,24 +684,26 @@ pub(in crate::isarch::fuzz) fn prepare(
     if supervisor || xret || sys.status & MPRV != 0 {
         misa_mask |= misa_extension(b'S') | misa_extension(b'U');
     }
-    if uses_vector(&case.instruction_bytes) {
+    if any_vector {
         misa_mask |= misa_extension(b'V');
     }
-    if uses_float(&case.instruction_bytes, csr, sys.replay.xlen) {
+    if any_float {
         misa_mask |= misa_extension(b'F');
     }
-    if atomic.is_some() {
+    if !atomic_words.is_empty() {
         misa_mask |= misa_extension(b'A');
     }
-    match case.instruction_bytes.as_slice() {
-        [_, _] => misa_mask |= misa_extension(b'C'),
-        [a, b, _, d] => match a & 127 {
-            0x33 | 0x3b if d >> 1 == 1 => misa_mask |= misa_extension(b'M'),
-            0x63 | 0x67 | 0x6f => misa_mask |= misa_extension(b'C'),
-            0x07 | 0x27 if (b >> 4) & 7 == 3 => misa_mask |= misa_extension(b'D'),
-            _ => (),
-        },
-        _ => unreachable!("机器码宽度必须已通过认证"),
+    for insn in case.all_instructions() {
+        match insn {
+            [_, _] => misa_mask |= misa_extension(b'C'),
+            [a, b, _, d] => match a & 127 {
+                0x33 | 0x3b if d >> 1 == 1 => misa_mask |= misa_extension(b'M'),
+                0x63 | 0x67 | 0x6f => misa_mask |= misa_extension(b'C'),
+                0x07 | 0x27 if (b >> 4) & 7 == 3 => misa_mask |= misa_extension(b'D'),
+                _ => (),
+            },
+            _ => unreachable!("机器码宽度必须已通过认证"),
+        }
     }
     if xret || checked_csr(0x341) || checked_csr(0x141) {
         misa_mask |= misa_extension(b'C');
@@ -842,18 +863,23 @@ pub(in crate::isarch::fuzz) fn prepare(
             _ => (),
         }
         if !has_s && number >> 8 == 1
-            || rv32 && csr.is_none() && !(mret && name == "mepc") && !preserved(name) && !writes_register(name)
+            || rv32 && csrs.is_empty() && !(mret && name == "mepc") && !preserved(name) && !writes_register(name)
         {
             continue;
         }
-        if let Some((address, _)) = csr {
+        if !csrs.is_empty() {
             // 合并路径的前态包含其他 CSR 分支读到的寄存器。写入无关的可选 CSR
             // 可能在载荷前陷入。保留直接访问、模型写入及计数器的间接依赖。
-            let user_counter = matches!(address, 0xc00..=0xc1f | 0xc80..=0xc9f);
+            let user_counter = csrs.iter().any(|&(address, _)| matches!(address, 0xc00..=0xc1f | 0xc80..=0xc9f));
             let indirect = match name {
                 "scounteren" => source_priv == Privilege::User && user_counter,
-                "mcounteren" => source_priv != Privilege::Machine && (user_counter || matches!(address, 0x14d | 0x15d)), // stimecmp、stimecmph
-                "mcountinhibit" => user_counter || matches!(address, 0xb00..=0xb1f | 0xb80..=0xb9f),
+                "mcounteren" => {
+                    source_priv != Privilege::Machine
+                        && (user_counter || csrs.iter().any(|&(address, _)| matches!(address, 0x14d | 0x15d)))
+                } // stimecmp、stimecmph
+                "mcountinhibit" => {
+                    user_counter || csrs.iter().any(|&(address, _)| matches!(address, 0xb00..=0xb1f | 0xb80..=0xb9f))
+                }
                 "menvcfg" => true, // 取指翻译及下级 CSR 的访问权限
                 _ => false,
             };
@@ -902,7 +928,7 @@ pub(in crate::isarch::fuzz) fn prepare(
         write_memory(&mut data, word.address, word.value);
     }
     let float = hardware_float(case)
-        || uses_float(&case.instruction_bytes, csr, sys.replay.xlen)
+        || any_float
         || case.expected.checks().is_some_and(|checks| {
             checks.written_registers.iter().any(|name| name == "fcsr" || register_index(name, "f").is_some())
         });
@@ -1053,7 +1079,17 @@ pub(in crate::isarch::fuzz) fn prepare(
     });
     capture.push_str(if rv32 { ".balign 256\ntrap_handler:\n" } else { ".balign 4\ntrap_handler:\n" });
     capture.push_str(&snapshot_gprs);
-    capture.push_str("    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    li t1, 0x20000\n    csrc mstatus, t1\n    la t1, init_trap\n    csrw mtvec, t1\n    la t1, payload_ins\n    beq s2, t1, payload_trap\n");
+    capture.push_str("    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    li t1, 0x20000\n    csrc mstatus, t1\n    la t1, init_trap\n    csrw mtvec, t1\n");
+    if case.chained_suffix.is_empty() {
+        capture.push_str("    la t1, payload_ins\n    beq s2, t1, payload_trap\n");
+    } else if matches!(case.expected, ExpectedOutcome::SyncTrap { .. }) {
+        let trap_pc = case.last_instruction_pc(sys.pc);
+        writeln!(capture, "    li t1, {trap_pc:#x}\n    beq s2, t1, payload_trap").unwrap();
+    } else {
+        capture.push_str(
+            "    la t1, payload_ins\n    bltu s2, t1, 3f\n    la t1, after_test\n    bltu s2, t1, payload_trap\n3:\n",
+        );
+    }
     if let Some(target) = branch_target(case) {
         if hardware_only && uses_ecall {
             capture.push_str("    la t1, s_return\n    beq s2, t1, 1f\n");

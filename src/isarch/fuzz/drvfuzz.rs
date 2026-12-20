@@ -653,12 +653,16 @@ fn label_raw_insn_bytes(bytes: &[u8], tag: &str, isa: &dyn Isa) -> ExecutionStat
 pub fn label_sample_sequence(sample: &Sample, parent: Option<&Sample>, isa: &dyn Isa) -> Vec<ExecutionState> {
     let main_state = label_sample_state(sample, isa);
     if let Some(spec) = &sample.shadow {
-        let mut states =
-            Vec::with_capacity(spec.prelude.len() + 1 + spec.fallthrough.len() + spec.untaken_target.len());
+        let mut states = Vec::with_capacity(
+            spec.prelude.len() + 1 + spec.chained_suffix.len() + spec.fallthrough.len() + spec.untaken_target.len(),
+        );
         for bytes in &spec.prelude {
             states.push(label_raw_insn_bytes(bytes, "prelude", isa));
         }
         states.push(main_state);
+        for bytes in &spec.chained_suffix {
+            states.push(label_raw_insn_bytes(bytes, "chained", isa));
+        }
         for bytes in &spec.fallthrough {
             states.push(label_raw_insn_bytes(bytes, "fallthrough", isa));
         }
@@ -793,7 +797,7 @@ mod tests {
         for _ in 0..16 {
             let mut s = sample_with_insn("zDIV", div_enc);
             s.shadow = Some(isla_lib::executor::samples::ShadowSpec {
-                live_prefix: vec![0x33u32.to_le_bytes().to_vec(); 2],
+                chained_suffix: vec![0x33u32.to_le_bytes().to_vec(); 2],
                 ..Default::default()
             });
             let ops = apply_sdmodel_mutation(&mut s, &isa, &mut rng, true);

@@ -14,7 +14,7 @@ pub fn attach_serialization_prelude(sample: &mut Sample, isa: &dyn Isa, rng: &mu
     let sequence = vec![chosen];
     match &mut sample.shadow {
         Some(spec) => {
-            if spec.prelude.is_empty() && !spec.is_live_prefix() {
+            if spec.prelude.is_empty() && !spec.is_chained() {
                 spec.prelude = sequence;
             }
         }

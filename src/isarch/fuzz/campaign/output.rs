@@ -138,7 +138,7 @@ struct FeedbackRecord {
     sample_id: Option<u64>,
     // 已接纳窗口再次执行时的增量，首次接纳的信用随语料接纳记录持久化。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    live_gain: Option<(u64, usize)>,
+    chain_gain: Option<(u64, usize)>,
     // 仅旧提交保存完整输出行和覆盖点名称。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     rows: BTreeMap<String, (u64, String)>,
@@ -252,7 +252,9 @@ impl<'a> CampaignOutput<'a> {
                 };
                 let input_id = row["input_id"].as_str().expect("语料接纳缺少语料标识");
                 assert!(
-                    origins.insert(id, (origin, input_id, row["live_credit"].as_u64().unwrap_or(0) as usize)).is_none(),
+                    origins
+                        .insert(id, (origin, input_id, row["chain_credit"].as_u64().unwrap_or(0) as usize))
+                        .is_none(),
                     "语料接纳重复记录样本 {id}"
                 );
             }
@@ -289,8 +291,8 @@ impl<'a> CampaignOutput<'a> {
                 if shadow_enabled { ShadowSlots::inspect(sample, replay_isa) } else { ShadowSlots::Unreplayable };
             let smt_parent_eligible = !super::is_hardware_only_sample(sample);
             let mut entry = CorpusEntry::new(sample.clone(), input_id, origin, slots, smt_parent_eligible);
-            if sample.shadow.as_ref().is_some_and(|spec| spec.live_prefix_is_certified()) {
-                entry.live_credit = credit;
+            if sample.shadow.as_ref().is_some_and(|spec| spec.chain_is_certified()) {
+                entry.chain_credit = credit;
             }
             entries[index].push(entry);
         }
@@ -370,11 +372,11 @@ impl<'a> CampaignOutput<'a> {
                 }
                 history_max = report::recorded_max_sample_id(source, &source.join("difftest"));
             }
-            let mut live_entries: BTreeMap<_, _> = state
+            let mut chain_entries: BTreeMap<_, _> = state
                 .entries
                 .iter_mut()
                 .flatten()
-                .filter(|entry| entry.sample.shadow.as_ref().is_some_and(|s| s.live_prefix_is_certified()))
+                .filter(|entry| entry.sample.shadow.as_ref().is_some_and(|s| s.chain_is_certified()))
                 .map(|entry| (entry.sample.sample_id, entry))
                 .collect();
             let mut table = PointTable::load(source);
@@ -385,9 +387,9 @@ impl<'a> CampaignOutput<'a> {
                 }
                 let points = table.decode(&mut record);
                 journal_max = journal_max.max(record.sample_id);
-                if let Some((id, gain)) = record.live_gain {
-                    if let Some(entry) = live_entries.get_mut(&id) {
-                        entry.live_credit = entry.live_credit.saturating_add(gain);
+                if let Some((id, gain)) = record.chain_gain {
+                    if let Some(entry) = chain_entries.get_mut(&id) {
+                        entry.chain_credit = entry.chain_credit.saturating_add(gain);
                     }
                 }
                 let saved_path = record
@@ -535,11 +537,11 @@ impl<'a> CampaignOutput<'a> {
                         .judged_sample
                         .clone()
                         .unwrap_or_else(|| serde_json::from_value::<Sample>(row["sample"].clone()).unwrap());
-                    if sample.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
+                    if sample.shadow.as_ref().is_some_and(|s| s.is_chained()) {
                         assert!(input.sample.shadow.as_ref().is_some_and(|s| {
-                            s.is_live_prefix()
+                            s.is_chained()
                                 && s.main_certified
-                                && s.live_prefix_certified
+                                && s.chain_certified
                                 && s.actual_certified
                                 && (self.replay_isa.is_none() || s.installed)
                         }));
@@ -553,7 +555,7 @@ impl<'a> CampaignOutput<'a> {
         let hw_only_sample = (hw_only_class.is_some() && can_admit && effective)
             .then(|| (input.sample.clone(), corpus::input_key(&input.sample)));
 
-        let mut live_gain = None;
+        let mut chain_gain = None;
         let (added, shadow_inspect, new_coverage, mut scores, data_obs) = {
             let mut state = schedule.state.lock().unwrap();
             let mut was_new_dynamic_class = false;
@@ -704,18 +706,17 @@ impl<'a> CampaignOutput<'a> {
             }
             if new_coverage != 0 {
                 if let (Some(class), Some((sample, key))) = (actual_class, &certified_sample) {
-                    if sample.shadow.as_ref().is_some_and(|spec| spec.live_prefix_is_certified())
-                        && state.keys.contains(key)
+                    if sample.shadow.as_ref().is_some_and(|spec| spec.chain_is_certified()) && state.keys.contains(key)
                     {
-                        let (dead, limit) = (state.dead_enabled, state.live_limit);
+                        let (dead, limit) = (state.dead_enabled, state.chain_limit);
                         if let Some(entry) = state.entries[class].iter_mut().find(|e| {
                             corpus::input_key(&e.sample) == *key
-                                && e.sample.shadow.as_ref().is_some_and(|spec| spec.live_prefix_is_certified())
+                                && e.sample.shadow.as_ref().is_some_and(|spec| spec.chain_is_certified())
                         }) {
-                            entry.live_credit = entry.live_credit.saturating_add(new_coverage);
+                            entry.chain_credit = entry.chain_credit.saturating_add(new_coverage);
                             entry.configure_shadow(dead, limit, self.replay_isa);
-                            live_gain = Some((entry.sample.sample_id, new_coverage));
-                            if entry.live_available && options.control_percent < 100 {
+                            chain_gain = Some((entry.sample.sample_id, new_coverage));
+                            if entry.chain_available && options.control_percent < 100 {
                                 state.rounds.active[class] = true;
                             }
                         }
@@ -766,10 +767,10 @@ impl<'a> CampaignOutput<'a> {
                             ShadowSlots::Unreplayable,
                             smt_parent_eligible,
                         );
-                        if sample.shadow.as_ref().is_some_and(|spec| spec.live_prefix_is_certified()) {
-                            new_entry.live_credit = new_coverage;
+                        if sample.shadow.as_ref().is_some_and(|spec| spec.chain_is_certified()) {
+                            new_entry.chain_credit = new_coverage;
                         }
-                        new_entry.configure_shadow(state.dead_enabled, state.live_limit, self.replay_isa);
+                        new_entry.configure_shadow(state.dead_enabled, state.chain_limit, self.replay_isa);
                         new_entry.born_from_near = input.record["operator"] == "near_jump";
                         let entry_idx = state.entries[class].len();
                         state.entries[class].push(new_entry);
@@ -851,10 +852,10 @@ impl<'a> CampaignOutput<'a> {
             let slots = ShadowSlots::inspect(sample, self.replay_isa);
             if !matches!(slots, ShadowSlots::Unreplayable) {
                 let mut state = schedule.state.lock().unwrap();
-                let (dead_enabled, live_limit) = (state.dead_enabled, state.live_limit);
+                let (dead_enabled, chain_limit) = (state.dead_enabled, state.chain_limit);
                 if let Some(entry) = state.entries.get_mut(class).and_then(|v| v.get_mut(entry_idx)) {
                     entry.slots = slots;
-                    entry.configure_shadow(dead_enabled, live_limit, self.replay_isa);
+                    entry.configure_shadow(dead_enabled, chain_limit, self.replay_isa);
                 }
                 state.update_class_score(class, classes);
                 if let Some(scheduler) = state.weighted.as_ref() {
@@ -883,7 +884,7 @@ impl<'a> CampaignOutput<'a> {
                     ADMISSIONS,
                     json!({"sample_id":sample.sample_id,"identity":identity,"input_id":id,
                     "origin":origin,"parent":input.record["parent_corpus_entry"],
-                    "live_credit":if sample.shadow.as_ref().is_some_and(|spec|spec.live_prefix_is_certified()){new_coverage}else{0}}),
+                    "chain_credit":if sample.shadow.as_ref().is_some_and(|spec|spec.chain_is_certified()){new_coverage}else{0}}),
                 );
             }
         }
@@ -924,7 +925,7 @@ impl<'a> CampaignOutput<'a> {
             rows.insert("findings.jsonl", finding.clone());
         }
         let record = FeedbackRecord {
-            live_gain,
+            chain_gain,
             sample_id: Some(input.sample.sample_id),
             model,
             data_obs,

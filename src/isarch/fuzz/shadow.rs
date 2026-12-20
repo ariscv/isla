@@ -1,11 +1,14 @@
 //! 基于 Sail/Isla 原生 `$instruction` 符号操作数识别的投机冲刷阴影依赖图合成。
 //! 不做任何机器码 5-bit 手工位域替换；所有阴影指令均经 `ResidentPath` 的 Sail `encdec` 约束物化。
 //! 所有具体 ISA 寄存器域、退休判定、编码合法性与冲刷槽位均通过 `Isa` trait 查询，保持模型无关。
-#[cfg(feature = "fuzz-prelude")]
-mod live;
+mod chain;
 use super::FlushSlots;
 pub use crate::isarch::isa::RegBank;
 use crate::isarch::{isa::Isa, resident::ResidentPath};
+#[cfg(test)]
+pub(super) use chain::prove_chain;
+pub(super) use chain::prove_chain_with_context;
+pub use chain::ChainMetrics;
 use isla_lib::{
     bitvector::{b64::B64, BV},
     executor::samples::{Sample, SamplePath, ShadowSpec, Terminal},
@@ -18,12 +21,6 @@ use isla_lib::{
     source_loc::SourceLoc,
     zencode,
 };
-#[cfg(feature = "fuzz-prelude")]
-#[cfg(test)]
-pub(super) use live::prove_live_prefix;
-pub(super) use live::prove_live_prefix_with_context;
-#[cfg(all(feature = "fuzz-prelude", test))]
-use live::val_must_retire;
 use rand::{seq::SliceRandom, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -143,8 +140,8 @@ pub struct ShadowGrowthConfig {
     pub max_len: usize,
     pub initial_max_prefix: usize,
     pub max_prefix: usize,
-    pub initial_live_prefix_len: usize,
-    pub max_live_prefix_len: usize,
+    pub initial_chain_len: usize,
+    pub max_chain_len: usize,
     pub allow_incremental_grow: bool,
 }
 
@@ -155,8 +152,8 @@ impl Default for ShadowGrowthConfig {
             max_len: 24,
             initial_max_prefix: 4,
             max_prefix: 16,
-            initial_live_prefix_len: 2,
-            max_live_prefix_len: 6,
+            initial_chain_len: 2,
+            max_chain_len: 6,
             allow_incremental_grow: true,
         }
     }
@@ -170,8 +167,8 @@ impl ShadowGrowthConfig {
             max_len: self.initial_max_len,
             initial_max_prefix: self.initial_max_prefix,
             max_prefix: self.initial_max_prefix,
-            initial_live_prefix_len: self.initial_live_prefix_len,
-            max_live_prefix_len: self.initial_live_prefix_len,
+            initial_chain_len: self.initial_chain_len,
+            max_chain_len: self.initial_chain_len,
             allow_incremental_grow: false,
         }
     }
@@ -193,12 +190,11 @@ impl ShadowGrowthConfig {
         if let Some(v) = table.get("max_prefix").and_then(toml::Value::as_integer) {
             cfg.max_prefix = usize::try_from(v).unwrap_or(cfg.max_prefix).max(cfg.initial_max_prefix);
         }
-        if let Some(v) = table.get("initial_live_prefix_len").and_then(toml::Value::as_integer) {
-            cfg.initial_live_prefix_len = usize::try_from(v).expect("活前导初始长度不能为负").clamp(2, 6);
+        if let Some(v) = table.get("initial_chain_len").and_then(toml::Value::as_integer) {
+            cfg.initial_chain_len = usize::try_from(v).expect("链式序列初始长度不能为负").clamp(2, 6);
         }
-        if let Some(v) = table.get("max_live_prefix_len").and_then(toml::Value::as_integer) {
-            cfg.max_live_prefix_len =
-                usize::try_from(v).expect("活前导上限不能为负").clamp(cfg.initial_live_prefix_len, 6);
+        if let Some(v) = table.get("max_chain_len").and_then(toml::Value::as_integer) {
+            cfg.max_chain_len = usize::try_from(v).expect("链式序列上限不能为负").clamp(cfg.initial_chain_len, 6);
         }
         cfg
     }
@@ -1621,8 +1617,9 @@ pub fn analyze_paths<B: BV>(
 
 pub struct ShadowCatalog<B: BV = B64> {
     pub signatures: Vec<ClauseIoSignature>,
-    #[cfg(feature = "fuzz-prelude")]
-    pub(super) live_candidates: Vec<usize>,
+    pub(super) chain_candidates: Vec<usize>,
+    chain_profiles: Vec<chain::ChainStepProfile>,
+    encoding_masks: Vec<Option<chain::EncodingMask>>,
     by_key: BTreeMap<(String, u64), usize>,
     cluster_index: BTreeMap<SemanticClusterKey, BTreeMap<String, Vec<usize>>>,
     encoding_checkpoints: Vec<Option<Checkpoint<B>>>,
@@ -1643,8 +1640,9 @@ impl<B: BV> ShadowCatalog<B> {
     pub fn empty() -> Self {
         Self {
             signatures: Vec::new(),
-            #[cfg(feature = "fuzz-prelude")]
-            live_candidates: Vec::new(),
+            chain_candidates: Vec::new(),
+            chain_profiles: Vec::new(),
+            encoding_masks: Vec::new(),
             by_key: BTreeMap::new(),
             cluster_index: BTreeMap::new(),
             encoding_checkpoints: Vec::new(),
@@ -1740,25 +1738,25 @@ impl<B: BV> ShadowCatalog<B> {
                 );
             }
         }
-        #[cfg(feature = "fuzz-prelude")]
-        let live_candidates = {
-            let complete = live::complete_clauses(paths);
-            signatures
-                .iter()
-                .enumerate()
-                .filter_map(|(i, sig)| {
-                    let path = &paths[i];
-                    (complete.contains(path.clause_id.as_str())
-                        && encoding_checkpoints[i].is_some()
-                        && live::LivePrefixProfile::new(path, shared, isa).candidate(sig, isa))
-                    .then_some(i)
-                })
-                .collect()
-        };
+        let chain_profiles: Vec<chain::ChainStepProfile> =
+            paths.iter().map(|path| chain::ChainStepProfile::new(path, shared, isa)).collect();
+        let encoding_masks: Vec<Option<chain::EncodingMask>> = paths.iter().map(chain::extract_encoding_mask).collect();
+        let chain_candidates: Vec<usize> = signatures
+            .iter()
+            .enumerate()
+            .filter_map(|(i, sig)| {
+                let path = &paths[i].path;
+                (sig.is_normal_terminal
+                    && sig.encoding_bits.is_some_and(|w| isa.is_valid_shadow_encoding_width(w))
+                    && path.pre.contains_key("$encoding"))
+                .then_some(i)
+            })
+            .collect();
         Self {
             signatures,
-            #[cfg(feature = "fuzz-prelude")]
-            live_candidates,
+            chain_candidates,
+            chain_profiles,
+            encoding_masks,
             by_key,
             cluster_index,
             encoding_checkpoints,

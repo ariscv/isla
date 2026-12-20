@@ -50,6 +50,11 @@ mod shadow {
     use rand::RngCore;
 
     use super::FlushSlots;
+    #[derive(Clone, Debug, Default, serde::Serialize)]
+    pub struct ChainMetrics;
+    impl ChainMetrics {
+        pub fn merge(&mut self, _other: &Self) {}
+    }
     #[derive(Clone, Copy, Debug, Default)]
     pub struct ShadowGrowthConfig;
     impl ShadowGrowthConfig {

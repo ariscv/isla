@@ -16,6 +16,7 @@ pub(crate) fn case(runner: &str, bytes: &[u8]) -> GeneratedCase {
     let replay = Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap();
     GeneratedCase {
         instruction_bytes: bytes.to_vec(),
+        chained_suffix: Vec::new(),
         prelude: Vec::new(),
         fallthrough_shadow: Vec::new(),
         target_shadow: Vec::new(),

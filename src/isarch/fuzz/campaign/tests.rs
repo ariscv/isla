@@ -289,7 +289,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
     assert_eq!(timing["deferred_smt"], 0);
     assert_eq!(timing["shadow_unknown"], 0);
     assert_eq!(timing["shadow_uninstallable"], 0);
-    assert_eq!(timing["live_certify_rejected"], 0);
+    assert_eq!(timing["chain_certify_rejected"], 0);
     assert_eq!(timing["cancelled"], false);
 
     let mut control = isla_lib::executor::program_control::ProgramControl::install();
@@ -1793,7 +1793,7 @@ fn campaign_import_uses_history_maximum_and_attributes_control_to_mutant_parent(
     );
     io::write_lines(&source.join("ledger.jsonl"), &[json!({"sample_id":41})]);
     assert_eq!(super::super::report::recorded_max_sample_id(&source, &source.join("difftest")), Some(41));
-    io::write_json(&source.join("rejected-live-prefix.json"), &[json!({"sample_id":99,"reason":"拒绝签发"})]);
+    io::write_json(&source.join("rejected-chained-sequence.json"), &[json!({"sample_id":99,"reason":"拒绝签发"})]);
     let inputs = root.join("control.jsonl");
     let mutations = root.join("control.json");
     let mut witness = parent.clone();
@@ -2856,9 +2856,9 @@ fn 跨路径阴影使用认证后态和真实回放配置() {
     isa.generate_case(&child).unwrap();
     let spec = parent.shadow.as_mut().unwrap();
     spec.prelude.clear();
-    spec.live_prefix = vec![0x33u32.to_le_bytes().to_vec(); 2];
+    spec.chained_suffix = vec![0x33u32.to_le_bytes().to_vec(); 2];
     spec.main_certified = true;
-    spec.live_prefix_certified = true;
+    spec.chain_certified = true;
     spec.actual_certified = true;
     spec.installed = true;
     let mut raw = parent.clone();
@@ -3077,31 +3077,31 @@ fn 活前导和死路径分别耗尽() {
         ShadowSlots::FlushSlots(slots),
         true,
     );
-    entry.live_available = true;
+    entry.chain_available = true;
     let mut no_dead = entry.clone();
     no_dead.configure_shadow(false, 0, None);
     assert_eq!(no_dead.shadow_choices(), (false, false));
     assert_eq!(entry.shadow_choices(), (true, true));
     let mut rng = rand::rngs::mock::StepRng::new(1, 0);
-    assert!(matches!(entry.choose_shadow(&mut rng), ShadowAttempt::Live));
+    assert!(matches!(entry.choose_shadow(&mut rng), ShadowAttempt::Chained));
     for _ in 0..SHADOW_EXHAUST_LIMIT {
-        *entry.failures(ShadowAttempt::Live) += 1;
+        *entry.failures(ShadowAttempt::Chained) += 1;
     }
-    assert_eq!((entry.shadow_failures, entry.live_failures), (0, SHADOW_EXHAUST_LIMIT));
+    assert_eq!((entry.shadow_failures, entry.chain_failures), (0, SHADOW_EXHAUST_LIMIT));
     assert!(matches!(entry.choose_shadow(&mut rng), ShadowAttempt::Dead(_)));
     assert_eq!(entry.shadow_choices(), (true, false));
     entry.shadow_failures = SHADOW_EXHAUST_LIMIT;
     assert_eq!(entry.shadow_choices(), (false, false));
-    entry.live_failures = 0;
-    entry.slots = ShadowSlots::LivePrefixOnly;
+    entry.chain_failures = 0;
+    entry.slots = ShadowSlots::ChainedOnly;
     assert_eq!(entry.shadow_choices(), (false, true));
     entry.slots = ShadowSlots::Unreplayable;
     assert_eq!(entry.shadow_choices(), (false, false));
 }
 
-#[cfg(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))]
+#[cfg(feature = "fuzz-shadow")]
 #[test]
-fn 活前导重复执行获得信用只唤醒可继续生长的非纯对照类() {
+fn 链式序列重复执行获得信用只唤醒可继续生长的非纯对照类() {
     use super::super::{
         golden_regression::certify_fixture,
         platform::{CliOverrides, Platform, PlatformConfig},
@@ -3116,12 +3116,12 @@ fn 活前导重复执行获得信用只唤醒可继续生长的非纯对照类()
     certify_fixture(&mut parent, 0x0000b103);
     parent.sample_id = 0;
     parent.shadow = Some(isla_lib::executor::samples::ShadowSpec {
-        live_prefix: vec![0x33u32.to_le_bytes().to_vec(); 2],
+        chained_suffix: vec![0x33u32.to_le_bytes().to_vec(); 2],
         ..Default::default()
     });
-    super::super::classifier::record_live_proof(&mut parent, true);
-    for (limit, control, active) in [(6, 0, true), (6, 100, false), (2, 0, false)] {
-        let root = std::env::temp_dir().join(format!("live-wakeup-{}-{limit}-{control}", std::process::id()));
+    super::super::classifier::record_chain_proof(&mut parent, true);
+    for (limit, control, active) in [(6, 0, true), (6, 100, false), (3, 0, false)] {
+        let root = std::env::temp_dir().join(format!("chain-wakeup-{}-{limit}-{control}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let mut options = test_options(&root);
         options.control_percent = control;
@@ -3134,33 +3134,33 @@ fn 活前导重复执行获得信用只唤醒可继续生长的非纯对照类()
         std::fs::write(&coverage, "COVERAGE-3\nC 'A' 1\n").unwrap();
         result.coverage_file = Some(coverage);
         let state = record_feedback_cases(&options, &parent, vec![(child, Some(result))], |state| {
-            state.live_limit = limit;
+            state.chain_limit = limit;
             state.rounds.active[0] = false;
             let entry = &mut state.entries[0][0];
             entry.configure_shadow(false, limit, Some(platform.isa()));
-            assert_eq!((entry.live_credit, entry.live_available), (0, false));
+            assert_eq!((entry.chain_credit, entry.chain_available), (0, false));
         });
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(state.entries[0].len(), 1);
         let entry = &state.entries[0][0];
-        assert_eq!((entry.live_credit, entry.shadow_choices()), (1, (false, limit > 2)));
+        assert_eq!((entry.chain_credit, entry.shadow_choices()), (1, (false, limit > 3)));
         assert_eq!(state.rounds.active, vec![active]);
     }
 }
 
-#[cfg(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))]
+#[cfg(feature = "fuzz-shadow")]
 #[test]
-fn 活前导只累计自身有效反馈并记录重复执行增量() {
+fn 链式序列只累计自身有效反馈并记录重复执行增量() {
     use isla_lib::executor::samples::ShadowSpec;
-    let root = std::env::temp_dir().join(format!("live-credit-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("chain-credit-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let mut parent = super::super::tests::example_sample();
     parent.sample_id = 0;
     let mut child = parent.clone();
     child.shadow = Some(ShadowSpec {
-        live_prefix: vec![0x33u32.to_le_bytes().to_vec(); 2],
+        chained_suffix: vec![0x33u32.to_le_bytes().to_vec(); 2],
         main_certified: true,
-        live_prefix_certified: true,
+        chain_certified: true,
         actual_certified: true,
         installed: true,
         ..Default::default()
@@ -3181,13 +3181,13 @@ fn 活前导只累计自身有效反馈并记录重复执行增量() {
     record_sample_feedback(&root, &parent, cases, "verilator_cov".parse().unwrap());
     let admitted = lines(&root.join("corpus-added.jsonl"));
     assert_eq!(admitted.len(), 1);
-    assert_eq!((&admitted[0]["sample_id"], &admitted[0]["live_credit"]), (&json!(2), &json!(1)));
+    assert_eq!((&admitted[0]["sample_id"], &admitted[0]["chain_credit"]), (&json!(2), &json!(1)));
     let journal = lines(&root.join("feedback-state.jsonl"));
     assert!(journal[0].get("sample_id").is_none() && journal[0]["stream_ends"].is_object());
     assert_eq!(journal[3]["sample_id"], 3);
     assert!(journal[3]["point_set"].is_array());
     assert_eq!(
-        journal[1..].iter().map(|row| row["live_gain"].clone()).collect::<Vec<_>>(),
+        journal[1..].iter().map(|row| row["chain_gain"].clone()).collect::<Vec<_>>(),
         vec![Value::Null, Value::Null, json!([2, 1]), Value::Null]
     );
 
@@ -3217,7 +3217,7 @@ fn 活前导只累计自身有效反馈并记录重复执行增量() {
             false,
         );
         assert_eq!(last, Some(4));
-        assert_eq!((state.entries[0][0].live_credit, state.entries[0][1].live_credit), (0, 2));
+        assert_eq!((state.entries[0][0].chain_credit, state.entries[0][1].chain_credit), (0, 2));
         drop(writer);
     }
     std::fs::remove_dir_all(root).unwrap();
