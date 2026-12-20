@@ -1019,7 +1019,7 @@ pub fn run<B: BV>(
             &output.join("timing.json"),
             &json!({"threads":threads,"exploration_seconds":exploration_seconds,
             "index_seconds":index_seconds,"reconfirm_seconds":reconfirm_seconds,
-            "lazy_prestate":timing["lazy_prestate"],"campaign":timing}),
+            "lazy_prestate":timing["lazy_prestate"],"auto_balance":timing["auto_balance"],"campaign":timing}),
         );
         cache.stages.record(
             "campaign_end",

@@ -202,6 +202,8 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         random_seed: 0,
         budget: Some(4),
         fuzz_producers: None,
+        fuzz_core_budget: None,
+        fuzz_control_file: None,
         class_limit: None,
         control_percent: 0,
         certify_all: false,
@@ -403,6 +405,8 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         random_seed: 0,
         budget,
         fuzz_producers: Some(1),
+        fuzz_core_budget: None,
+        fuzz_control_file: None,
         class_limit: None,
         control_percent: 0,
         certify_all: false,
@@ -668,6 +672,8 @@ pub(super) fn test_options(output: &Path) -> Options {
         random_seed: 0,
         budget: None,
         fuzz_producers: None,
+        fuzz_core_budget: None,
+        fuzz_control_file: None,
         class_limit: None,
         control_percent: 0,
         certify_all: false,
@@ -1005,6 +1011,8 @@ sys.exit(7)
         random_seed: 0,
         budget: Some(if cancel.is_some() { 6 } else { 3 }),
         fuzz_producers,
+        fuzz_core_budget: None,
+        fuzz_control_file: None,
         class_limit: None,
         control_percent: 100,
         certify_all,
@@ -1370,7 +1378,10 @@ fn check_stub_campaign(stop_on_round: bool) {
     std::fs::write(&coverage, "COVERAGE-3\nC 'point' 5\n").unwrap();
     let stub = StubRunner { broken: broken.clone(), coverage: coverage.clone() };
     let mut hardware = Some(DifftestExecutor::stub_batch(6, move |index, sample| stub.execute(index, sample)));
-    assert_eq!(consume(&options, &classes, &schedule, &mut writer, &mut hardware, receiver, 6, 2).1.is_none(), true);
+    assert_eq!(
+        consume(&options, &classes, &schedule, &mut writer, &mut hardware, receiver, 6, None, 2).1.is_none(),
+        true
+    );
     drop(hardware);
     let state = schedule.state.lock().unwrap();
     assert_eq!(state.pending, 0);
@@ -3499,6 +3510,8 @@ fn campaign_lazy_prestate_zero_startup_smt_concurrent_producers_admit_corpus_and
         random_seed: 7,
         budget: Some(8),
         fuzz_producers: Some(4),
+        fuzz_core_budget: None,
+        fuzz_control_file: None,
         class_limit: None,
         control_percent: 0,
         certify_all: false,
@@ -3693,6 +3706,8 @@ fn campaign_lazy_prestate_with_control_percent_terminates_without_deadlock() {
         random_seed: 11,
         budget: Some(4),
         fuzz_producers: Some(2),
+        fuzz_core_budget: None,
+        fuzz_control_file: None,
         class_limit: None,
         control_percent: 50,
         certify_all: false,
@@ -3840,6 +3855,8 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
         random_seed: 13,
         budget: Some(2),
         fuzz_producers: Some(1),
+        fuzz_core_budget: None,
+        fuzz_control_file: None,
         class_limit: None,
         control_percent: 0,
         certify_all: false,
@@ -4179,6 +4196,8 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
         random_seed: 29,
         budget: Some(1),
         fuzz_producers: Some(1),
+        fuzz_core_budget: None,
+        fuzz_control_file: None,
         class_limit: None,
         control_percent: 0,
         certify_all: false,
@@ -4296,4 +4315,239 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
     assert_eq!(unsat_timing["lazy_prestate"]["unsat"], 2);
 
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fuzz_core_budget_cli_validation_and_mutual_exclusion() {
+    let mut opts = getopts::Options::new();
+    for name in [
+        "fuzz-mode",
+        "fuzz-scenario",
+        "fuzz-corpus",
+        "fuzz-inputs",
+        "fuzz-mutations",
+        "fuzz-output",
+        "fuzz-seed",
+        "fuzz-budget",
+        "fuzz-producers",
+        "fuzz-core-budget",
+        "fuzz-control-file",
+        "difftest-workers",
+        "fuzz-class-limit",
+        "fuzz-control-percent",
+        "fuzz-known-bug-policy",
+        "difftest-known-bugs",
+        "config",
+        "executor",
+        "difftest-host",
+        "difftest-scheduler",
+        "difftest-scheduler-config",
+        "difftest-node",
+        "difftest-remote-bundle",
+    ] {
+        opts.optopt("", name, "", "");
+    }
+    for flag in [
+        "fuzz-certify-all",
+        "check-samples",
+        "check-samples-judge",
+        "judge-resident",
+        "judge-resident-out",
+        "judge-resident-fast",
+        "judge-resident-batch-size",
+    ] {
+        opts.optflag("", flag, "");
+    }
+    let base = ["--fuzz-mode", "campaign", "--fuzz-scenario", "s", "--fuzz-output", "output/fuzz-unit/core-budget"];
+
+    let default_opts = Options::parse(&opts.parse(base).unwrap()).unwrap();
+    assert_eq!(default_opts.fuzz_core_budget, None);
+    assert_eq!(default_opts.fuzz_control_file, None);
+
+    // 正常解析 >= 2 及自定义控制文件路径
+    let mut ok_args = base.to_vec();
+    ok_args.extend(["--fuzz-core-budget", "12", "--fuzz-control-file", "/tmp/custom-fuzz-control.toml"]);
+    let parsed = Options::parse(&opts.parse(ok_args).unwrap()).unwrap();
+    assert_eq!(parsed.fuzz_core_budget, Some(12));
+    assert_eq!(parsed.fuzz_control_file, Some(std::path::PathBuf::from("/tmp/custom-fuzz-control.toml")));
+
+    // < 2 或非数字报错
+    for bad in ["0", "1", "abc"] {
+        let mut args = base.to_vec();
+        args.extend(["--fuzz-core-budget", bad]);
+        let err = Options::parse(&opts.parse(args).unwrap()).unwrap_err();
+        assert!(err.contains("--fuzz-core-budget"), "预期报错包含 --fuzz-core-budget，实际：{err}");
+    }
+
+    // 与 --fuzz-producers 互斥
+    let mut conflict_producers = base.to_vec();
+    conflict_producers.extend(["--fuzz-core-budget", "8", "--fuzz-producers", "4"]);
+    let err = Options::parse(&opts.parse(conflict_producers).unwrap()).unwrap_err();
+    assert!(err.contains("--fuzz-core-budget") && err.contains("--fuzz-producers"), "预期互斥报错，实际：{err}");
+
+    // 与 --difftest-workers 互斥
+    let mut conflict_workers = base.to_vec();
+    conflict_workers.extend(["--fuzz-core-budget", "8", "--difftest-workers", "4"]);
+    let err = Options::parse(&opts.parse(conflict_workers).unwrap()).unwrap_err();
+    assert!(err.contains("--fuzz-core-budget") && err.contains("--difftest-workers"), "预期互斥报错，实际：{err}");
+
+    // scheduler 模式下，--fuzz-core-budget 与仅传 --fuzz-control-file 均须拒绝
+    let config = format!("{}/configs/riscv64_xiangshan.toml", env!("CARGO_MANIFEST_DIR"));
+    let dummy_file = format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"));
+    let scheduler_base = [
+        "--fuzz-mode",
+        "campaign",
+        "--fuzz-scenario",
+        "s",
+        "--fuzz-output",
+        "output/fuzz-unit/core-budget",
+        "--config",
+        config.as_str(),
+        "--executor",
+        "difftest",
+        "--difftest-host",
+        "scheduler",
+        "--difftest-scheduler",
+        dummy_file.as_str(),
+        "--difftest-scheduler-config",
+        dummy_file.as_str(),
+        "--difftest-node",
+        "public-4090server",
+        "--difftest-remote-bundle",
+        "/tmp/bundle",
+    ];
+    let mut sched_control = scheduler_base.to_vec();
+    sched_control.extend(["--fuzz-control-file", "/tmp/custom-fuzz-control.toml"]);
+    let err = Options::parse(&opts.parse(sched_control).unwrap()).unwrap_err();
+    assert!(
+        err.contains("--fuzz-control-file") && err.contains("scheduler"),
+        "预期 scheduler 拒绝 --fuzz-control-file，实际：{err}"
+    );
+    let mut sched_budget = scheduler_base.to_vec();
+    sched_budget.extend(["--fuzz-core-budget", "4"]);
+    let err = Options::parse(&opts.parse(sched_budget).unwrap()).unwrap_err();
+    assert!(
+        err.contains("--fuzz-core-budget") && err.contains("scheduler"),
+        "预期 scheduler 拒绝 --fuzz-core-budget，实际：{err}"
+    );
+}
+
+#[test]
+fn campaign_auto_balance_stub_completes_and_writes_summary() {
+    use super::super::{
+        golden_regression::certify_fixture,
+        io,
+        platform::{Platform, PlatformConfig},
+    };
+    use crate::isarch::isa::riscv::Riscv64Isa;
+    let _guard = super::difftest::SIGNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("output/fuzz-unit/autobalance-{nonce}"));
+    std::fs::create_dir_all(&output).unwrap();
+    let worker = output.join("fake.py");
+    std::fs::write(
+        &worker,
+        r#"import pathlib,sys,time
+d=pathlib.Path.cwd()
+time.sleep(0.2)
+(d/"known.json").write_text("false")
+sys.exit(7)
+"#,
+    )
+    .unwrap();
+    let fixture: Value = serde_json::from_str(include_str!("../../../../tests/difftest_fixtures/000.json")).unwrap();
+    let mut parent: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    for region in parent.pre_registers.get_mut("pma_regions").unwrap()["list"].as_array_mut().unwrap() {
+        region["struct"]["attributes"]["struct"]["atomic_support"] = json!({"enum":"AMONone"});
+    }
+    certify_fixture(&mut parent, 0x0000b103);
+    let config_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml");
+    let mut config = PlatformConfig::load(&config_path, None).unwrap().unwrap();
+    config.rules = Default::default();
+    let config = Arc::new(config);
+    let replay = Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap();
+    let platform =
+        Platform::new(config, Arc::new(Riscv64Isa::with_replay(replay)), Arc::new(MockCampaignRunner { worker }))
+            .unwrap();
+    parent.path_signature = 123;
+    parent.sample_id = 0;
+    parent.class_id = Some(0);
+    let mut witness = parent.clone();
+    witness.sample_id = 0;
+    witness.pre_memory[0].value = Some(1);
+    let inputs = output.join("control.jsonl");
+    let mutations = output.join("control.json");
+    io::write_lines(&inputs, &[witness]);
+    io::write_json(
+        &mutations,
+        &json!([{"sample_id":0,"operator":"M1","address":2149580800u64,"old_value":0x6cd8d05321u64,"new_value":0x6cd8d05301u64,"bits":[5],
+            "parent_path_signature":123,"parent_class_id":0}]),
+    );
+    let control_file = std::env::temp_dir().join(format!("isla-fuzz-control-e2e-{nonce}.toml"));
+    // 初始 core_budget=2（线程池初始仅 1 生产 + 1 执行），运行时通过自定义路径热重载扩容并切换到手动配比。
+    std::fs::write(&control_file, "producers = 2\nworkers = 4\n").unwrap();
+    let mut options = test_options(&output);
+    options.inputs = Some(inputs);
+    options.mutations = Some(mutations);
+    options.budget = Some(6);
+    options.control_percent = 100;
+    options.fuzz_core_budget = Some(2);
+    options.fuzz_control_file = Some(control_file.clone());
+    options.feedback = crate::isarch::fuzz::FeedbackSelection::All;
+    options.difftest = Some(Selection { platform: Arc::new(platform), workers: 1 });
+
+    let identity = ClassIdentity {
+        scenario_config_id: "场景".into(),
+        clause_id: String::new(),
+        path_signature: 123,
+        guard_vector: String::new(),
+    };
+    let directory = Directory {
+        entries: BTreeMap::from([(parent.sample_id, identity.clone())]),
+        classes: BTreeMap::from([(identity, (0, parent.sample_id))]),
+    };
+    let mut model = TestModel {
+        rows: Vec::new(),
+        calls: Vec::new(),
+        result: parent.result.clone(),
+        fast_result: None,
+        output: &output,
+        streaming: false,
+        cancel: None,
+    };
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let timing = run(
+        &options,
+        (None, false),
+        &[parent.clone()],
+        &[parent],
+        &directory,
+        &[],
+        &[],
+        &shared,
+        &target,
+        &[],
+        &mut model,
+        4,
+        Duration::ZERO,
+    );
+
+    assert_eq!(timing["stop_reason"], "budget-exhausted");
+    assert_eq!(timing["completed_samples"], 6);
+    let ab = &timing["auto_balance"];
+    assert_eq!(ab["mode"], "manual");
+    assert_eq!(ab["core_budget"], 6);
+    assert_eq!(ab["final_producers"], 2);
+    assert_eq!(ab["final_workers"], 4);
+    assert_eq!(ab["hot_reloads"], 1);
+    assert!(ab["ema_produce_ms"].as_f64().unwrap() > 0.0);
+    assert!(ab["ema_execute_ms"].as_f64().unwrap() > ab["ema_produce_ms"].as_f64().unwrap());
+
+    // 验证 campaign-stop.json 落盘一致。
+    let stop_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(output.join("campaign-stop.json")).unwrap()).unwrap();
+    assert_eq!(stop_json["auto_balance"], timing["auto_balance"]);
+    let _ = std::fs::remove_file(control_file);
+    std::fs::remove_dir_all(output).unwrap();
 }

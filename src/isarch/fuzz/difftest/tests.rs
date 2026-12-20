@@ -51,9 +51,13 @@ impl DifftestExecutor {
         assert_eq!(unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &mut subreaper) }, 0);
         Self {
             input: Some(input),
+            input_rx: None,
+            output_tx: None,
             output,
             pending: 0,
             stop: Arc::new(AtomicBool::new(false)),
+            worker_gate: None,
+            run: None,
             workers: vec![worker],
             cancellation: CampaignCancellation::new(),
             subreaper,
@@ -239,4 +243,33 @@ fn worker_prefetches_verilator_coverage_dat_before_returning_to_consumer() {
     assert_eq!(points["\x01t\x02line\x01h\x02top.alu.add"], 7);
     assert_eq!(points["\x01t\x02toggle\x01h\x02top.alu.zero"], 3);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+#[should_panic(expected = "硬件 worker 异常退出")]
+fn recv_timeout_panics_when_all_workers_exited_even_with_kept_channel_handles() {
+    let (input_tx, input_rx) = crossbeam::channel::unbounded::<(usize, Sample)>();
+    let (output_tx, output) = crossbeam::channel::unbounded::<WorkerCompletion>();
+    let worker = std::thread::spawn(|| {
+        // 模拟 worker 未回传结果即异常退出，而执行器仍持有 input_rx/output_tx 以便热扩容。
+    });
+    while !worker.is_finished() {
+        std::thread::yield_now();
+    }
+    let mut subreaper = 0;
+    assert_eq!(unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &mut subreaper) }, 0);
+    let mut exec = DifftestExecutor {
+        input: Some(input_tx),
+        input_rx: Some(input_rx),
+        output_tx: Some(output_tx),
+        output,
+        pending: 1,
+        stop: Arc::new(AtomicBool::new(false)),
+        worker_gate: None,
+        run: None,
+        workers: vec![worker],
+        cancellation: CampaignCancellation::new(),
+        subreaper,
+    };
+    let _ = exec.recv_timeout(std::time::Duration::from_millis(50));
 }

@@ -1,4 +1,5 @@
 //! 常驻 fuzz 骨架：一次探索、corpus 认证、确定性批次与 v1 输出。
+mod balance;
 mod campaign;
 mod classifier;
 mod corpus;

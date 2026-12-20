@@ -1,0 +1,872 @@
+//! fuzz 供需自平衡核数调度器、动态并发门控与运行时参数热重载。
+//!
+//! 根据生产侧（SMT 变异/判定）与执行侧（difftest 硬件执行）的实际单样本耗时 EMA，
+//! 结合待执行队列背压，在固定总核数预算 `B = P + W`（`P >= 1, W >= 1`）内动态调节
+//! 两侧活跃并发度。休眠线程通过 `DynamicConcurrencyGate` 在任务边界释放上下文并等待，
+//! 避免线程反复创建销毁与 Z3 内存空占。同时支持低开销 `mtime` 轮询控制文件（TOML），
+//! 热更新 `core_budget` 或切换手动 `producers`/`workers` 覆盖。
+
+use crossbeam::channel::{Receiver, Sender};
+use isla_lib::log;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+const EMA_ALPHA: f64 = 0.2;
+const MIN_OBS_SECS: f64 = 1e-4;
+const REBALANCE_INTERVAL_OBS: u64 = 4;
+const CONTROL_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+struct GateState {
+    limit: usize,
+    active: usize,
+    closed: bool,
+}
+
+/// 动态可调上限的并发许可门控；支持无锁抖动缩容与关闭/取消立即广播唤醒。
+pub(super) struct DynamicConcurrencyGate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+pub(super) struct GatePermit {
+    gate: Arc<DynamicConcurrencyGate>,
+    released: bool,
+}
+
+impl DynamicConcurrencyGate {
+    pub(super) fn new(initial_limit: usize) -> Arc<Self> {
+        assert!(initial_limit >= 1, "并发门控初始上限必须大于等于 1");
+        Arc::new(Self {
+            state: Mutex::new(GateState { limit: initial_limit, active: 0, closed: false }),
+            changed: Condvar::new(),
+        })
+    }
+
+    /// 阻塞获取一个活跃许可；门控关闭时立即返回 `None`。
+    pub(super) fn acquire(self: &Arc<Self>) -> Option<GatePermit> {
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        while !state.closed && state.active >= state.limit {
+            state = self.changed.wait(state).unwrap_or_else(|poison| poison.into_inner());
+        }
+        if state.closed {
+            return None;
+        }
+        state.active += 1;
+        Some(GatePermit { gate: Arc::clone(self), released: false })
+    }
+
+    /// 动态调整并发上限；扩容时唤醒等待线程。
+    pub(super) fn set_limit(&self, new_limit: usize) {
+        assert!(new_limit >= 1, "并发门控上限必须大于等于 1");
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        if state.limit != new_limit {
+            let grew = new_limit > state.limit;
+            state.limit = new_limit;
+            if grew {
+                self.changed.notify_all();
+            }
+        }
+    }
+
+    /// 关闭门控并唤醒全部等待线程，确保停机/取消绝不死锁。
+    pub(super) fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        if !state.closed {
+            state.closed = true;
+            self.changed.notify_all();
+        }
+    }
+
+    pub(super) fn active(&self) -> usize {
+        self.state.lock().unwrap_or_else(|poison| poison.into_inner()).active
+    }
+
+    #[cfg(test)]
+    pub(super) fn limit(&self) -> usize {
+        self.state.lock().unwrap_or_else(|poison| poison.into_inner()).limit
+    }
+}
+
+impl GatePermit {
+    /// 若当前活跃数已超过缩容后的上限（或门控已关闭），原子释放本许可并返回 `true`。
+    /// 保证缩容时恰好只有超额的线程让出上下文并休眠，其余线程保留热上下文。
+    pub(super) fn release_if_excess(&mut self) -> bool {
+        if self.released {
+            return true;
+        }
+        let mut state = self.gate.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        if state.closed || state.active > state.limit {
+            state.active = state.active.checked_sub(1).expect("并发门控活跃计数下溢");
+            self.released = true;
+            self.gate.changed.notify_all();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for GatePermit {
+    fn drop(&mut self) {
+        if !self.released {
+            let mut state = self.gate.state.lock().unwrap_or_else(|poison| poison.into_inner());
+            state.active = state.active.checked_sub(1).expect("并发门控活跃计数下溢");
+            self.released = true;
+            self.gate.changed.notify_all();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ControlMode {
+    AutoBalance,
+    Manual,
+}
+
+impl ControlMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoBalance => "auto",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawControlFile {
+    core_budget: Option<usize>,
+    producers: Option<usize>,
+    workers: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlDirective {
+    AutoBalance { core_budget: usize },
+    Manual { producers: Option<usize>, workers: Option<usize> },
+}
+
+fn parse_control_toml(content: &str) -> Result<ControlDirective, String> {
+    let raw: RawControlFile = toml::from_str(content).map_err(|e| format!("TOML 解析失败：{e}"))?;
+    match (raw.core_budget, raw.producers, raw.workers) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+            Err("core_budget 与 producers/workers 互斥，请只指定其一".into())
+        }
+        (Some(budget), None, None) => {
+            if budget < 2 {
+                return Err(format!("core_budget 必须大于等于 2，收到 {budget}"));
+            }
+            Ok(ControlDirective::AutoBalance { core_budget: budget })
+        }
+        (None, None, None) => Err("控制文件为空，必须指定 core_budget 或 producers/workers".into()),
+        (None, producers, workers) => {
+            if producers == Some(0) {
+                return Err("producers 必须大于 0".into());
+            }
+            if workers == Some(0) {
+                return Err("workers 必须大于 0".into());
+            }
+            Ok(ControlDirective::Manual { producers, workers })
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct AutoBalanceSummary {
+    pub(super) mode: ControlMode,
+    pub(super) core_budget: usize,
+    pub(super) final_producers: usize,
+    pub(super) final_workers: usize,
+    pub(super) rebalances: u64,
+    pub(super) hot_reloads: u64,
+    pub(super) ema_produce_ms: Option<f64>,
+    pub(super) ema_execute_ms: Option<f64>,
+}
+
+impl AutoBalanceSummary {
+    pub(super) fn to_json(&self) -> Value {
+        json!({
+            "mode": self.mode.as_str(),
+            "core_budget": self.core_budget,
+            "final_producers": self.final_producers,
+            "final_workers": self.final_workers,
+            "rebalances": self.rebalances,
+            "hot_reloads": self.hot_reloads,
+            "ema_produce_ms": self.ema_produce_ms,
+            "ema_execute_ms": self.ema_execute_ms,
+        })
+    }
+}
+
+/// 纯控制逻辑：EMA 耗时跟踪 + 供需比例目标 + 队列背压微调 + 步长防抖 + 手动覆盖切换。
+#[derive(Debug)]
+pub(super) struct BalancerCore {
+    mode: ControlMode,
+    core_budget: usize,
+    target_producers: usize,
+    target_workers: usize,
+    ema_produce_secs: Option<f64>,
+    ema_execute_secs: Option<f64>,
+    obs_since_rebalance: u64,
+    rebalances: u64,
+    hot_reloads: u64,
+}
+
+fn update_ema(slot: &mut Option<f64>, obs_secs: f64) {
+    let obs = obs_secs.max(MIN_OBS_SECS);
+    *slot = Some(match *slot {
+        None => obs,
+        Some(prev) => EMA_ALPHA * obs + (1.0 - EMA_ALPHA) * prev,
+    });
+}
+
+impl BalancerCore {
+    pub(super) fn new(core_budget: usize) -> Self {
+        assert!(core_budget >= 2, "自平衡总核数预算必须大于等于 2");
+        let target_producers = core_budget / 2;
+        let target_workers = core_budget - target_producers;
+        Self {
+            mode: ControlMode::AutoBalance,
+            core_budget,
+            target_producers,
+            target_workers,
+            ema_produce_secs: None,
+            ema_execute_secs: None,
+            obs_since_rebalance: 0,
+            rebalances: 0,
+            hot_reloads: 0,
+        }
+    }
+
+    pub(super) fn new_manual(producers: usize, workers: usize) -> Self {
+        assert!(producers >= 1 && workers >= 1, "手动模式 producers 和 workers 必须大于等于 1");
+        Self {
+            mode: ControlMode::Manual,
+            core_budget: producers + workers,
+            target_producers: producers,
+            target_workers: workers,
+            ema_produce_secs: None,
+            ema_execute_secs: None,
+            obs_since_rebalance: 0,
+            rebalances: 0,
+            hot_reloads: 0,
+        }
+    }
+
+    pub(super) fn target_producers(&self) -> usize {
+        self.target_producers
+    }
+
+    pub(super) fn target_workers(&self) -> usize {
+        self.target_workers
+    }
+
+    pub(super) fn record_produce(
+        &mut self,
+        elapsed_secs: f64,
+        ready_queue: usize,
+        idle_workers: usize,
+    ) -> Option<(usize, usize)> {
+        update_ema(&mut self.ema_produce_secs, elapsed_secs);
+        self.obs_since_rebalance += 1;
+        self.maybe_rebalance(ready_queue, idle_workers)
+    }
+
+    pub(super) fn record_execute(
+        &mut self,
+        elapsed_secs: f64,
+        ready_queue: usize,
+        idle_workers: usize,
+    ) -> Option<(usize, usize)> {
+        update_ema(&mut self.ema_execute_secs, elapsed_secs);
+        self.obs_since_rebalance += 1;
+        self.maybe_rebalance(ready_queue, idle_workers)
+    }
+
+    fn apply_directive(&mut self, directive: ControlDirective) -> (usize, usize) {
+        match directive {
+            ControlDirective::AutoBalance { core_budget } => {
+                self.mode = ControlMode::AutoBalance;
+                self.core_budget = core_budget;
+                let next_p = match (self.ema_produce_secs, self.ema_execute_secs) {
+                    (Some(tp), Some(te)) => {
+                        (core_budget as f64 * (tp / (tp + te))).round().clamp(1.0, (core_budget - 1) as f64) as usize
+                    }
+                    _ => core_budget / 2,
+                };
+                self.target_producers = next_p;
+                self.target_workers = core_budget - next_p;
+                self.obs_since_rebalance = 0;
+            }
+            ControlDirective::Manual { producers, workers } => {
+                self.mode = ControlMode::Manual;
+                if let Some(p) = producers {
+                    self.target_producers = p;
+                }
+                if let Some(w) = workers {
+                    self.target_workers = w;
+                }
+                self.core_budget = self.target_producers + self.target_workers;
+            }
+        }
+        self.hot_reloads += 1;
+        (self.target_producers, self.target_workers)
+    }
+
+    fn maybe_rebalance(&mut self, ready_queue: usize, idle_workers: usize) -> Option<(usize, usize)> {
+        if self.mode != ControlMode::AutoBalance {
+            return None;
+        }
+        if self.obs_since_rebalance < REBALANCE_INTERVAL_OBS {
+            return None;
+        }
+        let (Some(tp), Some(te)) = (self.ema_produce_secs, self.ema_execute_secs) else {
+            return None;
+        };
+        self.obs_since_rebalance = 0;
+
+        let base_p = (self.core_budget as f64 * (tp / (tp + te))).round() as isize;
+        let high_water = self.target_workers.max(2);
+        let tilt: isize = if ready_queue == 0 && idle_workers > 0 {
+            1
+        } else if ready_queue >= high_water {
+            -1
+        } else {
+            0
+        };
+        let desired_p = (base_p + tilt).clamp(1, (self.core_budget - 1) as isize) as usize;
+
+        let max_step = (self.core_budget / 8).clamp(1, 4);
+        let next_p = if desired_p > self.target_producers {
+            self.target_producers + (desired_p - self.target_producers).min(max_step)
+        } else if desired_p < self.target_producers {
+            self.target_producers - (self.target_producers - desired_p).min(max_step)
+        } else {
+            self.target_producers
+        };
+
+        if next_p == self.target_producers {
+            return None;
+        }
+        self.target_producers = next_p;
+        self.target_workers = self.core_budget - next_p;
+        self.rebalances += 1;
+        Some((self.target_producers, self.target_workers))
+    }
+
+    pub(super) fn summary(&self) -> AutoBalanceSummary {
+        AutoBalanceSummary {
+            mode: self.mode,
+            core_budget: self.core_budget,
+            final_producers: self.target_producers,
+            final_workers: self.target_workers,
+            rebalances: self.rebalances,
+            hot_reloads: self.hot_reloads,
+            ema_produce_ms: self.ema_produce_secs.map(|s| (s * 1_000_000.0).round() / 1000.0),
+            ema_execute_ms: self.ema_execute_secs.map(|s| (s * 1_000_000.0).round() / 1000.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                modified,
+                len: meta.len(),
+                ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self { modified, len: meta.len() })
+        }
+    }
+}
+
+struct ControlWatcher {
+    path: PathBuf,
+    last_checked: Option<Instant>,
+    last_stamp: Option<FileStamp>,
+}
+
+/// 线程安全的供需自平衡协调器，持有两侧并发门控、消费线程扩容唤醒与热重载监听。
+pub(super) struct AutoBalancer {
+    core: Mutex<BalancerCore>,
+    watcher: Mutex<Option<ControlWatcher>>,
+    producer_gate: Arc<DynamicConcurrencyGate>,
+    worker_gate: Arc<DynamicConcurrencyGate>,
+    worker_wakeup_tx: Sender<()>,
+    worker_wakeup_rx: Receiver<()>,
+    producer_spawn_tx: Sender<usize>,
+    producer_spawn_rx: Receiver<usize>,
+}
+
+impl AutoBalancer {
+    pub(super) fn new(core_budget: usize, control_file: Option<PathBuf>) -> Arc<Self> {
+        Self::from_core(BalancerCore::new(core_budget), control_file)
+    }
+
+    pub(super) fn new_manual(producers: usize, workers: usize, control_file: PathBuf) -> Arc<Self> {
+        Self::from_core(BalancerCore::new_manual(producers, workers), Some(control_file))
+    }
+
+    fn from_core(core: BalancerCore, control_file: Option<PathBuf>) -> Arc<Self> {
+        let producer_gate = DynamicConcurrencyGate::new(core.target_producers());
+        let worker_gate = DynamicConcurrencyGate::new(core.target_workers());
+        let (worker_wakeup_tx, worker_wakeup_rx) = crossbeam::channel::bounded(1);
+        let (producer_spawn_tx, producer_spawn_rx) = crossbeam::channel::unbounded();
+        let watcher = control_file.map(|path| ControlWatcher { path, last_checked: None, last_stamp: None });
+        Arc::new(Self {
+            core: Mutex::new(core),
+            watcher: Mutex::new(watcher),
+            producer_gate,
+            worker_gate,
+            worker_wakeup_tx,
+            worker_wakeup_rx,
+            producer_spawn_tx,
+            producer_spawn_rx,
+        })
+    }
+
+    /// 初始每侧常驻线程池上限；自动平衡模式取 `B - 1`，手动模式取当前目标值。
+    pub(super) fn initial_pool_sizes(&self) -> (usize, usize) {
+        let core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
+        match core.mode {
+            ControlMode::AutoBalance => (core.core_budget - 1, core.core_budget - 1),
+            ControlMode::Manual => (core.target_producers, core.target_workers),
+        }
+    }
+
+    pub(super) fn producer_gate(&self) -> Arc<DynamicConcurrencyGate> {
+        Arc::clone(&self.producer_gate)
+    }
+
+    pub(super) fn worker_gate(&self) -> Arc<DynamicConcurrencyGate> {
+        Arc::clone(&self.worker_gate)
+    }
+
+    pub(super) fn worker_wakeup_rx(&self) -> &Receiver<()> {
+        &self.worker_wakeup_rx
+    }
+
+    pub(super) fn producer_spawn_rx(&self) -> &Receiver<usize> {
+        &self.producer_spawn_rx
+    }
+
+    pub(super) fn target_producers(&self) -> usize {
+        self.core.lock().unwrap_or_else(|poison| poison.into_inner()).target_producers()
+    }
+
+    pub(super) fn target_workers(&self) -> usize {
+        self.core.lock().unwrap_or_else(|poison| poison.into_inner()).target_workers()
+    }
+
+    pub(super) fn record_produce(&self, elapsed: Duration, ready_queue: usize) {
+        self.poll_control_file(false);
+        self.record_observation(true, elapsed.as_secs_f64(), ready_queue);
+    }
+
+    pub(super) fn record_execute(&self, elapsed: Duration, ready_queue: usize) {
+        self.poll_control_file(false);
+        self.record_observation(false, elapsed.as_secs_f64(), ready_queue);
+    }
+
+    /// 检查控制文件 `mtime` 并在变化时热重载。`force = false` 时按 `CONTROL_POLL_INTERVAL` 节流。
+    pub(super) fn poll_control_file(&self, force: bool) -> bool {
+        let read_result: Option<(PathBuf, Result<String, std::io::Error>)> = {
+            let mut guard = self.watcher.lock().unwrap_or_else(|poison| poison.into_inner());
+            let Some(watcher) = guard.as_mut() else {
+                return false;
+            };
+            let now = Instant::now();
+            if !force && watcher.last_checked.is_some_and(|t| now.duration_since(t) < CONTROL_POLL_INTERVAL) {
+                return false;
+            }
+            watcher.last_checked = Some(now);
+            let meta = match std::fs::metadata(&watcher.path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+                Err(err) => {
+                    let msg =
+                        format!("[FUZZ_HOT_RELOAD] 读取控制文件元信息失败 path={}: {err}", watcher.path.display());
+                    log!(log::SYM_EXEC, &msg);
+                    eprintln!("{msg}");
+                    return false;
+                }
+            };
+            let Some(stamp) = FileStamp::from_metadata(&meta) else {
+                return false;
+            };
+            if watcher.last_stamp == Some(stamp) {
+                return false;
+            }
+            let path = watcher.path.clone();
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    watcher.last_stamp = Some(stamp);
+                    Some((path, Ok(text)))
+                }
+                Err(err) => Some((path, Err(err))),
+            }
+        };
+
+        let Some((path, content)) = read_result else {
+            return false;
+        };
+        let content = match content {
+            Ok(text) => text,
+            Err(err) => {
+                let msg = format!("[FUZZ_HOT_RELOAD] 读取控制文件失败 path={}: {err}（保持原配置）", path.display());
+                log!(log::SYM_EXEC, &msg);
+                eprintln!("{msg}");
+                return false;
+            }
+        };
+        let directive = match parse_control_toml(&content) {
+            Ok(directive) => directive,
+            Err(err) => {
+                let msg = format!("[FUZZ_HOT_RELOAD] 忽略非法控制文件 path={}: {err}（保持原配置）", path.display());
+                log!(log::SYM_EXEC, &msg);
+                eprintln!("{msg}");
+                return false;
+            }
+        };
+
+        let applied = {
+            let mut core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
+            let prev_workers = core.target_workers();
+            let (new_p, new_w) = core.apply_directive(directive);
+            self.producer_gate.set_limit(new_p);
+            self.worker_gate.set_limit(new_w);
+            let needed_producer_pool = match core.mode {
+                ControlMode::AutoBalance => core.core_budget - 1,
+                ControlMode::Manual => new_p,
+            };
+            let _ = self.producer_spawn_tx.send(needed_producer_pool);
+            if new_w > prev_workers {
+                let _ = self.worker_wakeup_tx.try_send(());
+            }
+            (core.mode, core.core_budget, new_p, new_w, core.hot_reloads)
+        };
+        let (mode, budget, producers, workers, hot_reloads) = applied;
+        let msg = format!(
+            "[FUZZ_HOT_RELOAD] path={} mode={} core_budget={} producers={} workers={} hot_reloads={}",
+            path.display(),
+            mode.as_str(),
+            budget,
+            producers,
+            workers,
+            hot_reloads
+        );
+        log!(log::SYM_EXEC, &msg);
+        eprintln!("{msg}");
+        true
+    }
+
+    fn record_observation(&self, is_produce: bool, elapsed_secs: f64, ready_queue: usize) {
+        // 先读取活跃执行数再持 core 锁，保持严格单向锁序（core -> gate）。
+        let active_workers = self.worker_gate.active();
+        let log_snapshot = {
+            let mut core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
+            let prev_workers = core.target_workers();
+            let idle_workers = prev_workers.saturating_sub(active_workers);
+            let changed = if is_produce {
+                core.record_produce(elapsed_secs, ready_queue, idle_workers)
+            } else {
+                core.record_execute(elapsed_secs, ready_queue, idle_workers)
+            };
+            changed.map(|(new_p, new_w)| {
+                self.producer_gate.set_limit(new_p);
+                self.worker_gate.set_limit(new_w);
+                if new_w > prev_workers {
+                    let _ = self.worker_wakeup_tx.try_send(());
+                }
+                (
+                    core.core_budget,
+                    new_p,
+                    new_w,
+                    core.ema_produce_secs.unwrap() * 1000.0,
+                    core.ema_execute_secs.unwrap() * 1000.0,
+                )
+            })
+        };
+        if let Some((budget, producers, workers, ema_produce_ms, ema_execute_ms)) = log_snapshot {
+            log!(
+                log::SYM_EXEC,
+                &format!(
+                    "[FUZZ_AUTOBALANCE] budget={budget} producers={producers} workers={workers} \
+                     ema_produce_ms={ema_produce_ms:.3} ema_execute_ms={ema_execute_ms:.3} ready_queue={ready_queue}"
+                )
+            );
+        }
+    }
+
+    pub(super) fn summary_json(&self) -> Value {
+        self.core.lock().unwrap_or_else(|poison| poison.into_inner()).summary().to_json()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn slow_produce_fast_execute_converges_to_producer_heavy_split() {
+        let mut core = BalancerCore::new(60);
+        assert_eq!((core.target_producers(), core.target_workers()), (30, 30));
+        for _ in 0..40 {
+            core.record_produce(10.0, 1, 0);
+            core.record_execute(2.0, 1, 0);
+            assert!(core.target_producers() >= 1 && core.target_producers() <= 59);
+            assert_eq!(core.target_producers() + core.target_workers(), 60);
+        }
+        assert_eq!(core.target_producers(), 50);
+        assert_eq!(core.target_workers(), 10);
+        let summary = core.summary();
+        assert_eq!(summary.core_budget, 60);
+        assert_eq!(summary.final_producers, 50);
+        assert_eq!(summary.final_workers, 10);
+        assert_eq!(summary.rebalances, 5);
+        assert_eq!(summary.hot_reloads, 0);
+    }
+
+    #[test]
+    fn fast_produce_slow_execute_converges_to_worker_heavy_split() {
+        let mut core = BalancerCore::new(50);
+        assert_eq!((core.target_producers(), core.target_workers()), (25, 25));
+        for _ in 0..40 {
+            core.record_produce(1.0, 1, 0);
+            core.record_execute(49.0, 1, 0);
+            assert!(core.target_producers() >= 1 && core.target_producers() <= 49);
+            assert_eq!(core.target_producers() + core.target_workers(), 50);
+        }
+        assert_eq!(core.target_producers(), 1);
+        assert_eq!(core.target_workers(), 49);
+        assert_eq!(core.summary().rebalances, 6);
+    }
+
+    #[test]
+    fn mid_run_latency_flip_reconverges_smoothly_within_invariants() {
+        let mut core = BalancerCore::new(60);
+        for _ in 0..40 {
+            core.record_produce(10.0, 1, 0);
+            core.record_execute(2.0, 1, 0);
+        }
+        assert_eq!((core.target_producers(), core.target_workers()), (50, 10));
+
+        let mut max_single_step = 0usize;
+        let mut prev_p = core.target_producers();
+        for _ in 0..120 {
+            core.record_produce(2.0, 1, 0);
+            let p = core.target_producers();
+            max_single_step = max_single_step.max(p.abs_diff(prev_p));
+            assert!(p >= 1 && p <= 59);
+            assert_eq!(p + core.target_workers(), 60);
+            prev_p = p;
+
+            core.record_execute(10.0, 1, 0);
+            let p = core.target_producers();
+            max_single_step = max_single_step.max(p.abs_diff(prev_p));
+            assert!(p >= 1 && p <= 59);
+            assert_eq!(p + core.target_workers(), 60);
+            prev_p = p;
+        }
+        assert_eq!(max_single_step, 4);
+        assert_eq!((core.target_producers(), core.target_workers()), (10, 50));
+    }
+
+    #[test]
+    fn queue_backpressure_tilts_gently_and_respects_bounds() {
+        let mut core = BalancerCore::new(10);
+        for _ in 0..8 {
+            core.record_produce(1.0, 0, 2);
+            core.record_execute(1.0, 0, 2);
+        }
+        assert_eq!((core.target_producers(), core.target_workers()), (6, 4));
+
+        for _ in 0..16 {
+            core.record_produce(1.0, 8, 0);
+            core.record_execute(1.0, 8, 0);
+        }
+        assert_eq!((core.target_producers(), core.target_workers()), (4, 6));
+    }
+
+    #[test]
+    fn dynamic_concurrency_gate_scales_up_down_and_unblocks_on_close() {
+        let gate = DynamicConcurrencyGate::new(2);
+        let p1 = gate.acquire().expect("第 1 个许可应立即获取");
+        let p2 = gate.acquire().expect("第 2 个许可应立即获取");
+        assert_eq!(gate.active(), 2);
+        assert_eq!(gate.limit(), 2);
+
+        gate.set_limit(1);
+        let mut p1 = p1;
+        let mut p2 = p2;
+        assert!(p1.release_if_excess());
+        assert!(!p2.release_if_excess());
+        assert_eq!(gate.active(), 1);
+
+        let acquired = Arc::new(AtomicUsize::new(0));
+        let (done_tx, done_rx) = crossbeam::channel::bounded(2);
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let gate = Arc::clone(&gate);
+            let acquired = Arc::clone(&acquired);
+            let done_tx = done_tx.clone();
+            handles.push(std::thread::spawn(move || {
+                let permit = gate.acquire();
+                if let Some(_permit) = permit {
+                    acquired.fetch_add(1, Ordering::SeqCst);
+                    let _ = done_tx.send(true);
+                    while gate.acquire().is_some() {}
+                } else {
+                    let _ = done_tx.send(false);
+                }
+            }));
+        }
+        gate.set_limit(2);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), true);
+        assert_eq!(acquired.load(Ordering::SeqCst), 1);
+
+        gate.close();
+        drop(p2);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), false);
+        for handle in handles {
+            handle.join().expect("门控等待线程不应 panic");
+        }
+        assert_eq!(gate.active(), 0);
+    }
+
+    #[test]
+    fn hot_reload_scales_budget_toggles_manual_and_ignores_invalid_toml() {
+        let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let control_path = std::env::temp_dir().join(format!("isla-fuzz-hot-reload-{nonce}.toml"));
+        let balancer = AutoBalancer::new(20, Some(control_path.clone()));
+        assert_eq!((balancer.target_producers(), balancer.target_workers()), (10, 10));
+        // 文件不存在时不报错、无重载。
+        assert!(!balancer.poll_control_file(true));
+        assert_eq!(balancer.summary_json()["hot_reloads"], 0);
+
+        // 1) 降核 core_budget: 20 -> 8
+        std::fs::write(&control_path, "core_budget = 8\n").unwrap();
+        assert!(balancer.poll_control_file(true));
+        assert_eq!((balancer.target_producers(), balancer.target_workers()), (4, 4));
+        assert_eq!(balancer.producer_gate().limit(), 4);
+        assert_eq!(balancer.worker_gate().limit(), 4);
+        assert_eq!(balancer.producer_spawn_rx().try_recv().unwrap(), 7);
+        assert_eq!(balancer.summary_json()["hot_reloads"], 1);
+        assert_eq!(balancer.summary_json()["mode"], "auto");
+
+        // 2) 升核 core_budget: 8 -> 32（超过初始 20）
+        std::thread::sleep(Duration::from_millis(10));
+        std::fs::write(&control_path, "core_budget = 32\n").unwrap();
+        assert!(balancer.poll_control_file(true));
+        assert_eq!((balancer.target_producers(), balancer.target_workers()), (16, 16));
+        assert_eq!(balancer.producer_gate().limit(), 16);
+        assert_eq!(balancer.worker_gate().limit(), 16);
+        assert_eq!(balancer.producer_spawn_rx().try_recv().unwrap(), 31);
+        assert_eq!(balancer.summary_json()["hot_reloads"], 2);
+
+        // 3) 手动覆盖 producers / workers；手动模式下观测不自动改写配比
+        std::thread::sleep(Duration::from_millis(10));
+        std::fs::write(&control_path, "producers = 6\nworkers = 18\n").unwrap();
+        assert!(balancer.poll_control_file(true));
+        assert_eq!((balancer.target_producers(), balancer.target_workers()), (6, 18));
+        assert_eq!(balancer.producer_gate().limit(), 6);
+        assert_eq!(balancer.worker_gate().limit(), 18);
+        assert_eq!(balancer.producer_spawn_rx().try_recv().unwrap(), 6);
+        assert_eq!(balancer.summary_json()["mode"], "manual");
+        assert_eq!(balancer.summary_json()["hot_reloads"], 3);
+        for _ in 0..8 {
+            balancer.record_produce(Duration::from_secs(10), 1);
+            balancer.record_execute(Duration::from_secs(1), 1);
+        }
+        assert_eq!((balancer.target_producers(), balancer.target_workers()), (6, 18));
+
+        // 4) 非法 TOML / 非法值：保持上次有效配置且不增加 hot_reloads
+        for bad in [
+            "core_budget = 1\n",
+            "core_budget = 12\nproducers = 4\n",
+            "producers = 0\n",
+            "workers = 0\n",
+            "unknown_key = 5\n",
+            "core_budget = [invalid\n",
+            "\n",
+        ] {
+            std::thread::sleep(Duration::from_millis(10));
+            std::fs::write(&control_path, bad).unwrap();
+            assert!(!balancer.poll_control_file(true));
+            assert_eq!((balancer.target_producers(), balancer.target_workers()), (6, 18));
+            assert_eq!(balancer.summary_json()["hot_reloads"], 3);
+            assert_eq!(balancer.summary_json()["mode"], "manual");
+        }
+
+        // 5) 写回 core_budget 恢复自平衡（使用已有 EMA 10s vs 1s -> 60 * 10/11 ≈ 55）
+        std::thread::sleep(Duration::from_millis(10));
+        std::fs::write(&control_path, "core_budget = 60\n").unwrap();
+        assert!(balancer.poll_control_file(true));
+        assert_eq!(balancer.summary_json()["mode"], "auto");
+        assert_eq!(balancer.summary_json()["hot_reloads"], 4);
+        assert_eq!((balancer.target_producers(), balancer.target_workers()), (55, 5));
+        assert_eq!(balancer.producer_spawn_rx().try_recv().unwrap(), 59);
+
+        let _ = std::fs::remove_file(&control_path);
+    }
+
+    #[test]
+    fn control_file_io_error_retries_and_atomic_rename_reloads() {
+        let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("isla-fuzz-hot-reload-io-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let control_path = dir.join("control.toml");
+        let balancer = AutoBalancer::new(10, Some(control_path.clone()));
+
+        // 1) 同名目录触发 read_to_string I/O 错误：不得更新 last_stamp，确保下次轮询重试。
+        std::fs::create_dir(&control_path).unwrap();
+        assert!(!balancer.poll_control_file(true));
+        assert!(balancer.watcher.lock().unwrap().as_ref().unwrap().last_stamp.is_none());
+        std::fs::remove_dir(&control_path).unwrap();
+
+        // 2) 非法 TOML：读取成功，保留更新 last_stamp 以避免刷屏。
+        std::fs::write(&control_path, "core_budget = [bad\n").unwrap();
+        assert!(!balancer.poll_control_file(true));
+        assert!(balancer.watcher.lock().unwrap().as_ref().unwrap().last_stamp.is_some());
+
+        // 3) 写入合法配置后再用等长文件原子 mv（rename）替换，即使 mtime/len 相同也能通过 ino/ctime 检出。
+        std::fs::write(&control_path, "core_budget = 12\n").unwrap();
+        assert!(balancer.poll_control_file(true));
+        assert_eq!((balancer.target_producers(), balancer.target_workers()), (6, 6));
+        assert_eq!(balancer.summary_json()["hot_reloads"], 1);
+
+        let staged = dir.join("control.tmp");
+        std::fs::write(&staged, "core_budget = 16\n").unwrap();
+        std::fs::rename(&staged, &control_path).unwrap();
+        assert!(balancer.poll_control_file(true));
+        assert_eq!((balancer.target_producers(), balancer.target_workers()), (8, 8));
+        assert_eq!(balancer.summary_json()["hot_reloads"], 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
