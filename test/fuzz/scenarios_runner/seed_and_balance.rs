@@ -248,7 +248,7 @@ pub fn run_autobalance_and_gates(spec: &AutobalanceScenario, simulate_broken: bo
     let t1 = (ab.target_producers(), ab.target_workers());
     // Write invalid TOML (mutually exclusive core_budget + producers); in simulate_broken, overwrite with valid (1,1)
     let second_toml = if simulate_broken {
-        "producers = 1\nworkers = 1\n"
+        "# broken\nproducers = 1\nworkers = 1\n"
     } else {
         "core_budget = 16\nproducers = 2\n"
     };
