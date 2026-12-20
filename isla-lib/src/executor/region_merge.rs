@@ -651,6 +651,7 @@ pub(super) fn preflight<B: BV>(
     frame: &mut LocalFrame<B>,
     state: &TaskState<B>,
     shared: &SharedState<B>,
+    solver: &mut Solver<B>,
 ) -> Result<bool, ExecError> {
     if frame.region_execution.is_none() {
         return Ok(false);
@@ -666,7 +667,7 @@ pub(super) fn preflight<B: BV>(
         return Err(reject(frame, SpeculativeRejectReason::Interrupt));
     }
     let summaries = shared.effect_summaries();
-    if let Instr::Call(_, _, callee, _, _) = &frame.instrs[frame.pc] {
+    if let Instr::Call(_, _, callee, _, info) = instruction {
         if summaries.get(callee).is_some_and(|summary| summary.non_returning) {
             let limits = state.execution_options.as_ref().unwrap();
             // 只有所有终止路径都到达已配置过滤的出口，才允许推演执行这个调用。
@@ -676,10 +677,24 @@ pub(super) fn preflight<B: BV>(
                     .get_or_init(|| super::region_summary::filtered_terminal_calls(shared, summaries, limits))
                     .contains(callee)
             {
-                if frame.region_execution.as_ref().unwrap().terminal_exits {
+                let execution = frame.region_execution.as_ref().unwrap();
+                if execution.terminal_exits {
                     frame.region_execution.as_mut().unwrap().ordinary_effect =
                         Some(ordinary_effect::Frontier::Terminal);
                     return Ok(true);
+                }
+                // 局部控制量拆片和允许普通续行的前缀保留原切点，避免延长试跑后重走。
+                // 无法这样续行时才在逃逸前检查完整守卫，死臂仍保留先前的断言义务。
+                if solver.region_queries_deferred()
+                    && execution.local_control_slice.is_none()
+                    && !execution.verified_prefix.as_ref().is_some_and(|cut| cut.can_resume_normally)
+                {
+                    let scope = stats::region_progress::QueryScope::enter("terminal_feasibility");
+                    let checked = solver.check_active_arm(*info);
+                    drop(scope);
+                    if matches!(checked, Some(result) if result.is_unsat()?) {
+                        return Err(ExecError::SolverDroppedPath);
+                    }
                 }
                 return Err(reject(frame, SpeculativeRejectReason::RegionEscaped));
             }

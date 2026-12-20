@@ -7,6 +7,108 @@ use stats::merge_diagnostics::{self as diagnostics, AttemptGuard, FailurePhase};
 const DEFERRED_WRITE_BASE: u64 = 0x1000;
 
 #[test]
+fn deferred_terminal_call_only_closes_a_proven_dead_loop_arm() {
+    let mut shared = empty_shared_state();
+    let terminal = shared.symtab.intern("zterminal");
+    let exit = Instr::Exit(ExitCause::Explicit, info());
+    shared.functions.insert(terminal, (vec![], &Ty::Unit, Box::leak(vec![exit].into_boxed_slice())));
+    assert!(shared.effect_summaries()[&terminal].non_returning);
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
+    let frame = make_frame(vec![
+        Instr::Jump(input(0), 2, info()),
+        Instr::Goto(0),
+        Instr::Call(Loc::Id(RETURN), false, terminal, Vec::new(), info()),
+        Instr::End,
+    ]);
+    let region = Arc::new(Region {
+        branch_pc: 0,
+        join: RegionPoint::FunctionExit,
+        has_back_edge: true,
+        nodes: [1, 2].into_iter().collect(),
+        kind: RegionKind::Reconvergent,
+        local_variables: Default::default(),
+    });
+    let base = region_merge::prepare_region_base(&frame, &region, 1, MergeMode::Adaptive, info());
+    enum Case {
+        Excluded,
+        Reachable,
+        NoSmt,
+        FailedAssertion,
+        Rebound,
+        OrdinaryPrefix,
+        NestedOnly,
+    }
+    for case in [
+        Case::Excluded,
+        Case::Reachable,
+        Case::NoSmt,
+        Case::FailedAssertion,
+        Case::Rebound,
+        Case::OrdinaryPrefix,
+        Case::NestedOnly,
+    ] {
+        let mut config = Config::new();
+        config.solver_options.no_smt = matches!(case, Case::NoSmt);
+        let context = Context::new(config);
+        let mut solver = Solver::<B64>::new(&context);
+        let symbol = solver.declare_const(smtlib::Ty::Bool, info());
+        let guard = Formula::Var(symbol);
+        if matches!(case, Case::Excluded | Case::OrdinaryPrefix | Case::NestedOnly) {
+            solver.assert(Formula::Not(Box::new(guard.clone())));
+        }
+        let root = solver.start_transaction();
+        solver.with_deferred_region_queries(|solver| {
+            let owner = solver.new_logical_arm(None);
+            let mut arm = region_engine::branch_arm(&base, 2, guard.clone(), owner);
+            if matches!(case, Case::OrdinaryPrefix | Case::NestedOnly) {
+                // 本层尚未汇合。只有整条祖先链都能交付普通续行时，才把拒绝交还给上层。
+                arm.region_execution.as_mut().unwrap().verified_prefix = Some(region_merge::prefix_commit::Cut {
+                    record_start: 0,
+                    resume_in_parent: true,
+                    can_resume_normally: matches!(case, Case::OrdinaryPrefix),
+                    saw_live_merge: false,
+                    rejection: None,
+                });
+            }
+            let tx = solver.start_transaction_with_guard(Some(guard));
+            let queue = Worker::new_lifo();
+            let result = solver.with_logical_arm(owner, |solver| {
+                if matches!(case, Case::Rebound) {
+                    // 正文重绑不得改变进入臂时冻结的条件。
+                    solver.add(smtlib::Def::DefineConst(symbol, Formula::Bool(false)));
+                }
+                if matches!(case, Case::FailedAssertion) {
+                    // 断言反例可达，只有断言之后的正常续行不可达。
+                    solver.defer_assertion(Formula::Bool(false), info());
+                }
+                run_loop(
+                    0,
+                    TaskId::fresh(),
+                    &mut Fraction::one(),
+                    PathTimeout::unlimited(),
+                    None,
+                    &SingleForkSink { queue: &queue },
+                    &mut arm,
+                    &state,
+                    &shared,
+                    solver,
+                )
+            });
+            let live = region_engine::close_arm(result, tx, &mut arm, &shared, solver, info());
+            if matches!(case, Case::Excluded | Case::FailedAssertion | Case::NestedOnly) {
+                assert!(!live.unwrap());
+                let expected = if matches!(case, Case::FailedAssertion) { SmtResult::Sat } else { SmtResult::Unsat };
+                assert_eq!(solver.check_deferred_assertions(info()), Some(expected));
+            } else {
+                assert_eq!(live.unwrap_err().rejection_reason(), Some(SpeculativeRejectReason::RegionEscaped));
+            }
+            assert!(queue.is_empty());
+        });
+        solver.rollback_transaction(root);
+    }
+}
+
+#[test]
 fn branch_only_bits_comparison_defers_through_the_region_entry() {
     if rejection_diagnostic_process().is_some() {
         return;
@@ -303,7 +405,7 @@ fn zhost_io_fixture(zu) {
     remote.instrs = Box::leak(remote_body.into_boxed_slice());
     remote.region_execution.as_mut().unwrap().remote_cancel =
         Some(region_arm::Cancellation::new(Arc::new(AtomicBool::new(false)), None));
-    check(region_merge::preflight(&mut remote, &state, &shared).unwrap_err(), "static_reset", 2);
+    check(region_merge::preflight(&mut remote, &state, &shared, &mut solver).unwrap_err(), "static_reset", 2);
 
     let mut writing = arm.clone();
     crate::memory::install_seq_memory(writing.memory_mut(), 64, &mut solver, true);
