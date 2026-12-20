@@ -1032,17 +1032,25 @@ impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
         let allowed_ram_ranges: Vec<(u64, u64)> = cfg
             .regions
             .iter()
-            .filter(|r| r.is_ram() && r.attributes.readable && r.attributes.writable && r.size > 0)
+            .filter(|r| !r.forbidden && r.is_ram() && r.attributes.readable && r.attributes.writable && r.size > 0)
             .map(|r| (r.base, r.base.saturating_add(r.size)))
             .collect();
         let read_only_ranges: Vec<(u64, u64)> = cfg
             .regions
             .iter()
-            .filter(|r| r.attributes.readable && !r.attributes.writable && r.size > 0)
+            .filter(|r| !r.forbidden && r.attributes.readable && !r.attributes.writable && r.size > 0)
+            .map(|r| (r.base, r.base.saturating_add(r.size)))
+            .collect();
+        let mut excluded_ranges: Vec<(u64, u64)> = cfg
+            .regions
+            .iter()
+            .filter(|r| r.forbidden && r.size > 0)
             .map(|r| (r.base, r.base.saturating_add(r.size)))
             .collect();
         let [res_start, res_end] = cfg.harness.reserved;
-        let excluded_ranges = if res_start < res_end { vec![(res_start, res_end)] } else { Vec::new() };
+        if res_start < res_end {
+            excluded_ranges.push((res_start, res_end));
+        }
         if allowed_ram_ranges.is_empty() && read_only_ranges.is_empty() && excluded_ranges.is_empty() {
             return None;
         }

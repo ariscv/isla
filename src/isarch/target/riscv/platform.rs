@@ -20,6 +20,7 @@ pub struct RiscvPlatformConfig {
     pub(super) clint_enabled: Option<bool>,
     pub(super) page_table: Option<PageTableConfig>,
     pub(super) payload_addr: Option<u64>,
+    pub(super) harness_reserved: Option<[u64; 2]>,
 }
 
 impl RiscvPlatformConfig {
@@ -41,6 +42,19 @@ impl RiscvPlatformConfig {
                 )?;
             assert!(size > 0, "二次幂集合大小必须非零");
         }
+        let harness_reserved = match merged
+            .get("platform")
+            .and_then(|platform| platform.get("harness"))
+            .and_then(|harness| harness.get("reserved"))
+        {
+            None => None,
+            Some(toml::Value::Array(bounds)) if bounds.len() == 2 => {
+                let start = isla_lib::config::parse_u64_value(&bounds[0], "platform.harness.reserved[0]")?;
+                let end = isla_lib::config::parse_u64_value(&bounds[1], "platform.harness.reserved[1]")?;
+                Some([start, end])
+            }
+            Some(_) => return Err("platform.harness.reserved 应为长度为 2 的地址数组".to_string()),
+        };
         Ok(Self {
             pma_regions: pma::get_pma_regions(merged)?,
             pmp: pmp::get_pmp_config(merged)?,
@@ -52,6 +66,7 @@ impl RiscvPlatformConfig {
                 .and_then(|harness| harness.get("payload_addr"))
                 .map(|address| isla_lib::config::parse_u64_value(address, "platform.harness.payload_addr"))
                 .transpose()?,
+            harness_reserved,
         })
     }
 

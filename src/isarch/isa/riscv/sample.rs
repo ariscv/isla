@@ -78,6 +78,8 @@ pub struct Region {
     pub base: u64,
     pub size: u64,
     pub attributes: pma::PmaAttributes,
+    pub backing: Option<pma::PmaBacking>,
+    pub forbidden: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -177,7 +179,7 @@ impl PagingIsa {
 
 impl Region {
     pub(crate) fn is_ram(&self) -> bool {
-        self.attributes.readable && self.attributes.writable && self.attributes.cacheable
+        !self.forbidden && self.attributes.readable && self.attributes.writable && self.attributes.cacheable
     }
 }
 
@@ -494,18 +496,14 @@ pub(crate) fn instruction_encoding(sample: &Sample) -> Result<Vec<u8>, EncodingE
     Ok(word.to_le_bytes()[..width / 8].to_vec())
 }
 
-pub(crate) fn scalar_access(
-    bytes: &[u8],
-    pre: &BTreeMap<String, Value>,
-    xlen: usize,
-) -> Result<Option<ScalarAccess>, String> {
-    let (base, offset, width, store) = match bytes {
+fn decode_scalar_access(bytes: &[u8], xlen: usize) -> Option<(u32, i64, u64, bool)> {
+    match bytes {
         [lo, hi] => {
             let word = u32::from(u16::from_le_bytes([*lo, *hi]));
             let f = word >> 13;
             let quad = word & 3;
             if !matches!(quad, 0 | 2) || !matches!(f, 1 | 2 | 3 | 5 | 6 | 7) {
-                return Ok(None);
+                return None;
             }
             let store = f >= 5;
             let width = if f & 3 == 2 || xlen == 32 && f & 3 == 3 { 4 } else { 8 };
@@ -518,7 +516,7 @@ pub(crate) fn scalar_access(
                 (2, true, _) => ((word >> 7) & 0x38) | ((word >> 1) & 0x1c0),
                 _ => unreachable!(),
             };
-            (if quad == 0 { 8 + ((word >> 7) & 7) } else { 2 }, i64::from(offset), width, store)
+            Some((if quad == 0 { 8 + ((word >> 7) & 7) } else { 2 }, i64::from(offset), width, store))
         }
         [a, b, c, d] => {
             let word = u32::from_le_bytes([*a, *b, *c, *d]);
@@ -528,16 +526,30 @@ pub(crate) fn scalar_access(
                 (0x03, 0..=6) | (0x07, 1..=3) => false,
                 (0x23, 0..=3) | (0x27, 1..=3) => true,
                 (0x2f, 2..=4) => word >> 27 != 2,
-                _ => return Ok(None),
+                _ => return None,
             };
             let offset = match opcode {
                 0x2f => 0,
                 0x23 | 0x27 => (((word & 0xfe00_0000) | ((word & 0xf80) << 13)) as i32) >> 20,
                 _ => (word as i32) >> 20,
             };
-            ((word >> 15) & 31, i64::from(offset), 1 << if opcode == 0x2f { f } else { f & 3 }, store)
+            Some(((word >> 15) & 31, i64::from(offset), 1 << if opcode == 0x2f { f } else { f & 3 }, store))
         }
         _ => unreachable!("机器码宽度已经验证"),
+    }
+}
+
+pub(crate) fn is_scalar_access(bytes: &[u8], xlen: usize) -> bool {
+    decode_scalar_access(bytes, xlen).is_some()
+}
+
+pub(crate) fn scalar_access(
+    bytes: &[u8],
+    pre: &BTreeMap<String, Value>,
+    xlen: usize,
+) -> Result<Option<ScalarAccess>, String> {
+    let Some((base, offset, width, store)) = decode_scalar_access(bytes, xlen) else {
+        return Ok(None);
     };
     let value =
         if base == 0 { 0 } else { bits(pre.get(&format!("x{base}")).ok_or("缺少访存基址寄存器")?, xlen)? };
@@ -887,6 +899,7 @@ pub(super) fn generate_case(
         None
     };
     let scalar_access = scalar_access(&instruction_bytes, pre, xlen)?;
+    let any_scalar_access = all_chain_insns().any(|bytes| is_scalar_access(bytes, xlen));
     let mut post = memory(&sample.post_memory)?;
     let mut before = memory(&sample.pre_memory)?;
     if before.keys().ne(post.keys()) || post.values().any(Option::is_none) {
@@ -1091,6 +1104,7 @@ pub(super) fn generate_case(
             csrs,
             post_values: sample.post_registers.clone(),
             scalar_access,
+            any_scalar_access,
             satp,
             status,
             menvcfg,

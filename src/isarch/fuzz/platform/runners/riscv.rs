@@ -180,8 +180,8 @@ fn can_install_permissive_pmp(case: &GeneratedCase) -> bool {
         _ => true,
     };
     blank_pmp
-        && (sys.scalar_access.is_none() || sys.pmp_entries.is_empty())
-        && !matches!(instruction_csr(&case.instruction_bytes), Some((0x3a0..=0x3ef, _)))
+        && (!sys.any_scalar_access || sys.pmp_entries.is_empty())
+        && case.all_instructions().all(|bytes| !matches!(instruction_csr(bytes), Some((0x3a0..=0x3ef, _))))
         && allows_access_fault
 }
 
@@ -322,12 +322,12 @@ enum Landing {
 }
 
 // MPRV 只改变数据访问权限，代理执行载荷的仍是 M 态。
-pub(super) fn payload_privilege(case: &GeneratedCase, mode: EntryMode) -> Privilege {
+pub(in crate::isarch::fuzz::platform) fn payload_privilege(case: &GeneratedCase, mode: EntryMode) -> Privilege {
     let sys = case.riscv();
     if sys.privilege == Privilege::Machine {
         return Privilege::Machine;
     }
-    let csr = case.all_instructions().find_map(instruction_csr);
+    let system = case.all_instructions().any(|b| matches!(b, [a, _, _, _] if a & 127 == 0x73) || b == [0x02, 0x90]);
     let atomic = case.all_instructions().any(|b| matches!(b, [a, _, _, _] if a & 127 == 0x2f));
     let post_privilege = match case.expected {
         ExpectedOutcome::Retired { post_privilege, .. } => post_privilege,
@@ -336,9 +336,9 @@ pub(super) fn payload_privilege(case: &GeneratedCase, mode: EntryMode) -> Privil
     let any_float = case.all_instructions().any(|b| uses_float(b, instruction_csr(b), sys.replay.xlen));
     let mprv_proxy = sys.replay.xlen == 64
         && mode == EntryMode::Mprv
-        && sys.scalar_access.is_some()
+        && sys.any_scalar_access
         && !atomic
-        && csr.is_none()
+        && !system
         && sys.vector.is_none()
         && !any_float
         && post_privilege == sys.privilege;
@@ -686,7 +686,7 @@ pub(in crate::isarch::fuzz) fn prepare(
     }
     let pmp = sys.replay.pmp.as_ref();
     let needs_non_m_fetch = uses_mret || (!mprv_proxy && post_privilege != Privilege::Machine);
-    let needs_non_m_data = (sys.scalar_access.is_some() || sys.vector.is_some())
+    let needs_non_m_data = (sys.any_scalar_access || sys.vector.is_some())
         && effective_data_privilege(sys.privilege, sys.status) != Privilege::Machine;
     let install_permissive_pmp =
         pmp.is_some() && (needs_non_m_fetch || needs_non_m_data) && can_install_permissive_pmp(case);

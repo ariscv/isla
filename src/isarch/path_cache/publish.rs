@@ -172,6 +172,34 @@ pub fn save<B: BV>(
     timing: &mut Timing,
     stages: &Stages,
 ) {
+    save_with_memory_layout(
+        options,
+        clause,
+        paths,
+        facts,
+        shared,
+        target,
+        build_manifest_memory_layout(target, None),
+        summary,
+        source,
+        timing,
+        stages,
+    );
+}
+
+pub fn save_with_memory_layout<B: BV>(
+    options: &Options,
+    clause: &str,
+    paths: &[ResidentPath<B>],
+    facts: &[FastFacts],
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+    memory_layout: Option<ManifestMemoryLayout>,
+    summary: &Value,
+    source: &Value,
+    timing: &mut Timing,
+    stages: &Stages,
+) {
     let mut conversion = Phase::new(stages, "convert");
     let mut validation = Phase::new(stages, "validate");
     let mut writing = Phase::new(stages, "write");
@@ -277,6 +305,7 @@ pub fn save<B: BV>(
         pre_state,
         model_bindings,
         names,
+        memory_layout,
     };
     writing.measure(|| {
         let pending = dir.join("manifest.pending");

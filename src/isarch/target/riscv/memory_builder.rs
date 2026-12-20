@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::pma::PmaSize;
 use super::{PageTableConfig, PageTableMode, PageTablePreset, ProtectedRange};
 use super::{RiscvPte, RISCV};
 use isla_lib::bitvector::BV;
@@ -37,8 +38,16 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
     }
 
     pub fn from_config(target: &'a dyn RISCV<B>, config: &ISAConfig<B>) -> Result<Self, String> {
+        Self::from_memory_regions(target, config.memory_regions.as_deref())
+    }
+
+    pub fn from_memory_regions(
+        target: &'a dyn RISCV<B>,
+        memory_regions: Option<&[isla_lib::config::MemoryRegionConfig]>,
+    ) -> Result<Self, String> {
         let mut builder = MemoryBuilder::new(target);
-        if let Some(ref regions) = config.memory_regions {
+        let mut occupied: Vec<Range<u64>> = Vec::new();
+        if let Some(regions) = memory_regions {
             for region in regions {
                 super::page_table_config::require_page_aligned(
                     region.base,
@@ -48,6 +57,9 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
                     region.size,
                     &format!("memory_regions.{}.size", region.name),
                 )?;
+                if let Some(end) = region.base.checked_add(region.size) {
+                    occupied.push(region.base..end);
+                }
                 builder = match region.region_type {
                     MemoryRegionType::Concrete => builder.add_concrete_region(region.base, region.size),
                     MemoryRegionType::Symbolic => builder.add_symbolic_region(region.base, region.size),
@@ -57,6 +69,33 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
                     // 已知变体都已处理，走到这里说明 isla 与 isla-lib 版本不一致。
                     _ => panic!("MemoryRegionType 出现未覆盖的变体（isla 与 isla-lib 版本不一致）"),
                 };
+            }
+        }
+        let overlaps_occupied =
+            |occupied: &[Range<u64>], start: u64, end: u64| occupied.iter().any(|r| r.start < end && start < r.end);
+        if let Some(pma_regions) = target.pma_regions() {
+            for region in pma_regions {
+                let PmaSize::Concrete(size) = region.size else { continue };
+                if size == 0 {
+                    continue;
+                }
+                let Some(end) = region.base.checked_add(size) else { continue };
+                if overlaps_occupied(&occupied, region.base, end) {
+                    continue;
+                }
+                if region.forbidden {
+                    builder = builder.add_excluded_region(region.base, size);
+                    occupied.push(region.base..end);
+                } else if region.attributes.readable && !region.attributes.writable {
+                    builder = builder.add_read_only_region(region.base, size);
+                    occupied.push(region.base..end);
+                }
+            }
+        }
+        if let Some([res_start, res_end]) = target.harness_reserved() {
+            if res_start < res_end && !overlaps_occupied(&occupied, res_start, res_end) {
+                builder = builder.add_read_only_region(res_start, res_end - res_start);
+                occupied.push(res_start..res_end);
             }
         }
         builder.page_table_config = target.page_table_config().cloned();
@@ -791,5 +830,264 @@ mod tests {
 
         assert!(has_concrete_region(&memory, 0x1_0000, 2 * rv64.page_table_size()));
         assert_eq!(memory.region_name_at(0x1_0000), "concrete");
+    }
+
+    fn has_symbolic_code_region(memory: &Memory<B64>, base: u64, size: u64) -> bool {
+        memory.regions().iter().any(
+            |region| matches!(region, Region::SymbolicCode(range) if range.start == base && range.end == base + size),
+        )
+    }
+
+    #[test]
+    fn pma_code_and_forbidden_single_source_memory_and_layout() {
+        use crate::isarch::isa::{
+            riscv::{
+                pma::{PmaAtomicSupport, PmaBacking, PmaMisalignedFault, PmaReservability},
+                Riscv64Isa,
+            },
+            FuzzIsa,
+        };
+        use crate::isarch::target::riscv::{install_seq_memory, RiscvPlatformConfig};
+        use isla_lib::{
+            error::ExecError,
+            ir::Val,
+            smt::{
+                smtlib::{bits64, Exp, Ty},
+                Config, Context, ReadOpts, SmtResult, Solver, WriteOpts,
+            },
+            source_loc::SourceLoc,
+        };
+
+        let toml_text = r#"
+clint_enabled = false
+
+[const_primops]
+sys_pmp_count = "0 : %i64"
+sys_pmp_grain = "0 : %i64"
+plat_enable_misaligned_access = true
+
+[platform.harness]
+reserved = ["0x80000000", "0x80100000"]
+payload_addr = "0x80001000"
+
+[[pma_regions]]
+name = "denied_mmio"
+base = "0x10000000"
+size = "0x00100000"
+attr = "mmio"
+backing = "denied"
+
+[[pma_regions]]
+name = "forbidden_hole"
+base = "0x20000000"
+size = "0x00100000"
+attr = "forbidden"
+
+[[pma_regions]]
+name = "excluded_alias"
+base = "0x30000000"
+size = "0x00100000"
+attr = "excluded"
+
+[[pma_regions]]
+name = "code_rom"
+base = "0x40000000"
+size = "0x00100000"
+attr = "code"
+
+[[pma_regions]]
+name = "dram"
+base = "0x80000000"
+size = "0x10000000"
+attr = "ram"
+"#;
+        let merged: toml::Value = toml_text.parse().unwrap();
+        let platform = RiscvPlatformConfig::from_merged_toml(&merged).unwrap();
+        let pma_regions = platform.pma_regions.as_ref().unwrap();
+        assert_eq!(pma_regions.len(), 5);
+
+        let by_name = |name: &str| pma_regions.iter().find(|r| r.name == name).unwrap();
+        let code = by_name("code_rom");
+        assert!(!code.forbidden);
+        assert_eq!(
+            (
+                code.attributes.readable,
+                code.attributes.writable,
+                code.attributes.executable,
+                code.attributes.cacheable,
+                code.attributes.coherent,
+                code.attributes.read_idempotent,
+                code.attributes.write_idempotent,
+                code.attributes.supports_cbo_zzero,
+                code.attributes.misaligned_fault,
+                code.attributes.reservability,
+                code.attributes.atomic_support,
+                code.attributes.include_in_device_tree,
+            ),
+            (
+                true,
+                false,
+                true,
+                true,
+                true,
+                true,
+                false,
+                false,
+                PmaMisalignedFault::NoFault,
+                PmaReservability::None,
+                PmaAtomicSupport::None,
+                true,
+            )
+        );
+        for name in ["forbidden_hole", "excluded_alias"] {
+            let r = by_name(name);
+            assert!(r.forbidden, "{name} 必须标记 forbidden");
+            // zpma_regions 侧放行到 SeqMemory 的 Region::Excluded 直接判死 UNSAT，不抢先产生 Access Fault。
+            assert_eq!(
+                (
+                    r.attributes.readable,
+                    r.attributes.writable,
+                    r.attributes.executable,
+                    r.attributes.misaligned_fault,
+                    r.attributes.atomic_support,
+                ),
+                (true, true, true, PmaMisalignedFault::NoFault, PmaAtomicSupport::CasQ)
+            );
+        }
+        let denied = by_name("denied_mmio");
+        assert!(denied.forbidden);
+        assert_eq!(denied.backing, Some(PmaBacking::Denied));
+        assert!(!denied.attributes.cacheable);
+
+        // 1. MemoryBuilder 自动从 [[pma_regions]] + [platform.harness].reserved 派生内存模型。
+        let mut rv64: RV64<B64> = RV64::default();
+        rv64.platform = platform;
+        let mut memory = MemoryBuilder::<B64>::from_memory_regions(&rv64, None).unwrap().build().unwrap();
+        assert_eq!(memory.regions().len(), 5);
+        assert!(has_excluded_region(&memory, 0x1000_0000, 0x0010_0000));
+        assert!(has_excluded_region(&memory, 0x2000_0000, 0x0010_0000));
+        assert!(has_excluded_region(&memory, 0x3000_0000, 0x0010_0000));
+        assert!(has_symbolic_code_region(&memory, 0x4000_0000, 0x0010_0000));
+        assert!(has_symbolic_code_region(&memory, 0x8000_0000, 0x0010_0000));
+
+        // 2. 用真实 Z3 求解验证：code 区允许读/取指、拦截写；forbidden/denied 区读写全部 UNSAT（直接排除，0 路径）。
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let loc = SourceLoc::unknown();
+        install_seq_memory(&mut memory, 64, &mut solver);
+
+        assert!(memory
+            .read(Val::Unit, Val::Bits(B64::new(0x4000_0100, 64)), Val::I128(4), &mut solver, false, ReadOpts::ifetch())
+            .is_ok());
+        assert!(memory
+            .read(
+                Val::Unit,
+                Val::Bits(B64::new(0x4000_0100, 64)),
+                Val::I128(4),
+                &mut solver,
+                false,
+                ReadOpts::default()
+            )
+            .is_ok());
+        assert!(matches!(
+            memory.write(
+                Val::Unit,
+                Val::Bits(B64::new(0x4000_0100, 64)),
+                Val::Bits(B64::new(0x1234_5678, 64)),
+                &mut solver,
+                None,
+                WriteOpts::default()
+            ),
+            Err(ExecError::BadWrite("read-only code memory region"))
+        ));
+        assert!(matches!(
+            memory.write(
+                Val::Unit,
+                Val::Bits(B64::new(0x8000_1000, 64)),
+                Val::Bits(B64::new(0x1234_5678, 64)),
+                &mut solver,
+                None,
+                WriteOpts::default()
+            ),
+            Err(ExecError::BadWrite("read-only code memory region"))
+        ));
+        // 符号写指向 code 区必须被拦截（SMT UNSAT -> BadWrite）。
+        let mut code_write_solver = Solver::<B64>::new(&ctx);
+        let mut mem_cw = MemoryBuilder::<B64>::from_memory_regions(&rv64, None).unwrap().build().unwrap();
+        install_seq_memory(&mut mem_cw, 64, &mut code_write_solver);
+        let cw_addr = code_write_solver.declare_const(Ty::BitVec(64), loc);
+        code_write_solver.assert(Exp::Eq(Box::new(Exp::Var(cw_addr)), Box::new(bits64(0x4000_0200, 64))));
+        assert!(matches!(
+            mem_cw.write(
+                Val::Unit,
+                Val::Symbolic(cw_addr),
+                Val::Bits(B64::new(0x11, 64)),
+                &mut code_write_solver,
+                None,
+                WriteOpts::default()
+            ),
+            Err(ExecError::BadWrite(_))
+        ));
+        assert_eq!(code_write_solver.check_sat(loc), SmtResult::Unsat);
+
+        // forbidden 与 backing="denied" 区：具体读/写与符号读/写全部 UNSAT（不是 Access Fault）。
+        for addr in [0x1000_0000u64, 0x2000_0000, 0x3000_0000] {
+            let mut s_read = Solver::<B64>::new(&ctx);
+            let mut mem_r = MemoryBuilder::<B64>::from_memory_regions(&rv64, None).unwrap().build().unwrap();
+            install_seq_memory(&mut mem_r, 64, &mut s_read);
+            assert!(matches!(
+                mem_r.read(
+                    Val::Unit,
+                    Val::Bits(B64::new(addr, 64)),
+                    Val::I128(4),
+                    &mut s_read,
+                    false,
+                    ReadOpts::default()
+                ),
+                Err(ExecError::BadRead(_))
+            ));
+            let sym_r = s_read.declare_const(Ty::BitVec(64), loc);
+            s_read.assert(Exp::Eq(Box::new(Exp::Var(sym_r)), Box::new(bits64(addr, 64))));
+            let sym_read_res =
+                mem_r.read(Val::Unit, Val::Symbolic(sym_r), Val::I128(4), &mut s_read, false, ReadOpts::default());
+            assert!(matches!(sym_read_res, Err(ExecError::BadRead(_))), "符号读 forbidden/denied {addr:#x} 必须被判死");
+            assert_eq!(s_read.check_sat(loc), SmtResult::Unsat, "符号读 forbidden/denied {addr:#x} 必须 UNSAT");
+
+            let mut s_write = Solver::<B64>::new(&ctx);
+            let mut mem_w = MemoryBuilder::<B64>::from_memory_regions(&rv64, None).unwrap().build().unwrap();
+            install_seq_memory(&mut mem_w, 64, &mut s_write);
+            let sym_w = s_write.declare_const(Ty::BitVec(64), loc);
+            s_write.assert(Exp::Eq(Box::new(Exp::Var(sym_w)), Box::new(bits64(addr, 64))));
+            let sym_write_res = mem_w.write(
+                Val::Unit,
+                Val::Symbolic(sym_w),
+                Val::Bits(B64::new(0x22, 64)),
+                &mut s_write,
+                None,
+                WriteOpts::default(),
+            );
+            assert!(
+                matches!(sym_write_res, Err(ExecError::BadWrite(_))),
+                "符号写 forbidden/denied {addr:#x} 必须被判死"
+            );
+            assert_eq!(s_write.check_sat(loc), SmtResult::Unsat, "符号写 forbidden/denied {addr:#x} 必须 UNSAT");
+        }
+
+        // 3. Fuzz 侧 MemoryLayoutConstraint 与 MemoryBuilder 保持单一事实来源一致。
+        let harness = merged.get("platform").unwrap().get("harness").unwrap();
+        let replay = Riscv64Isa::replay_config(&merged, harness).unwrap();
+        let layout = Riscv64Isa::with_replay(replay).memory_layout_constraint().unwrap();
+        assert_eq!(layout.allowed_ram_ranges, vec![(0x8000_0000, 0x9000_0000)]);
+        assert_eq!(layout.read_only_ranges, vec![(0x4000_0000, 0x4010_0000)]);
+        assert_eq!(
+            layout.excluded_ranges,
+            vec![
+                (0x3000_0000, 0x3010_0000),
+                (0x2000_0000, 0x2010_0000),
+                (0x1000_0000, 0x1010_0000),
+                (0x8000_0000, 0x8010_0000),
+            ]
+        );
     }
 }

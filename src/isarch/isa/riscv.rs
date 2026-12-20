@@ -55,6 +55,8 @@ pub struct RiscvSystemState {
     pub csrs: RegInit,
     pub post_values: BTreeMap<String, Value>,
     pub(crate) scalar_access: Option<sample::ScalarAccess>,
+    /// 整条指令链（含 `chained_suffix`）中是否存在任意标量访存指令。
+    pub any_scalar_access: bool,
     pub vector: Option<RiscvVectorState>,
     pub pte_addresses: Vec<u64>,
     pub pte_levels: Vec<usize>,
@@ -140,7 +142,13 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
                 let pma::PmaSize::Concrete(size) = region.size else {
                     return Err(format!("回放要求 PMA 区域 {} 的大小为具体值", region.name));
                 };
-                Ok(Region { base: region.base, size, attributes: region.attributes })
+                Ok(Region {
+                    base: region.base,
+                    size,
+                    attributes: region.attributes,
+                    backing: region.backing,
+                    forbidden: region.forbidden,
+                })
             })
             .collect::<Result<_, String>>()?;
         let primops = architecture.get("const_primops").ok_or("RISC-V 回放需要 [const_primops]")?;

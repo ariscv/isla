@@ -289,6 +289,9 @@ initial = [
 # misaligned：香山可缓存 DRAM 的普通非对齐访问由硬件完成（no_fault）；PMA 不可缓存的设备区非对齐报
 # access fault（5/7），故这些段用 access_fault；空洞靠 R/W/X=false 报权限错误，保持 no_fault 以免 4/6 抢先。
 # 需要具有拆分前区域检查与 PBMT 传播的新 Sail IR；旧 IR 先拆分再检查，不能保证此策略生效。
+# 架构约定：difftest 侧无外设，无需修改 Sail IR；如需在引擎侧直接禁探 MMIO 段，只需在对应
+# `[[pma_regions]]` 上追加 `backing = "denied"`（保留 Sail PMA 语义）或改用 `attr = "forbidden"`，
+# MemoryBuilder 与 MemoryLayoutConstraint 会自动将其转为 Region::Excluded / excluded_ranges。
 
 [[pma_regions]]
 name = "xiangshan_0"

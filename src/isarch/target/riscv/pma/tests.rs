@@ -460,6 +460,7 @@ fn pma_region(base: u64, size: u64, attr: &str) -> super::PmaRegionConfig {
         attributes,
         atomic: None,
         backing: None,
+        forbidden: false,
     }
 }
 

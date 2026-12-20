@@ -305,6 +305,7 @@ fn golden_supervisor_entry_with_pmp_keeps_payload_and_exit_distinct() {
     payload_ecall.instruction_bytes = 0x00000073u32.to_le_bytes().to_vec();
     payload_ecall.expected = ExpectedOutcome::SyncTrap { cause: 9, tval: Some(0), partial_checks: Default::default() };
     payload_ecall.riscv_mut().scalar_access = None;
+    payload_ecall.riscv_mut().any_scalar_access = false;
     let prepared = runner.emit_case(&payload_ecall).unwrap();
     let built = build_elf(&prepared, &BuildTools::Gcc("riscv64-unknown-elf-gcc".into()), &directory, None).unwrap();
     runner.verify_elf(&built, &payload_ecall).unwrap();

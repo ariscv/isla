@@ -1387,6 +1387,69 @@ mod tests {
             .is_sat()
             .unwrap());
     }
+
+    #[test]
+    fn manifest_memory_layout_validation_accepts_matching_and_rejects_mismatch() {
+        let region =
+            |name: &str, base: u64, size: u64, kind: &str, writable: bool, forbidden: bool| ManifestMemoryRegion {
+                source: "pma".into(),
+                name: name.into(),
+                base,
+                size,
+                symbolic_size_bounds: None,
+                kind: kind.into(),
+                readable: !forbidden,
+                writable,
+                executable: !forbidden,
+                cacheable: !forbidden,
+                forbidden,
+            };
+
+        // 1. 双方均无布局（最小无 PMA 配置）通过。
+        assert_eq!(validate_manifest_memory_layout("zADDI", None, None), Ok(()));
+        assert_eq!(validate_multi_cache_memory_layouts("zADDI", None, "zLD", None), Ok(()));
+
+        // 2. 相同区域集合（声明顺序不同经归一化后完全相等）合并加载通过。
+        let layout_a = ManifestMemoryLayout::normalized(vec![
+            region("ram", 0x8000_0000, 0x1000_0000, "pma", true, false),
+            region("code", 0x4000_0000, 0x0010_0000, "read_only", false, false),
+            region("mmio", 0x1000_0000, 0x0010_0000, "excluded", false, true),
+        ])
+        .unwrap();
+        let layout_b = ManifestMemoryLayout::normalized(vec![
+            region("mmio", 0x1000_0000, 0x0010_0000, "excluded", false, true),
+            region("ram", 0x8000_0000, 0x1000_0000, "pma", true, false),
+            region("code", 0x4000_0000, 0x0010_0000, "read_only", false, false),
+        ])
+        .unwrap();
+        assert_eq!(validate_multi_cache_memory_layouts("zADDI", Some(&layout_a), "zLD", Some(&layout_b)), Ok(()));
+        assert_eq!(validate_manifest_memory_layout("zADDI", Some(&layout_a), Some(&layout_b)), Ok(()));
+
+        // 3. 区域范围不同：多缓存与单缓存校验均报错且指明具体子句与区域。
+        let layout_diff_size = ManifestMemoryLayout::normalized(vec![
+            region("ram", 0x8000_0000, 0x2000_0000, "pma", true, false),
+            region("code", 0x4000_0000, 0x0010_0000, "read_only", false, false),
+            region("mmio", 0x1000_0000, 0x0010_0000, "excluded", false, true),
+        ])
+        .unwrap();
+        let err =
+            validate_multi_cache_memory_layouts("zADDI", Some(&layout_a), "zLD", Some(&layout_diff_size)).unwrap_err();
+        assert!(err.contains("zADDI") && err.contains("zLD") && err.contains("pma:ram@0x80000000"), "{err}");
+
+        // 4. forbidden 属性不同（一份禁探、一份未禁探）：直接报错。
+        let layout_diff_forbidden = ManifestMemoryLayout::normalized(vec![
+            region("ram", 0x8000_0000, 0x1000_0000, "pma", true, false),
+            region("code", 0x4000_0000, 0x0010_0000, "read_only", false, false),
+            region("mmio", 0x1000_0000, 0x0010_0000, "pma", true, false),
+        ])
+        .unwrap();
+        let err = validate_manifest_memory_layout("zSD", Some(&layout_diff_forbidden), Some(&layout_a)).unwrap_err();
+        assert!(err.contains("zSD") && err.contains("pma:mmio@0x10000000") && err.contains("重新生成"), "{err}");
+
+        // 5. 当前配置声明了 forbidden/code 区域，但旧缓存缺失 memory_layout：直接报错。
+        let err = validate_manifest_memory_layout("zLD", None, Some(&layout_a)).unwrap_err();
+        assert!(err.contains("zLD") && err.contains("缺少 memory_layout") && err.contains("重新生成"), "{err}");
+    }
 }
 
 use super::{resident::ResidentPath, target::Target};
@@ -1593,6 +1656,210 @@ impl ExplorationSummary {
     }
 }
 
+/// DAG 缓存 `manifest.json` 中记录的模型无关内存/PMA 区域摘要条目。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ManifestMemoryRegion {
+    pub source: String,
+    pub name: String,
+    pub base: u64,
+    pub size: u64,
+    #[serde(default)]
+    pub symbolic_size_bounds: Option<(u64, u64)>,
+    pub kind: String,
+    pub readable: bool,
+    pub writable: bool,
+    pub executable: bool,
+    pub cacheable: bool,
+    pub forbidden: bool,
+}
+
+/// DAG 缓存 `manifest.json` 中规范化排序后的内存/PMA 区域摘要。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestMemoryLayout {
+    pub regions: Vec<ManifestMemoryRegion>,
+}
+
+impl ManifestMemoryLayout {
+    pub fn normalized(mut regions: Vec<ManifestMemoryRegion>) -> Option<Self> {
+        if regions.is_empty() {
+            return None;
+        }
+        regions.sort();
+        Some(Self { regions })
+    }
+
+    pub fn has_strict_constraints(&self) -> bool {
+        self.regions.iter().any(|r| r.forbidden || (r.readable && !r.writable))
+    }
+
+    pub fn describe_diff(
+        left_label: &str,
+        left: Option<&Self>,
+        right_label: &str,
+        right: Option<&Self>,
+    ) -> Option<String> {
+        if left == right {
+            return None;
+        }
+        match (left, right) {
+            (None, Some(r)) => {
+                Some(format!("{left_label} 未声明 memory_layout，{right_label} 声明了 {} 个区域", r.regions.len()))
+            }
+            (Some(l), None) => {
+                Some(format!("{left_label} 声明了 {} 个区域，{right_label} 未声明 memory_layout", l.regions.len()))
+            }
+            (Some(l), Some(r)) => {
+                let mut diffs = Vec::new();
+                let mut i = 0;
+                let mut j = 0;
+                while i < l.regions.len() && j < r.regions.len() {
+                    let a = &l.regions[i];
+                    let b = &r.regions[j];
+                    if a == b {
+                        i += 1;
+                        j += 1;
+                    } else if (a.source.as_str(), a.name.as_str(), a.base)
+                        == (b.source.as_str(), b.name.as_str(), b.base)
+                    {
+                        diffs.push(format!(
+                            "区域 {}:{}@{:#x} 不一致（{left_label}: size={:#x} kind={} r/w/x={}/{}/{} forbidden={}；{right_label}: size={:#x} kind={} r/w/x={}/{}/{} forbidden={}）",
+                            a.source, a.name, a.base,
+                            a.size, a.kind, a.readable, a.writable, a.executable, a.forbidden,
+                            b.size, b.kind, b.readable, b.writable, b.executable, b.forbidden,
+                        ));
+                        i += 1;
+                        j += 1;
+                    } else if a < b {
+                        diffs.push(format!(
+                            "{left_label} 独有区域 {}:{}@{:#x}..{:#x} (kind={}, forbidden={})",
+                            a.source,
+                            a.name,
+                            a.base,
+                            a.base.saturating_add(a.size),
+                            a.kind,
+                            a.forbidden
+                        ));
+                        i += 1;
+                    } else {
+                        diffs.push(format!(
+                            "{right_label} 独有区域 {}:{}@{:#x}..{:#x} (kind={}, forbidden={})",
+                            b.source,
+                            b.name,
+                            b.base,
+                            b.base.saturating_add(b.size),
+                            b.kind,
+                            b.forbidden
+                        ));
+                        j += 1;
+                    }
+                }
+                for a in &l.regions[i..] {
+                    diffs.push(format!(
+                        "{left_label} 独有区域 {}:{}@{:#x}..{:#x} (kind={}, forbidden={})",
+                        a.source,
+                        a.name,
+                        a.base,
+                        a.base.saturating_add(a.size),
+                        a.kind,
+                        a.forbidden
+                    ));
+                }
+                for b in &r.regions[j..] {
+                    diffs.push(format!(
+                        "{right_label} 独有区域 {}:{}@{:#x}..{:#x} (kind={}, forbidden={})",
+                        b.source,
+                        b.name,
+                        b.base,
+                        b.base.saturating_add(b.size),
+                        b.kind,
+                        b.forbidden
+                    ));
+                }
+                Some(diffs.join("；"))
+            }
+            (None, None) => None,
+        }
+    }
+}
+
+/// 从目标平台区域与引擎 `Memory` 区域统一导出规范化的 `ManifestMemoryLayout`。
+pub fn build_manifest_memory_layout<B: BV>(
+    target: &dyn Target<B>,
+    memory: Option<&isla_lib::memory::Memory<B>>,
+) -> Option<ManifestMemoryLayout> {
+    use isla_lib::memory::Region;
+    let mut regions = target.platform_memory_layout_regions();
+    if let Some(mem) = memory {
+        for (idx, region) in mem.regions().iter().enumerate() {
+            let range = region.region_range();
+            let size = range.end.saturating_sub(range.start);
+            if size == 0 {
+                continue;
+            }
+            let (kind, readable, writable, executable, cacheable, forbidden) = match region {
+                Region::Concrete(..) => ("concrete", true, true, true, true, false),
+                Region::Symbolic(..) => ("symbolic", true, true, true, true, false),
+                Region::SymbolicCode(..) => ("read_only", true, false, true, true, false),
+                Region::Excluded(..) => ("excluded", false, false, false, false, true),
+                Region::Constrained(..) | Region::Custom(..) => continue,
+            };
+            regions.push(ManifestMemoryRegion {
+                source: "memory".to_string(),
+                name: format!("{kind}_{idx}"),
+                base: range.start,
+                size,
+                symbolic_size_bounds: None,
+                kind: kind.to_string(),
+                readable,
+                writable,
+                executable,
+                cacheable,
+                forbidden,
+            });
+        }
+    }
+    ManifestMemoryLayout::normalized(regions)
+}
+
+/// 校验单个缓存的 `memory_layout` 与当前配置是否一致。
+pub fn validate_manifest_memory_layout(
+    clause: &str,
+    cached: Option<&ManifestMemoryLayout>,
+    current: Option<&ManifestMemoryLayout>,
+) -> Result<(), String> {
+    match (cached, current) {
+        (None, None) => Ok(()),
+        (Some(c), Some(cur)) if c == cur => Ok(()),
+        (Some(c), Some(cur)) => {
+            let detail = ManifestMemoryLayout::describe_diff(clause, Some(c), "当前配置", Some(cur))
+                .expect("不等布局必须产生差异描述");
+            Err(format!("缓存 {clause} 的 PMA/内存布局与当前配置不一致，请重新生成对应 DAG 缓存：{detail}"))
+        }
+        (None, Some(cur)) if cur.has_strict_constraints() => Err(format!(
+            "缓存 {clause} 缺少 memory_layout 摘要，但当前配置声明了 forbidden/code 区域，PMA/内存布局与当前配置不一致，请重新生成对应 DAG 缓存"
+        )),
+        (Some(c), None) if c.has_strict_constraints() => Err(format!(
+            "缓存 {clause} 声明了 forbidden/code 区域，但当前配置未声明 memory_layout，PMA/内存布局与当前配置不一致，请重新生成对应 DAG 缓存"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// 校验多份并发加载缓存之间的 `memory_layout` 是否完全一致。
+pub fn validate_multi_cache_memory_layouts(
+    first_clause: &str,
+    first: Option<&ManifestMemoryLayout>,
+    other_clause: &str,
+    other: Option<&ManifestMemoryLayout>,
+) -> Result<(), String> {
+    if let Some(detail) = ManifestMemoryLayout::describe_diff(first_clause, first, other_clause, other) {
+        return Err(format!(
+            "多子句缓存 {first_clause} 与 {other_clause} 的 PMA/内存布局不一致，请重新生成对应 DAG 缓存：{detail}"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Manifest<B> {
     /// 旧缓存没有入口事件边界和异常过滤记录，仍可回放主指令。
@@ -1618,6 +1885,8 @@ pub struct Manifest<B> {
     pub pre_state: Vec<(Name, dto::value::Val<B>)>,
     pub model_bindings: Vec<(String, u32)>,
     pub names: NameEnvironment,
+    #[serde(default)]
+    pub memory_layout: Option<ManifestMemoryLayout>,
 }
 
 #[derive(Default, Serialize)]
@@ -2508,7 +2777,7 @@ pub fn adapt_paths_to_target<B: BV>(
 }
 
 mod publish;
-pub use publish::save;
+pub use publish::{save, save_with_memory_layout};
 
 fn capture_path<B: BV>(path: &ResidentPath<B>, checkpoint: dto::CheckpointData, facts: Facts) -> CachedPath<B> {
     CachedPath {

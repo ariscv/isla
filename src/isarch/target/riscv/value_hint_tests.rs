@@ -59,6 +59,7 @@ fn region_anchors_prefers_concrete_pma_and_skips_symbolic() {
             attributes: ram_attrs.clone(),
             atomic: None,
             backing: None,
+            forbidden: false,
         },
         PmaRegionConfig {
             name: "sym".to_string(),
@@ -67,6 +68,7 @@ fn region_anchors_prefers_concrete_pma_and_skips_symbolic() {
             attributes: ram_attrs,
             atomic: None,
             backing: None,
+            forbidden: false,
         },
     ];
     let anchors = region_anchors(pma_hint_regions(Some(&pma)), None).unwrap();
@@ -262,6 +264,7 @@ fn plan_solve_batches_free_first_and_materialized() {
         attributes: baseline_pma_attributes(),
         atomic: None,
         backing: None,
+        forbidden: false,
     }]);
 
     // 无匹配 hint：只有自由批
