@@ -108,6 +108,26 @@ impl PmaAttributes {
         self.atomic_support >= required
     }
 
+    /// `forbidden`/`excluded`（以及 `backing = "denied"`）写入 `zpma_regions` 时使用的全放行属性：
+    /// 确保 Sail 的 `zpmaCheck` 不因权限、非对齐、AMO 或 `cbo.zero` 抢先 trap，让访存抵达
+    /// `SeqMemory` 时立即由 `Region::Excluded` 判死为 UNSAT。
+    pub fn permissive_for_excluded() -> PmaAttributes {
+        PmaAttributes {
+            readable: true,
+            writable: true,
+            executable: true,
+            cacheable: true,
+            coherent: true,
+            read_idempotent: true,
+            write_idempotent: true,
+            supports_cbo_zzero: true,
+            misaligned_fault: PmaMisalignedFault::NoFault,
+            reservability: PmaReservability::Eventual,
+            atomic_support: PmaAtomicSupport::CasQ,
+            include_in_device_tree: false,
+        }
+    }
+
     /// attr 别名底座。ram/mmio 镜像 IR 固化 zpma_regions 默认 region 的属性，
     /// rom/hole 取最保守值（rom 只读；hole 全 false）。
     fn from_alias(alias: &str) -> Option<PmaAttributes> {
@@ -171,20 +191,7 @@ impl PmaAttributes {
             // forbidden/excluded 语义为“在 SMT 求解空间直接排除（UNSAT），不产生任何行为（包括 Access Fault）”。
             // 因为 Sail 的 zpmaCheck 先于内存访问（Region::Excluded）执行，这里在 zpma_regions 侧放行权限，
             // 让访存抵达 SeqMemory 时立即由 Region::Excluded 判死为 UNSAT，避免 zpmaCheck 抢先产出 Access Fault 路径。
-            "forbidden" | "excluded" => PmaAttributes {
-                readable: true,
-                writable: true,
-                executable: true,
-                cacheable: true,
-                coherent: true,
-                read_idempotent: true,
-                write_idempotent: true,
-                supports_cbo_zzero: true,
-                misaligned_fault: PmaMisalignedFault::NoFault,
-                reservability: PmaReservability::Eventual,
-                atomic_support: PmaAtomicSupport::CasQ,
-                include_in_device_tree: false,
-            },
+            "forbidden" | "excluded" => Self::permissive_for_excluded(),
             "hole" => PmaAttributes {
                 readable: false,
                 writable: false,
@@ -434,6 +441,14 @@ pub fn get_pma_regions(config: &Value) -> Result<Option<Vec<PmaRegionConfig>>, S
                 return Err(format!("{}.atomic=false 与原子权限明细冲突", context));
             }
             attributes.reservability = PmaReservability::None;
+        }
+        if matches!(attr_alias, Some("forbidden" | "excluded"))
+            && (has_detail || atomic.is_some() || region.contains_key("atomic_support"))
+        {
+            return Err(format!(
+                "{} 使用 attr = \"forbidden\"/\"excluded\" 时不得附带权限、对齐或原子明细覆写",
+                context
+            ));
         }
         if !region.contains_key("attr") && !has_detail {
             return Err(format!("{} 需要 attr 别名或至少一个明细属性字段", context));

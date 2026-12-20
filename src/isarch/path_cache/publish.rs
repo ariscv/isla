@@ -167,33 +167,6 @@ pub fn save<B: BV>(
     facts: &[FastFacts],
     shared: &SharedState<B>,
     target: &dyn Target<B>,
-    summary: &Value,
-    source: &Value,
-    timing: &mut Timing,
-    stages: &Stages,
-) {
-    save_with_memory_layout(
-        options,
-        clause,
-        paths,
-        facts,
-        shared,
-        target,
-        build_manifest_memory_layout(target, None),
-        summary,
-        source,
-        timing,
-        stages,
-    );
-}
-
-pub fn save_with_memory_layout<B: BV>(
-    options: &Options,
-    clause: &str,
-    paths: &[ResidentPath<B>],
-    facts: &[FastFacts],
-    shared: &SharedState<B>,
-    target: &dyn Target<B>,
     memory_layout: Option<ManifestMemoryLayout>,
     summary: &Value,
     source: &Value,

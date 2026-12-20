@@ -993,6 +993,7 @@ pub fn run<B: BV>(
                 &facts,
                 shared,
                 target,
+                cache.memory_layout.clone(),
                 &cache.summary.json(),
                 &source,
                 &mut cache_timing,

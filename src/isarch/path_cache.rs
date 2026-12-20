@@ -158,6 +158,7 @@ mod tests {
             &[Facts { guard_unique: false, post_unique: false, simple_pre: false }.into()],
             &shared,
             &RV64::default(),
+            None,
             &summary,
             &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
             &mut Timing::default(),
@@ -233,6 +234,7 @@ mod tests {
             &[Facts { guard_unique: false, post_unique: false, simple_pre: false }.into()],
             &shared,
             &RV64::default(),
+            None,
             &summary,
             &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
             &mut Timing::default(),
@@ -274,6 +276,7 @@ mod tests {
             &[Facts { guard_unique: false, post_unique: false, simple_pre: false }.into()],
             &shared,
             &RV64::default(),
+            None,
             &candidate_summary,
             &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
             &mut Timing::default(),
@@ -375,6 +378,7 @@ mod tests {
             &facts.iter().cloned().map(Into::into).collect::<Vec<FastFacts>>(),
             &shared,
             &RV64::default(),
+            None,
             &SolveSummary { model_exception_paths: 3, ..Default::default() }.json(),
             &source,
             &mut Timing::default(),
@@ -405,6 +409,7 @@ mod tests {
                 &loaded.facts.iter().cloned().map(Into::into).collect::<Vec<FastFacts>>(),
                 &shared,
                 &RV64::default(),
+                None,
                 &summary.json(),
                 &source,
                 &mut Timing::default(),
@@ -481,6 +486,7 @@ mod tests {
             &facts,
             &shared,
             &target,
+            build_manifest_memory_layout(&target, None),
             &super::super::solve_summary::SolveSummary::default().json(),
             &json!({"command":[],"inputs":{},"binary":{"path":"synthetic","sha256":"synthetic"}}),
             &mut Timing::default(),
@@ -675,6 +681,7 @@ mod tests {
             &[],
             &shared,
             &target,
+            build_manifest_memory_layout(&target, None),
             &SolveSummary::default().json(),
             &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
             &mut Timing::default(),
@@ -1339,18 +1346,22 @@ mod tests {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let layout = crate::isarch::isa::MemoryLayoutConstraint {
             allowed_ram_ranges: vec![(0x8000_0000, 0x8001_0000), (0x9000_0000, 0x9001_0000)],
-            read_only_ranges: vec![(0x8000_4000, 0x8000_5000)],
+            read_only_ranges: vec![(0x8000_4000, 0x8000_5000), (0x4000_0000, 0x4001_0000)],
             excluded_ranges: vec![(0x8000_0000, 0x8000_2000)],
         };
         let ctx = Context::new(Config::new());
         let loc = SourceLoc::unknown();
 
-        // 读约束：允许两段 RAM 及只读区，拒绝保留排除区与两段之间空洞。
+        // 读约束：允许两段 RAM 及独立只读 code 区，拒绝保留排除区与空洞。
         let mut read_solver = Solver::<B64>::new(&ctx);
         let r_addr = read_solver.declare_const(Ty::BitVec(64), loc);
         read_solver.assert(memory_layout_assertions(&Exp::Var(r_addr), &Exp::Bool(true), 8, false, &layout));
         assert!(read_solver
             .check_sat_with(&Exp::Eq(Box::new(Exp::Var(r_addr)), Box::new(bits64(0x8000_4000, 64))), loc)
+            .is_sat()
+            .unwrap());
+        assert!(read_solver
+            .check_sat_with(&Exp::Eq(Box::new(Exp::Var(r_addr)), Box::new(bits64(0x4000_0100, 64))), loc)
             .is_sat()
             .unwrap());
         assert!(read_solver
@@ -1366,12 +1377,16 @@ mod tests {
             .is_unsat()
             .unwrap());
 
-        // 写约束：允许两段 RAM 的非只读/非排除区，拒绝只读区与排除区。
+        // 写约束：允许两段 RAM 的非只读/非排除区，拒绝全部只读区（含独立 code 区）与排除区。
         let mut write_solver = Solver::<B64>::new(&ctx);
         let w_addr = write_solver.declare_const(Ty::BitVec(64), loc);
         write_solver.assert(memory_layout_assertions(&Exp::Var(w_addr), &Exp::Bool(true), 8, true, &layout));
         assert!(write_solver
             .check_sat_with(&Exp::Eq(Box::new(Exp::Var(w_addr)), Box::new(bits64(0x8000_4000, 64))), loc)
+            .is_unsat()
+            .unwrap());
+        assert!(write_solver
+            .check_sat_with(&Exp::Eq(Box::new(Exp::Var(w_addr)), Box::new(bits64(0x4000_0100, 64))), loc)
             .is_unsat()
             .unwrap());
         assert!(write_solver
@@ -1449,6 +1464,19 @@ mod tests {
         // 5. 当前配置声明了 forbidden/code 区域，但旧缓存缺失 memory_layout：直接报错。
         let err = validate_manifest_memory_layout("zLD", None, Some(&layout_a)).unwrap_err();
         assert!(err.contains("zLD") && err.contains("缺少 memory_layout") && err.contains("重新生成"), "{err}");
+
+        // 6. cacheable 与 symbolic_size_bounds 不同时，describe_diff 必须精确打印差异字段。
+        let mut reg_sym = region("ram", 0x8000_0000, 0, "pma", true, false);
+        reg_sym.cacheable = false;
+        reg_sym.symbolic_size_bounds = Some((0x1000, 0x8000));
+        let layout_sym = ManifestMemoryLayout::normalized(vec![
+            reg_sym,
+            region("code", 0x4000_0000, 0x0010_0000, "read_only", false, false),
+            region("mmio", 0x1000_0000, 0x0010_0000, "excluded", false, true),
+        ])
+        .unwrap();
+        let err = validate_multi_cache_memory_layouts("zLD", Some(&layout_a), "zSD", Some(&layout_sym)).unwrap_err();
+        assert!(err.contains("symbolic_size_bounds") && err.contains("r/w/x/c="), "{err}");
     }
 }
 
@@ -1722,10 +1750,10 @@ impl ManifestMemoryLayout {
                         == (b.source.as_str(), b.name.as_str(), b.base)
                     {
                         diffs.push(format!(
-                            "区域 {}:{}@{:#x} 不一致（{left_label}: size={:#x} kind={} r/w/x={}/{}/{} forbidden={}；{right_label}: size={:#x} kind={} r/w/x={}/{}/{} forbidden={}）",
+                            "区域 {}:{}@{:#x} 不一致（{left_label}: size={:#x} symbolic_size_bounds={:?} kind={} r/w/x/c={}/{}/{}/{} forbidden={}；{right_label}: size={:#x} symbolic_size_bounds={:?} kind={} r/w/x/c={}/{}/{}/{} forbidden={}）",
                             a.source, a.name, a.base,
-                            a.size, a.kind, a.readable, a.writable, a.executable, a.forbidden,
-                            b.size, b.kind, b.readable, b.writable, b.executable, b.forbidden,
+                            a.size, a.symbolic_size_bounds, a.kind, a.readable, a.writable, a.executable, a.cacheable, a.forbidden,
+                            b.size, b.symbolic_size_bounds, b.kind, b.readable, b.writable, b.executable, b.cacheable, b.forbidden,
                         ));
                         i += 1;
                         j += 1;
@@ -2516,8 +2544,12 @@ pub fn memory_layout_assertions(
     let mut conjuncts: Vec<Exp<Sym>> = Vec::new();
     let ram_ranges: Vec<(u64, u64)> =
         layout.allowed_ram_ranges.iter().copied().filter(|&(base, end)| base < end).collect();
+    let ro_ranges: Vec<(u64, u64)> =
+        layout.read_only_ranges.iter().copied().filter(|&(base, end)| base < end).collect();
     if !ram_ranges.is_empty() {
-        let in_ram_union = ram_ranges
+        let allowed_ranges: Vec<(u64, u64)> =
+            if is_write { ram_ranges } else { ram_ranges.into_iter().chain(ro_ranges.iter().copied()).collect() };
+        let in_allowed_union = allowed_ranges
             .into_iter()
             .map(|(base, end)| {
                 Exp::And(
@@ -2527,7 +2559,7 @@ pub fn memory_layout_assertions(
             })
             .reduce(|acc, item| Exp::Or(Box::new(acc), Box::new(item)))
             .unwrap();
-        conjuncts.push(in_ram_union);
+        conjuncts.push(in_allowed_union);
         conjuncts.push(no_wrap.clone());
     }
     for &(start, end) in &layout.excluded_ranges {
@@ -2536,10 +2568,8 @@ pub fn memory_layout_assertions(
         }
     }
     if is_write {
-        for &(start, end) in &layout.read_only_ranges {
-            if start < end {
-                conjuncts.push(not_overlaps(start, end));
-            }
+        for &(start, end) in &ro_ranges {
+            conjuncts.push(not_overlaps(start, end));
         }
     }
     let Some(valid) = conjuncts.into_iter().reduce(|acc, item| Exp::And(Box::new(acc), Box::new(item))) else {
@@ -2777,7 +2807,7 @@ pub fn adapt_paths_to_target<B: BV>(
 }
 
 mod publish;
-pub use publish::{save, save_with_memory_layout};
+pub use publish::save;
 
 fn capture_path<B: BV>(path: &ResidentPath<B>, checkpoint: dto::CheckpointData, facts: Facts) -> CachedPath<B> {
     CachedPath {
@@ -2846,6 +2876,7 @@ pub struct Run<B: BV> {
     pub clause: String,
     pub(super) summary: super::solve_summary::SolveSummary,
     pub loaded: Option<Loaded<B>>,
+    pub memory_layout: Option<ManifestMemoryLayout>,
     pub started: Instant,
     pub stages: Stages,
 }
@@ -2857,6 +2888,7 @@ impl<B: BV> Run<B> {
             clause: clause.into(),
             summary: Default::default(),
             loaded: None,
+            memory_layout: None,
             started,
             stages: Stages::new(Some(output), started),
         }

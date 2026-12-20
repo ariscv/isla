@@ -9,6 +9,14 @@ use isla_lib::bitvector::BV;
 use isla_lib::config::{ISAConfig, MemoryRegionType};
 use isla_lib::memory::{Memory, Region};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingRegionKind {
+    Concrete,
+    Symbolic,
+    ReadOnly,
+    Excluded,
+}
+
 enum PendingRegion {
     Concrete { base: u64, size: u64 },
     Symbolic { base: u64, size: u64 },
@@ -46,7 +54,7 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
         memory_regions: Option<&[isla_lib::config::MemoryRegionConfig]>,
     ) -> Result<Self, String> {
         let mut builder = MemoryBuilder::new(target);
-        let mut occupied: Vec<Range<u64>> = Vec::new();
+        let mut occupied: Vec<(Range<u64>, PendingRegionKind)> = Vec::new();
         if let Some(regions) = memory_regions {
             for region in regions {
                 super::page_table_config::require_page_aligned(
@@ -57,45 +65,91 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
                     region.size,
                     &format!("memory_regions.{}.size", region.name),
                 )?;
-                if let Some(end) = region.base.checked_add(region.size) {
-                    occupied.push(region.base..end);
-                }
-                builder = match region.region_type {
-                    MemoryRegionType::Concrete => builder.add_concrete_region(region.base, region.size),
-                    MemoryRegionType::Symbolic => builder.add_symbolic_region(region.base, region.size),
-                    MemoryRegionType::ReadOnly => builder.add_read_only_region(region.base, region.size),
-                    MemoryRegionType::Excluded => builder.add_excluded_region(region.base, region.size),
+                let kind = match region.region_type {
+                    MemoryRegionType::Concrete => {
+                        builder = builder.add_concrete_region(region.base, region.size);
+                        PendingRegionKind::Concrete
+                    }
+                    MemoryRegionType::Symbolic => {
+                        builder = builder.add_symbolic_region(region.base, region.size);
+                        PendingRegionKind::Symbolic
+                    }
+                    MemoryRegionType::ReadOnly => {
+                        builder = builder.add_read_only_region(region.base, region.size);
+                        PendingRegionKind::ReadOnly
+                    }
+                    MemoryRegionType::Excluded => {
+                        builder = builder.add_excluded_region(region.base, region.size);
+                        PendingRegionKind::Excluded
+                    }
                     // MemoryRegionType 标了 non_exhaustive，穷举需要兜底臂；所有
                     // 已知变体都已处理，走到这里说明 isla 与 isla-lib 版本不一致。
                     _ => panic!("MemoryRegionType 出现未覆盖的变体（isla 与 isla-lib 版本不一致）"),
                 };
+                let end = region.base.checked_add(region.size).ok_or_else(|| {
+                    format!("memory_regions.{} [0x{:x}, +0x{:x}) 地址溢出", region.name, region.base, region.size)
+                })?;
+                occupied.push((region.base..end, kind));
             }
         }
-        let overlaps_occupied =
-            |occupied: &[Range<u64>], start: u64, end: u64| occupied.iter().any(|r| r.start < end && start < r.end);
+        let mut register_derived = |label: &str, base: u64, size: u64, kind: PendingRegionKind| -> Result<(), String> {
+            super::page_table_config::require_page_aligned(base, &format!("{label}.base"))?;
+            super::page_table_config::require_page_aligned(size, &format!("{label}.size"))?;
+            let end =
+                base.checked_add(size).ok_or_else(|| format!("{label} [0x{:x}, +0x{:x}) 地址溢出", base, size))?;
+            for (existing, existing_kind) in &occupied {
+                if existing.start == base && existing.end == end && *existing_kind == kind {
+                    return Ok(());
+                }
+                if existing.start < end && base < existing.end {
+                    return Err(format!(
+                        "{label} [0x{:x}, 0x{:x}) 与已有内存区域 [0x{:x}, 0x{:x}) 重叠",
+                        base, end, existing.start, existing.end
+                    ));
+                }
+            }
+            match kind {
+                PendingRegionKind::Excluded => {
+                    builder.regions.push(PendingRegion::Excluded { base, size });
+                }
+                PendingRegionKind::ReadOnly => {
+                    builder.regions.push(PendingRegion::ReadOnly { base, size });
+                }
+                PendingRegionKind::Concrete | PendingRegionKind::Symbolic => unreachable!(),
+            }
+            occupied.push((base..end, kind));
+            Ok(())
+        };
         if let Some(pma_regions) = target.pma_regions() {
             for region in pma_regions {
-                let PmaSize::Concrete(size) = region.size else { continue };
-                if size == 0 {
-                    continue;
-                }
-                let Some(end) = region.base.checked_add(size) else { continue };
-                if overlaps_occupied(&occupied, region.base, end) {
-                    continue;
-                }
-                if region.forbidden {
-                    builder = builder.add_excluded_region(region.base, size);
-                    occupied.push(region.base..end);
+                let derived_kind = if region.forbidden {
+                    Some(PendingRegionKind::Excluded)
                 } else if region.attributes.readable && !region.attributes.writable {
-                    builder = builder.add_read_only_region(region.base, size);
-                    occupied.push(region.base..end);
-                }
+                    Some(PendingRegionKind::ReadOnly)
+                } else {
+                    None
+                };
+                let Some(kind) = derived_kind else { continue };
+                let size = match region.size {
+                    PmaSize::Concrete(size) => size,
+                    PmaSize::Symbolic { .. } => {
+                        return Err(format!(
+                            "pma_regions.{} 为 forbidden 或只读区域，不支持 symbolic size",
+                            region.name
+                        ));
+                    }
+                };
+                register_derived(&format!("pma_regions.{}", region.name), region.base, size, kind)?;
             }
         }
         if let Some([res_start, res_end]) = target.harness_reserved() {
-            if res_start < res_end && !overlaps_occupied(&occupied, res_start, res_end) {
-                builder = builder.add_read_only_region(res_start, res_end - res_start);
-                occupied.push(res_start..res_end);
+            if res_start < res_end {
+                register_derived(
+                    "platform.harness.reserved",
+                    res_start,
+                    res_end - res_start,
+                    PendingRegionKind::Excluded,
+                )?;
             }
         }
         builder.page_table_config = target.page_table_config().cloned();
@@ -968,7 +1022,7 @@ attr = "ram"
         assert!(has_excluded_region(&memory, 0x2000_0000, 0x0010_0000));
         assert!(has_excluded_region(&memory, 0x3000_0000, 0x0010_0000));
         assert!(has_symbolic_code_region(&memory, 0x4000_0000, 0x0010_0000));
-        assert!(has_symbolic_code_region(&memory, 0x8000_0000, 0x0010_0000));
+        assert!(has_excluded_region(&memory, 0x8000_0000, 0x0010_0000));
 
         // 2. 用真实 Z3 求解验证：code 区允许读/取指、拦截写；forbidden/denied 区读写全部 UNSAT（直接排除，0 路径）。
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
@@ -1010,7 +1064,7 @@ attr = "ram"
                 None,
                 WriteOpts::default()
             ),
-            Err(ExecError::BadWrite("read-only code memory region"))
+            Err(ExecError::BadWrite(_))
         ));
         // 符号写指向 code 区必须被拦截（SMT UNSAT -> BadWrite）。
         let mut code_write_solver = Solver::<B64>::new(&ctx);
@@ -1089,5 +1143,73 @@ attr = "ram"
                 (0x8000_0000, 0x8010_0000),
             ]
         );
+    }
+
+    #[test]
+    fn from_memory_regions_rejects_overlap_symbolic_size_and_unaligned_derived_regions() {
+        use crate::isarch::target::riscv::RiscvPlatformConfig;
+        use isla_lib::config::MemoryRegionConfig;
+
+        // 1. forbidden 区域使用 symbolic size 必须返回 Err。
+        let sym_forbidden: toml::Value = r#"
+clint_enabled = false
+[[pma_regions]]
+name = "sym_forb"
+base = "0x20000000"
+size = "symbolic"
+attr = "forbidden"
+"#
+        .parse()
+        .unwrap();
+        let mut rv64 = RV64::<B64>::default();
+        rv64.platform = RiscvPlatformConfig::from_merged_toml(&sym_forbidden).unwrap();
+        let err = MemoryBuilder::<B64>::from_memory_regions(&rv64, None).err().unwrap();
+        assert!(err.contains("symbolic size"), "{err}");
+
+        // 2. 非 4K 对齐派生区域必须返回 Err。
+        let unaligned: toml::Value = r#"
+clint_enabled = false
+[[pma_regions]]
+name = "bad_code"
+base = "0x40000100"
+size = "0x1000"
+attr = "code"
+"#
+        .parse()
+        .unwrap();
+        rv64.platform = RiscvPlatformConfig::from_merged_toml(&unaligned).unwrap();
+        assert!(MemoryBuilder::<B64>::from_memory_regions(&rv64, None).is_err());
+
+        // 3. 派生 Excluded 与显式 Symbolic 重叠必须返回 Err（严禁静默跳过）。
+        let overlap_pma: toml::Value = r#"
+clint_enabled = false
+[[pma_regions]]
+name = "forb"
+base = "0x20000000"
+size = "0x2000"
+attr = "forbidden"
+"#
+        .parse()
+        .unwrap();
+        rv64.platform = RiscvPlatformConfig::from_merged_toml(&overlap_pma).unwrap();
+        let explicit_sym = [MemoryRegionConfig {
+            name: "ram".into(),
+            base: 0x2000_0000,
+            size: 0x2000,
+            region_type: MemoryRegionType::Symbolic,
+        }];
+        let err = MemoryBuilder::<B64>::from_memory_regions(&rv64, Some(&explicit_sym)).err().unwrap();
+        assert!(err.contains("重叠"), "{err}");
+
+        // 4. 完全相同起止且同类型（均为 Excluded）允许去重不报错。
+        let explicit_excl = [MemoryRegionConfig {
+            name: "forb".into(),
+            base: 0x2000_0000,
+            size: 0x2000,
+            region_type: MemoryRegionType::Excluded,
+        }];
+        let mem = MemoryBuilder::<B64>::from_memory_regions(&rv64, Some(&explicit_excl)).unwrap().build().unwrap();
+        assert_eq!(mem.regions().len(), 1);
+        assert!(has_excluded_region(&mem, 0x2000_0000, 0x2000));
     }
 }

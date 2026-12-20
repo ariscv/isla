@@ -1431,6 +1431,7 @@ pub fn solve_state_main<'ir, B: BV>(
         let mut first_loaded: Option<super::path_cache::Loaded<B>> = None;
         let mut total_summary = super::solve_summary::SolveSummary::default();
         let current_memory_layout = super::path_cache::build_manifest_memory_layout(target, initial_memory.as_ref());
+        cache.memory_layout = current_memory_layout.clone();
         for dir in &resolved_cache_dirs {
             let mut loaded = super::path_cache::load_with_manifest_clause(
                 dir,
@@ -1860,6 +1861,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         samples.fuzz.as_ref().map_or(std::path::Path::new("output"), |session| session.output()),
     );
     let current_memory_layout = super::path_cache::build_manifest_memory_layout(target, initial_memory.as_ref());
+    cache.memory_layout = current_memory_layout.clone();
     if let Some(directory) = &samples.path_cache.read {
         let judge_candidates = samples.fuzz.is_none()
             && samples.writer.is_none()
@@ -3549,7 +3551,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             super::path_cache::analyze(&paths, &mut timing)
         };
         cache.stages.record("fast_facts", facts_started.elapsed().as_secs_f64(), serde_json::json!({"z3_replay_seconds":timing.facts_replay_seconds,"analysis_seconds":timing.facts_seconds}));
-        super::path_cache::save_with_memory_layout(
+        super::path_cache::save(
             &samples.path_cache,
             instruction_name,
             &paths,
@@ -3797,6 +3799,7 @@ mod tests {
                 .into()],
             &shared,
             &target,
+            path_cache::build_manifest_memory_layout(&target, None),
             &SolveSummary { model_exception_paths: usize::from(sail_exception), ..Default::default() }.json(),
             &serde_json::json!({"command":[],"inputs":{},"binary":{"path":"synthetic","sha256":"synthetic"}}),
             &mut path_cache::Timing::default(),

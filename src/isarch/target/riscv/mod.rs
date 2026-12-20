@@ -195,12 +195,12 @@ fn riscv_manifest_memory_regions(
                 base: start,
                 size: end - start,
                 symbolic_size_bounds: None,
-                kind: "read_only".to_string(),
-                readable: true,
+                kind: "excluded".to_string(),
+                readable: false,
                 writable: false,
-                executable: true,
-                cacheable: true,
-                forbidden: false,
+                executable: false,
+                cacheable: false,
+                forbidden: true,
             });
         }
     }

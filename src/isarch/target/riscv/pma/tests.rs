@@ -754,15 +754,86 @@ fn pma_regions_atomic_metadata_maps_permissions() {
                 if atomic { PmaReservability::Eventual } else { PmaReservability::None }
             );
             let value = normalized(&encoded(&new, &symtab, &types), &symtab);
-            assert_eq!(value[0]["attributes"]["atomic_support"], serde_json::json!({"enum":if atomic {3} else {0}}));
-            let mut expected = old_value.clone();
-            expected[0]["attributes"]["atomic_support"] = value[0]["attributes"]["atomic_support"].clone();
-            expected[0]["attributes"]["reservability"] = serde_json::json!({"enum":if atomic {2} else {0}});
-            assert_eq!(value, expected);
+            if backing == PmaBacking::Denied {
+                assert!(new[0].forbidden, "backing='denied' 必须标记 forbidden");
+                assert_eq!(value[0]["attributes"]["readable"], serde_json::json!(true));
+                assert_eq!(value[0]["attributes"]["writable"], serde_json::json!(true));
+                assert_eq!(value[0]["attributes"]["executable"], serde_json::json!(true));
+                assert_eq!(value[0]["attributes"]["misaligned_fault"], serde_json::json!({"enum": 0}));
+                assert_eq!(value[0]["attributes"]["atomic_support"], serde_json::json!({"enum": 6}));
+                assert_eq!(value[0]["attributes"]["reservability"], serde_json::json!({"enum": 2}));
+                assert_eq!(value[0]["attributes"]["supports_cbo_zero"], serde_json::json!(true));
+                assert_eq!(value[0]["include_in_device_tree"], serde_json::json!(false));
+            } else {
+                assert!(!new[0].forbidden);
+                assert_eq!(
+                    value[0]["attributes"]["atomic_support"],
+                    serde_json::json!({"enum":if atomic {3} else {0}})
+                );
+                let mut expected = old_value.clone();
+                expected[0]["attributes"]["atomic_support"] = value[0]["attributes"]["atomic_support"].clone();
+                expected[0]["attributes"]["reservability"] = serde_json::json!({"enum":if atomic {2} else {0}});
+                assert_eq!(value, expected);
+            }
         }
     }
     for bad in ["atomic='true'", "backing=true", "backing='ram'", "typo=true"] {
         assert!(get_pma_regions(&(legacy.to_string() + bad).parse().unwrap()).is_err());
+    }
+}
+
+#[test]
+fn backing_denied_mmio_emits_permissive_zpma_and_excluded_memory_region() {
+    use crate::isarch::target::{
+        riscv::{MemoryBuilder, RiscvPlatformConfig},
+        RV64,
+    };
+    use isla_lib::memory::Region;
+
+    let toml_text = r#"
+clint_enabled = false
+
+[[pma_regions]]
+name = "denied_mmio"
+base = "0x10000000"
+size = "0x00100000"
+attr = "mmio"
+backing = "denied"
+misaligned = "access_fault"
+atomic = false
+"#;
+    let merged: toml::Value = toml_text.parse().unwrap();
+    let (symtab, types) = pma_type_fixture();
+    let platform = RiscvPlatformConfig::from_merged_toml(&merged).unwrap();
+    let regions = platform.pma_regions.as_ref().unwrap();
+    assert_eq!(regions.len(), 1);
+    assert!(regions[0].forbidden);
+    assert_eq!(regions[0].backing, Some(PmaBacking::Denied));
+
+    let value = normalized(&encoded(regions, &symtab, &types), &symtab);
+    assert_eq!(value[0]["attributes"]["readable"], serde_json::json!(true));
+    assert_eq!(value[0]["attributes"]["writable"], serde_json::json!(true));
+    assert_eq!(value[0]["attributes"]["executable"], serde_json::json!(true));
+    assert_eq!(value[0]["attributes"]["cacheable"], serde_json::json!(true));
+    assert_eq!(value[0]["attributes"]["coherent"], serde_json::json!(true));
+    assert_eq!(value[0]["attributes"]["read_idempotent"], serde_json::json!(true));
+    assert_eq!(value[0]["attributes"]["write_idempotent"], serde_json::json!(true));
+    assert_eq!(value[0]["attributes"]["supports_cbo_zero"], serde_json::json!(true));
+    assert_eq!(value[0]["attributes"]["misaligned_fault"], serde_json::json!({"enum": 0}));
+    assert_eq!(value[0]["attributes"]["atomic_support"], serde_json::json!({"enum": 6}));
+    assert_eq!(value[0]["attributes"]["reservability"], serde_json::json!({"enum": 2}));
+    assert_eq!(value[0]["include_in_device_tree"], serde_json::json!(false));
+
+    let mut rv64 = RV64::<B64>::default();
+    rv64.platform = platform;
+    let memory = MemoryBuilder::<B64>::from_memory_regions(&rv64, None).unwrap().build().unwrap();
+    assert_eq!(memory.regions().len(), 1);
+    assert!(matches!(&memory.regions()[0], Region::Excluded(r) if *r == (0x1000_0000..0x1010_0000)));
+
+    // attr = "forbidden" / "excluded" 附带任何权限/对齐/原子明细覆写均直接报错拒绝。
+    for extra in ["readable = false", "misaligned = 'access_fault'", "atomic = false", "atomic_support = 'none'"] {
+        let bad = format!("[[pma_regions]]\nname='f'\nbase='0x20000000'\nsize='0x1000'\nattr='forbidden'\n{extra}\n");
+        assert!(get_pma_regions(&bad.parse().unwrap()).is_err(), "应拒绝 forbidden 覆写: {extra}");
     }
 }
 

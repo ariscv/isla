@@ -321,6 +321,21 @@ enum Landing {
     FetchFault(u64),
 }
 
+fn is_branch_or_jump(bytes: &[u8]) -> bool {
+    match bytes {
+        [lo, hi] => {
+            let word = u16::from_le_bytes([*lo, *hi]);
+            let quad = word & 3;
+            let f = word >> 13;
+            // C.JAL / C.J / C.BEQZ / C.BNEZ (quad == 1) 与 C.JR / C.JALR (quad == 2, f == 4, rs2 == 0, rs1 != 0)
+            (quad == 1 && matches!(f, 1 | 5 | 6 | 7))
+                || (quad == 2 && f == 4 && (word & 0x007c == 0) && ((word >> 7) & 31 != 0))
+        }
+        [a, _, _, _] => matches!(a & 127, 0x63 | 0x67 | 0x6f),
+        _ => false,
+    }
+}
+
 // MPRV 只改变数据访问权限，代理执行载荷的仍是 M 态。
 pub(in crate::isarch::fuzz::platform) fn payload_privilege(case: &GeneratedCase, mode: EntryMode) -> Privilege {
     let sys = case.riscv();
@@ -329,6 +344,7 @@ pub(in crate::isarch::fuzz::platform) fn payload_privilege(case: &GeneratedCase,
     }
     let system = case.all_instructions().any(|b| matches!(b, [a, _, _, _] if a & 127 == 0x73) || b == [0x02, 0x90]);
     let atomic = case.all_instructions().any(|b| matches!(b, [a, _, _, _] if a & 127 == 0x2f));
+    let has_branch_or_jump = branch_target(case).is_some() || case.chained_suffix.iter().any(|b| is_branch_or_jump(b));
     let post_privilege = match case.expected {
         ExpectedOutcome::Retired { post_privilege, .. } => post_privilege,
         _ => sys.privilege,
@@ -339,6 +355,7 @@ pub(in crate::isarch::fuzz::platform) fn payload_privilege(case: &GeneratedCase,
         && sys.any_scalar_access
         && !atomic
         && !system
+        && !has_branch_or_jump
         && sys.vector.is_none()
         && !any_float
         && post_privilege == sys.privilege;
