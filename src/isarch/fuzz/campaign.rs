@@ -36,7 +36,7 @@ mod output;
 mod timing;
 #[cfg(test)]
 use super::Executor;
-pub(super) use output::recover_history;
+pub use output::{recover_history, FeedbackRecord, Journal, PointTable};
 use output::CampaignOutput;
 use timing::Stage;
 
@@ -532,16 +532,16 @@ fn targets_by_path(classes: &[ClassIdentity]) -> BTreeMap<(&str, u64), Vec<usize
     targets
 }
 
-struct RoundProgress {
-    active: Vec<bool>,
-    in_flight: Vec<usize>,
-    served: Vec<bool>,
-    completed: usize,
-    needs_refresh: bool,
+pub struct RoundProgress {
+    pub active: Vec<bool>,
+    pub in_flight: Vec<usize>,
+    pub served: Vec<bool>,
+    pub completed: usize,
+    pub needs_refresh: bool,
 }
 
 impl RoundProgress {
-    fn new(classes: usize) -> Self {
+    pub fn new(classes: usize) -> Self {
         Self {
             active: vec![true; classes],
             in_flight: vec![0; classes],
@@ -551,12 +551,12 @@ impl RoundProgress {
         }
     }
 
-    fn complete(&mut self, class: usize) {
+    pub fn complete(&mut self, class: usize) {
         self.served[class] = true;
         self.advance();
     }
 
-    fn advance(&mut self) {
+    pub fn advance(&mut self) {
         if self.served.iter().any(|served| *served)
             && self
                 .served
@@ -570,22 +570,22 @@ impl RoundProgress {
     }
 }
 
-struct StopProgress {
-    completed: usize,
-    bugs: usize,
-    stalled: usize,
-    consecutive_invalid: usize,
-    last_progress: Instant,
+pub struct StopProgress {
+    pub completed: usize,
+    pub bugs: usize,
+    pub stalled: usize,
+    pub consecutive_invalid: usize,
+    pub last_progress: Instant,
 }
 
 impl StopProgress {
-    fn new(now: Instant) -> Self {
+    pub fn new(now: Instant) -> Self {
         Self { completed: 0, bugs: 0, stalled: 0, consecutive_invalid: 0, last_progress: now }
     }
-    fn invalid_attempt(&mut self) {
+    pub fn invalid_attempt(&mut self) {
         self.consecutive_invalid += 1;
     }
-    fn record(&mut self, covered: bool, bug: bool, now: Instant) {
+    pub fn record(&mut self, covered: bool, bug: bool, now: Instant) {
         self.consecutive_invalid = 0;
         self.completed += 1;
         self.bugs += usize::from(bug);
@@ -596,7 +596,7 @@ impl StopProgress {
             self.stalled += 1;
         }
     }
-    fn reason(
+    pub fn reason(
         &self,
         max_rounds: Option<usize>,
         stop_on_bugs: Option<usize>,

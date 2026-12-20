@@ -1,0 +1,25 @@
+{
+  "name": "data_diversity_feedback",
+  "kind": "data_diversity_feedback",
+  "description": "Tests classify_boundary_mask (12 width/IEEE-754 buckets including 64-bit NaN-boxed f32), DataObservation, and DataDiversityTracker: same (clause, path_sig) distinct data novelty, strict idempotence on duplicates, subspace routing, and lossless 128-bit fingerprint JSON round-trip.",
+  "clause": "op_a",
+  "path_sig": 42,
+  "bitvec_reg": "r0",
+  "non_bitvec_reg": "csr_mode",
+  "boundary_probes": [
+    { "label": "zero", "width": 64, "value_hex": "0x0", "expected_bit": 0 },
+    { "label": "one", "width": 64, "value_hex": "0x1", "expected_bit": 1 },
+    { "label": "all_ones_8", "width": 8, "value_hex": "0xff", "expected_bit": 2 },
+    { "label": "sign_bit_8", "width": 8, "value_hex": "0x80", "expected_bit": 3 },
+    { "label": "max_signed_8", "width": 8, "value_hex": "0x7f", "expected_bit": 4 },
+    { "label": "near_all_ones_8", "width": 8, "value_hex": "0xfe", "expected_bit": 5 },
+    { "label": "power_of_two_16", "width": 16, "value_hex": "0x0010", "expected_bit": 6 },
+    { "label": "alternating_16", "width": 16, "value_hex": "0x5555", "expected_bit": 7 },
+    { "label": "ieee_subnormal_32", "width": 32, "value_hex": "0x00000001", "expected_bit": 8 },
+    { "label": "ieee_inf_64", "width": 64, "value_hex": "0x7ff0000000000000", "expected_bit": 9 },
+    { "label": "ieee_qnan_16", "width": 16, "value_hex": "0x7e00", "expected_bit": 10 },
+    { "label": "ieee_snan_32", "width": 32, "value_hex": "0x7f800001", "expected_bit": 11 },
+    { "label": "nan_boxed_f32_inf", "width": 64, "value_hex": "0xffffffff7f800000", "expected_bit": 9 },
+    { "label": "nan_boxed_f32_snan", "width": 64, "value_hex": "0xffffffff7f800001", "expected_bit": 11 }
+  ]
+}

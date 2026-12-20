@@ -1,5 +1,5 @@
 //! 常驻 fuzz 骨架：一次探索、corpus 认证、确定性批次与 v1 输出。
-mod balance;
+pub mod balance;
 mod campaign;
 mod classifier;
 mod corpus;
@@ -10,7 +10,7 @@ mod difftest;
 pub(crate) mod divefuzz;
 #[cfg(feature = "fuzz-drvfuzz")]
 pub(crate) mod drvfuzz;
-mod feedback;
+pub mod feedback;
 mod generation;
 #[cfg(feature = "fuzz-ablation")]
 pub mod generic_mut;
@@ -127,10 +127,11 @@ pub mod testcase;
 mod traits;
 
 pub use campaign::{
-    compute_vector_feedback_score, FeedbackScheduler, COMBINED_FEEDBACK_MULT_MAX, COMBINED_FEEDBACK_MULT_MIN,
+    compute_vector_feedback_score, recover_history, FeedbackRecord, FeedbackScheduler, Journal, PointTable,
+    RoundProgress, StopProgress, COMBINED_FEEDBACK_MULT_MAX, COMBINED_FEEDBACK_MULT_MIN,
 };
 pub use classifier::order_lazy_seed_paths_in_scope;
-pub use corpus::ClassIdentity;
+pub use corpus::{input_key_on_path, ClassIdentity, Directory};
 pub use data_diversity::{DataDiversityTracker, DataObservation};
 #[cfg(feature = "fuzz-divefuzz")]
 pub use divefuzz::DiveFuzzMode;
@@ -143,8 +144,10 @@ pub use mab::MabMode;
 #[cfg(feature = "fuzz-ablation")]
 pub use options::{AblationOptions, ShadowMode};
 pub use options::{KnownBugPolicy, Mode, Options, TargetScope};
+pub use oracle::ThreeWayOracle;
 pub use path_jump::PathJumpMode;
 pub use prior::{PriorTableMode, SemanticPriorClass, SemanticPriorTracker};
+pub use report::{next_sample_id, recorded_max_sample_id};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use sha2::{Digest, Sha256};

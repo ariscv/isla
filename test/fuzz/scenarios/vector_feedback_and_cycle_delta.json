@@ -1,0 +1,12 @@
+{
+  "name": "vector_feedback_and_cycle_delta",
+  "kind": "vector_feedback_and_cycle_delta",
+  "description": "Tests FeedbackState, FcovIsaTracker, PointCoverage, and PerfMetrics: HiFuzz dim_weights monotonic decay, UncoreIgnored & cycle noise zero-gain filtering, 2D combinatorial fcov_isa novelty after 1D saturation, passive Δcycle stall tiers with min_cycles refresh, and FcovData/DataDiversity mode isolation.",
+  "clause": "op_a",
+  "path_sig": 7,
+  "core_points": ["core.exu.u0", "core.exu.u1", "core.exu.u2", "core.exu.u3"],
+  "uncore_points": ["soc.uart.tx", "soc.uart.rx"],
+  "noise_counters": ["core.cpu_cycle", "core.exu.in_valid_0"],
+  "hazard_counter": "core.lsu.replay_stall",
+  "cycle_sequence": [100, 80, 100, 102, 140]
+}

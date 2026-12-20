@@ -126,19 +126,19 @@ fn round3(v: f64) -> f64 {
 /// 运行期 DUT 并行度守卫：仅在启动初期检查前 3 次有效长仿真（`wall >= 3.0s`）。
 /// 任意 1 次达标即认定仿真器为多核并行版，后续整场不再报错停机；若前 3 次全部偏低则立即报错终止。
 #[derive(Clone, Debug)]
-pub(super) struct DutCpuParallelismGuard {
+pub struct DutCpuParallelismGuard {
     min_cpu_percent: f64,
     checked_long_runs: usize,
     passed: bool,
 }
 
 impl DutCpuParallelismGuard {
-    pub(super) fn new(min_cpu_percent: f64) -> Self {
+    pub fn new(min_cpu_percent: f64) -> Self {
         assert!(min_cpu_percent.is_finite() && min_cpu_percent > 0.0, "min_cpu_percent 必须是大于 0 的有限浮点数");
         Self { min_cpu_percent, checked_long_runs: 0, passed: false }
     }
 
-    pub(super) fn observe(&mut self, wall_secs: f64, cpu_percent: Option<f64>) -> Result<(), String> {
+    pub fn observe(&mut self, wall_secs: f64, cpu_percent: Option<f64>) -> Result<(), String> {
         if self.passed || !wall_secs.is_finite() || wall_secs < MIN_CPU_GUARD_WALL_SECS {
             return Ok(());
         }
@@ -168,18 +168,18 @@ struct GateState {
 }
 
 /// 动态可调上限的并发许可门控；支持无锁抖动缩容与关闭/取消立即广播唤醒。
-pub(super) struct DynamicConcurrencyGate {
+pub struct DynamicConcurrencyGate {
     state: Mutex<GateState>,
     changed: Condvar,
 }
 
-pub(super) struct GatePermit {
+pub struct GatePermit {
     gate: Arc<DynamicConcurrencyGate>,
     released: bool,
 }
 
 impl DynamicConcurrencyGate {
-    pub(super) fn new(initial_limit: usize) -> Arc<Self> {
+    pub fn new(initial_limit: usize) -> Arc<Self> {
         assert!(initial_limit >= 1, "并发门控初始上限必须大于等于 1");
         Arc::new(Self {
             state: Mutex::new(GateState { limit: initial_limit, active: 0, closed: false }),
@@ -188,7 +188,7 @@ impl DynamicConcurrencyGate {
     }
 
     /// 阻塞获取一个活跃许可；门控关闭时立即返回 `None`。
-    pub(super) fn acquire(self: &Arc<Self>) -> Option<GatePermit> {
+    pub fn acquire(self: &Arc<Self>) -> Option<GatePermit> {
         let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
         while !state.closed && state.active >= state.limit {
             state = self.changed.wait(state).unwrap_or_else(|poison| poison.into_inner());
@@ -201,7 +201,7 @@ impl DynamicConcurrencyGate {
     }
 
     /// 动态调整并发上限；扩容时唤醒等待线程。
-    pub(super) fn set_limit(&self, new_limit: usize) {
+    pub fn set_limit(&self, new_limit: usize) {
         assert!(new_limit >= 1, "并发门控上限必须大于等于 1");
         let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
         if state.limit != new_limit {
@@ -214,7 +214,7 @@ impl DynamicConcurrencyGate {
     }
 
     /// 关闭门控并唤醒全部等待线程，确保停机/取消绝不死锁。
-    pub(super) fn close(&self) {
+    pub fn close(&self) {
         let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
         if !state.closed {
             state.closed = true;
@@ -222,12 +222,11 @@ impl DynamicConcurrencyGate {
         }
     }
 
-    pub(super) fn active(&self) -> usize {
+    pub fn active(&self) -> usize {
         self.state.lock().unwrap_or_else(|poison| poison.into_inner()).active
     }
 
-    #[cfg(test)]
-    pub(super) fn limit(&self) -> usize {
+    pub fn limit(&self) -> usize {
         self.state.lock().unwrap_or_else(|poison| poison.into_inner()).limit
     }
 }
@@ -235,7 +234,7 @@ impl DynamicConcurrencyGate {
 impl GatePermit {
     /// 若当前活跃数已超过缩容后的上限（或门控已关闭），原子释放本许可并返回 `true`。
     /// 保证缩容时恰好只有超额的线程让出上下文并休眠，其余线程保留热上下文。
-    pub(super) fn release_if_excess(&mut self) -> bool {
+    pub fn release_if_excess(&mut self) -> bool {
         if self.released {
             return true;
         }
@@ -263,7 +262,7 @@ impl Drop for GatePermit {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ControlMode {
+pub enum ControlMode {
     AutoBalance,
     Manual,
 }
@@ -324,27 +323,27 @@ fn parse_control_toml(content: &str) -> Result<ControlDirective, String> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct AutoBalanceSummary {
-    pub(super) mode: ControlMode,
-    pub(super) core_budget: usize,
-    pub(super) user_budget: usize,
-    pub(super) effective_budget: usize,
-    pub(super) actual_self_cores: Option<f64>,
-    pub(super) host_available_cores: Option<f64>,
-    pub(super) other_busy_cores: Option<f64>,
-    pub(super) final_producers: usize,
-    pub(super) final_workers: usize,
-    pub(super) rebalances: u64,
-    pub(super) hot_reloads: u64,
-    pub(super) ema_produce_ms: Option<f64>,
-    pub(super) ema_execute_ms: Option<f64>,
-    pub(super) ema_produce_cores: f64,
-    pub(super) ema_execute_cores: f64,
-    pub(super) min_cpu_percent: Option<f64>,
+pub struct AutoBalanceSummary {
+    pub mode: ControlMode,
+    pub core_budget: usize,
+    pub user_budget: usize,
+    pub effective_budget: usize,
+    pub actual_self_cores: Option<f64>,
+    pub host_available_cores: Option<f64>,
+    pub other_busy_cores: Option<f64>,
+    pub final_producers: usize,
+    pub final_workers: usize,
+    pub rebalances: u64,
+    pub hot_reloads: u64,
+    pub ema_produce_ms: Option<f64>,
+    pub ema_execute_ms: Option<f64>,
+    pub ema_produce_cores: f64,
+    pub ema_execute_cores: f64,
+    pub min_cpu_percent: Option<f64>,
 }
 
 impl AutoBalanceSummary {
-    pub(super) fn to_json(&self) -> Value {
+    pub fn to_json(&self) -> Value {
         let mut obj = json!({
             "mode": self.mode.as_str(),
             "core_budget": self.core_budget,
@@ -371,7 +370,7 @@ impl AutoBalanceSummary {
 
 /// 纯控制逻辑：外圈主动封顶与宿主机负载观测 + 内圈 EMA 耗时与名义核数供需匹配 + 队列背压微调 + 手动覆盖切换。
 #[derive(Debug)]
-pub(super) struct BalancerCore {
+pub struct BalancerCore {
     mode: ControlMode,
     user_budget: usize,
     effective_budget: usize,
@@ -447,7 +446,7 @@ impl BalancerCore {
         Self::new_auto(core_budget, None, None, None)
     }
 
-    pub(super) fn new_auto(
+    pub fn new_auto(
         core_budget: usize,
         min_cpu_percent: Option<f64>,
         initial_producers: Option<usize>,
@@ -491,7 +490,7 @@ impl BalancerCore {
         }
     }
 
-    pub(super) fn new_manual(producers: usize, workers: usize, min_cpu_percent: Option<f64>) -> Self {
+    pub fn new_manual(producers: usize, workers: usize, min_cpu_percent: Option<f64>) -> Self {
         assert!(producers >= 1 && workers >= 1, "手动模式 producers 和 workers 必须大于等于 1");
         let budget = producers + workers;
         Self {
@@ -515,16 +514,15 @@ impl BalancerCore {
         }
     }
 
-    pub(super) fn target_producers(&self) -> usize {
+    pub fn target_producers(&self) -> usize {
         self.target_producers
     }
 
-    pub(super) fn target_workers(&self) -> usize {
+    pub fn target_workers(&self) -> usize {
         self.target_workers
     }
 
-    #[cfg(test)]
-    pub(super) fn effective_budget(&self) -> usize {
+    pub fn effective_budget(&self) -> usize {
         self.effective_budget
     }
 
@@ -541,7 +539,7 @@ impl BalancerCore {
 
     /// 外圈宿主机负载观测：记录全机剩余核数 EMA、其他进程占核数与本任务实际抢到的核数供可观测追溯。
     /// 非退让策略下 `effective_budget` 始终保持为 `user_budget`，绝不因其他进程抢占而收缩自饿死。
-    pub(super) fn record_host_sample(&mut self, total_cpus: usize, total_busy_cores: f64, self_busy_cores: f64) {
+    pub fn record_host_sample(&mut self, total_cpus: usize, total_busy_cores: f64, self_busy_cores: f64) {
         if total_cpus == 0 || !total_busy_cores.is_finite() || !self_busy_cores.is_finite() {
             return;
         }
@@ -560,7 +558,7 @@ impl BalancerCore {
         self.ema_host_available_cores = Some(ema_avail);
     }
 
-    pub(super) fn record_produce_waste(&mut self, elapsed_secs: f64) {
+    pub fn record_produce_waste(&mut self, elapsed_secs: f64) {
         if elapsed_secs.is_finite() && elapsed_secs > 0.0 {
             self.pending_produce_secs += elapsed_secs;
         }
@@ -576,7 +574,7 @@ impl BalancerCore {
         self.record_produce_with_cores(elapsed_secs, None, ready_queue, idle_workers)
     }
 
-    pub(super) fn record_produce_with_cores(
+    pub fn record_produce_with_cores(
         &mut self,
         elapsed_secs: f64,
         obs_cores: Option<f64>,
@@ -603,7 +601,7 @@ impl BalancerCore {
         self.record_execute_with_cores(elapsed_secs, None, ready_queue, idle_workers)
     }
 
-    pub(super) fn record_execute_with_cores(
+    pub fn record_execute_with_cores(
         &mut self,
         elapsed_secs: f64,
         obs_cores: Option<f64>,
@@ -700,7 +698,7 @@ impl BalancerCore {
         Some((self.target_producers, self.target_workers))
     }
 
-    pub(super) fn summary(&self) -> AutoBalanceSummary {
+    pub fn summary(&self) -> AutoBalanceSummary {
         AutoBalanceSummary {
             mode: self.mode,
             core_budget: self.user_budget,
@@ -854,7 +852,7 @@ fn log_autobalance(snap: AutoBalanceLogSnapshot) {
 }
 
 /// 线程安全的双层动态核数协调器，持有两侧并发门控、消费线程扩容唤醒、宿主机负载采样与热重载监听。
-pub(super) struct AutoBalancer {
+pub struct AutoBalancer {
     core: Mutex<BalancerCore>,
     pending_produce_nanos: AtomicU64,
     watcher: Mutex<Option<ControlWatcher>>,
@@ -868,7 +866,7 @@ pub(super) struct AutoBalancer {
 }
 
 impl AutoBalancer {
-    pub(super) fn new_auto(
+    pub fn new_auto(
         core_budget: usize,
         min_cpu_percent: Option<f64>,
         initial_producers: Option<usize>,
@@ -886,7 +884,7 @@ impl AutoBalancer {
         Self::new_auto(core_budget, None, None, None, control_file)
     }
 
-    pub(super) fn new_manual(
+    pub fn new_manual(
         producers: usize,
         workers: usize,
         min_cpu_percent: Option<f64>,
@@ -926,11 +924,11 @@ impl AutoBalancer {
         }
     }
 
-    pub(super) fn producer_gate(&self) -> Arc<DynamicConcurrencyGate> {
+    pub fn producer_gate(&self) -> Arc<DynamicConcurrencyGate> {
         Arc::clone(&self.producer_gate)
     }
 
-    pub(super) fn worker_gate(&self) -> Arc<DynamicConcurrencyGate> {
+    pub fn worker_gate(&self) -> Arc<DynamicConcurrencyGate> {
         Arc::clone(&self.worker_gate)
     }
 
@@ -942,11 +940,11 @@ impl AutoBalancer {
         &self.producer_spawn_rx
     }
 
-    pub(super) fn target_producers(&self) -> usize {
+    pub fn target_producers(&self) -> usize {
         self.core.lock().unwrap_or_else(|poison| poison.into_inner()).target_producers()
     }
 
-    pub(super) fn target_workers(&self) -> usize {
+    pub fn target_workers(&self) -> usize {
         self.core.lock().unwrap_or_else(|poison| poison.into_inner()).target_workers()
     }
 
@@ -989,7 +987,7 @@ impl AutoBalancer {
     }
 
     /// 检查控制文件 `mtime` 并在变化时热重载；`force = false` 时顺带按 `HOST_POLL_INTERVAL` 周期采样宿主机负载。
-    pub(super) fn poll_control_file(&self, force: bool) -> bool {
+    pub fn poll_control_file(&self, force: bool) -> bool {
         if !force {
             self.poll_host_load();
         }
