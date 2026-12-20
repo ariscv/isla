@@ -332,12 +332,13 @@ pub(crate) fn pmp_allows_m_instruction_fetch(
         .unwrap_or(true)
 }
 
-pub(crate) fn pmp_allows_m_harness_fetch(
+fn pmp_allows_m_harness_access(
     entries: &[PmpEntry],
     address_bits: u8,
     grain: u8,
     start: u64,
     end: u64,
+    required_perm: u8,
 ) -> bool {
     let start = u128::from(start);
     let end = u128::from(end);
@@ -345,11 +346,11 @@ pub(crate) fn pmp_allows_m_harness_fetch(
         if let Some((begin, range_end)) = pmp_range(entries, index, address_bits, grain) {
             if start < range_end && end > begin {
                 let cfg = entries[index].cfg;
-                if cfg & 0x80 != 0 && (start < begin || end > range_end || cfg & 7 != 7) {
+                if cfg & 0x80 != 0 && (start < begin || end > range_end || cfg & required_perm != required_perm) {
                     return false;
                 }
-                // 只有已锁定(L=1)且允许 R+X 的完整覆盖条目才能在 trap_handler 执行 pmp_clear 后继续遮挡后续条目；
-                // 未锁定(L=0)条目会在 pmp_clear 写 0 时失效，必须继续检查其后可能暴露出来的 L=1 条目，避免锁死测试桩代码页。
+                // 只有已锁定(L=1)且满足所需权限的完整覆盖条目才能在 trap_handler 执行 pmp_clear 后继续遮挡后续条目；
+                // 未锁定(L=0)条目会在 pmp_clear 写 0 时失效，必须继续检查其后可能暴露出来的 L=1 条目。
                 if cfg & 0x80 != 0 && start >= begin && end <= range_end {
                     return true;
                 }
@@ -357,6 +358,28 @@ pub(crate) fn pmp_allows_m_harness_fetch(
         }
     }
     true
+}
+
+pub(crate) fn pmp_allows_m_harness_fetch(
+    entries: &[PmpEntry],
+    address_bits: u8,
+    grain: u8,
+    start: u64,
+    end: u64,
+) -> bool {
+    pmp_allows_m_harness_access(entries, address_bits, grain, start, end, 7)
+}
+
+/// 检查 M 态测试桩后态取证读是否被已锁定(L=1) PMP 条目阻止：
+/// L=1 条目只需具备读权限（R=1，即 `cfg & 1 != 0`），不要求 W 或 X；未锁定条目 M 态默认放行。
+pub(crate) fn pmp_allows_m_harness_read(
+    entries: &[PmpEntry],
+    address_bits: u8,
+    grain: u8,
+    start: u64,
+    end: u64,
+) -> bool {
+    pmp_allows_m_harness_access(entries, address_bits, grain, start, end, 1)
 }
 
 pub(crate) fn bit_text(value: &Value, width: usize) -> Result<&str, String> {

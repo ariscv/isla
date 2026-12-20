@@ -5,8 +5,9 @@ use crate::isarch::isa::{
         fuzz_support::{misa_extension, uses_float},
         sample::{
             bits, check_harness_controls, csr_value, effective_data_privilege, integer, is_canonical,
-            leaf_physical_address, pmp_allows_m_harness_fetch, pmp_allows_m_instruction_fetch, pmp_allows_s_access,
-            pmp_allows_s_instruction_fetch, pte_address, pte_ppn, register_index, CSR_REGISTERS,
+            leaf_physical_address, pmp_allows_m_harness_fetch, pmp_allows_m_harness_read,
+            pmp_allows_m_instruction_fetch, pmp_allows_s_access, pmp_allows_s_instruction_fetch, pte_address, pte_ppn,
+            register_index, CSR_REGISTERS,
         },
         vector::{poststate_elements, uses_vector, vector_bytes, VectorCheck},
         EntryMode, Pmp, RiscvPte,
@@ -184,59 +185,132 @@ fn can_install_permissive_pmp(case: &GeneratedCase) -> bool {
         && allows_access_fault
 }
 
-// S 态的取指窗口使用恒等映射，保留样本已有的高层指针。
+/// 当启用分页（`satp.MODE != 0`）时，确定测试桩取指窗口需要服务于哪一非 M 特权级。
+/// RISC-V 规范禁止 S 态取指 `U=1` 页、禁止 U 态取指 `U=0` 页，若同一条样本同时需要 S 态和 U 态
+/// 从测试桩窗口取指则清晰拒绝。
+fn paged_fetch_privilege(case: &GeneratedCase, mode: EntryMode) -> Result<Option<Privilege>, CaseGenerationError> {
+    let sys = case.riscv();
+    if sys.satp >> 60 == 0 {
+        return Ok(None);
+    }
+    let source_priv = payload_privilege(case, mode);
+    let uses_mret = source_priv != Privilege::Machine;
+    let mprv_proxy = sys.privilege != Privilege::Machine && !uses_mret;
+    let entry_priv = (source_priv != Privilege::Machine).then_some(source_priv);
+    let exit_priv = match case.expected {
+        ExpectedOutcome::Retired { post_privilege, .. } if !mprv_proxy && post_privilege != Privilege::Machine => {
+            Some(post_privilege)
+        }
+        _ => None,
+    };
+    match (entry_priv, exit_priv) {
+        (None, None) => Ok(None),
+        (Some(p), None) | (None, Some(p)) => Ok(Some(p)),
+        (Some(a), Some(b)) if a == b => Ok(Some(a)),
+        (Some(_), Some(_)) => Err(CaseGenerationError::UnobservableState("分页下跨 S/U 态测试桩取指映射".into())),
+    }
+}
+
+// S/U 态的取指窗口使用恒等映射：沿样本已有的非叶 PTE 逐级下钻（Sv48: L3->L2->L1->L0；
+// Sv39: L2->L1->L0），在空闲槽位按 1GiB / 2MiB / 4KiB 粒度填入叶 PTE（S 态 U=0 即 0xcb，
+// U 态 U=1 即 0xdb），精准避让求解器求出的页表项与样本内存。
 fn map_instruction_window(
     case: &GeneratedCase,
     writes: &mut Vec<MemoryWrite>,
     pmp: Option<&Pmp>,
+    fetch_privilege: Privilege,
 ) -> Result<(), CaseGenerationError> {
     let sys = case.riscv();
     let [start, end] = sys.replay.harness.reserved;
-    let page = start & !((1 << 30) - 1);
     let levels = if sys.satp >> 60 == 8 { 3 } else { 4 };
     let paging = sys.replay.paging.as_ref().expect("分页能力已检查");
-    let error = || CaseGenerationError::UnobservableState("S 态测试桩取指映射".into());
-    if end - 1 - page >= 1 << 30 || !is_canonical(start, 12 + 9 * levels) {
+    let leaf_flags = match fetch_privilege {
+        Privilege::Supervisor => 0xcb,
+        Privilege::User => 0xdb,
+        Privilege::Machine => unreachable!("M 态取指无需分页映射"),
+    };
+    let error = || {
+        let label = match fetch_privilege {
+            Privilege::Supervisor => "S 态测试桩取指映射",
+            Privilege::User => "U 态测试桩取指映射",
+            Privilege::Machine => unreachable!(),
+        };
+        CaseGenerationError::UnobservableState(label.into())
+    };
+    if start >= end || !is_canonical(start, 12 + 9 * levels) || !is_canonical(end - 1, 12 + 9 * levels) {
         return Err(error());
     }
-    let mut table = (sys.satp & ((1 << 44) - 1)) << 12;
-    for level in (2..levels).rev() {
-        let address = pte_address(table, start, level);
-        if !sys.replay.ram(address)
-            || pmp.is_some_and(|pmp| !pmp_allows_s_access(&sys.pmp_entries, pmp.address_bits, pmp.grain, address, 8, 1))
-        {
-            return Err(error());
-        }
-        if let Some(word) = writes.iter().find(|word| word.address == address) {
-            let pte = RiscvPte { bits: word.value };
-            if level == 2 || paging.pte_kind(&pte, level, sys.menvcfg) != (false, true) {
+    let root_table = (sys.satp & ((1 << 44) - 1)) << 12;
+    let mut used_tables = vec![root_table];
+    let first_page = start & !0xfff;
+    for va in (first_page..end).step_by(4096) {
+        let mut table = root_table;
+        for level in (0..levels).rev() {
+            let address = pte_address(table, va, level);
+            if !sys.replay.ram(address)
+                || pmp.is_some_and(|pmp| {
+                    !pmp_allows_s_access(&sys.pmp_entries, pmp.address_bits, pmp.grain, address, 8, 1)
+                })
+            {
                 return Err(error());
             }
-            table = pte_ppn(&pte) << 12;
-            continue;
-        }
-        let value = if level == 2 {
-            RiscvPte::new(page >> 12, 0xcb).bits
-        } else {
+            if let Some(word) = writes.iter().find(|word| word.address == address) {
+                let pte = RiscvPte { bits: word.value };
+                let (invalid, nonleaf) = paging.pte_kind(&pte, level, sys.menvcfg);
+                if invalid {
+                    return Err(error());
+                }
+                if nonleaf {
+                    if level == 0 {
+                        return Err(error());
+                    }
+                    table = pte_ppn(&pte) << 12;
+                    if !used_tables.contains(&table) {
+                        used_tables.push(table);
+                    }
+                    continue;
+                }
+                let user = pte.bits & (1 << 4) != 0;
+                let accessed = pte.bits & (1 << 6) != 0;
+                if pte.has_execute()
+                    && user == (fetch_privilege == Privilege::User)
+                    && accessed
+                    && leaf_physical_address(&pte, va, level) == Some(va)
+                {
+                    break;
+                }
+                return Err(error());
+            }
+            if level <= 2 {
+                let shift = 12 + 9 * level;
+                let page_base = va & !((1u64 << shift) - 1);
+                let value = RiscvPte::new(page_base >> 12, leaf_flags).bits;
+                writes.push(MemoryWrite { address, value, expected_value: value });
+                break;
+            }
             let next = sys
                 .replay
                 .regions
                 .iter()
                 .filter(|region| region.is_ram())
                 .flat_map(|region| {
-                    let start = region.base.max(end).saturating_add(4095) & !0xfff;
-                    (start..region.base.saturating_add(region.size)).step_by(4096)
+                    let first = region.base.saturating_add(4095) & !0xfff;
+                    (first..region.base.saturating_add(region.size)).step_by(4096)
                 })
                 .find(|&page| {
-                    page != table
+                    !used_tables.contains(&page)
                         && sys.replay.ram_range(page, 4096)
+                        && pmp.is_none_or(|pmp| {
+                            pmp_allows_s_access(&sys.pmp_entries, pmp.address_bits, pmp.grain, page, 4096, 1)
+                        })
                         && !writes.iter().any(|word| word.address & !0xfff == page)
                 })
                 .ok_or_else(error)?;
+            used_tables.push(next);
+            let value = RiscvPte::new(next >> 12, 1).bits;
+            writes.push(MemoryWrite { address, value, expected_value: value });
             table = next;
-            RiscvPte::new(next >> 12, 1).bits
-        };
-        writes.push(MemoryWrite { address, value, expected_value: value });
+        }
     }
     Ok(())
 }
@@ -283,12 +357,8 @@ fn prepare_memory(
     let mut writes = case.memory_writes.clone();
     // 页表遍历和跳转落点必须按测试桩实际安装的权限检查，ELF 校验也走此路径。
     let pmp = sys.replay.pmp.as_ref().filter(|_| !can_install_permissive_pmp(case));
-    if sys.satp >> 60 != 0
-        && (payload_privilege(case, mode) != Privilege::Machine
-            || sys.privilege == Privilege::Machine
-                && matches!(case.expected, ExpectedOutcome::Retired { post_privilege: Privilege::Supervisor, .. }))
-    {
-        map_instruction_window(case, &mut writes, pmp)?;
+    if let Some(fetch_privilege) = paged_fetch_privilege(case, mode)? {
+        map_instruction_window(case, &mut writes, pmp, fetch_privilege)?;
     }
     let landing = branch_landing(case, &writes, pmp)?;
     let untaken_shadow = if landing.is_none() { untaken_shadow_landing(case, &writes, pmp) } else { None };
@@ -610,11 +680,6 @@ pub(in crate::isarch::fuzz) fn prepare(
     if sys.satp >> 60 != 0 && (sys.replay.paging.is_none() || !matches!(sys.satp >> 60, 8 | 9)) {
         return Err(unobservable("分页模式"));
     }
-    if sys.satp >> 60 != 0
-        && ((uses_mret && sys.privilege == Privilege::User) || (!mprv_proxy && post_privilege == Privilege::User))
-    {
-        return Err(unobservable("分页下的 U 态取指映射"));
-    }
     let [start, end] = sys.replay.harness.reserved;
     if sys.pc < start || sys.pc >= end || sys.pc - start > 0xffffe {
         return Err(unobservable("测试桩入口跳转距离"));
@@ -635,7 +700,7 @@ pub(in crate::isarch::fuzz) fn prepare(
         }
         for word in &case.memory_writes {
             if !sys.pmp_entries.is_empty()
-                && !pmp_allows_m_harness_fetch(
+                && !pmp_allows_m_harness_read(
                     &sys.pmp_entries,
                     pmp.address_bits,
                     pmp.grain,
@@ -1596,6 +1661,122 @@ mod tests {
         let case = platform.isa().generate_case(&sample).unwrap();
         let harness = prepare(&case, EntryMode::Mprv, None, true).unwrap();
         assert!(harness.checks.contains("csrr t1, 0x105\n    li t2, 0x8000100c\n    bne t1, t2, fail_csr"));
+    }
+
+    #[test]
+    fn locked_pmp_read_or_rw_allows_post_memory_read_and_no_read_rejects() {
+        use crate::isarch::isa::riscv::PmpEntry;
+
+        // NAPOT 编码：base 对齐 1MiB (size = 0x10_0000) -> addr = (base >> 2) | ((size >> 3) - 1)
+        let napot_1m = |base: u64| (base >> 2) | ((0x10_0000u64 >> 3) - 1);
+        let harness_entry = PmpEntry { address: napot_1m(0x8000_0000), cfg: 0x9f }; // L=1, NAPOT, R|W|X
+
+        for (data_cfg, should_pass) in [
+            (0x99u8, true),  // L=1, NAPOT, R=1, W=0, X=0（只读锁定）
+            (0x9bu8, true),  // L=1, NAPOT, R=1, W=1, X=0（读写锁定）
+            (0x98u8, false), // L=1, NAPOT, R=0, W=0, X=0（无读权限）
+        ] {
+            let mut case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0x0000_0013u32.to_le_bytes());
+            case.memory_writes.push(MemoryWrite {
+                address: 0x8010_0000,
+                value: 0x1122_3344_5566_7788,
+                expected_value: 0x1122_3344_5566_7788,
+            });
+            case.riscv_mut().pmp_entries =
+                vec![harness_entry, PmpEntry { address: napot_1m(0x8010_0000), cfg: data_cfg }];
+            let result = prepare(&case, EntryMode::Mprv, None, true);
+            if should_pass {
+                assert!(result.is_ok(), "data_cfg={data_cfg:#x} 应允许 M 态后态取证读");
+            } else {
+                assert_eq!(
+                    result.err(),
+                    Some(CaseGenerationError::UnobservableState("锁定 PMP 阻止内存后态取证".into()))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn s_mode_paging_drills_down_past_solver_l2_and_l1_ptes() {
+        let mut case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0x0000_0013u32.to_le_bytes());
+        let root_table = 0x8020_0000u64;
+        let l1_table = 0x8020_1000u64;
+        let l0_table = 0x8020_2000u64;
+        let [start, end] = case.riscv().replay.harness.reserved;
+
+        // 构造 Sv39 页表：L2[2] -> l1_table，L1[0] -> l0_table，L0[256]（0x8010_0000 数据页，位于 reserved 之外但在同一 2MiB 块内）由求解器占用。
+        let l2_slot = pte_address(root_table, start, 2);
+        let l1_slot = pte_address(l1_table, start, 1);
+        let solver_data_l0_slot = pte_address(l0_table, 0x8010_0000, 0);
+        let l2_pte = RiscvPte::new(l1_table >> 12, 0x01).bits;
+        let l1_pte = RiscvPte::new(l0_table >> 12, 0x01).bits;
+        let solver_data_pte = RiscvPte::new(0x8010_0000 >> 12, 0xc7).bits; // V|R|W|A|D
+
+        case.riscv_mut().privilege = Privilege::Supervisor;
+        case.riscv_mut().satp = (8u64 << 60) | (root_table >> 12);
+        case.expected = ExpectedOutcome::Retired {
+            next_pc: case.riscv().pc + 4,
+            post_privilege: Privilege::Supervisor,
+            checks: Default::default(),
+        };
+        case.memory_writes = vec![
+            MemoryWrite { address: l2_slot, value: l2_pte, expected_value: l2_pte },
+            MemoryWrite { address: l1_slot, value: l1_pte, expected_value: l1_pte },
+            MemoryWrite { address: solver_data_l0_slot, value: solver_data_pte, expected_value: solver_data_pte },
+        ];
+
+        let (writes, _, _) = prepare_memory(&case, EntryMode::Mprv).unwrap();
+        // 求解器原有 3 条 PTE 必须原封不动保留。
+        assert_eq!(writes.iter().find(|w| w.address == l2_slot).unwrap().value, l2_pte);
+        assert_eq!(writes.iter().find(|w| w.address == l1_slot).unwrap().value, l1_pte);
+        assert_eq!(writes.iter().find(|w| w.address == solver_data_l0_slot).unwrap().value, solver_data_pte);
+        // reserved 的每个 4KiB 页都在 l0_table 中填入 S 态叶 PTE（U=0 -> 0xcb）。
+        for va in ((start & !0xfff)..end).step_by(4096) {
+            let slot = pte_address(l0_table, va, 0);
+            let expected = RiscvPte::new(va >> 12, 0xcb).bits;
+            assert_eq!(writes.iter().find(|w| w.address == slot).unwrap().value, expected);
+        }
+        assert!(prepare(&case, EntryMode::Mprv, None, true).is_ok());
+    }
+
+    #[test]
+    fn u_mode_paging_maps_harness_with_u_bit_and_preserves_solver_ptes() {
+        let mut case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0x0000_0013u32.to_le_bytes());
+        let root_table = 0x8010_0000u64;
+        let l1_table = 0x8010_1000u64;
+        let [start, _end] = case.riscv().replay.harness.reserved;
+
+        // 构造 Sv39 页表：L2[2] -> l1_table，L1[1]（0x8020_0000）被求解器数据叶 PTE 占用。
+        let l2_slot = pte_address(root_table, start, 2);
+        let solver_l1_slot = pte_address(l1_table, 0x8020_0000, 1);
+        let l2_pte = RiscvPte::new(l1_table >> 12, 0x01).bits;
+        let solver_l1_pte = RiscvPte::new(0x8020_0000 >> 12, 0xd7).bits; // V|R|W|U|A|D
+
+        case.riscv_mut().privilege = Privilege::User;
+        case.riscv_mut().satp = (8u64 << 60) | (root_table >> 12);
+        case.expected = ExpectedOutcome::Retired {
+            next_pc: case.riscv().pc + 4,
+            post_privilege: Privilege::User,
+            checks: Default::default(),
+        };
+        case.memory_writes = vec![
+            MemoryWrite { address: l2_slot, value: l2_pte, expected_value: l2_pte },
+            MemoryWrite { address: solver_l1_slot, value: solver_l1_pte, expected_value: solver_l1_pte },
+        ];
+
+        let (writes, _, _) = prepare_memory(&case, EntryMode::Mprv).unwrap();
+        let harness_l1_slot = pte_address(l1_table, start, 1);
+        let expected_u_leaf = RiscvPte::new((start & !((1 << 21) - 1)) >> 12, 0xdb).bits;
+        assert_eq!(writes.iter().find(|w| w.address == harness_l1_slot).unwrap().value, expected_u_leaf);
+        assert_eq!(writes.iter().find(|w| w.address == solver_l1_slot).unwrap().value, solver_l1_pte);
+        assert!(prepare(&case, EntryMode::Mprv, None, true).is_ok());
+
+        // 若同一条样本同时需要 S 态和 U 态取指（如 S 态入口退休到 U 态），必须清晰拒绝。
+        case.riscv_mut().privilege = Privilege::Supervisor;
+        assert_eq!(
+            prepare(&case, EntryMode::Mprv, None, true).err(),
+            Some(CaseGenerationError::UnobservableState("分页下跨 S/U 态测试桩取指映射".into()))
+        );
     }
 }
 

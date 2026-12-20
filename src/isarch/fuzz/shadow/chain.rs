@@ -830,21 +830,17 @@ fn solve_next_step<B: BV>(
             // 4. 约束活跃访存事件落在平台共同 RAM 内，且禁止覆盖保留区与整条链载荷代码区。
             let mem_events = resident.path.active_memory_events();
             let code_end = state.start_pc.saturating_add(max_chain_bytes);
-            let ram_bounds = isa.chain_ram_bounds();
-            for (addr_exp, commit, count, is_write) in &mem_events {
-                if let Some(bounds) = ram_bounds {
-                    solver.assert(crate::isarch::path_cache::ram_bound_assertion(addr_exp, commit, *count, bounds));
-                }
-                if *is_write {
-                    let end_addr =
-                        Exp::Bvadd(Box::new(addr_exp.clone()), Box::new(Exp::Bits64(B64::new(u64::from(*count), 64))));
-                    let overlaps = Exp::And(
-                        Box::new(Exp::Bvult(Box::new(addr_exp.clone()), Box::new(Exp::Bits64(B64::new(code_end, 64))))),
-                        Box::new(Exp::Bvugt(Box::new(end_addr), Box::new(Exp::Bits64(B64::new(state.start_pc, 64))))),
-                    );
-                    solver.assert(Exp::Or(
-                        Box::new(Exp::Not(Box::new(commit.clone()))),
-                        Box::new(Exp::Not(Box::new(overlaps))),
+            let mut layout = isa.memory_layout_constraint().unwrap_or_default();
+            if state.start_pc < code_end {
+                layout.read_only_ranges.push((state.start_pc, code_end));
+            }
+            if !layout.allowed_ram_ranges.is_empty()
+                || !layout.read_only_ranges.is_empty()
+                || !layout.excluded_ranges.is_empty()
+            {
+                for (addr_exp, commit, count, is_write) in &mem_events {
+                    solver.assert(crate::isarch::path_cache::memory_layout_assertions(
+                        addr_exp, commit, *count, *is_write, &layout,
                     ));
                 }
             }
