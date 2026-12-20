@@ -800,20 +800,25 @@ mod tests {
         let guard = solver.declare_const(Ty::Bool, info);
         let bits = |n| Exp::Bits64(B64::new(n, 8));
         let value = solver.define_const(bits(1), info);
-        let joined = Exp::Ite(Box::new(Exp::Var(guard)), Box::new(Exp::Var(value)), Box::new(bits(2)));
+        let [before, after] = std::array::from_fn(|_| solver.declare_const(Ty::Bool, info));
+        // 每层都依赖当前绑定，八层使等式自身达到登记门槛。重复同一守卫便于精确核对残余。
+        let joined = (0..8)
+            .fold(Exp::Var(value), |arm, _| Exp::Ite(Box::new(Exp::Var(guard)), Box::new(arm), Box::new(bits(2))));
         let predicate = Exp::Eq(Box::new(joined), Box::new(bits(0)));
-        let prefix = shared_choice_predicate(&ctx, 16);
-        let check = |solver: &Solver<'_, B64>| {
-            let mut result = prefix.mk_and(&solver.translate_exp(&predicate));
-            let truth = result.structural_bool();
-            (truth, result.z3_ast == solver.translate_exp(&Exp::Var(guard)).z3_ast)
+        let check = |solver: &Solver<'_, B64>, outer, expected, comparisons| {
+            let mut result = solver.translate_exp(&outer).mk_and(&solver.translate_exp(&predicate));
+            let residual = solver.translate_exp(&expected);
+            assert_eq!(result.structural_bool(), residual.get_bool_value());
+            assert_eq!(result.z3_ast, residual.z3_ast);
+            assert_eq!(rewrite::choice::CHOICE_COMPARISONS.get(), comparisons);
         };
-        assert_eq!(check(&solver), (Some(false), false));
+        check(&solver, Exp::Var(before), Exp::Bool(false), 10);
         let tx = solver.start_transaction_with_guard(Some(Exp::Var(guard)));
         solver.add(Def::DefineConst(value, bits(0)));
-        assert_eq!(check(&solver), (None, true));
+        check(&solver, Exp::Bool(true), Exp::Var(guard), 10);
         solver.rollback_transaction(tx);
-        assert_eq!(check(&solver), (Some(false), false));
+        // 更换外层守卫，整根结构布尔缓存无法命中，只有恢复的等式可以复用。
+        check(&solver, Exp::Var(after), Exp::Bool(false), 0);
     }
 
     #[test]
