@@ -155,7 +155,12 @@ fn 超宽地址跨排除边界的读写必须保持完整候选域和事件地�
                     LocalFrame::new(test_name(25), &[], &Ty::Unit, None, Box::leak(instrs.into_boxed_slice()));
                 frame.vars_mut().insert(a, UVal::Init(Val::Symbolic(address)));
                 frame.vars_mut().insert(n, UVal::Init(Val::Symbolic(length)));
-                frame.memory_mut().add_symbolic_code_region(0..32);
+                // 写入只测试排除边界，不能让只读代码区先排除全部写候选。
+                if write {
+                    frame.memory_mut().add_symbolic_region(0..32);
+                } else {
+                    frame.memory_mut().add_symbolic_code_region(0..32);
+                }
                 frame.memory_mut().add_excluded_region(8..16);
                 let state = TaskState::new();
                 let out = Arc::new(Mutex::new(BTreeSet::new()));
