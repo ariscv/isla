@@ -126,16 +126,21 @@ fn pma_regions_list_value<B: BV>(
     }
     let mut items = Vec::with_capacity(regions.len());
     for (region, size_value) in regions.iter().zip(size_values) {
+        // 凡 forbidden（含 attr="forbidden"/"excluded" 与 backing="denied"），在 zpma_regions 侧一律注入
+        // 全放行属性，确保 zpmaCheck 不抢先产生 Access/Alignment Fault，交由 SeqMemory 的 Region::Excluded
+        // 立即判死为 UNSAT。
+        let effective_attributes =
+            if region.forbidden { PmaAttributes::permissive_for_excluded() } else { region.attributes.clone() };
         let mut fields = StructFields::with_capacity(struct_def.len());
         for (field_name, field_ty) in struct_def {
             let field = zencode::decode(symtab.to_str(*field_name));
             let value = match (field.as_str(), field_ty) {
                 ("attributes", Ty::Struct(pma_struct_name)) => {
-                    pma_attributes_value(&region.attributes, *pma_struct_name, symtab, type_info)?
+                    pma_attributes_value(&effective_attributes, *pma_struct_name, symtab, type_info)?
                 }
                 ("base", Ty::Bits(64)) => Val::Bits(B::new(region.base, 64)),
                 ("size", Ty::Bits(64)) => size_value.clone(),
-                ("include_in_device_tree", Ty::Bool) => Val::Bool(region.attributes.include_in_device_tree),
+                ("include_in_device_tree", Ty::Bool) => Val::Bool(effective_attributes.include_in_device_tree),
                 _ => {
                     return Err(format!(
                         "zPMA_Region 字段 {}（类型 {:?}）无法从 [[pma_regions]] 配置映射",

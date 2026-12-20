@@ -108,6 +108,26 @@ impl PmaAttributes {
         self.atomic_support >= required
     }
 
+    /// `forbidden`/`excluded`（以及 `backing = "denied"`）写入 `zpma_regions` 时使用的全放行属性：
+    /// 确保 Sail 的 `zpmaCheck` 不因权限、非对齐、AMO 或 `cbo.zero` 抢先 trap，让访存抵达
+    /// `SeqMemory` 时立即由 `Region::Excluded` 判死为 UNSAT。
+    pub fn permissive_for_excluded() -> PmaAttributes {
+        PmaAttributes {
+            readable: true,
+            writable: true,
+            executable: true,
+            cacheable: true,
+            coherent: true,
+            read_idempotent: true,
+            write_idempotent: true,
+            supports_cbo_zzero: true,
+            misaligned_fault: PmaMisalignedFault::NoFault,
+            reservability: PmaReservability::Eventual,
+            atomic_support: PmaAtomicSupport::CasQ,
+            include_in_device_tree: false,
+        }
+    }
+
     /// attr 别名底座。ram/mmio 镜像 IR 固化 zpma_regions 默认 region 的属性，
     /// rom/hole 取最保守值（rom 只读；hole 全 false）。
     fn from_alias(alias: &str) -> Option<PmaAttributes> {
@@ -154,6 +174,24 @@ impl PmaAttributes {
                 atomic_support: PmaAtomicSupport::CasQ,
                 include_in_device_tree: false,
             },
+            "code" => PmaAttributes {
+                readable: true,
+                writable: false,
+                executable: true,
+                cacheable: true,
+                coherent: true,
+                read_idempotent: true,
+                write_idempotent: false,
+                supports_cbo_zzero: false,
+                misaligned_fault: PmaMisalignedFault::NoFault,
+                reservability: PmaReservability::None,
+                atomic_support: PmaAtomicSupport::None,
+                include_in_device_tree: true,
+            },
+            // forbidden/excluded 语义为“在 SMT 求解空间直接排除（UNSAT），不产生任何行为（包括 Access Fault）”。
+            // 因为 Sail 的 zpmaCheck 先于内存访问（Region::Excluded）执行，这里在 zpma_regions 侧放行权限，
+            // 让访存抵达 SeqMemory 时立即由 Region::Excluded 判死为 UNSAT，避免 zpmaCheck 抢先产出 Access Fault 路径。
+            "forbidden" | "excluded" => Self::permissive_for_excluded(),
             "hole" => PmaAttributes {
                 readable: false,
                 writable: false,
@@ -203,6 +241,8 @@ pub struct PmaRegionConfig {
     /// 平台 atomic 位；声明后映射到 AMO 权限和 LR/SC 权限。
     pub atomic: Option<bool>,
     pub backing: Option<PmaBacking>,
+    /// 引擎级禁探标记：`attr = "forbidden"/"excluded"` 或 `backing = "denied"` 时为 `true`。
+    pub forbidden: bool,
 }
 
 /// [[pma_regions]] 的 size 字段。`Concrete` 为固定值；
@@ -330,10 +370,14 @@ pub fn get_pma_regions(config: &Value) -> Result<Option<Vec<PmaRegionConfig>>, S
         };
 
         // attr 别名给底座（无 attr 用明细模式基线），明细字段逐项覆盖
-        let mut attributes = match region.get("attr") {
-            Some(Value::String(alias)) => PmaAttributes::from_alias(alias)
-                .ok_or_else(|| format!("Unknown PMA attr alias {} in {}", alias, context))?,
+        let attr_alias = match region.get("attr") {
+            Some(Value::String(alias)) => Some(alias.as_str()),
             Some(_) => return Err(format!("{}.attr should be a string", context)),
+            None => None,
+        };
+        let mut attributes = match attr_alias {
+            Some(alias) => PmaAttributes::from_alias(alias)
+                .ok_or_else(|| format!("Unknown PMA attr alias {} in {}", alias, context))?,
             None => PmaAttributes::detailed_default(),
         };
         let mut has_detail = false;
@@ -387,7 +431,7 @@ pub fn get_pma_regions(config: &Value) -> Result<Option<Vec<PmaRegionConfig>>, S
             None => match atomic {
                 Some(false) => PmaAtomicSupport::None,
                 Some(true) => PmaAtomicSupport::Arithmetic,
-                None => PmaAtomicSupport::CasQ,
+                None => attributes.atomic_support,
             },
         };
         if atomic == Some(false) {
@@ -397,6 +441,14 @@ pub fn get_pma_regions(config: &Value) -> Result<Option<Vec<PmaRegionConfig>>, S
                 return Err(format!("{}.atomic=false 与原子权限明细冲突", context));
             }
             attributes.reservability = PmaReservability::None;
+        }
+        if matches!(attr_alias, Some("forbidden" | "excluded"))
+            && (has_detail || atomic.is_some() || region.contains_key("atomic_support"))
+        {
+            return Err(format!(
+                "{} 使用 attr = \"forbidden\"/\"excluded\" 时不得附带权限、对齐或原子明细覆写",
+                context
+            ));
         }
         if !region.contains_key("attr") && !has_detail {
             return Err(format!("{} 需要 attr 别名或至少一个明细属性字段", context));
@@ -412,7 +464,8 @@ pub fn get_pma_regions(config: &Value) -> Result<Option<Vec<PmaRegionConfig>>, S
             }),
             Some(_) => return Err(format!("{}.backing 应为字符串", context)),
         };
-        regions.push(PmaRegionConfig { name, base, size, attributes, atomic, backing });
+        let forbidden = matches!(attr_alias, Some("forbidden" | "excluded")) || backing == Some(PmaBacking::Denied);
+        regions.push(PmaRegionConfig { name, base, size, attributes, atomic, backing, forbidden });
     }
 
     // 按 base 降序（IR 固化 zpma_regions 的列表次序），再做相邻重叠检查。

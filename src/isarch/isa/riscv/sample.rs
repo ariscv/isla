@@ -78,6 +78,8 @@ pub struct Region {
     pub base: u64,
     pub size: u64,
     pub attributes: pma::PmaAttributes,
+    pub backing: Option<pma::PmaBacking>,
+    pub forbidden: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -177,7 +179,11 @@ impl PagingIsa {
 
 impl Region {
     pub(crate) fn is_ram(&self) -> bool {
-        self.attributes.readable && self.attributes.writable && self.attributes.cacheable
+        !self.forbidden && self.attributes.readable && self.attributes.writable && self.attributes.cacheable
+    }
+
+    pub(crate) fn is_readable_memory(&self) -> bool {
+        !self.forbidden && self.attributes.readable && self.attributes.cacheable
     }
 }
 
@@ -197,6 +203,12 @@ impl RiscvReplayConfig {
         let Some(end) = address.checked_add(bytes) else { return false };
         (end <= self.harness.reserved[0] || address >= self.harness.reserved[1])
             && self.region(address, bytes).is_some_and(Region::is_ram)
+    }
+
+    pub(crate) fn readable_memory_range(&self, address: u64, bytes: u64) -> bool {
+        let Some(end) = address.checked_add(bytes) else { return false };
+        (end <= self.harness.reserved[0] || address >= self.harness.reserved[1])
+            && self.region(address, bytes).is_some_and(Region::is_readable_memory)
     }
 }
 
@@ -494,18 +506,14 @@ pub(crate) fn instruction_encoding(sample: &Sample) -> Result<Vec<u8>, EncodingE
     Ok(word.to_le_bytes()[..width / 8].to_vec())
 }
 
-pub(crate) fn scalar_access(
-    bytes: &[u8],
-    pre: &BTreeMap<String, Value>,
-    xlen: usize,
-) -> Result<Option<ScalarAccess>, String> {
-    let (base, offset, width, store) = match bytes {
+fn decode_scalar_access(bytes: &[u8], xlen: usize) -> Option<(u32, i64, u64, bool)> {
+    match bytes {
         [lo, hi] => {
             let word = u32::from(u16::from_le_bytes([*lo, *hi]));
             let f = word >> 13;
             let quad = word & 3;
             if !matches!(quad, 0 | 2) || !matches!(f, 1 | 2 | 3 | 5 | 6 | 7) {
-                return Ok(None);
+                return None;
             }
             let store = f >= 5;
             let width = if f & 3 == 2 || xlen == 32 && f & 3 == 3 { 4 } else { 8 };
@@ -518,7 +526,7 @@ pub(crate) fn scalar_access(
                 (2, true, _) => ((word >> 7) & 0x38) | ((word >> 1) & 0x1c0),
                 _ => unreachable!(),
             };
-            (if quad == 0 { 8 + ((word >> 7) & 7) } else { 2 }, i64::from(offset), width, store)
+            Some((if quad == 0 { 8 + ((word >> 7) & 7) } else { 2 }, i64::from(offset), width, store))
         }
         [a, b, c, d] => {
             let word = u32::from_le_bytes([*a, *b, *c, *d]);
@@ -528,16 +536,117 @@ pub(crate) fn scalar_access(
                 (0x03, 0..=6) | (0x07, 1..=3) => false,
                 (0x23, 0..=3) | (0x27, 1..=3) => true,
                 (0x2f, 2..=4) => word >> 27 != 2,
-                _ => return Ok(None),
+                _ => return None,
             };
             let offset = match opcode {
                 0x2f => 0,
                 0x23 | 0x27 => (((word & 0xfe00_0000) | ((word & 0xf80) << 13)) as i32) >> 20,
                 _ => (word as i32) >> 20,
             };
-            ((word >> 15) & 31, i64::from(offset), 1 << if opcode == 0x2f { f } else { f & 3 }, store)
+            Some(((word >> 15) & 31, i64::from(offset), 1 << if opcode == 0x2f { f } else { f & 3 }, store))
         }
         _ => unreachable!("机器码宽度已经验证"),
+    }
+}
+
+fn instruction_written_gpr_mask(bytes: &[u8], xlen: usize) -> u32 {
+    match bytes {
+        [a, b, c, d] => {
+            let word = u32::from_le_bytes([*a, *b, *c, *d]);
+            let opcode = word & 127;
+            // S-type / FP-store / B-type / FENCE / FP-load 不写整数目标寄存器 x1..x31
+            if matches!(opcode, 0x07 | 0x0f | 0x23 | 0x27 | 0x63) {
+                return 0;
+            }
+            let rd = (word >> 7) & 31;
+            if rd == 0 {
+                0
+            } else {
+                1u32 << rd
+            }
+        }
+        [lo, hi] => {
+            let word = u16::from_le_bytes([*lo, *hi]);
+            let quad = word & 3;
+            let f = word >> 13;
+            match (quad, f) {
+                // C.ADDI4SPN / C.LW / C.LD (quad 0, f=0/2/3): rd' = x8..x15
+                (0, 0 | 2 | 3) => 1u32 << (8 + ((word >> 2) & 7)),
+                // C.SW / C.SD / C.FLW / C.FLD / C.FSW / C.FSD
+                (0, _) => 0,
+                // RV32: C.JAL writes x1; RV64: C.ADDIW writes rd = bits[11:7]
+                (1, 1) => {
+                    if xlen == 32 {
+                        1u32 << 1
+                    } else {
+                        let rd = (word >> 7) & 31;
+                        if rd == 0 {
+                            0
+                        } else {
+                            1u32 << rd
+                        }
+                    }
+                }
+                // C.ADDI / C.ADDIW / C.LI / C.ADDI16SP / C.LUI: rd = bits[11:7]
+                (1, 0 | 2 | 3) => {
+                    let rd = (word >> 7) & 31;
+                    if rd == 0 {
+                        0
+                    } else {
+                        1u32 << rd
+                    }
+                }
+                // C.SRLI/C.SRAI/C.ANDI/C.SUB/C.XOR/C.OR/C.AND/C.SUBW/C.ADDW: rd' = bits[9:7] + 8
+                (1, 4) => 1u32 << (8 + ((word >> 7) & 7)),
+                // C.J / C.BEQZ / C.BNEZ
+                (1, _) => 0,
+                // C.SLLI / C.LWSP / C.LDSP: rd = bits[11:7]
+                (2, 0 | 2 | 3) => {
+                    let rd = (word >> 7) & 31;
+                    if rd == 0 {
+                        0
+                    } else {
+                        1u32 << rd
+                    }
+                }
+                // C.MV / C.ADD / C.JALR
+                (2, 4) => {
+                    let bit12 = (word >> 12) & 1;
+                    let rs2 = (word >> 2) & 31;
+                    let rd = (word >> 7) & 31;
+                    if rs2 == 0 {
+                        // C.JR (bit12=0) / C.EBREAK (rd=0) 不写 GPR；C.JALR (bit12=1, rd!=0) 写 x1
+                        if bit12 == 1 && rd != 0 {
+                            1u32 << 1
+                        } else {
+                            0
+                        }
+                    } else if rd == 0 {
+                        0
+                    } else {
+                        1u32 << rd
+                    }
+                }
+                // C.SWSP / C.SDSP / FP
+                (2, _) => 0,
+                _ => !1u32,
+            }
+        }
+        _ => !1u32,
+    }
+}
+
+pub(crate) fn is_scalar_access(bytes: &[u8], xlen: usize) -> bool {
+    decode_scalar_access(bytes, xlen).is_some()
+}
+
+pub(crate) fn scalar_access(
+    bytes: &[u8],
+    pre: &BTreeMap<String, Value>,
+    xlen: usize,
+) -> Result<Option<ScalarAccess>, String> {
+    let Some((base, offset, width, store)) = decode_scalar_access(bytes, xlen) else {
+        return Ok(None);
     };
     let value =
         if base == 0 { 0 } else { bits(pre.get(&format!("x{base}")).ok_or("缺少访存基址寄存器")?, xlen)? };
@@ -887,6 +996,7 @@ pub(super) fn generate_case(
         None
     };
     let scalar_access = scalar_access(&instruction_bytes, pre, xlen)?;
+    let any_scalar_access = all_chain_insns().any(|bytes| is_scalar_access(bytes, xlen));
     let mut post = memory(&sample.post_memory)?;
     let mut before = memory(&sample.pre_memory)?;
     if before.keys().ne(post.keys()) || post.values().any(Option::is_none) {
@@ -894,7 +1004,10 @@ pub(super) fn generate_case(
     }
     let reads_atomic_memory = all_chain_insns().any(|b| matches!(b, [a, _, _, d] if a & 127 == 0x2f && d >> 3 != 3));
     for (address, byte) in &mut before {
-        if !platform.ram(*address & !7) {
+        let written = sample.checks.written_memory.contains(address) || (*byte != post[address]);
+        let allowed =
+            if written { platform.ram(*address & !7) } else { platform.readable_memory_range(*address & !7, 8) };
+        if !allowed {
             return Err(CaseGenerationError::OutsideCommonRam(*address));
         }
         if byte.is_none() {
@@ -927,26 +1040,27 @@ pub(super) fn generate_case(
         }
     }
     let mut seen = BTreeSet::new();
-    let (pte_addresses, pte_levels) =
+    let (pte_addresses, pte_levels): (Vec<u64>, Vec<usize>) =
         pages.iter().filter(|entry| seen.insert(entry.address)).map(|entry| (entry.address, entry.level)).unzip();
-    if let Some(access) = scalar_access {
-        let paged = satp >> 60 != 0 && effective_data_privilege(privilege, status) != Privilege::Machine;
-        let retired = matches!(expected, ExpectedOutcome::Retired { .. });
+    let paged = satp >> 60 != 0 && effective_data_privilege(privilege, status) != Privilege::Machine;
+    let retired = matches!(expected, ExpectedOutcome::Retired { .. });
+    let validate_static_access = |access: ScalarAccess, atomic: Option<u8>| -> Result<(), CaseGenerationError> {
         let misaligned = access.va % access.width != 0;
-        let atomic = match instruction_bytes.as_slice() {
-            [a, _, _, d] if a & 127 == 0x2f => Some(d >> 3),
-            _ => None,
-        };
         if retired || paged && matches!(expected.trap_cause(), Some(4..=7)) {
             for (va, width) in access.page_segments(paged) {
                 let pa = if paged {
-                    let leaf = pages.iter().rev().find(|entry| entry.page_va == va);
+                    let leaf = pages.iter().rev().find(|entry| {
+                        let pte = RiscvPte { bits: entry.value };
+                        let Some(paging) = platform.paging.as_ref() else { return false };
+                        if paging.pte_kind(&pte, entry.level, menvcfg) != (false, false) {
+                            return false;
+                        }
+                        let mask = !((1u64 << (12 + 9 * entry.level)) - 1);
+                        (entry.page_va & mask) == (va & mask)
+                    });
                     let translated = leaf.and_then(|leaf| {
                         let pte = RiscvPte { bits: leaf.value };
-                        let paging = platform.paging.as_ref()?;
-                        (paging.pte_kind(&pte, leaf.level, menvcfg) == (false, false))
-                            .then(|| leaf_physical_address(&pte, va, leaf.level))
-                            .flatten()
+                        leaf_physical_address(&pte, va, leaf.level)
                     });
                     match translated {
                         Some(pa) => pa,
@@ -966,10 +1080,15 @@ pub(super) fn generate_case(
                     }
                     continue;
                 }
-                if !platform.ram_range(pa, width) {
+                let range_ok = if access.store {
+                    platform.ram_range(pa, width)
+                } else {
+                    platform.readable_memory_range(pa, width)
+                };
+                if !range_ok {
                     return Err(CaseGenerationError::OutsideCommonRam(pa));
                 }
-                let attributes = &region.expect("共同 RAM 必须具备 PMA 区域").attributes;
+                let attributes = &region.expect("共同 RAM/只读代码区必须具备 PMA 区域").attributes;
                 if misaligned
                     && (!platform.misaligned_access || attributes.misaligned_fault != pma::PmaMisalignedFault::NoFault)
                 {
@@ -982,6 +1101,91 @@ pub(super) fn generate_case(
                 }
                 if (pa..pa + width).any(|address| !before.contains_key(&address)) {
                     return Err(format!("成功访存缺少内存足迹：{pa:#x}").into());
+                }
+            }
+        }
+        Ok(())
+    };
+
+    // 校验整条指令链的标量访存：主指令与未受 RAW 依赖的后缀指令按精确 VA 校验；
+    // 受前序指令改写基址的后缀指令按物理数据足迹补齐非对齐、AMO 与足迹校验。
+    let pte_byte_slots: BTreeSet<u64> = pte_addresses.iter().map(|addr| addr & !7).collect();
+    let data_runs = || -> Vec<(u64, u64)> {
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for &addr in before.keys() {
+            if pte_byte_slots.contains(&(addr & !7)) {
+                continue;
+            }
+            if let Some((_, end)) = runs.last_mut().filter(|(_, end)| *end == addr) {
+                *end = addr + 1;
+            } else {
+                runs.push((addr, addr + 1));
+            }
+        }
+        runs
+    };
+    let mut clobbered_gprs: u32 = 0;
+    for (idx, insn) in all_chain_insns().enumerate() {
+        let atomic = match insn {
+            [a, _, _, d] if a & 127 == 0x2f => Some(d >> 3),
+            _ => None,
+        };
+        if let Some((base, offset, width, store)) = decode_scalar_access(insn, xlen) {
+            if idx == 0 {
+                validate_static_access(scalar_access.expect("主指令已解析标量访存"), atomic)?;
+            } else if base == 0 || (clobbered_gprs & (1u32 << base)) == 0 {
+                let value = if base == 0 {
+                    0
+                } else {
+                    bits(pre.get(&format!("x{base}")).ok_or("缺少访存基址寄存器")?, xlen)?
+                };
+                let access =
+                    ScalarAccess { va: value.wrapping_add_signed(offset) & (u64::MAX >> (64 - xlen)), width, store };
+                validate_static_access(access, atomic)?;
+            } else if retired {
+                let runs = data_runs();
+                if runs.is_empty() {
+                    return Err("成功访存缺少内存足迹：链式后缀访存无物理内存足迹".into());
+                }
+                let mut matched_amo_region = false;
+                for &(start, end) in &runs {
+                    let run_len = end - start;
+                    let check_len = run_len.min(width);
+                    let Some(region) = platform.region(start, check_len) else {
+                        return Err(CaseGenerationError::OutsideCommonRam(start));
+                    };
+                    let misaligned = start % width != 0;
+                    if misaligned
+                        && (!platform.misaligned_access
+                            || region.attributes.misaligned_fault != pma::PmaMisalignedFault::NoFault)
+                    {
+                        return Err(CaseGenerationError::UnobservableState("PMA 非对齐访存能力".into()));
+                    }
+                    if let Some(operation) = atomic {
+                        if !misaligned && run_len >= width && region.attributes.supports_amo(operation, width) {
+                            matched_amo_region = true;
+                        }
+                    }
+                }
+                if atomic.is_some() && !matched_amo_region {
+                    return Err(CaseGenerationError::UnobservableState("PMA 原子能力".into()));
+                }
+            }
+        }
+        clobbered_gprs |= instruction_written_gpr_mask(insn, xlen);
+    }
+    if !chained_suffix.is_empty() && !retired && paged && matches!(expected.trap_cause(), Some(4..=7)) {
+        if let Some(paging) = platform.paging.as_ref() {
+            for entry in &pages {
+                let pte = RiscvPte { bits: entry.value };
+                if paging.pte_kind(&pte, entry.level, menvcfg) == (false, false) {
+                    if let Some(pa) = leaf_physical_address(&pte, entry.page_va, entry.level) {
+                        if platform.region(pa, 1).is_some_and(|region| {
+                            !region.is_ram() && (region.attributes.readable || region.attributes.writable)
+                        }) {
+                            return Err(CaseGenerationError::OutsideCommonRam(pa));
+                        }
+                    }
                 }
             }
         }
@@ -1091,6 +1295,7 @@ pub(super) fn generate_case(
             csrs,
             post_values: sample.post_registers.clone(),
             scalar_access,
+            any_scalar_access,
             satp,
             status,
             menvcfg,

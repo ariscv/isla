@@ -167,6 +167,7 @@ pub fn save<B: BV>(
     facts: &[FastFacts],
     shared: &SharedState<B>,
     target: &dyn Target<B>,
+    memory_layout: Option<ManifestMemoryLayout>,
     summary: &Value,
     source: &Value,
     timing: &mut Timing,
@@ -277,6 +278,7 @@ pub fn save<B: BV>(
         pre_state,
         model_bindings,
         names,
+        memory_layout,
     };
     writing.measure(|| {
         let pending = dir.join("manifest.pending");

@@ -254,7 +254,8 @@ pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>, xle
     });
     let access =
         encoding.as_deref().and_then(|bytes| scalar_access(bytes, pre, xlen).expect("认证样本的标量访存前态不完整"));
-    let entries = if xlen == 64 && access.is_some() {
+    let is_chained = sample.shadow.as_ref().is_some_and(|shadow| shadow.is_chained());
+    let entries = if xlen == 64 && (access.is_some() || is_chained) {
         walked_ptes(sample, platform, access).expect("认证样本的页表足迹无效")
     } else {
         Vec::new()
@@ -298,8 +299,10 @@ pub(super) fn walked_ptes(
         Some(menvcfg) => bits(&menvcfg["struct"]["bits"], 64).expect("menvcfg 必须为具体 64 位值"),
         None => 0,
     };
-    let Some(access) = access.filter(|_| !sample.pre_memory.is_empty()) else { return Ok(Vec::new()) };
-    let va = access.va;
+    let is_chained = sample.shadow.as_ref().is_some_and(|shadow| shadow.is_chained());
+    if sample.pre_memory.is_empty() || (!is_chained && access.is_none()) {
+        return Ok(Vec::new());
+    }
     let Some(satp) = pre.get("satp") else { return Ok(Vec::new()) };
     let satp = bits(satp, 64)?;
     let levels = match satp >> 60 {
@@ -312,7 +315,10 @@ pub(super) fn walked_ptes(
     };
     let status = bits(&pre["mstatus"]["struct"]["bits"], 64).unwrap();
     let machine = effective_data_privilege(privilege(&pre["cur_privilege"])?, status) == Privilege::Machine;
-    if levels == 0 || machine || !is_canonical(va, 12 + 9 * levels) {
+    if levels == 0 || machine {
+        return Ok(Vec::new());
+    }
+    if !is_chained && !is_canonical(access.unwrap().va, 12 + 9 * levels) {
         return Ok(Vec::new());
     }
 
@@ -323,61 +329,106 @@ pub(super) fn walked_ptes(
     let trap = decode_trap(&sample.result, 64)?;
     let cause = trap.map(|(cause, _)| cause);
     let fault_tval = trap.and_then(|(_, tval)| tval);
-    for (page_va, width) in access.page_segments(true) {
-        let stop_after_page = fault_tval.is_some_and(|tval| tval.wrapping_sub(page_va) < width);
-        if !is_canonical(page_va, 12 + 9 * levels) {
+    if let Some(access) = access.filter(|access| is_canonical(access.va, 12 + 9 * levels)) {
+        for (page_va, width) in access.page_segments(true) {
+            let stop_after_page = fault_tval.is_some_and(|tval| tval.wrapping_sub(page_va) < width);
+            if !is_canonical(page_va, 12 + 9 * levels) {
+                if stop_after_page {
+                    break;
+                }
+                continue;
+            }
+            let mut table = root;
+            for level in (0..levels).rev() {
+                let address = pte_address(table, page_va, level);
+                let no_bytes = || (0..8).all(|offset| !memory.contains_key(&(address + offset)));
+                if let Some(regions) = regions {
+                    let readable = regions
+                        .iter()
+                        .find_map(|value| {
+                            let region = &value["struct"];
+                            let base = bits(&region["base"], 64).unwrap();
+                            let end = u128::from(base) + u128::from(bits(&region["size"], 64).unwrap());
+                            (base <= address && u128::from(address) + 8 <= end && end <= 1 << 64).then(|| {
+                                region["attributes"]["struct"]["readable"]["bool"]
+                                    .as_bool()
+                                    .expect("PMA readable 必须为布尔值")
+                            })
+                        })
+                        .unwrap_or(false);
+                    assert!(readable || no_bytes(), "PMA 拒绝读取的 PTE 地址出现在 pre_memory：{address:#x}");
+                }
+                let non_ram_device = platform.is_some_and(|p| !p.ram(address));
+                let value = match read_word(&memory, address) {
+                    Ok(value) => value,
+                    // 页表遍历可能在读取本级 PTE 前终止（陷入样本被 PMP/PMA/更早异常拦截），或 PTE 地址落在
+                    // 平台非 RAM 设备区（如 CLINT MMIO 0x3800bff8，Sail 走 mmio_read 不写入 pre_memory）。
+                    // 仅当 8 字节全部缺失且满足陷入或非 RAM 设备区时正常终止本页遍历；正常退休缺 RAM PTE
+                    // 或任意样本仅缺部分字节均按格式损坏报错。
+                    Err(_) if no_bytes() && (cause.is_some() || non_ram_device) => break,
+                    Err(error) => return Err(format!("无法读取 {level} 级 PTE：{error}")),
+                };
+                let pte = RiscvPte { bits: value };
+                let follow = if let Some(paging) = platform.and_then(|platform| platform.paging.as_ref()) {
+                    let (invalid, nonleaf) = paging.pte_kind(&pte, level, menvcfg);
+                    !invalid && nonleaf
+                } else {
+                    // V=1 且 R/W/X=0 表示指向下一级页表。非叶 PTE 的 N 和 PBMT 必须为零。
+                    pte.is_valid() && !(pte.has_read() || pte.has_write() || pte.has_execute()) && value >> 61 == 0
+                };
+                let ppn = pte_ppn(&pte);
+                entries.push(WalkedPte { level, table, address, value, ppn, page_va });
+                if !follow {
+                    break;
+                }
+                table = ppn << 12;
+            }
             if stop_after_page {
                 break;
             }
-            continue;
         }
-        let mut table = root;
-        for level in (0..levels).rev() {
-            let address = pte_address(table, page_va, level);
-            let no_bytes = || (0..8).all(|offset| !memory.contains_key(&(address + offset)));
-            if let Some(regions) = regions {
-                let readable = regions
-                    .iter()
-                    .find_map(|value| {
-                        let region = &value["struct"];
-                        let base = bits(&region["base"], 64).unwrap();
-                        let end = u128::from(base) + u128::from(bits(&region["size"], 64).unwrap());
-                        (base <= address && u128::from(address) + 8 <= end && end <= 1 << 64).then(|| {
-                            region["attributes"]["struct"]["readable"]["bool"]
-                                .as_bool()
-                                .expect("PMA readable 必须为布尔值")
-                        })
-                    })
-                    .unwrap_or(false);
-                assert!(readable || no_bytes(), "PMA 拒绝读取的 PTE 地址出现在 pre_memory：{address:#x}");
+    }
+
+    // 多指令链（chained_suffix）下后续指令可能修改基址寄存器（RAW 依赖）或访问独立虚拟页：
+    // 从 satp 根页表沿 pre_memory 中实际出现并可读的非叶 PTE 树遍历补齐全部被访问 PTE。
+    if is_chained {
+        let mut seen_ptes: BTreeSet<(usize, u64)> = entries.iter().map(|entry| (entry.level, entry.address)).collect();
+        let mut visited_tables: BTreeSet<(usize, u64)> = BTreeSet::new();
+        let mut queue: std::collections::VecDeque<(usize, u64, u64)> = std::collections::VecDeque::new();
+        queue.push_back((levels - 1, root, 0));
+        let va_bits = 12 + 9 * levels;
+        while let Some((level, table, va_prefix)) = queue.pop_front() {
+            if !visited_tables.insert((level, table)) {
+                continue;
             }
-            let non_ram_device = platform.is_some_and(|p| !p.ram(address));
-            let value = match read_word(&memory, address) {
-                Ok(value) => value,
-                // 页表遍历可能在读取本级 PTE 前终止（陷入样本被 PMP/PMA/更早异常拦截），或 PTE 地址落在
-                // 平台非 RAM 设备区（如 CLINT MMIO 0x3800bff8，Sail 走 mmio_read 不写入 pre_memory）。
-                // 仅当 8 字节全部缺失且满足陷入或非 RAM 设备区时正常终止本页遍历；正常退休缺 RAM PTE
-                // 或任意样本仅缺部分字节均按格式损坏报错。
-                Err(_) if no_bytes() && (cause.is_some() || non_ram_device) => break,
-                Err(error) => return Err(format!("无法读取 {level} 级 PTE：{error}")),
-            };
-            let pte = RiscvPte { bits: value };
-            let follow = if let Some(paging) = platform.and_then(|platform| platform.paging.as_ref()) {
-                let (invalid, nonleaf) = paging.pte_kind(&pte, level, menvcfg);
-                !invalid && nonleaf
-            } else {
-                // V=1 且 R/W/X=0 表示指向下一级页表。非叶 PTE 的 N 和 PBMT 必须为零。
-                pte.is_valid() && !(pte.has_read() || pte.has_write() || pte.has_execute()) && value >> 61 == 0
-            };
-            let ppn = pte_ppn(&pte);
-            entries.push(WalkedPte { level, table, address, value, ppn, page_va });
-            if !follow {
-                break;
+            let table_end = table.saturating_add(4096);
+            let mut slot_addrs: BTreeSet<u64> = BTreeSet::new();
+            for (&byte_addr, _) in memory.range(table..table_end) {
+                slot_addrs.insert(byte_addr & !7);
             }
-            table = ppn << 12;
-        }
-        if stop_after_page {
-            break;
+            for address in slot_addrs {
+                let Ok(value) = read_word(&memory, address) else {
+                    continue;
+                };
+                let index = (address - table) / 8;
+                let shift = 12 + 9 * level;
+                let raw_va = va_prefix | (index << shift);
+                let page_va = (((raw_va << (64 - va_bits)) as i64) >> (64 - va_bits)) as u64;
+                let pte = RiscvPte { bits: value };
+                let follow = if let Some(paging) = platform.and_then(|platform| platform.paging.as_ref()) {
+                    let (invalid, nonleaf) = paging.pte_kind(&pte, level, menvcfg);
+                    !invalid && nonleaf
+                } else {
+                    pte.is_valid() && !(pte.has_read() || pte.has_write() || pte.has_execute()) && value >> 61 == 0
+                };
+                let ppn = pte_ppn(&pte);
+                if seen_ptes.insert((level, address)) {
+                    entries.push(WalkedPte { level, table, address, value, ppn, page_va });
+                }
+                if follow && level > 0 {
+                    queue.push_back((level - 1, ppn << 12, raw_va));
+                }
+            }
         }
     }
 
@@ -554,6 +605,8 @@ mod tests {
                         supports_cbo_zzero: false,
                         include_in_device_tree: true,
                     },
+                    backing: None,
+                    forbidden: false,
                 },
                 super::super::sample::Region {
                     base: 0x8000_0000,
@@ -572,6 +625,8 @@ mod tests {
                         supports_cbo_zzero: true,
                         include_in_device_tree: true,
                     },
+                    backing: None,
+                    forbidden: false,
                 },
             ],
             pmp: None,

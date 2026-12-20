@@ -1430,6 +1430,8 @@ pub fn solve_state_main<'ir, B: BV>(
         let mut combined_pairs = Vec::new();
         let mut first_loaded: Option<super::path_cache::Loaded<B>> = None;
         let mut total_summary = super::solve_summary::SolveSummary::default();
+        let current_memory_layout = super::path_cache::build_manifest_memory_layout(target, initial_memory.as_ref());
+        cache.memory_layout = current_memory_layout.clone();
         for dir in &resolved_cache_dirs {
             let mut loaded = super::path_cache::load_with_manifest_clause(
                 dir,
@@ -1443,12 +1445,25 @@ pub fn solve_state_main<'ir, B: BV>(
                 "多子句缓存重复加载子句 {}",
                 loaded.manifest.clause
             );
+            super::path_cache::validate_manifest_memory_layout(
+                &loaded.manifest.clause,
+                loaded.manifest.memory_layout.as_ref(),
+                current_memory_layout.as_ref(),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
             if let Some(first) = &first_loaded {
                 assert_eq!(
                     loaded.manifest.pre_state, first.manifest.pre_state,
                     "多子句缓存 {} 与 {} 的前态环境不一致",
                     loaded.manifest.clause, first.manifest.clause
                 );
+                super::path_cache::validate_multi_cache_memory_layouts(
+                    &first.manifest.clause,
+                    first.manifest.memory_layout.as_ref(),
+                    &loaded.manifest.clause,
+                    loaded.manifest.memory_layout.as_ref(),
+                )
+                .unwrap_or_else(|e| panic!("{e}"));
                 if !loaded.manifest.path_signatures.is_empty() {
                     if target.model_bindings().is_empty() && first.manifest.path_signatures.is_empty() {
                         let bindings = loaded
@@ -1845,6 +1860,8 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         instruction_name,
         samples.fuzz.as_ref().map_or(std::path::Path::new("output"), |session| session.output()),
     );
+    let current_memory_layout = super::path_cache::build_manifest_memory_layout(target, initial_memory.as_ref());
+    cache.memory_layout = current_memory_layout.clone();
     if let Some(directory) = &samples.path_cache.read {
         let judge_candidates = samples.fuzz.is_none()
             && samples.writer.is_none()
@@ -1858,6 +1875,12 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             instruction_name,
             &cache.stages,
         );
+        super::path_cache::validate_manifest_memory_layout(
+            &loaded.manifest.clause,
+            loaded.manifest.memory_layout.as_ref(),
+            current_memory_layout.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
         super::path_cache::restore_target(&loaded.manifest, target);
         let mut summary = loaded.filter_model_exceptions(&samples.filter_model_exceptions, shared_state);
         let memory_layout = samples.fuzz.as_ref().and_then(|s| s.difftest_memory_layout());
@@ -3535,6 +3558,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             &facts,
             shared_state,
             target,
+            current_memory_layout.clone(),
             &state.summary.json(),
             &super::path_cache::current_source(),
             &mut timing,
@@ -3775,6 +3799,7 @@ mod tests {
                 .into()],
             &shared,
             &target,
+            path_cache::build_manifest_memory_layout(&target, None),
             &SolveSummary { model_exception_paths: usize::from(sail_exception), ..Default::default() }.json(),
             &serde_json::json!({"command":[],"inputs":{},"binary":{"path":"synthetic","sha256":"synthetic"}}),
             &mut path_cache::Timing::default(),

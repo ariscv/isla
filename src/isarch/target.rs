@@ -161,6 +161,11 @@ where
         Vec::new()
     }
 
+    /// 目标平台自身的内存/PMA 区域摘要，用于写入 DAG 缓存 `manifest.json` 做一致性校验。
+    fn platform_memory_layout_regions(&self) -> Vec<super::path_cache::ManifestMemoryRegion> {
+        Vec::new()
+    }
+
     fn validate_initial_state(&self, entries: &[InitialRegisterConfig]) -> Result<(), String> {
         let _ = entries;
         Ok(())

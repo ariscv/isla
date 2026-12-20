@@ -180,8 +180,8 @@ fn can_install_permissive_pmp(case: &GeneratedCase) -> bool {
         _ => true,
     };
     blank_pmp
-        && (sys.scalar_access.is_none() || sys.pmp_entries.is_empty())
-        && !matches!(instruction_csr(&case.instruction_bytes), Some((0x3a0..=0x3ef, _)))
+        && (!sys.any_scalar_access || sys.pmp_entries.is_empty())
+        && case.all_instructions().all(|bytes| !matches!(instruction_csr(bytes), Some((0x3a0..=0x3ef, _))))
         && allows_access_fault
 }
 
@@ -321,14 +321,31 @@ enum Landing {
     FetchFault(u64),
 }
 
+fn is_branch_or_jump(bytes: &[u8], xlen: usize) -> bool {
+    match bytes {
+        [lo, hi] => {
+            let word = u16::from_le_bytes([*lo, *hi]);
+            let quad = word & 3;
+            let f = word >> 13;
+            // RV32 C.JAL (quad==1, f==1)、C.J / C.BEQZ / C.BNEZ (quad==1, f=5/6/7) 与 C.JR / C.JALR (quad==2, f==4)
+            (quad == 1 && (matches!(f, 5 | 6 | 7) || (xlen == 32 && f == 1)))
+                || (quad == 2 && f == 4 && (word & 0x007c == 0) && ((word >> 7) & 31 != 0))
+        }
+        [a, _, _, _] => matches!(a & 127, 0x63 | 0x67 | 0x6f),
+        _ => false,
+    }
+}
+
 // MPRV 只改变数据访问权限，代理执行载荷的仍是 M 态。
-pub(super) fn payload_privilege(case: &GeneratedCase, mode: EntryMode) -> Privilege {
+pub(in crate::isarch::fuzz::platform) fn payload_privilege(case: &GeneratedCase, mode: EntryMode) -> Privilege {
     let sys = case.riscv();
     if sys.privilege == Privilege::Machine {
         return Privilege::Machine;
     }
-    let csr = case.all_instructions().find_map(instruction_csr);
+    let system = case.all_instructions().any(|b| matches!(b, [a, _, _, _] if a & 127 == 0x73) || b == [0x02, 0x90]);
     let atomic = case.all_instructions().any(|b| matches!(b, [a, _, _, _] if a & 127 == 0x2f));
+    let has_branch_or_jump =
+        branch_target(case).is_some() || case.chained_suffix.iter().any(|b| is_branch_or_jump(b, sys.replay.xlen));
     let post_privilege = match case.expected {
         ExpectedOutcome::Retired { post_privilege, .. } => post_privilege,
         _ => sys.privilege,
@@ -336,9 +353,10 @@ pub(super) fn payload_privilege(case: &GeneratedCase, mode: EntryMode) -> Privil
     let any_float = case.all_instructions().any(|b| uses_float(b, instruction_csr(b), sys.replay.xlen));
     let mprv_proxy = sys.replay.xlen == 64
         && mode == EntryMode::Mprv
-        && sys.scalar_access.is_some()
+        && sys.any_scalar_access
         && !atomic
-        && csr.is_none()
+        && !system
+        && !has_branch_or_jump
         && sys.vector.is_none()
         && !any_float
         && post_privilege == sys.privilege;
@@ -686,7 +704,7 @@ pub(in crate::isarch::fuzz) fn prepare(
     }
     let pmp = sys.replay.pmp.as_ref();
     let needs_non_m_fetch = uses_mret || (!mprv_proxy && post_privilege != Privilege::Machine);
-    let needs_non_m_data = (sys.scalar_access.is_some() || sys.vector.is_some())
+    let needs_non_m_data = (sys.any_scalar_access || sys.vector.is_some())
         && effective_data_privilege(sys.privilege, sys.status) != Privilege::Machine;
     let install_permissive_pmp =
         pmp.is_some() && (needs_non_m_fetch || needs_non_m_data) && can_install_permissive_pmp(case);

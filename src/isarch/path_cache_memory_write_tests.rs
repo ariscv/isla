@@ -82,6 +82,7 @@ fn guarded_memory_write_roundtrips_in_both_cache_encodings_and_judge() {
         &[Facts { guard_unique: true, post_unique: true, simple_pre: true }.into()],
         &shared,
         &RV64::default(),
+        None,
         &crate::isarch::solve_summary::SolveSummary::default().json(),
         &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
         &mut Timing::default(),

@@ -155,12 +155,70 @@ mod initial_constraints_tests;
 #[cfg(test)]
 mod value_hint_tests;
 
+fn riscv_manifest_memory_regions(
+    platform: &RiscvPlatformConfig,
+) -> Vec<crate::isarch::path_cache::ManifestMemoryRegion> {
+    let mut regions = Vec::new();
+    if let Some(pma_regions) = &platform.pma_regions {
+        for region in pma_regions {
+            let (size, symbolic_size_bounds) = match region.size {
+                pma::PmaSize::Concrete(s) => (s, None),
+                pma::PmaSize::Symbolic { min, max } => (0, Some((min, max))),
+            };
+            let kind = if region.forbidden {
+                "excluded"
+            } else if region.attributes.readable && !region.attributes.writable {
+                "read_only"
+            } else {
+                "pma"
+            };
+            regions.push(crate::isarch::path_cache::ManifestMemoryRegion {
+                source: "pma".to_string(),
+                name: region.name.clone(),
+                base: region.base,
+                size,
+                symbolic_size_bounds,
+                kind: kind.to_string(),
+                readable: region.attributes.readable,
+                writable: region.attributes.writable,
+                executable: region.attributes.executable,
+                cacheable: region.attributes.cacheable,
+                forbidden: region.forbidden,
+            });
+        }
+    }
+    if let Some([start, end]) = platform.harness_reserved {
+        if start < end {
+            regions.push(crate::isarch::path_cache::ManifestMemoryRegion {
+                source: "reserved".to_string(),
+                name: "harness_reserved".to_string(),
+                base: start,
+                size: end - start,
+                symbolic_size_bounds: None,
+                kind: "excluded".to_string(),
+                readable: false,
+                writable: false,
+                executable: false,
+                cacheable: false,
+                forbidden: true,
+            });
+        }
+    }
+    regions
+}
+
 pub trait RISCV<B: BV>: Target<B> {
     fn pmp_symbolic(&self) -> bool;
     fn clint_enabled(&self) -> bool {
         true
     }
     fn page_table_config(&self) -> Option<&PageTableConfig> {
+        None
+    }
+    fn pma_regions(&self) -> Option<&[pma::PmaRegionConfig]> {
+        None
+    }
+    fn harness_reserved(&self) -> Option<[u64; 2]> {
         None
     }
     fn ppn_from_pa(&self, pa: u64) -> u64 {
@@ -377,6 +435,9 @@ impl<B: BV> Target<B> for RV32<B> {
     fn value_hint_regions(&self) -> Vec<(u64, u64)> {
         input_plan::pma_hint_regions(self.platform.pma_regions.as_deref())
     }
+    fn platform_memory_layout_regions(&self) -> Vec<crate::isarch::path_cache::ManifestMemoryRegion> {
+        riscv_manifest_memory_regions(&self.platform)
+    }
 
     fn execution_function(&self, symtab: &Symtab) -> Option<Name> {
         execution::entry(symtab)
@@ -503,6 +564,12 @@ impl<B: BV> RISCV<B> for RV32<B> {
     fn page_table_config(&self) -> Option<&PageTableConfig> {
         self.platform.page_table.as_ref()
     }
+    fn pma_regions(&self) -> Option<&[pma::PmaRegionConfig]> {
+        self.platform.pma_regions.as_deref()
+    }
+    fn harness_reserved(&self) -> Option<[u64; 2]> {
+        self.platform.harness_reserved
+    }
     fn pmp_symbolic(&self) -> bool {
         self.pmp_symbolic
     }
@@ -584,6 +651,9 @@ impl<B: BV> Target<B> for RV64<B> {
     }
     fn value_hint_regions(&self) -> Vec<(u64, u64)> {
         input_plan::pma_hint_regions(self.platform.pma_regions.as_deref())
+    }
+    fn platform_memory_layout_regions(&self) -> Vec<crate::isarch::path_cache::ManifestMemoryRegion> {
+        riscv_manifest_memory_regions(&self.platform)
     }
 
     fn execution_function(&self, symtab: &Symtab) -> Option<Name> {
@@ -719,6 +789,12 @@ impl<B: BV> RISCV<B> for RV64<B> {
 
     fn page_table_config(&self) -> Option<&PageTableConfig> {
         self.platform.page_table.as_ref()
+    }
+    fn pma_regions(&self) -> Option<&[pma::PmaRegionConfig]> {
+        self.platform.pma_regions.as_deref()
+    }
+    fn harness_reserved(&self) -> Option<[u64; 2]> {
+        self.platform.harness_reserved
     }
     fn pmp_symbolic(&self) -> bool {
         self.pmp_symbolic

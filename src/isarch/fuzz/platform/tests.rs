@@ -643,3 +643,398 @@ fn 链式序列遍历校验全部_csr_与_atomic_指令() {
         .expect("第 2 条 SC 指令必须被拦截");
     assert_eq!(amo_err, crate::isarch::isa::CaseGenerationError::UnloadableReservation);
 }
+
+#[cfg(feature = "fuzz-shadow")]
+#[test]
+fn multichain_addi_then_paged_load_walks_ptes_and_prepares_context() {
+    use crate::isarch::isa::riscv::{EntryMode, RiscvPte};
+    use isla_lib::executor::samples::{MemoryCell, ShadowSpec};
+
+    let config = config();
+    let platform = Platform::from_config(config, &CliOverrides::default()).unwrap();
+    let mut sample = sample();
+
+    // 第 1 条：ADDI x1, x1, 8 (0x00808093)，修改基址寄存器 x1（RAW 依赖）
+    // 第 2 条：LD x2, 0(x1) (0x0000b103)，S 态 Sv39 分页访存新地址 0x0000_2008
+    let addi: u32 = 0x0080_8093;
+    let ld: u32 = 0x0000_b103;
+    let root_pa: u64 = 0x8020_0000;
+    let l1_pa: u64 = 0x8020_1000;
+    let l0_pa: u64 = 0x8020_2000;
+    let data_pa: u64 = 0x8020_3000;
+    let va_after_addi: u64 = 0x0000_2008; // VPN2=0, VPN1=0, VPN0=2, offset=8
+
+    sample.pre_registers.insert("$encoding".into(), json!({"bits": format!("{addi:032b}")}));
+    sample.pre_registers.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)}));
+    sample.pre_registers.insert("cur_privilege".into(), json!({"enum": "Supervisor"}));
+    // Sv39 (mode=8) + root PPN
+    let satp = (8u64 << 60) | (root_pa >> 12);
+    sample.pre_registers.insert("satp".into(), json!({"bits": format!("{satp:064b}")}));
+    sample.pre_registers.insert("x1".into(), json!({"bits": format!("{:064b}", va_after_addi - 8)}));
+    sample.post_registers.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1008u64)}));
+    sample.post_registers.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1008u64)}));
+    sample.post_registers.insert("cur_privilege".into(), json!({"enum": "Supervisor"}));
+    sample.post_registers.insert("x1".into(), json!({"bits": format!("{:064b}", va_after_addi)}));
+    sample.post_registers.insert("x2".into(), json!({"bits": format!("{:064b}", 0x1122_3344_5566_7788u64)}));
+
+    // L2[0] -> l1_pa, L1[0] -> l0_pa, L0[2] -> data_pa (V|R|W|A|D = 0xc7)
+    let pte_l2 = RiscvPte::new(l1_pa >> 12, 0x1).bits;
+    let pte_l1 = RiscvPte::new(l0_pa >> 12, 0x1).bits;
+    let pte_l0 = RiscvPte::new(data_pa >> 12, 0xc7).bits;
+    let mut mem_cells = Vec::new();
+    for (addr, word) in
+        [(root_pa, pte_l2), (l1_pa, pte_l1), (l0_pa + 2 * 8, pte_l0), (data_pa + 8, 0x1122_3344_5566_7788u64)]
+    {
+        for (i, &byte) in word.to_le_bytes().iter().enumerate() {
+            mem_cells.push(MemoryCell { address: addr + i as u64, value: Some(byte), bytes: 1 });
+        }
+    }
+    sample.pre_memory = mem_cells.clone();
+    sample.post_memory = mem_cells;
+    sample.shadow = Some(ShadowSpec {
+        topology: "chain".into(),
+        chained_suffix: vec![ld.to_le_bytes().to_vec()],
+        main_certified: true,
+        chain_certified: true,
+        actual_certified: true,
+        installed: true,
+        ..Default::default()
+    });
+
+    let case = platform.isa().generate_case(&sample).unwrap();
+    let sys = case.riscv();
+    assert!(sys.scalar_access.is_none(), "第 1 条是 ADDI，主指令标量访存应为 None");
+    assert!(sys.any_scalar_access, "整条链包含第 2 条 LD，any_scalar_access 必须为 true");
+    assert_eq!(sys.pte_addresses, vec![root_pa, l1_pa, l0_pa + 16]);
+    assert_eq!(sys.pte_levels, vec![2, 1, 0]);
+
+    // EntryMode::Mprv 下 ADDI+LD 走 MPRV 代理；EntryMode::S 下走 S 态 mret 并下钻映射测试桩取指页。
+    assert_eq!(runners::riscv::payload_privilege(&case, EntryMode::Mprv), crate::isarch::isa::Privilege::Machine);
+    assert_eq!(runners::riscv::payload_privilege(&case, EntryMode::S), crate::isarch::isa::Privilege::Supervisor);
+    let prepared = runners::riscv::prepare(&case, EntryMode::S, None, true).unwrap();
+    assert!(prepared.init.contains("    mret\n"));
+    // 测试桩数据段必须同时包含第 2 条指令的 3 级求解器 PTE 以及测试桩取指页（0x80000000 对应 L2[2]）的映射。
+    assert!(prepared.data.contains(&format!("{root_pa:#x}")));
+    assert!(prepared.data.contains(&format!("{l1_pa:#x}")));
+    assert!(prepared.data.contains(&format!("{:#x}", l0_pa + 16)));
+    assert!(prepared.data.contains(&format!("{:#x}", root_pa + 2 * 8)));
+
+    // 若 PMP 条目全零，can_install_permissive_pmp 必须因 any_scalar_access == true 而拒绝安装放行 PMP，
+    // 从而触发 S 态取指/数据 PMP 拒绝错误，而非静默覆写。
+    let mut zero_pmp = sample;
+    for entry in zero_pmp.pre_registers.get_mut("pmpcfg_n").unwrap()["vector"].as_array_mut().unwrap() {
+        entry["struct"]["bits"]["bits"] = json!("00000000");
+    }
+    for entry in zero_pmp.pre_registers.get_mut("pmpaddr_n").unwrap()["vector"].as_array_mut().unwrap() {
+        entry["bits"] = json!("0".repeat(64));
+    }
+    let zero_case = platform.isa().generate_case(&zero_pmp).unwrap();
+    assert_eq!(
+        runners::riscv::prepare(&zero_case, EntryMode::S, None, true).err(),
+        Some(CaseGenerationError::UnobservableState("PMP 阻止测试桩取指或写入快照".into()))
+    );
+}
+
+#[cfg(feature = "fuzz-shadow")]
+#[test]
+fn multichain_two_paged_accesses_collects_all_ptes_and_maps_fetch_window() {
+    use crate::isarch::isa::riscv::{EntryMode, RiscvPte};
+    use isla_lib::executor::samples::{MemoryCell, ShadowSpec};
+
+    let config = config();
+    let platform = Platform::from_config(config, &CliOverrides::default()).unwrap();
+    let mut sample = sample();
+
+    // 第 1 条：LD x2, 0(x1) 访问页 A (VA = 0x0000_0000: VPN2=0, VPN1=0, VPN0=0)
+    // 第 2 条：SD x3, 0(x4) 访问页 B (VA = 0x0020_2000: VPN2=0, VPN1=1, VPN0=2)
+    let ld: u32 = 0x0000_b103;
+    let sd: u32 = 0x0032_3023;
+    let root_pa: u64 = 0x8030_0000;
+    let l1_pa: u64 = 0x8030_1000;
+    let l0_a_pa: u64 = 0x8030_2000;
+    let l0_b_pa: u64 = 0x8030_3000;
+    let data_a_pa: u64 = 0x8030_4000;
+    let data_b_pa: u64 = 0x8030_5000;
+
+    sample.pre_registers.insert("$encoding".into(), json!({"bits": format!("{ld:032b}")}));
+    sample.pre_registers.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)}));
+    sample.pre_registers.insert("cur_privilege".into(), json!({"enum": "Supervisor"}));
+    let satp = (8u64 << 60) | (root_pa >> 12);
+    sample.pre_registers.insert("satp".into(), json!({"bits": format!("{satp:064b}")}));
+    sample.pre_registers.insert("x1".into(), json!({"bits": format!("{:064b}", 0x0000_0000u64)}));
+    sample.pre_registers.insert("x3".into(), json!({"bits": format!("{:064b}", 0xaabb_ccdd_eeff_0011u64)}));
+    sample.pre_registers.insert("x4".into(), json!({"bits": format!("{:064b}", 0x0020_2000u64)}));
+    sample.post_registers.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1008u64)}));
+    sample.post_registers.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1008u64)}));
+    sample.post_registers.insert("cur_privilege".into(), json!({"enum": "Supervisor"}));
+    sample.post_registers.insert("x2".into(), json!({"bits": format!("{:064b}", 0x5566_7788_99aa_bbccu64)}));
+
+    let pte_l2 = RiscvPte::new(l1_pa >> 12, 0x1).bits;
+    let pte_l1_a = RiscvPte::new(l0_a_pa >> 12, 0x1).bits;
+    let pte_l1_b = RiscvPte::new(l0_b_pa >> 12, 0x1).bits;
+    let pte_l0_a = RiscvPte::new(data_a_pa >> 12, 0xc7).bits;
+    let pte_l0_b = RiscvPte::new(data_b_pa >> 12, 0xc7).bits;
+    let mut pre_cells = Vec::new();
+    let mut post_cells = Vec::new();
+    for (addr, pre_word, post_word) in [
+        (root_pa, pte_l2, pte_l2),
+        (l1_pa, pte_l1_a, pte_l1_a),
+        (l1_pa + 8, pte_l1_b, pte_l1_b),
+        (l0_a_pa, pte_l0_a, pte_l0_a),
+        (l0_b_pa + 16, pte_l0_b, pte_l0_b),
+        (data_a_pa, 0x5566_7788_99aa_bbccu64, 0x5566_7788_99aa_bbccu64),
+        (data_b_pa, 0u64, 0xaabb_ccdd_eeff_0011u64),
+    ] {
+        for i in 0..8 {
+            pre_cells.push(MemoryCell { address: addr + i as u64, value: Some(pre_word.to_le_bytes()[i]), bytes: 1 });
+            post_cells.push(MemoryCell { address: addr + i as u64, value: Some(post_word.to_le_bytes()[i]), bytes: 1 });
+        }
+    }
+    sample.pre_memory = pre_cells;
+    sample.post_memory = post_cells;
+    sample.shadow = Some(ShadowSpec {
+        topology: "chain".into(),
+        chained_suffix: vec![sd.to_le_bytes().to_vec()],
+        main_certified: true,
+        chain_certified: true,
+        actual_certified: true,
+        installed: true,
+        ..Default::default()
+    });
+
+    let case = platform.isa().generate_case(&sample).unwrap();
+    let sys = case.riscv();
+    assert!(sys.scalar_access.is_some());
+    assert!(sys.any_scalar_access);
+    assert_eq!(sys.pte_addresses, vec![root_pa, l1_pa, l0_a_pa, l1_pa + 8, l0_b_pa + 16]);
+    assert_eq!(sys.pte_levels, vec![2, 1, 0, 1, 0]);
+
+    let prepared = runners::riscv::prepare(&case, EntryMode::S, None, true).unwrap();
+    for pte_addr in [root_pa, l1_pa, l0_a_pa, l1_pa + 8, l0_b_pa + 16, root_pa + 16] {
+        assert!(prepared.data.contains(&format!("{pte_addr:#x}")), "缺少 PTE 映射 {pte_addr:#x}");
+    }
+}
+
+#[cfg(feature = "fuzz-shadow")]
+#[test]
+fn multichain_ld_then_jal_disables_mprv_proxy_and_checks_suffix_amo_misaligned() {
+    use crate::isarch::isa::riscv::{EntryMode, RiscvPte};
+    use isla_lib::executor::samples::{MemoryCell, ShadowSpec};
+
+    let config = config();
+    let platform = Platform::from_config(config, &CliOverrides::default()).unwrap();
+
+    // 1. [LD; JAL] S 态分页链：即使在 EntryMode::Mprv 下也绝不能走 M 态 MPRV 代理（避免取指虚拟地址错位）。
+    let mut jump_sample = sample();
+    let ld: u32 = 0x0000_b103;
+    let jal: u32 = 0x0080_006f; // jal x0, +8
+    let root_pa: u64 = 0x8040_0000;
+    let l1_pa: u64 = 0x8040_1000;
+    let l0_pa: u64 = 0x8040_2000;
+    let data_pa: u64 = 0x8040_3000;
+    jump_sample.pre_registers.insert("$encoding".into(), json!({"bits": format!("{ld:032b}")}));
+    jump_sample.pre_registers.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)}));
+    jump_sample.pre_registers.insert("cur_privilege".into(), json!({"enum": "Supervisor"}));
+    let satp = (8u64 << 60) | (root_pa >> 12);
+    jump_sample.pre_registers.insert("satp".into(), json!({"bits": format!("{satp:064b}")}));
+    jump_sample.pre_registers.insert("x1".into(), json!({"bits": format!("{:064b}", 0x0000_0000u64)}));
+    jump_sample.post_registers.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_100cu64)}));
+    jump_sample.post_registers.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_100cu64)}));
+    jump_sample.post_registers.insert("cur_privilege".into(), json!({"enum": "Supervisor"}));
+    let mut cells = Vec::new();
+    for (addr, word) in [
+        (root_pa, RiscvPte::new(l1_pa >> 12, 0x1).bits),
+        (l1_pa, RiscvPte::new(l0_pa >> 12, 0x1).bits),
+        (l0_pa, RiscvPte::new(data_pa >> 12, 0xc7).bits),
+        (data_pa, 0x42u64),
+    ] {
+        for (i, &byte) in word.to_le_bytes().iter().enumerate() {
+            cells.push(MemoryCell { address: addr + i as u64, value: Some(byte), bytes: 1 });
+        }
+    }
+    jump_sample.pre_memory = cells.clone();
+    jump_sample.post_memory = cells;
+    jump_sample.shadow = Some(ShadowSpec {
+        topology: "chain".into(),
+        chained_suffix: vec![jal.to_le_bytes().to_vec()],
+        main_certified: true,
+        chain_certified: true,
+        actual_certified: true,
+        installed: true,
+        ..Default::default()
+    });
+    let jump_case = platform.isa().generate_case(&jump_sample).unwrap();
+    assert_eq!(
+        runners::riscv::payload_privilege(&jump_case, EntryMode::Mprv),
+        crate::isarch::isa::Privilege::Supervisor,
+        "[LD; JAL] S 态链不得走 MPRV 代理"
+    );
+
+    // 2. [ADDI x1, x1, 1; LD x2, 0(x1)]（RAW 依赖导致非对齐）：在不支持非对齐的平台上必须触发 PMA 非对齐校验。
+    let mut no_misaligned_cfg = self::config();
+    no_misaligned_cfg.architecture["const_primops"]["plat_enable_misaligned_access"] = toml::Value::Boolean(false);
+    let no_misaligned_platform = Platform::from_config(no_misaligned_cfg, &CliOverrides::default()).unwrap();
+    let mut mis_sample = sample();
+    let addi1: u32 = 0x0010_8093; // addi x1, x1, 1
+    mis_sample.pre_registers.insert("$encoding".into(), json!({"bits": format!("{addi1:032b}")}));
+    mis_sample.pre_registers.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)}));
+    mis_sample.pre_registers.insert("cur_privilege".into(), json!({"enum": "Machine"}));
+    mis_sample.pre_registers.insert("satp".into(), json!({"bits": "0".repeat(64)}));
+    mis_sample.pre_registers.insert("x1".into(), json!({"bits": format!("{:064b}", 0x8020_0000u64)}));
+    mis_sample.post_registers.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1008u64)}));
+    mis_sample.post_registers.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1008u64)}));
+    mis_sample.post_registers.insert("cur_privilege".into(), json!({"enum": "Machine"}));
+    let mis_cells: Vec<MemoryCell> =
+        (0..8).map(|i| MemoryCell { address: 0x8020_0001 + i, value: Some(0x11), bytes: 1 }).collect();
+    mis_sample.pre_memory = mis_cells.clone();
+    mis_sample.post_memory = mis_cells;
+    mis_sample.shadow = Some(ShadowSpec {
+        topology: "chain".into(),
+        chained_suffix: vec![ld.to_le_bytes().to_vec()],
+        main_certified: true,
+        chain_certified: true,
+        actual_certified: true,
+        installed: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        no_misaligned_platform.isa().generate_case(&mis_sample).err(),
+        Some(CaseGenerationError::UnobservableState("PMA 非对齐访存能力".into()))
+    );
+
+    // 3. [ADDI x1, x1, 8; AMOADD.D x2, x3, (x1)]（RAW 依赖）：在无原子能力的 RAM 上必须触发 PMA 原子能力校验。
+    let mut no_amo_cfg = self::config();
+    for region in no_amo_cfg.architecture["pma_regions"].as_array_mut().unwrap() {
+        let table = region.as_table_mut().unwrap();
+        if table.get("attr").and_then(toml::Value::as_str) == Some("ram") {
+            table.insert("atomic".into(), toml::Value::Boolean(false));
+            table.insert("atomic_support".into(), toml::Value::String("none".into()));
+        }
+    }
+    let no_amo_platform = Platform::from_config(no_amo_cfg, &CliOverrides::default()).unwrap();
+    let mut amo_sample = sample();
+    let addi8: u32 = 0x0080_8093; // addi x1, x1, 8
+    let amoadd_d: u32 = 0x0030_b12f; // amoadd.d x2, x3, (x1)
+    amo_sample.pre_registers.insert("$encoding".into(), json!({"bits": format!("{addi8:032b}")}));
+    amo_sample.pre_registers.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)}));
+    amo_sample.pre_registers.insert("cur_privilege".into(), json!({"enum": "Machine"}));
+    amo_sample.pre_registers.insert("satp".into(), json!({"bits": "0".repeat(64)}));
+    amo_sample.pre_registers.insert("x1".into(), json!({"bits": format!("{:064b}", 0x8020_0000u64)}));
+    amo_sample.post_registers.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1008u64)}));
+    amo_sample.post_registers.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1008u64)}));
+    amo_sample.post_registers.insert("cur_privilege".into(), json!({"enum": "Machine"}));
+    let amo_cells: Vec<MemoryCell> =
+        (0..8).map(|i| MemoryCell { address: 0x8020_0008 + i, value: Some(0x22), bytes: 1 }).collect();
+    amo_sample.pre_memory = amo_cells.clone();
+    amo_sample.post_memory = amo_cells;
+    amo_sample.shadow = Some(ShadowSpec {
+        topology: "chain".into(),
+        chained_suffix: vec![amoadd_d.to_le_bytes().to_vec()],
+        main_certified: true,
+        chain_certified: true,
+        actual_certified: true,
+        installed: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        no_amo_platform.isa().generate_case(&amo_sample).err(),
+        Some(CaseGenerationError::UnobservableState("PMA 原子能力".into()))
+    );
+}
+
+#[cfg(feature = "fuzz-shadow")]
+#[test]
+fn multichain_rv64_c_addiw_clobbers_rd_and_is_not_branch() {
+    use crate::isarch::isa::riscv::{EntryMode, RiscvPte};
+    use isla_lib::executor::samples::{MemoryCell, ShadowSpec};
+
+    let config = config();
+    let platform = Platform::from_config(config, &CliOverrides::default()).unwrap();
+
+    // C.ADDIW x10, 8 (0x2521, 16-bit, quad=1, f=1) + LD x11, 0(x10) (0x00053583)
+    let c_addiw: u16 = 0x2521;
+    let ld_x10: u32 = 0x0005_3583;
+    let root_pa: u64 = 0x8050_0000;
+    let l1_pa: u64 = 0x8050_1000;
+    let l0_pa: u64 = 0x8050_2000;
+    let data_pa: u64 = 0x8050_3000;
+    let satp = (8u64 << 60) | (root_pa >> 12);
+
+    // 1. [C.ADDIW x10, 8; LD x11, 0(x10)]：x10 入口为 0x2000，C.ADDIW 后访问 0x2008（足迹仅在 data_pa + 8）。
+    //    若误将 RV64 C.ADDIW 识别为 RV32 C.JAL（仅标 x1），则会按旧 x10=0x2000 误报“成功访存缺少内存足迹”。
+    let mut s1 = sample();
+    s1.pre_registers.insert("$encoding".into(), json!({"bits": format!("{c_addiw:016b}")}));
+    s1.pre_registers.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)}));
+    s1.pre_registers.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1002u64)}));
+    s1.pre_registers.insert("cur_privilege".into(), json!({"enum": "Supervisor"}));
+    s1.pre_registers.insert("satp".into(), json!({"bits": format!("{satp:064b}")}));
+    s1.pre_registers.insert("x10".into(), json!({"bits": format!("{:064b}", 0x0000_2000u64)}));
+    s1.post_registers.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1006u64)}));
+    s1.post_registers.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1006u64)}));
+    s1.post_registers.insert("cur_privilege".into(), json!({"enum": "Supervisor"}));
+    let mut cells1 = Vec::new();
+    for (addr, word) in [
+        (root_pa, RiscvPte::new(l1_pa >> 12, 0x1).bits),
+        (l1_pa, RiscvPte::new(l0_pa >> 12, 0x1).bits),
+        (l0_pa + 2 * 8, RiscvPte::new(data_pa >> 12, 0xc7).bits),
+        (data_pa + 8, 0x1234_5678_9abc_def0u64),
+    ] {
+        for (i, &byte) in word.to_le_bytes().iter().enumerate() {
+            cells1.push(MemoryCell { address: addr + i as u64, value: Some(byte), bytes: 1 });
+        }
+    }
+    s1.pre_memory = cells1.clone();
+    s1.post_memory = cells1;
+    s1.shadow = Some(ShadowSpec {
+        topology: "chain".into(),
+        chained_suffix: vec![ld_x10.to_le_bytes().to_vec()],
+        main_certified: true,
+        chain_certified: true,
+        actual_certified: true,
+        installed: true,
+        ..Default::default()
+    });
+    let case1 = platform.isa().generate_case(&s1).unwrap();
+    assert!(case1.riscv().any_scalar_access);
+    assert_eq!(case1.riscv().pte_addresses, vec![root_pa, l1_pa, l0_pa + 16]);
+    assert_eq!(runners::riscv::payload_privilege(&case1, EntryMode::Mprv), crate::isarch::isa::Privilege::Machine);
+
+    // 2. [LD x11, 0(x10); C.ADDIW x10, 8]：后缀为 RV64 C.ADDIW，is_branch_or_jump 不得误判为跳转而禁用 MPRV 代理。
+    let mut s2 = sample();
+    s2.pre_registers.insert("$encoding".into(), json!({"bits": format!("{ld_x10:032b}")}));
+    s2.pre_registers.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)}));
+    s2.pre_registers.insert("cur_privilege".into(), json!({"enum": "Supervisor"}));
+    s2.pre_registers.insert("satp".into(), json!({"bits": format!("{satp:064b}")}));
+    s2.pre_registers.insert("x10".into(), json!({"bits": format!("{:064b}", 0x0000_2000u64)}));
+    s2.post_registers.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1006u64)}));
+    s2.post_registers.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1006u64)}));
+    s2.post_registers.insert("cur_privilege".into(), json!({"enum": "Supervisor"}));
+    let mut cells2 = Vec::new();
+    for (addr, word) in [
+        (root_pa, RiscvPte::new(l1_pa >> 12, 0x1).bits),
+        (l1_pa, RiscvPte::new(l0_pa >> 12, 0x1).bits),
+        (l0_pa + 2 * 8, RiscvPte::new(data_pa >> 12, 0xc7).bits),
+        (data_pa, 0xfeed_face_cafebeefu64),
+    ] {
+        for (i, &byte) in word.to_le_bytes().iter().enumerate() {
+            cells2.push(MemoryCell { address: addr + i as u64, value: Some(byte), bytes: 1 });
+        }
+    }
+    s2.pre_memory = cells2.clone();
+    s2.post_memory = cells2;
+    s2.shadow = Some(ShadowSpec {
+        topology: "chain".into(),
+        chained_suffix: vec![c_addiw.to_le_bytes().to_vec()],
+        main_certified: true,
+        chain_certified: true,
+        actual_certified: true,
+        installed: true,
+        ..Default::default()
+    });
+    let case2 = platform.isa().generate_case(&s2).unwrap();
+    assert_eq!(
+        runners::riscv::payload_privilege(&case2, EntryMode::Mprv),
+        crate::isarch::isa::Privilege::Machine,
+        "RV64 C.ADDIW 不是跳转指令，不应禁用 MPRV 代理"
+    );
+}
