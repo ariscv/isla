@@ -164,10 +164,7 @@ fn parse_hardware_evidence_supports_sparse_encoding() {
     );
     assert_eq!(parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S0002000200000000000000000082\n")), None);
     // Zero-valued sparse entry rejected: declared non-zero entry with val == 0 must return None
-    assert_eq!(
-        parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S0004000100010000000000000000\n")),
-        None
-    );
+    assert_eq!(parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S0004000100010000000000000000\n")), None);
     // Highest bit (MSB=1) preserved losslessly
     let msb = format!("{EVIDENCE_PREFIX}S00030002000080000000000000000002ffffffffffffffff\n");
     assert_eq!(parse_hardware_evidence(&msb), Some(vec![0x8000_0000_0000_0000, 0, u64::MAX]));
@@ -195,11 +192,17 @@ Aborting...
     let asymmetric_dut_fault =
         ref_failure.is_none() && matches!(dut_failure, Some(Failure::CycleLimit | Failure::Assertion));
     assert!(!asymmetric_dut_fault, "写出失败码 0x7fff 不得被当作单侧 DUT 断言差异");
-    let failure =
-        if asymmetric_dut_fault { None } else { [dut_outcome, ref_outcome].into_iter().filter_map(Outcome::failure).min() };
+    let failure = if asymmetric_dut_fault {
+        None
+    } else {
+        [dut_outcome, ref_outcome].into_iter().filter_map(Outcome::failure).min()
+    };
     assert_eq!(failure, Some(Failure::EvidenceWriteFail));
-    let expected =
-        ExpectedOutcome::Retired { next_pc: 0x8000_0004, post_privilege: Privilege::Machine, checks: Default::default() };
+    let expected = ExpectedOutcome::Retired {
+        next_pc: 0x8000_0004,
+        post_privilege: Privilege::Machine,
+        checks: Default::default(),
+    };
     let dut_side = dut_outcome.observation("dut", &expected, Privilege::Machine, json!({}), None);
     let ref_side = ref_outcome.observation("ref", &expected, Privilege::Machine, json!({}), None);
     let obs = DifftestObservation::from_sides(

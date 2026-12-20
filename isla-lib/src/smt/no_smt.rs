@@ -776,6 +776,52 @@ mod tests {
     }
 
     #[test]
+    fn choice_fold_reuses_shared_prefix_across_distinct_roots() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let prefix = shared_choice_predicate(&ctx, 128);
+        for iteration in 0..32 {
+            let guard = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+            let test = solver.translate_exp(&Exp::Var(guard));
+            let mut root = prefix.mk_and(&test);
+            assert_eq!(root.structural_bool(), None);
+            assert_eq!(root.z3_ast, test.z3_ast);
+            assert_eq!(rewrite::choice::CHOICE_COMPARISONS.get(), if iteration == 0 { 389 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn choice_fold_preserves_join_when_a_symbol_is_rebound_and_rolled_back() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let guard = solver.declare_const(Ty::Bool, info);
+        let bits = |n| Exp::Bits64(B64::new(n, 8));
+        let value = solver.define_const(bits(1), info);
+        let [before, after] = std::array::from_fn(|_| solver.declare_const(Ty::Bool, info));
+        // 每层都依赖当前绑定，八层使等式自身达到登记门槛。重复同一守卫便于精确核对残余。
+        let joined = (0..8)
+            .fold(Exp::Var(value), |arm, _| Exp::Ite(Box::new(Exp::Var(guard)), Box::new(arm), Box::new(bits(2))));
+        let predicate = Exp::Eq(Box::new(joined), Box::new(bits(0)));
+        let check = |solver: &Solver<'_, B64>, outer, expected, comparisons| {
+            let mut result = solver.translate_exp(&outer).mk_and(&solver.translate_exp(&predicate));
+            let residual = solver.translate_exp(&expected);
+            assert_eq!(result.structural_bool(), residual.get_bool_value());
+            assert_eq!(result.z3_ast, residual.z3_ast);
+            assert_eq!(rewrite::choice::CHOICE_COMPARISONS.get(), comparisons);
+        };
+        check(&solver, Exp::Var(before), Exp::Bool(false), 10);
+        let tx = solver.start_transaction_with_guard(Some(Exp::Var(guard)));
+        solver.add(Def::DefineConst(value, bits(0)));
+        check(&solver, Exp::Bool(true), Exp::Var(guard), 10);
+        solver.rollback_transaction(tx);
+        // 更换外层守卫，整根结构布尔缓存无法命中，只有恢复的等式可以复用。
+        check(&solver, Exp::Var(after), Exp::Bool(false), 0);
+    }
+
+    #[test]
     fn structural_bool_rejects_choice_unequal_to_itself_plus_zero() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
