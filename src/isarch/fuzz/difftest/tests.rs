@@ -40,6 +40,8 @@ impl DifftestExecutor {
     ) -> Self {
         let (input, submitted) = crossbeam::channel::bounded(count);
         let (completed, output) = crossbeam::channel::unbounded();
+        let input_rx = submitted.clone();
+        let output_tx = completed.clone();
         let worker = std::thread::spawn(move || {
             let batch = submitted.iter().take(count).collect::<Vec<_>>();
             assert_eq!(batch.len(), count);
@@ -51,9 +53,13 @@ impl DifftestExecutor {
         assert_eq!(unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &mut subreaper) }, 0);
         Self {
             input: Some(input),
+            input_rx,
+            output_tx,
             output,
             pending: 0,
             stop: Arc::new(AtomicBool::new(false)),
+            worker_gate: None,
+            run: None,
             workers: vec![worker],
             cancellation: CampaignCancellation::new(),
             subreaper,

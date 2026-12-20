@@ -110,6 +110,8 @@ pub struct Options {
     pub random_seed: u64,
     pub budget: Option<usize>,
     pub fuzz_producers: Option<usize>,
+    pub fuzz_core_budget: Option<usize>,
+    pub fuzz_control_file: Option<PathBuf>,
     pub class_limit: Option<usize>,
     pub control_percent: usize,
     pub certify_all: bool,
@@ -215,6 +217,32 @@ impl Options {
                 })
                 .transpose()
         };
+        let fuzz_producers = matches
+            .opt_str("fuzz-producers")
+            .map(|value| value.parse::<usize>())
+            .transpose()
+            .map_err(|e| format!("--fuzz-producers 无效：{e}"))?;
+        let fuzz_core_budget = match option("fuzz-core-budget") {
+            None => None,
+            Some(value) => {
+                let cores =
+                    value.parse::<usize>().map_err(|_| "--fuzz-core-budget 必须是大于等于 2 的整数".to_owned())?;
+                if cores < 2 {
+                    return Err("--fuzz-core-budget 必须大于等于 2".into());
+                }
+                Some(cores)
+            }
+        };
+        let explicit_difftest_workers = option("difftest-workers");
+        if fuzz_core_budget.is_some() {
+            if fuzz_producers.is_some() {
+                return Err("--fuzz-core-budget 与 --fuzz-producers 互斥，请只指定其一".into());
+            }
+            if explicit_difftest_workers.is_some() {
+                return Err("--fuzz-core-budget 与 --difftest-workers 互斥，请只指定其一".into());
+            }
+        }
+        let fuzz_control_file = option("fuzz-control-file").map(PathBuf::from);
         let options = Self {
             mode,
             scenario: required("fuzz-scenario")?,
@@ -232,11 +260,9 @@ impl Options {
                 .map(|value| value.parse::<usize>())
                 .transpose()
                 .map_err(|e| format!("预算无效：{e}"))?,
-            fuzz_producers: matches
-                .opt_str("fuzz-producers")
-                .map(|value| value.parse::<usize>())
-                .transpose()
-                .map_err(|e| format!("--fuzz-producers 无效：{e}"))?,
+            fuzz_producers,
+            fuzz_core_budget,
+            fuzz_control_file,
             class_limit: match matches.opt_str("fuzz-class-limit") {
                 None => None,
                 Some(value) => {
@@ -341,11 +367,19 @@ impl Options {
                         Some(_) => return Err("--difftest-host 必须为 local 或 scheduler".into()),
                     };
                     host.validate()?;
-                    let workers = option("difftest-workers")
-                        .map(|value| value.parse::<usize>())
+                    if fuzz_core_budget.is_some() && !matches!(host, EmuHost::Local) {
+                        return Err(
+                            "--fuzz-core-budget 仅支持本机差分执行（--difftest-host local），不支持 scheduler".into()
+                        );
+                    }
+                    let workers = explicit_difftest_workers
+                        .as_deref()
+                        .map(str::parse::<usize>)
                         .transpose()
                         .map_err(|error| error.to_string())?
-                        .unwrap_or_else(|| host.default_workers());
+                        .unwrap_or_else(|| {
+                            fuzz_core_budget.map_or_else(|| host.default_workers(), |budget| budget - budget / 2)
+                        });
                     let timeout = option("difftest-timeout")
                         .map(|value| value.parse::<u64>())
                         .transpose()

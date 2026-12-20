@@ -1,5 +1,6 @@
 //! 有界差分执行池；默认直接执行 Rust 构建与判定，取消时清理进程树。
 use super::{
+    balance::DynamicConcurrencyGate,
     feedback::FeedbackSelection,
     platform::{
         runners::feedback::{read_dat, read_dat_keep},
@@ -46,9 +47,18 @@ impl Selection {
         self.platform.supported_feedback()
     }
 
-    pub(super) fn start(self, output: &Path, feedback: FeedbackSelection) -> DifftestExecutor {
+    pub(super) fn start(
+        self,
+        output: &Path,
+        feedback: FeedbackSelection,
+        gate: Option<(usize, Arc<DynamicConcurrencyGate>)>,
+    ) -> DifftestExecutor {
         let output = output.join("difftest");
-        DifftestExecutor::spawn(self.workers, move |index, sample, stop| {
+        let (pool_workers, worker_gate) = match gate {
+            Some((pool_size, gate)) => (pool_size, Some(gate)),
+            None => (self.workers, None),
+        };
+        DifftestExecutor::spawn_with_gate(pool_workers, worker_gate, move |index, sample, stop| {
             self.platform.run_case(&output, index, sample, stop, &feedback)
         })
     }
@@ -154,12 +164,17 @@ impl ExecutionResult {
 }
 
 pub(super) type WorkerCompletion = (usize, std::thread::Result<ExecutionResult>);
+type WorkerRunFn = Arc<dyn Fn(usize, &Sample, &AtomicBool) -> ExecutionResult + Send + Sync + 'static>;
 
 pub struct DifftestExecutor {
     input: Option<crossbeam::channel::Sender<(usize, Sample)>>,
+    input_rx: crossbeam::channel::Receiver<(usize, Sample)>,
+    output_tx: crossbeam::channel::Sender<WorkerCompletion>,
     output: crossbeam::channel::Receiver<WorkerCompletion>,
     pending: usize,
     stop: Arc<AtomicBool>,
+    worker_gate: Option<Arc<DynamicConcurrencyGate>>,
+    run: Option<WorkerRunFn>,
     workers: Vec<JoinHandle<()>>,
     cancellation: CampaignCancellation,
     subreaper: i32,
@@ -174,48 +189,104 @@ impl DifftestExecutor {
         Arc::clone(&self.stop)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn spawn(
         workers: usize,
         run: impl Fn(usize, &Sample, &AtomicBool) -> ExecutionResult + Send + Sync + 'static,
     ) -> Self {
+        Self::spawn_with_gate(workers, None, run)
+    }
+
+    fn spawn_worker_thread(
+        input_rx: crossbeam::channel::Receiver<(usize, Sample)>,
+        output_tx: crossbeam::channel::Sender<WorkerCompletion>,
+        stop: Arc<AtomicBool>,
+        gate: Option<Arc<DynamicConcurrencyGate>>,
+        run: WorkerRunFn,
+    ) -> JoinHandle<()> {
+        std::thread::spawn(move || {
+            for (index, sample) in input_rx {
+                let permit = gate.as_ref().and_then(DynamicConcurrencyGate::acquire);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let started = std::time::Instant::now();
+                    let mut result = run(index, &sample, &stop);
+                    result.prefetch_coverage();
+                    result.execution_time = started.elapsed();
+                    result
+                }));
+                drop(permit);
+                if result.is_err() {
+                    stop.store(true, Ordering::SeqCst);
+                    program_control::cancel_internal();
+                }
+                if output_tx.send((index, result)).is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// 热重载扩容时按需补充执行线程，共享既有通道与门控。
+    pub(super) fn ensure_worker_pool(&mut self, needed: usize) {
+        if needed <= self.workers.len() || self.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(run) = self.run.as_ref().cloned() else {
+            return;
+        };
+        let extra = needed - self.workers.len();
+        for _ in 0..extra {
+            self.workers.push(Self::spawn_worker_thread(
+                self.input_rx.clone(),
+                self.output_tx.clone(),
+                Arc::clone(&self.stop),
+                self.worker_gate.clone(),
+                Arc::clone(&run),
+            ));
+        }
+    }
+
+    fn spawn_with_gate(
+        workers: usize,
+        worker_gate: Option<Arc<DynamicConcurrencyGate>>,
+        run: impl Fn(usize, &Sample, &AtomicBool) -> ExecutionResult + Send + Sync + 'static,
+    ) -> Self {
         assert!(workers > 0);
-        let run = Arc::new(run);
+        let run: WorkerRunFn = Arc::new(run);
         let cancellation = CampaignCancellation::new();
         let mut subreaper = 0;
         unsafe {
             assert_eq!(libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &mut subreaper), 0);
             assert_eq!(libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1), 0);
         }
-        let (input_tx, input_rx) = crossbeam::channel::bounded::<(usize, Sample)>(workers);
+        // consume() 通过 pending < current_workers 严格控制并发在途量，无界输入通道便于热扩容不阻塞。
+        let (input_tx, input_rx) = crossbeam::channel::unbounded::<(usize, Sample)>();
         let (output_tx, output) = crossbeam::channel::unbounded();
         let stop = Arc::new(AtomicBool::new(false));
         let workers = (0..workers)
             .map(|_| {
-                let input_rx = input_rx.clone();
-                let output_tx = output_tx.clone();
-                let stop = stop.clone();
-                let run = run.clone();
-                std::thread::spawn(move || {
-                    for (index, sample) in input_rx {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let started = std::time::Instant::now();
-                            let mut result = run(index, &sample, &stop);
-                            result.prefetch_coverage();
-                            result.execution_time = started.elapsed();
-                            result
-                        }));
-                        if result.is_err() {
-                            stop.store(true, Ordering::SeqCst);
-                            program_control::cancel_internal();
-                        }
-                        if output_tx.send((index, result)).is_err() {
-                            break;
-                        }
-                    }
-                })
+                Self::spawn_worker_thread(
+                    input_rx.clone(),
+                    output_tx.clone(),
+                    Arc::clone(&stop),
+                    worker_gate.clone(),
+                    Arc::clone(&run),
+                )
             })
             .collect();
-        Self { input: Some(input_tx), output, pending: 0, stop, workers, cancellation, subreaper }
+        Self {
+            input: Some(input_tx),
+            input_rx,
+            output_tx,
+            output,
+            pending: 0,
+            stop,
+            worker_gate,
+            run: Some(run),
+            workers,
+            cancellation,
+            subreaper,
+        }
     }
 
     pub fn submit_one(&mut self, index: usize, sample: Sample) -> bool {
@@ -229,6 +300,9 @@ impl DifftestExecutor {
 
     pub(super) fn cancel(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(gate) = &self.worker_gate {
+            gate.close();
+        }
     }
 
     pub fn pending(&self) -> usize {
@@ -260,6 +334,9 @@ impl DifftestExecutor {
 impl Drop for DifftestExecutor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(gate) = &self.worker_gate {
+            gate.close();
+        }
         drop(self.input.take());
         for worker in self.workers.drain(..) {
             worker.join().expect("硬件 worker 异常退出");
