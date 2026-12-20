@@ -230,6 +230,10 @@ impl FeedbackScheduler {
             })
             .collect();
         if !newly_overdue.is_empty() {
+            if newly_overdue.len() > 8 {
+                self.resort();
+                return;
+            }
             self.cached_order.retain(|&c| c != class && !newly_overdue.contains(&c));
             for c in newly_overdue.into_iter().chain(std::iter::once(class)) {
                 let insert_at = self.cached_order.partition_point(|&other| self.cmp_classes(other, c).is_lt());
@@ -673,6 +677,8 @@ struct Schedule {
     hits: Vec<usize>,
     class_vector_gain: Vec<[f64; CORE_SUBSPACE_COUNT]>,
     last_vector_gain_round: Vec<usize>,
+    /// 每个类实际完成回传的变异尝试次数（用于停滞衰减判定；在途未完成不计入）。
+    class_completed_attempts: Vec<usize>,
     findings: Vec<(bool, bool)>,
     weighted: Option<FeedbackScheduler>,
     baseline: ReplayScheduler,
@@ -752,6 +758,7 @@ impl Schedule {
             hits: vec![0; classes],
             class_vector_gain: vec![[0.0; CORE_SUBSPACE_COUNT]; classes],
             last_vector_gain_round: vec![0; classes],
+            class_completed_attempts: vec![0; classes],
             findings: vec![(false, false); classes],
             weighted: weighted.then(|| FeedbackScheduler::new(vec![1.0; classes])),
             baseline: ReplayScheduler::round_robin(classes),
@@ -864,6 +871,7 @@ impl Schedule {
         self.class_priors.push(init_prior);
         self.class_vector_gain.push([0.0; CORE_SUBSPACE_COUNT]);
         self.last_vector_gain_round.push(self.rounds.completed);
+        self.class_completed_attempts.push(0);
         self.findings.push((false, false));
         self.rounds.active.push(false);
         self.rounds.in_flight.push(0);
@@ -993,11 +1001,15 @@ impl Schedule {
         }
     }
 
-    #[inline]
-    fn class_scheduled_count(&self, index: usize) -> usize {
-        let sched_count = self.weighted.as_ref().and_then(|w| w.counts.get(index).copied()).unwrap_or(0);
-        let entry_selections: usize = self.entries.get(index).map_or(0, |es| es.iter().map(|e| e.selections).sum());
-        sched_count.max(entry_selections)
+    /// 在某父类的变异结果实际完成回传时调用：
+    /// 首次完成（`0 -> 1`）时以当前 `rounds.completed` 锚定停滞起点，避免首次在途期间被提前衰减。
+    pub(super) fn record_class_attempt_completed(&mut self, class: usize) {
+        if let Some(slot) = self.class_completed_attempts.get_mut(class) {
+            if *slot == 0 {
+                self.last_vector_gain_round[class] = self.rounds.completed;
+            }
+            *slot = slot.saturating_add(1);
+        }
     }
 
     fn compute_class_score(&self, index: usize, class: &ClassIdentity) -> f64 {
@@ -1078,7 +1090,7 @@ impl Schedule {
             let combined_energy = 0.5 * (direct_energy + entry_energy);
             let (final_score, _decay) = compute_vector_feedback_score(
                 score,
-                self.class_scheduled_count(index),
+                self.class_completed_attempts[index],
                 self.rounds.completed,
                 self.last_vector_gain_round[index],
                 combined_energy,
@@ -2892,9 +2904,6 @@ pub(super) fn run<B: BV>(
                                     let is_lazy_retry =
                                         matches!(scheduled, Scheduled::LazyPrestate { is_retry: true, .. });
                                     if let Some(parent) = parent {
-                                        if state.class_scheduled_count(parent) == 0 {
-                                            state.last_vector_gain_round[parent] = state.rounds.completed;
-                                        }
                                         if let Some(weighted) = &mut state.weighted {
                                             weighted.scheduled(parent);
                                         }

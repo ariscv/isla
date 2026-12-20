@@ -367,8 +367,11 @@ impl<'a> CampaignOutput<'a> {
         let mut history_max = None;
         if let Some(source) = source_dir {
             if !resume {
+                let kept_ids: BTreeSet<u64> = corpus.iter().map(|sample| sample.sample_id).collect();
                 for row in admissions.as_ref().unwrap() {
-                    output.journal.streams.get_mut(ADMISSIONS).unwrap().record(row);
+                    if row["sample_id"].as_u64().is_some_and(|id| kept_ids.contains(&id)) {
+                        output.journal.streams.get_mut(ADMISSIONS).unwrap().record(row);
+                    }
                 }
                 history_max = report::recorded_max_sample_id(source, &source.join("difftest"));
             }
@@ -662,6 +665,9 @@ impl<'a> CampaignOutput<'a> {
                 if let Some(arm) = input.mab_arm {
                     state.mab.update(arm, new_coverage != 0, new_bug);
                 }
+            }
+            if let Some((parent, _)) = input.parent_entry {
+                state.record_class_attempt_completed(parent);
             }
             if let Some(class) = actual_class {
                 state.hits[class] += usize::from(effective);

@@ -2785,10 +2785,13 @@ fn ensure_class_grows_vector_gain_and_round_tracking_in_lockstep() {
     state.update_scores(&[c0.clone()]);
     let scores = &state.weighted.as_ref().unwrap().scores;
     assert_eq!(scores.len(), 2);
-    // 未调度过的冷门类 c0 绝不施加停滞衰减（decay == 1.0）。
+    // 未完成过尝试的冷门类 c0 绝不施加停滞衰减（decay == 1.0）。
     assert_eq!(scores.as_slice(), &[1.0, 1.0 + 3.0_f64.ln()]);
-    // 一旦 c0 实际被调度过且跨轮无新增益，停滞衰减正常生效。
-    state.weighted.as_mut().unwrap().scheduled(0);
+    // 一旦 c0 首次尝试完成回传（锚定 last_vector_gain_round=3），再经过 3 轮无新增益后正常衰减。
+    state.record_class_attempt_completed(0);
+    assert_eq!(state.last_vector_gain_round[0], 3);
+    state.rounds.completed = 6;
+    state.record_class_vector_gain(idx, &[0.0; CORE_SUBSPACE_COUNT], true);
     state.update_scores(&[c0]);
     let scores = &state.weighted.as_ref().unwrap().scores;
     assert_eq!(scores.as_slice(), &[(-0.75_f64).exp(), 1.0 + 3.0_f64.ln()]);
@@ -4836,21 +4839,113 @@ fn unscheduled_class_decay_is_one_and_scheduled_stagnant_decays() {
         entries: BTreeMap::new(),
     };
     state.init_classes(&[c0.clone(), c1.clone()], &directory);
-    // 模拟全局已跑满 20 轮；c0 从未被调度，c1 被调度过但无新增益。
+
+    // 1. 全局已跑满 20 轮：c0 从未调度，decay 必须为 1.0。
     state.rounds.completed = 20;
-    state.weighted.as_mut().unwrap().scheduled(1);
+    assert_eq!(state.compute_class_score(0, &c0), 1.0, "从未被调度的类 decay 必须为 1.0，绝不能误罚为 0.25");
 
-    let score_unscheduled = state.compute_class_score(0, &c0);
-    let score_stagnant = state.compute_class_score(1, &c1);
-    assert_eq!(score_unscheduled, 1.0, "从未被调度的类 decay 必须为 1.0，绝不能误罚为 0.25");
-    assert_eq!(score_stagnant, 0.25, "已被调度且长期停滞的类应正常衰减至 0.25");
+    // 2. 回归 P0-1/P1-1：c0 首次派发且 item.selections 已自增、weighted.scheduled(0) 已调用，
+    //    同时并发线程将 rounds.completed 推进到 30，但 c0 首跑结果尚未回传 -> decay 仍恒为 1.0。
+    state.entries[0][0].selections += 1;
+    state.weighted.as_mut().unwrap().scheduled(0);
+    state.rounds.completed = 30;
+    assert_eq!(state.class_completed_attempts[0], 0);
+    assert_eq!(
+        state.compute_class_score(0, &c0),
+        1.0,
+        "首次派发在途（尚未完成结果回传）时绝不能被提前衰减"
+    );
 
-    // 当 c1 在当前轮获得向量增益后，衰减立即复位为 1.0 且分数升高。
+    // 3. 首次结果在第 30 轮完成回传且无增益：锚定 last_vector_gain_round = 30，当轮 decay 仍为 1.0。
+    state.record_class_attempt_completed(0);
+    assert_eq!(state.class_completed_attempts[0], 1);
+    assert_eq!(state.last_vector_gain_round[0], 30);
+    assert_eq!(state.compute_class_score(0, &c0), 1.0);
+
+    // 4. 完成后再推进 4 轮无增益 -> 正常衰减 exp(-1.0)；推进 10 轮 -> 衰减至 0.25 下限。
+    state.rounds.completed = 34;
+    assert!((state.compute_class_score(0, &c0) - (-1.0_f64).exp()).abs() < 1e-12);
+    state.rounds.completed = 40;
+    assert_eq!(state.compute_class_score(0, &c0), 0.25, "已完成尝试且长期停滞的类应正常衰减至 0.25");
+
+    // 5. 当 c0 在第 40 轮获得向量增益后，衰减立即复位为 1.0 且分数升高。
     let mut gain = [0.0; CORE_SUBSPACE_COUNT];
     gain[UarchSubspace::MmuPtwPmp as usize] = 2.0;
-    state.record_class_vector_gain(1, &gain, false);
-    let score_recovered = state.compute_class_score(1, &c1);
+    state.record_class_vector_gain(0, &gain, false);
+    let score_recovered = state.compute_class_score(0, &c0);
     assert!(score_recovered > 1.0, "获得新增益后衰减应清零，实际分数={score_recovered}");
+}
+
+#[test]
+fn in_place_resume_with_narrower_target_scope_never_reuses_filtered_sample_ids() {
+    use crate::isarch::fuzz::io;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let source_dir = std::env::temp_dir().join(format!("isla-scope-resume-src-{nonce}"));
+    let import_dir = std::env::temp_dir().join(format!("isla-scope-resume-dst-{nonce}"));
+    std::fs::create_dir_all(&source_dir).unwrap();
+    std::fs::create_dir_all(&import_dir).unwrap();
+
+    let mut s_load = super::super::tests::example_sample();
+    s_load.sample_id = 0;
+    s_load.clause_id = "zLOAD".into();
+    let mut s_mul = super::super::tests::example_sample();
+    s_mul.sample_id = 42;
+    s_mul.clause_id = "zMUL".into();
+
+    // 磁盘 corpus.jsonl 含 0(zLOAD) 与 42(zMUL)，而 ledger.jsonl 尚无 42。
+    io::write_lines(&source_dir.join("corpus.jsonl"), &[s_load.clone(), s_mul.clone()]);
+    io::write_lines(
+        &source_dir.join("corpus-added.jsonl"),
+        &[
+            json!({"sample_id": 0, "origin": "novel", "input_id": "novel:0"}),
+            json!({"sample_id": 42, "origin": "novel", "input_id": "novel:42"}),
+        ],
+    );
+
+    // 1. 模拟原地 --resume 叠加更窄 --fuzz-target-scope LOAD（内存中仅保留 s_load）。
+    let filtered_corpus = vec![s_load.clone()];
+    let next_id = super::super::report::next_sample_id(
+        &source_dir,
+        &source_dir.join("difftest"),
+        &filtered_corpus,
+        None,
+    );
+    assert_eq!(next_id, 43, "原地续跑叠加更窄 scope 绝不能复用被过滤掉的磁盘 sample_id=42");
+
+    // 2. 模拟跨目录导入（resume = false）：新目录 corpus-added.jsonl 仅保留过滤后样本 0，
+    //    且 history_max 仍记录源目录最大 sample_id=42。
+    let id_load = ClassIdentity {
+        scenario_config_id: "场景".into(),
+        clause_id: "zLOAD".into(),
+        path_signature: 123,
+        guard_vector: String::new(),
+    };
+    let directory = Directory {
+        entries: BTreeMap::from([(0u64, id_load.clone())]),
+        classes: BTreeMap::from([(id_load.clone(), (0, 0))]),
+    };
+    let options = test_options(&import_dir);
+    let selection = FeedbackSelection::None;
+    let feedback = FeedbackState::with_mode(&selection, super::super::FeedbackMode::Scalar);
+    let (_writer, _state, history_max) = CampaignOutput::open(
+        &options,
+        None,
+        &directory,
+        &filtered_corpus,
+        &[id_load],
+        feedback,
+        &selection,
+        (Some(source_dir.as_path()), false),
+        Instant::now(),
+        false,
+    );
+    assert_eq!(history_max, Some(42));
+    let imported_admissions: Vec<Value> = io::read_lines(&import_dir.join("corpus-added.jsonl")).collect();
+    assert_eq!(imported_admissions.len(), 1);
+    assert_eq!(imported_admissions[0]["sample_id"], 0);
+
+    let _ = std::fs::remove_dir_all(&source_dir);
+    let _ = std::fs::remove_dir_all(&import_dir);
 }
 
 #[test]

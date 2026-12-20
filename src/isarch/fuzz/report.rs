@@ -296,6 +296,7 @@ pub(super) fn rejected_chained_sequences(output: &Path) -> BTreeMap<u64, Value> 
 
 pub(super) fn recorded_max_sample_id(output: &Path, difftest: &Path) -> Option<u64> {
     let ledger = read_lines::<Value>(&output.join("ledger.jsonl")).map(|row| row["sample_id"].as_u64().unwrap());
+    let disk_corpus = read_lines::<Value>(&output.join("corpus.jsonl")).map(|row| row["sample_id"].as_u64().unwrap());
     let evidence = match std::fs::read_dir(difftest) {
         Ok(entries) => Some(entries),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -305,7 +306,11 @@ pub(super) fn recorded_max_sample_id(output: &Path, difftest: &Path) -> Option<u
         let name = entry.unwrap().file_name();
         name.to_str()?.strip_prefix("input-")?.parse::<u64>().ok()
     });
-    ledger.chain(evidence).chain(rejected_chained_sequences(output).into_keys()).max()
+    ledger
+        .chain(disk_corpus)
+        .chain(evidence)
+        .chain(rejected_chained_sequences(output).into_keys())
+        .max()
 }
 
 pub(super) fn next_sample_id(output: &Path, difftest: &Path, corpus: &[Sample], history_max: Option<u64>) -> u64 {
