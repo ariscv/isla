@@ -11,6 +11,7 @@ use isla_lib::log;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -269,6 +270,7 @@ pub(super) struct BalancerCore {
     target_workers: usize,
     ema_produce_secs: Option<f64>,
     ema_execute_secs: Option<f64>,
+    pending_produce_secs: f64,
     ema_produce_cores: f64,
     ema_execute_cores: f64,
     min_cpu_percent: Option<f64>,
@@ -365,6 +367,7 @@ impl BalancerCore {
             target_workers,
             ema_produce_secs: None,
             ema_execute_secs: None,
+            pending_produce_secs: 0.0,
             ema_produce_cores,
             ema_execute_cores,
             min_cpu_percent,
@@ -383,6 +386,7 @@ impl BalancerCore {
             target_workers: workers,
             ema_produce_secs: None,
             ema_execute_secs: None,
+            pending_produce_secs: 0.0,
             ema_produce_cores: 1.0,
             ema_execute_cores: initial_execute_cores(min_cpu_percent),
             min_cpu_percent,
@@ -398,6 +402,12 @@ impl BalancerCore {
 
     pub(super) fn target_workers(&self) -> usize {
         self.target_workers
+    }
+
+    pub(super) fn record_produce_waste(&mut self, elapsed_secs: f64) {
+        if elapsed_secs.is_finite() && elapsed_secs > 0.0 {
+            self.pending_produce_secs += elapsed_secs;
+        }
     }
 
     #[cfg(test)]
@@ -417,7 +427,9 @@ impl BalancerCore {
         ready_queue: usize,
         idle_workers: usize,
     ) -> Option<(usize, usize)> {
-        update_ema(&mut self.ema_produce_secs, elapsed_secs);
+        let effective_secs = elapsed_secs.max(0.0) + self.pending_produce_secs;
+        self.pending_produce_secs = 0.0;
+        update_ema(&mut self.ema_produce_secs, effective_secs);
         if let Some(cores) = obs_cores {
             update_cores_ema(&mut self.ema_produce_cores, cores, MIN_PRODUCE_CORES);
         }
@@ -495,10 +507,12 @@ impl BalancerCore {
         let c_p = self.ema_produce_cores;
         let c_w = self.ema_execute_cores;
         let max_p = max_producers_for_budget(self.core_budget, c_p, c_w);
-        let base_p = (((self.core_budget as f64) * tp) / (c_p * tp + c_w * te)).round() as isize;
+        let effective_tp = tp.max(self.pending_produce_secs);
+        let base_p = (((self.core_budget as f64) * effective_tp) / (c_p * effective_tp + c_w * te)).round() as isize;
         let high_water = self.target_workers.max(2);
         let tilt: isize = if ready_queue == 0 && idle_workers > 0 {
-            1
+            let reclaim_workers = (idle_workers / 2).max(1) as f64;
+            ((reclaim_workers * c_w) / c_p).round().max(1.0) as isize
         } else if ready_queue >= high_water {
             -1
         } else {
@@ -585,6 +599,7 @@ struct ControlWatcher {
 /// 线程安全的供需自平衡协调器，持有两侧并发门控、消费线程扩容唤醒与热重载监听。
 pub(super) struct AutoBalancer {
     core: Mutex<BalancerCore>,
+    pending_produce_nanos: AtomicU64,
     watcher: Mutex<Option<ControlWatcher>>,
     producer_gate: Arc<DynamicConcurrencyGate>,
     worker_gate: Arc<DynamicConcurrencyGate>,
@@ -630,6 +645,7 @@ impl AutoBalancer {
         let watcher = control_file.map(|path| ControlWatcher { path, last_checked: None, last_stamp: None });
         Arc::new(Self {
             core: Mutex::new(core),
+            pending_produce_nanos: AtomicU64::new(0),
             watcher: Mutex::new(watcher),
             producer_gate,
             worker_gate,
@@ -673,6 +689,13 @@ impl AutoBalancer {
 
     pub(super) fn target_workers(&self) -> usize {
         self.core.lock().unwrap_or_else(|poison| poison.into_inner()).target_workers()
+    }
+
+    pub(super) fn record_produce_waste(&self, elapsed: Duration) {
+        let nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        if nanos > 0 {
+            self.pending_produce_nanos.fetch_add(nanos, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn record_produce(&self, elapsed: Duration, obs_cores: Option<f64>, ready_queue: usize) {
@@ -782,6 +805,10 @@ impl AutoBalancer {
         let active_workers = self.worker_gate.active();
         let log_snapshot = {
             let mut core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
+            let wasted_nanos = self.pending_produce_nanos.swap(0, Ordering::AcqRel);
+            if wasted_nanos > 0 {
+                core.record_produce_waste(Duration::from_nanos(wasted_nanos).as_secs_f64());
+            }
             let prev_workers = core.target_workers();
             let idle_workers = prev_workers.saturating_sub(active_workers);
             let changed = if is_produce {
@@ -1201,5 +1228,68 @@ mod tests {
         assert_eq!(balancer.summary_json()["hot_reloads"], 2);
 
         let _ = std::fs::remove_file(&control_path);
+    }
+
+    #[test]
+    fn produce_waste_accounts_for_effective_latency_and_converges_producer_heavy() {
+        // 模拟单次成功仅 10s，但每次交付前夹杂 8 次各 15s 的 deferred/拒签浪费（有效生产成本 130s），
+        // 执行耗时 30s，64 核稳态目标应精确收敛到 round(64 * 130 / (130 + 30)) = 52 生产 / 12 执行。
+        let mut core = BalancerCore::new(64);
+        assert_eq!((core.target_producers(), core.target_workers()), (32, 32));
+        for _ in 0..40 {
+            for _ in 0..8 {
+                core.record_produce_waste(15.0);
+            }
+            core.record_produce(10.0, 1, 0);
+            core.record_execute(30.0, 1, 0);
+            assert_eq!(core.target_producers() + core.target_workers(), 64);
+        }
+        assert_eq!((core.target_producers(), core.target_workers()), (52, 12));
+        assert_eq!(core.summary().ema_produce_ms, Some(130_000.0));
+        assert_eq!(core.summary().ema_execute_ms, Some(30_000.0));
+
+        // 并发安全入口 AutoBalancer::record_produce_waste 同样无损折算进 ema_produce_ms。
+        let balancer = AutoBalancer::new(64, None);
+        for _ in 0..40 {
+            for _ in 0..8 {
+                balancer.record_produce_waste(Duration::from_secs(15));
+            }
+            balancer.record_produce(Duration::from_secs(10), None, 1);
+            balancer.record_execute(Duration::from_secs(30), None, 1);
+        }
+        assert_eq!((balancer.target_producers(), balancer.target_workers()), (52, 12));
+        assert_eq!(balancer.summary_json()["ema_produce_ms"], 130_000.0);
+    }
+
+    #[test]
+    fn idle_workers_reclaim_scales_with_idle_cores_and_preserves_bounds() {
+        // 1) 单核 emu（c_p=1, c_w=1, B=64）：tp=te=10s 时 base_p=32，20 个闲置 worker 产生 tilt=+10，
+        //    按 max_step=4 平滑爬坡 3 次重平衡精确收敛到 (42, 22)，而非卡死在 (33, 31)。
+        let mut single_core = BalancerCore::new(64);
+        assert_eq!((single_core.target_producers(), single_core.target_workers()), (32, 32));
+        for _ in 0..2 {
+            single_core.record_produce(10.0, 0, 20);
+            single_core.record_execute(10.0, 0, 20);
+        }
+        assert_eq!((single_core.target_producers(), single_core.target_workers()), (36, 28));
+        for _ in 0..4 {
+            single_core.record_produce(10.0, 0, 20);
+            single_core.record_execute(10.0, 0, 20);
+        }
+        assert_eq!((single_core.target_producers(), single_core.target_workers()), (42, 22));
+
+        // 2) 4 核 emu（c_p=1, c_w=4, B=64）：tp=te=10s 时 base_p=13，6 个闲置 worker 回收 3*4=12 核，
+        //    desired_p=25，3 次重平衡精确收敛到 (25, 9) 且不超预算（25 + 9*4 = 61 <= 64）。
+        let mut multi_core = BalancerCore::new_auto(64, Some(350.0), None, None);
+        assert_eq!((multi_core.target_producers(), multi_core.target_workers()), (13, 12));
+        for _ in 0..6 {
+            multi_core.record_produce_with_cores(10.0, Some(1.0), 0, 6);
+            multi_core.record_execute_with_cores(10.0, Some(4.0), 0, 6);
+            let p = multi_core.target_producers();
+            let w = multi_core.target_workers();
+            assert!(p >= 1 && w >= 1);
+            assert!((p as f64) * 1.0 + (w as f64) * 4.0 <= 64.0, "超发预算：P={p}, W={w}");
+        }
+        assert_eq!((multi_core.target_producers(), multi_core.target_workers()), (25, 9));
     }
 }
