@@ -66,6 +66,8 @@ use crate::tracetool::TraceHandler;
 use crate::zencode;
 
 mod dead_formatting;
+mod indexed_bindings;
+pub(crate) use indexed_bindings::{BindingSymbols, IndexedBindings};
 pub mod linearize;
 pub mod linearize_policy;
 pub mod partial_linearize;
@@ -630,6 +632,11 @@ impl<B: BV> From<&BitsSegment<B>> for Val<B> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static VALUE_SYMBOL_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<B: BV> Val<B> {
     /// 用于将远端区域臂导回 A 的求解器。只改符号标识，不改变值的结构或位宽。
     pub fn remap_symbols(&self, remap: &crate::smt::SymRemap) -> Self {
@@ -744,6 +751,8 @@ impl<B: BV> Val<B> {
     }
 
     pub fn collect_symbolic_variables(&self, vars: &mut HashSet<Sym, ahash::RandomState>) {
+        #[cfg(test)]
+        VALUE_SYMBOL_VISITS.set(VALUE_SYMBOL_VISITS.get() + 1);
         use Val::*;
         match self {
             Guarded(guard, values) => {
