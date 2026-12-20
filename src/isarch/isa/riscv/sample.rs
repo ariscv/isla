@@ -549,7 +549,7 @@ fn decode_scalar_access(bytes: &[u8], xlen: usize) -> Option<(u32, i64, u64, boo
     }
 }
 
-fn instruction_written_gpr_mask(bytes: &[u8]) -> u32 {
+fn instruction_written_gpr_mask(bytes: &[u8], xlen: usize) -> u32 {
     match bytes {
         [a, b, c, d] => {
             let word = u32::from_le_bytes([*a, *b, *c, *d]);
@@ -574,8 +574,19 @@ fn instruction_written_gpr_mask(bytes: &[u8]) -> u32 {
                 (0, 0 | 2 | 3) => 1u32 << (8 + ((word >> 2) & 7)),
                 // C.SW / C.SD / C.FLW / C.FLD / C.FSW / C.FSD
                 (0, _) => 0,
-                // C.JAL (RV32) writes x1
-                (1, 1) => 1u32 << 1,
+                // RV32: C.JAL writes x1; RV64: C.ADDIW writes rd = bits[11:7]
+                (1, 1) => {
+                    if xlen == 32 {
+                        1u32 << 1
+                    } else {
+                        let rd = (word >> 7) & 31;
+                        if rd == 0 {
+                            0
+                        } else {
+                            1u32 << rd
+                        }
+                    }
+                }
                 // C.ADDI / C.ADDIW / C.LI / C.ADDI16SP / C.LUI: rd = bits[11:7]
                 (1, 0 | 2 | 3) => {
                     let rd = (word >> 7) & 31;
@@ -1161,7 +1172,7 @@ pub(super) fn generate_case(
                 }
             }
         }
-        clobbered_gprs |= instruction_written_gpr_mask(insn);
+        clobbered_gprs |= instruction_written_gpr_mask(insn, xlen);
     }
     if !chained_suffix.is_empty() && !retired && paged && matches!(expected.trap_cause(), Some(4..=7)) {
         if let Some(paging) = platform.paging.as_ref() {
