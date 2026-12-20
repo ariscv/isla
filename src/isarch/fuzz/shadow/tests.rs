@@ -543,6 +543,7 @@ fn 固定种子同簇轮换子句和路径且跨堆混排不虚构依赖() {
             &mut ChaCha8Rng::seed_from_u64(seed),
             &paths,
             &mut ctx,
+            Duration::from_secs(5),
         ) else {
             panic!("预期成功生成阴影指令");
         };
@@ -576,6 +577,7 @@ fn 固定种子同簇轮换子句和路径且跨堆混排不虚构依赖() {
             &mut ChaCha8Rng::seed_from_u64(seed),
             &paths,
             &mut ctx,
+            Duration::from_secs(5),
         ) else {
             panic!("预期成功生成阴影指令");
         };
@@ -660,6 +662,7 @@ fn 阴影编码求解失败后允许重试() {
             &mut ChaCha8Rng::seed_from_u64(42),
             &paths,
             managed,
+            Duration::from_secs(5),
         )
     };
     let mut config = Config::for_model();
@@ -686,9 +689,9 @@ fn 原生与随机阴影保留窗口统计且未决求解不报耗尽() {
     let synthesize = |random, ctx: &mut ManagedContext| {
         let mut rng = ChaCha8Rng::seed_from_u64(19);
         if random {
-            catalog.synthesize_random(&parent, slots, 0, config, &isa, &mut rng, &paths, ctx)
+            catalog.synthesize_random(&parent, slots, 0, config, &isa, &mut rng, &paths, ctx, Duration::from_secs(5))
         } else {
-            catalog.synthesize_or_grow(&parent, slots, 0, config, &isa, &mut rng, &paths, ctx)
+            catalog.synthesize_or_grow(&parent, slots, 0, config, &isa, &mut rng, &paths, ctx, Duration::from_secs(5))
         }
     };
     let mut no_smt = Config::for_model();
@@ -857,6 +860,7 @@ fn early_trap_x0_dst_rematerializes_and_shadow_auto_grows() {
         &mut rng,
         &paths,
         &mut ctx,
+        Duration::from_secs(5),
     ) else {
         panic!("早陷入 rd=x0 父样本必须合成阴影");
     };
@@ -882,6 +886,7 @@ fn early_trap_x0_dst_rematerializes_and_shadow_auto_grows() {
             &mut rng,
             &paths,
             &mut ctx,
+            Duration::from_secs(5),
         ) else {
             panic!("反馈驱动阴影自动生长必须成功");
         };
@@ -1046,6 +1051,7 @@ fn 前向链式非零寄存器_raw_推进与增量生长及重认证() {
         &two_paths,
         &mut ctx,
         &mut metrics,
+        Duration::from_secs(5),
     ) {
         ShadowSynthesizeOutcome::Synthesized(c, s, r, st) => (c, s, r, st),
         _ => panic!("应成功合成非零寄存器 RAW 链"),
@@ -1086,7 +1092,18 @@ fn 前向链式非零寄存器_raw_推进与增量生长及重认证() {
     spec.installed = true;
     child.shadow = Some(spec);
     assert!(matches!(
-        catalog.synthesize_chained_sequence(&child, 0, cfg, &shared, &isa, &mut rng, &paths, &mut ctx, &mut metrics),
+        catalog.synthesize_chained_sequence(
+            &child,
+            0,
+            cfg,
+            &shared,
+            &isa,
+            &mut rng,
+            &paths,
+            &mut ctx,
+            &mut metrics,
+            Duration::from_secs(5),
+        ),
         ShadowSynthesizeOutcome::NoCandidate
     ));
     assert!(matches!(
@@ -1100,6 +1117,7 @@ fn 前向链式非零寄存器_raw_推进与增量生长及重认证() {
             &paths,
             &mut ctx,
             &mut metrics,
+            Duration::from_secs(5),
         ),
         ShadowSynthesizeOutcome::NoCandidate
     ));
@@ -1113,6 +1131,7 @@ fn 前向链式非零寄存器_raw_推进与增量生长及重认证() {
         &paths,
         &mut ctx,
         &mut metrics,
+        Duration::from_secs(5),
     ) {
         ShadowSynthesizeOutcome::Synthesized(c, s, r, st) => (c, s, r, st),
         _ => panic!("应成功从长度 2 增量生长到长度 3"),
@@ -1311,6 +1330,7 @@ fn 前向链式_store_to_load_真实内存前递与认证() {
         &paths,
         &mut mctx,
         &mut metrics,
+        Duration::from_secs(5),
     ) {
         ShadowSynthesizeOutcome::Synthesized(c, s, r, st) => (c, s, r, st),
         _ => panic!("应成功合成 STORE -> LOAD 内存前递链"),
@@ -1482,6 +1502,7 @@ fn 前向链式中途触发_trap_自然收口() {
         &paths,
         &mut mctx,
         &mut metrics,
+        Duration::from_secs(5),
     ) {
         ShadowSynthesizeOutcome::Synthesized(c, s, r, st) => (c, s, r, st),
         _ => panic!("应成功合成中途 trap 收口链"),
@@ -1538,7 +1559,17 @@ fn incremental_grow_returns_unknown_when_no_node_added_under_no_smt() {
     let mut saw_unproven_or_err = false;
     for seed in 0..32u64 {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let outcome = catalog.synthesize_or_grow(&parent, slots, 1, grow_cfg, &isa, &mut rng, &paths, &mut ctx);
+        let outcome = catalog.synthesize_or_grow(
+            &parent,
+            slots,
+            1,
+            grow_cfg,
+            &isa,
+            &mut rng,
+            &paths,
+            &mut ctx,
+            Duration::from_secs(5),
+        );
         assert!(
             !matches!(outcome, ShadowSynthesizeOutcome::Synthesized(..) | ShadowSynthesizeOutcome::NoCandidate),
             "增量生长在 no_smt 未新增节点时绝不能原样返回 Synthesized 或误报 NoCandidate"
@@ -1855,6 +1886,7 @@ fn 链式序列拦截跨步读取非确定寄存器并校验确定性覆写与�
             &read_paths,
             &mut mctx,
             &mut metrics,
+            Duration::from_secs(5),
         ),
         ShadowSynthesizeOutcome::NoCandidate
     ));
@@ -1881,6 +1913,7 @@ fn 链式序列拦截跨步读取非确定寄存器并校验确定性覆写与�
         &overwrite_paths,
         &mut mctx,
         &mut metrics,
+        Duration::from_secs(5),
     ) {
         ShadowSynthesizeOutcome::Synthesized(c, s, r, st) => (c, s, r, st),
         _ => panic!("确定性覆写 x5 的链应合成成功"),
@@ -1907,6 +1940,7 @@ fn 链式序列拦截跨步读取非确定寄存器并校验确定性覆写与�
         &keep_paths,
         &mut mctx,
         &mut metrics,
+        Duration::from_secs(5),
     ) {
         ShadowSynthesizeOutcome::Synthesized(c, s, r, st) => (c, s, r, st),
         _ => panic!("不读写 x5 的链应合成成功"),
@@ -2007,6 +2041,7 @@ fn 在线合成拒绝同编码多路径接纳() {
             &synth_paths,
             &mut ctx,
             &mut metrics,
+            Duration::from_secs(5),
         ),
         ShadowSynthesizeOutcome::NoCandidate
     ));
@@ -2020,4 +2055,249 @@ fn 在线合成拒绝同编码多路径接纳() {
         ..Default::default()
     });
     assert!(prove_chain(&manual, &ambiguous_paths, &shared, &target, &isa, None).is_err());
+}
+
+#[test]
+fn rematerialized_early_trap_certifies_in_place_without_full_scan() {
+    use super::super::campaign::{certify_rematerialized_on_path, RematerializeCertifyOutcome};
+
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let target = crate::isarch::target::riscv::RV64::<B64>::default();
+    let (shared, paths) = build_fixture_paths();
+    let catalog = ShadowCatalog::from_paths(&paths, &shared, 2, &isa);
+    let mut cfg = Config::for_model();
+    cfg.solver_options.memory.cache_jobs = 0;
+    let mut ctx = ManagedContext::new(cfg);
+
+    let trap_resident = paths.iter().find(|p| p.clause_id == "zLOAD" && p.signature == 105).unwrap();
+    let mut trap_x0 = crate::isarch::fuzz::tests::example_sample();
+    trap_x0.clause_id = "zLOAD".into();
+    trap_x0.path_signature = 105;
+    trap_x0.pre_registers.insert(
+        "$instruction".into(),
+        json!({"ctor": "LOAD", "value": {"struct": {
+            "imm": {"bits": "000000000100"},
+            "rs1": {"bits": "01001"},
+            "rd": {"bits": "00000"}
+        }}}),
+    );
+    trap_x0.pre_registers.insert("$encoding".into(), json!({"bits": "00000000010001001001000000000011"}));
+    for i in 0..32 {
+        trap_x0.pre_registers.entry(format!("x{i}")).or_insert_with(|| json!({"bits": format!("{:064b}", 0u64)}));
+    }
+
+    let mut rng = ChaCha8Rng::seed_from_u64(20261220);
+    let ShadowSynthesizeOutcome::Synthesized(mut evolved, spec, rematerialized, _) = catalog.synthesize_or_grow(
+        &trap_x0,
+        FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
+        0,
+        ShadowGrowthConfig::default(),
+        &isa,
+        &mut rng,
+        &paths,
+        &mut ctx,
+        Duration::from_secs(5),
+    ) else {
+        panic!("早陷入 rd=x0 父样本必须合成阴影");
+    };
+    assert!(rematerialized);
+    evolved.shadow = Some(spec);
+
+    // 1. 原地单路径认证必须通过，且仅在目标 ResidentPath 上求解，不扫描其余路径。
+    let (row, certified) = match certify_rematerialized_on_path(
+        trap_resident,
+        &evolved,
+        &shared,
+        &target,
+        &mut ctx,
+        Duration::from_secs(5),
+    ) {
+        RematerializeCertifyOutcome::Certified(row, sample) => (row, sample),
+        RematerializeCertifyOutcome::Rejected(reason) => panic!("期望原地单路径认证通过，实际被拒：{reason}"),
+        RematerializeCertifyOutcome::Unknown => panic!("期望原地单路径认证通过，实际返回 Unknown"),
+        RematerializeCertifyOutcome::Cancelled => panic!("期望原地单路径认证通过，实际返回 Cancelled"),
+    };
+    assert_eq!(certified.clause_id, "zLOAD");
+    assert_eq!(certified.path_signature, 105);
+    assert_eq!(row["clause_id"], json!("zLOAD"));
+    assert_eq!(row["guard_unique"], json!(true));
+    assert_eq!(row["post_unique"], json!(true));
+    let cert_rd = certified.pre_registers["$instruction"]["value"]["struct"]["rd"]["bits"].as_str().unwrap();
+    let cert_enc = certified.pre_registers["$encoding"]["bits"].as_str().unwrap();
+    assert_ne!(cert_rd, "00000");
+    assert_eq!(&cert_enc[20..25], cert_rd);
+
+    // 2. 零超时立即返回 Unknown，不阻塞。
+    assert!(matches!(
+        certify_rematerialized_on_path(trap_resident, &evolved, &shared, &target, &mut ctx, Duration::ZERO),
+        RematerializeCertifyOutcome::Unknown
+    ));
+
+    // 3. 若当前路径本身约束了 rd == 0，改写为非零 rd 后原地认证直接拒掉，绝不退回全路径扫描。
+    let mut rd_zero_resident = trap_resident.clone();
+    {
+        let raw_ctx = Context::new(Config::for_model());
+        let mut solver = Solver::<B64>::from_checkpoint(&raw_ctx, trap_resident.checkpoint.clone());
+        let Val::Symbolic(enc_sym) = trap_resident.path.pre["$encoding"] else {
+            panic!("fixture zLOAD $encoding 必须为符号位向量");
+        };
+        solver.assert(Exp::Eq(
+            Box::new(Exp::Extract(11, 7, Box::new(Exp::Var(enc_sym)))),
+            Box::new(Exp::Bits64(B64::new(0, 5))),
+        ));
+        rd_zero_resident.checkpoint = checkpoint(&mut solver);
+    }
+    assert!(matches!(
+        certify_rematerialized_on_path(&rd_zero_resident, &evolved, &shared, &target, &mut ctx, Duration::from_secs(5)),
+        RematerializeCertifyOutcome::Rejected("path_unsat")
+    ));
+}
+
+#[test]
+fn chained_sequence_timeout_and_ineligible_parent_record_exact_metrics() {
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let (shared, paths) = build_chain_raw_paths();
+    let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+    let cfg = ShadowGrowthConfig { initial_chain_len: 2, max_chain_len: 3, ..Default::default() };
+
+    let bits64 = |v: u64| json!({"bits": format!("{v:064b}")});
+    let mut parent = Sample {
+        terminal: Terminal::Normal,
+        schema_version: 1,
+        sample_id: 77,
+        mode: "fork".into(),
+        path_signature: 101,
+        clause_id: "zADD_X5".into(),
+        class_id: Some(0),
+        truncated: false,
+        pre_registers: BTreeMap::from([
+            ("$encoding".into(), json!({"bits": format!("{:032b}", 0x0100_8293u32)})),
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x0)),
+            ("x6".into(), bits64(0x0)),
+            ("x7".into(), bits64(0x0)),
+        ]),
+        post_registers: BTreeMap::from([
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x110)),
+            ("x6".into(), bits64(0x0)),
+            ("x7".into(), bits64(0x0)),
+        ]),
+        checks: isla_lib::executor::samples::ExpectedStateChecks {
+            written_registers: BTreeSet::from(["x5".into()]),
+            preserved_registers: BTreeSet::from(["x1".into(), "x6".into(), "x7".into()]),
+            written_memory: BTreeSet::new(),
+            nondeterministic_registers: BTreeSet::new(),
+        },
+        isa_state: BTreeMap::new(),
+        pre_memory: Vec::new(),
+        post_memory: Vec::new(),
+        result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+        ret_val: "Retire_Success(())".into(),
+        shadow: None,
+    };
+
+    // 1. 零超时预算：链合成立即截断为 Unknown，ChainMetrics 计数精确。
+    let mut ctx = ManagedContext::new(Config::for_model());
+    let mut rng = ChaCha8Rng::seed_from_u64(42);
+    let mut zero_metrics = ChainMetrics::default();
+    let zero_out = catalog.synthesize_chained_sequence(
+        &parent,
+        0,
+        cfg,
+        &shared,
+        &isa,
+        &mut rng,
+        &paths,
+        &mut ctx,
+        &mut zero_metrics,
+        Duration::ZERO,
+    );
+    assert!(matches!(zero_out, ShadowSynthesizeOutcome::Unknown));
+    assert_eq!(zero_metrics.attempts, 1);
+    assert_eq!(zero_metrics.synthesized, 0);
+    assert_eq!(zero_metrics.parent_ineligible_skips, 0);
+    assert_eq!(zero_metrics.step_timeout_skips, 1);
+    assert_eq!(zero_metrics.step_unknown_truncations, 1);
+    assert_eq!(zero_metrics.step_unsat_truncations, 0);
+
+    // 2. rlimit=1 触发每条候选路径在第一组 hint 即返回 Unknown，直接跳出该路径且准确统计跳过数。
+    let mut rlimit_cfg = Config::for_model();
+    rlimit_cfg.set_param_value("rlimit", "1");
+    let mut rlimit_ctx = ManagedContext::new(rlimit_cfg);
+    let mut rlimit_metrics = ChainMetrics::default();
+    let rlimit_out = catalog.synthesize_chained_sequence(
+        &parent,
+        0,
+        cfg,
+        &shared,
+        &isa,
+        &mut rng,
+        &paths,
+        &mut rlimit_ctx,
+        &mut rlimit_metrics,
+        Duration::from_secs(5),
+    );
+    assert!(matches!(rlimit_out, ShadowSynthesizeOutcome::Unknown));
+    assert_eq!(rlimit_metrics.attempts, 1);
+    assert_eq!(rlimit_metrics.synthesized, 0);
+    assert_eq!(rlimit_metrics.parent_ineligible_skips, 0);
+    assert_eq!(rlimit_metrics.step_timeout_skips, 3);
+    assert_eq!(rlimit_metrics.step_unknown_truncations, 1);
+    assert_eq!(rlimit_metrics.step_unsat_truncations, 0);
+
+    // 3. 候选路径超过单步上限（8 > 6）时，rlimit=1 下每步最多探测 6 条即收口。
+    let mut wide_paths = Vec::with_capacity(8);
+    for i in 0..8 {
+        let mut p = paths[i % paths.len()].clone();
+        p.signature = 900 + i as u64;
+        wide_paths.push(p);
+    }
+    let wide_catalog = ShadowCatalog::from_paths(&wide_paths, &shared, 1, &isa);
+    let mut wide_metrics = ChainMetrics::default();
+    let wide_out = wide_catalog.synthesize_chained_sequence(
+        &parent,
+        0,
+        cfg,
+        &shared,
+        &isa,
+        &mut rng,
+        &wide_paths,
+        &mut rlimit_ctx,
+        &mut wide_metrics,
+        Duration::from_secs(5),
+    );
+    assert!(matches!(wide_out, ShadowSynthesizeOutcome::Unknown));
+    assert_eq!(wide_metrics.attempts, 1);
+    assert_eq!(wide_metrics.synthesized, 0);
+    assert_eq!(wide_metrics.parent_ineligible_skips, 0);
+    assert_eq!(wide_metrics.step_timeout_skips, 6);
+    assert_eq!(wide_metrics.step_unknown_truncations, 1);
+    assert_eq!(wide_metrics.step_unsat_truncations, 0);
+
+    // 4. 早陷入父本（非顺序退休）必须记录 parent_ineligible_skips 且不进入求解。
+    parent.result = json!({"ctor": "Retire_Fail", "value": {"unit": true}});
+    let mut trap_metrics = ChainMetrics::default();
+    let trap_out = catalog.synthesize_chained_sequence(
+        &parent,
+        0,
+        cfg,
+        &shared,
+        &isa,
+        &mut rng,
+        &paths,
+        &mut ctx,
+        &mut trap_metrics,
+        Duration::from_secs(5),
+    );
+    assert!(matches!(trap_out, ShadowSynthesizeOutcome::NoCandidate));
+    assert_eq!(trap_metrics.attempts, 1);
+    assert_eq!(trap_metrics.synthesized, 0);
+    assert_eq!(trap_metrics.parent_ineligible_skips, 1);
+    assert_eq!(trap_metrics.step_timeout_skips, 0);
+    assert_eq!(trap_metrics.step_unknown_truncations, 0);
 }

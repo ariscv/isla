@@ -40,6 +40,58 @@ pub(super) use output::recover_history;
 use output::CampaignOutput;
 use timing::Stage;
 
+pub(super) enum RematerializeCertifyOutcome {
+    Certified(Value, Sample),
+    Rejected(&'static str),
+    Unknown,
+    Cancelled,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn certify_rematerialized_on_path<B: BV>(
+    resident: &ResidentPath<B>,
+    candidate: &Sample,
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+    context: &mut ManagedContext,
+    smt_timeout: Duration,
+) -> RematerializeCertifyOutcome {
+    if smt_timeout.is_zero() {
+        return RematerializeCertifyOutcome::Unknown;
+    }
+    // 与 prove_chain / solve_next_step 一致：以重求解后的 $encoding 为准，去掉 $instruction 由 judge 重新物化。
+    let mut judge_input = candidate.clone();
+    judge_input.pre_registers.remove("$instruction");
+    let query = context.with_solver(&resident.checkpoint, |solver| {
+        isla_lib::smt::with_interruptible_query(smt_timeout, || {
+            let consume = |sample: &mut Sample, model: &mut isla_lib::smt::Model<B>| {
+                sample.clause_id.clone_from(&resident.clause_id);
+                sample.shadow.clone_from(&candidate.shadow);
+                sample.isa_state = crate::isarch::samples::isa_state(target, sample, model, shared)?;
+                Ok(())
+            };
+            resident.path.judge(solver, shared, &judge_input, &resident.records, resident.signature, consume).map(Some)
+        })
+    });
+    match query {
+        Ok(Some(Some(row))) if row.guard_unique && row.post_unique => {
+            let sample = row.sample.clone();
+            let mut row_json = serde_json::to_value(row).unwrap();
+            row_json["clause_id"] = json!(resident.clause_id);
+            super::io::canonical_coordinates(&mut row_json);
+            RematerializeCertifyOutcome::Certified(row_json, sample)
+        }
+        Ok(Some(Some(_))) => RematerializeCertifyOutcome::Rejected("non_unique"),
+        Ok(Some(None)) => RematerializeCertifyOutcome::Rejected("path_unsat"),
+        Ok(None) => RematerializeCertifyOutcome::Unknown,
+        Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
+            RematerializeCertifyOutcome::Cancelled
+        }
+        Err(ExecError::Type(..)) => RematerializeCertifyOutcome::Rejected("type_or_uniqueness"),
+        Err(err) => panic!("早陷入重求解原地单路径认证失败：{err}"),
+    }
+}
+
 pub(super) struct FeedbackScheduler {
     counts: Vec<usize>,
     scores: Vec<f64>,
@@ -1991,6 +2043,7 @@ pub(super) fn run<B: BV>(
                 self.started.elapsed()
             }
         }
+        let paths_by_key = &paths_by_key;
         let produce = move |prepared_tx: Sender<Submission>| {
             let guard = CampaignStopGuard::new(schedule, "producer-panic");
             let _checks = program_control::CheckScope::enter(program_checks);
@@ -2732,6 +2785,7 @@ pub(super) fn run<B: BV>(
                         } = scheduled
                         {
                             let generate_started = Instant::now();
+                            let smt_timeout = Duration::from_secs(options.mut_smt_timeout_secs.unwrap_or(3));
                             let mut claimed = None;
                             let mut synth_unknown = false;
                             let mut synth_cancelled = false;
@@ -2750,6 +2804,7 @@ pub(super) fn run<B: BV>(
                                                 paths,
                                                 &mut context,
                                                 &mut preparation.chain_metrics,
+                                                smt_timeout,
                                             )
                                         }
                                         #[cfg(not(feature = "fuzz-shadow"))]
@@ -2769,6 +2824,7 @@ pub(super) fn run<B: BV>(
                                                 &mut job.rng,
                                                 paths,
                                                 &mut context,
+                                                smt_timeout,
                                             ),
                                             super::options::ShadowMode::Random => shadow_catalog.synthesize_random(
                                                 &job.parent,
@@ -2779,6 +2835,7 @@ pub(super) fn run<B: BV>(
                                                 &mut job.rng,
                                                 paths,
                                                 &mut context,
+                                                smt_timeout,
                                             ),
                                         };
                                         #[cfg(not(feature = "fuzz-ablation"))]
@@ -2791,6 +2848,7 @@ pub(super) fn run<B: BV>(
                                             &mut job.rng,
                                             paths,
                                             &mut context,
+                                            smt_timeout,
                                         );
                                         synthesized
                                     }
@@ -2817,27 +2875,49 @@ pub(super) fn run<B: BV>(
                                 };
                                 candidate.shadow = Some(spec.clone());
                                 // 链式序列每一步已在 synthesize_chained_sequence 内完成原地步级认证；
-                                // 改写主指令的早陷入候选仍需重新走完整认证。
+                                // 改写主指令的早陷入候选仅在所属 ResidentPath 上做原地单路径认证，绝不扫描全路径池。
                                 let proof = if matches!(slots, ShadowAttempt::Chained) {
                                     super::classifier::record_chain_proof(&mut candidate, true);
                                     None
                                 } else if rematerialized {
                                     let started = Instant::now();
-                                    let judged = classify(&candidate, true);
+                                    let resident = paths_by_key
+                                        .get(&(identity.clause_id.as_str(), identity.path_signature))
+                                        .expect("早陷入重求解父本必须对应常驻路径");
+                                    let certified = certify_rematerialized_on_path(
+                                        resident,
+                                        &candidate,
+                                        shared,
+                                        target,
+                                        &mut context,
+                                        smt_timeout,
+                                    );
                                     preparation.certify.record(started.elapsed());
-                                    let Ok(Some(row)) = judged else {
-                                        preparation.chain_certify_rejected += 1;
-                                        isla_lib::log!(
-                                            isla_lib::log::SYM_EXEC,
-                                            &format!(
-                                                "fuzz discard: chain_certify_rejected clause={} sig={}",
-                                                identity.clause_id, identity.path_signature
-                                            )
-                                        );
-                                        continue;
-                                    };
-                                    candidate = serde_json::from_value(row["sample"].clone()).unwrap();
-                                    Some(row)
+                                    match certified {
+                                        RematerializeCertifyOutcome::Certified(row, sample) => {
+                                            candidate = sample;
+                                            Some(row)
+                                        }
+                                        RematerializeCertifyOutcome::Rejected(reason) => {
+                                            preparation.chain_certify_rejected += 1;
+                                            isla_lib::log!(
+                                                isla_lib::log::SYM_EXEC,
+                                                &format!(
+                                                    "fuzz discard: chain_certify_rejected clause={} sig={} reason={reason}",
+                                                    identity.clause_id, identity.path_signature
+                                                )
+                                            );
+                                            continue;
+                                        }
+                                        RematerializeCertifyOutcome::Unknown => {
+                                            synth_unknown = true;
+                                            break;
+                                        }
+                                        RematerializeCertifyOutcome::Cancelled => {
+                                            synth_cancelled = true;
+                                            break;
+                                        }
+                                    }
                                 } else {
                                     None
                                 };

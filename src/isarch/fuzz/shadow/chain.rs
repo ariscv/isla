@@ -23,6 +23,8 @@ pub struct ChainMetrics {
     pub sts_coalesce_hits: usize,
     pub trap_terminations: usize,
     pub redirect_terminations: usize,
+    pub parent_ineligible_skips: usize,
+    pub step_timeout_skips: usize,
     pub step_unsat_truncations: usize,
     pub step_unknown_truncations: usize,
     pub addr_conflict_rejects: usize,
@@ -40,11 +42,16 @@ impl ChainMetrics {
         self.sts_coalesce_hits += other.sts_coalesce_hits;
         self.trap_terminations += other.trap_terminations;
         self.redirect_terminations += other.redirect_terminations;
+        self.parent_ineligible_skips += other.parent_ineligible_skips;
+        self.step_timeout_skips += other.step_timeout_skips;
         self.step_unsat_truncations += other.step_unsat_truncations;
         self.step_unknown_truncations += other.step_unknown_truncations;
         self.addr_conflict_rejects += other.addr_conflict_rejects;
     }
 }
+
+/// 单步最多探测的候选路径数，避免在重路径池上连续触发大量 SMT 超时。
+const MAX_CHAIN_CANDIDATES_PER_STEP: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct EncodingMask {
@@ -743,6 +750,8 @@ fn solve_next_step<B: BV>(
     shared: &SharedState<B>,
     isa: &dyn Isa,
     context: &mut ManagedContext,
+    step_timeout: Duration,
+    chain_deadline: Instant,
 ) -> StepSolveOutcome {
     let resident = &paths[path_index];
     let profile = &profiles[path_index];
@@ -858,29 +867,41 @@ fn solve_next_step<B: BV>(
 
             // 5. 软冒险引导：在子事务内尝试 RAW 寄存器绑定与访存前递/合并地址约束，UNSAT 即回滚。
             let mut try_solve_with_hints = |extra: &[Exp<Sym>]| -> Result<Option<Sample>, StepSolveOutcome> {
+                let remaining = chain_deadline.saturating_duration_since(Instant::now()).min(step_timeout);
+                if remaining.is_zero() {
+                    return Err(StepSolveOutcome::Unknown);
+                }
                 let sub = solver.start_transaction();
                 for e in extra {
                     solver.assert(e.clone());
                 }
-                let res = match solver.check_sat(info) {
+                let query = isla_lib::smt::with_interruptible_query(remaining, || match solver.check_sat(info) {
                     SmtResult::Sat => {
                         let mode = if resident.records.is_empty() { "fork" } else { "merge" };
                         let mut model = Model::new(solver);
                         match resident.path.materialize(&mut model, shared, mode, resident.signature, None) {
-                            Ok(sample) => Ok(Some(sample)),
-                            Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
-                                Err(StepSolveOutcome::Cancelled)
+                            Ok(sample) => Ok(Some(Ok(sample))),
+                            Err(err @ (ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped))) => {
+                                Err(err)
                             }
-                            Err(_) => Ok(None),
+                            Err(err @ ExecError::Unproven(_)) => Err(err),
+                            Err(_) => Ok(Some(Err(()))),
                         }
                     }
-                    SmtResult::Unsat => Ok(None),
-                    SmtResult::Unproven(_) => Err(StepSolveOutcome::Unknown),
-                    SmtResult::Error(SmtError::ProgramStopped) => Err(StepSolveOutcome::Cancelled),
-                    SmtResult::Error(e) => Err(StepSolveOutcome::SolverError(e.to_string())),
-                };
+                    SmtResult::Unsat => Ok(Some(Err(()))),
+                    SmtResult::Unproven(err) => Err(ExecError::Unproven(err)),
+                    SmtResult::Error(err) => Err(ExecError::Smt(err)),
+                });
                 solver.rollback_transaction(sub);
-                res
+                match query {
+                    Ok(Some(Ok(sample))) => Ok(Some(sample)),
+                    Ok(Some(Err(()))) => Ok(None),
+                    Ok(None) => Err(StepSolveOutcome::Unknown),
+                    Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
+                        Err(StepSolveOutcome::Cancelled)
+                    }
+                    Err(e) => Err(StepSolveOutcome::SolverError(e.to_string())),
+                }
             };
 
             let mut raw_exprs = Vec::new();
@@ -922,7 +943,6 @@ fn solve_next_step<B: BV>(
             }
             candidate_attempts.push((Vec::new(), false));
 
-            let mut saw_unknown = false;
             for (hints, raw_hit) in candidate_attempts {
                 match try_solve_with_hints(&hints) {
                     Ok(Some(sample)) => {
@@ -933,27 +953,28 @@ fn solve_next_step<B: BV>(
                         return StepSolveOutcome::Solved { sample, bytes, raw_hit, stl_hit: false, sts_hit: false };
                     }
                     Ok(None) => continue,
-                    Err(StepSolveOutcome::Unknown) => {
-                        saw_unknown = true;
-                        continue;
-                    }
+                    // 前一组 hint 一旦超时/未决或取消，立即跳出当前重路径，不再硬试剩余 hint。
                     Err(other) => return other,
                 }
             }
-            if saw_unknown {
-                StepSolveOutcome::Unknown
-            } else {
-                StepSolveOutcome::Unsat
-            }
+            StepSolveOutcome::Unsat
         })();
         solver.rollback_transaction(tx);
         // 6. 原地步级认证：复用当前已打开的 solver 校验本步守卫唯一与后态唯一（与重放一致去掉 $instruction）。
         match outcome {
             StepSolveOutcome::Solved { mut sample, bytes, raw_hit, .. } => {
+                let remaining = chain_deadline.saturating_duration_since(Instant::now()).min(step_timeout);
+                if remaining.is_zero() {
+                    return StepSolveOutcome::Unknown;
+                }
                 sample.pre_registers.remove("$instruction");
-                match resident.path.judge(solver, shared, &sample, &resident.records, resident.signature, |_, _| Ok(()))
-                {
-                    Ok(Some(mut row)) if row.guard_unique && row.post_unique => {
+                match isla_lib::smt::with_interruptible_query(remaining, || {
+                    resident
+                        .path
+                        .judge(solver, shared, &sample, &resident.records, resident.signature, |_, _| Ok(()))
+                        .map(Some)
+                }) {
+                    Ok(Some(Some(mut row))) if row.guard_unique && row.post_unique => {
                         apply_pc_translation(&mut row.sample, pc_name, next_name, pc_mode);
                         let stl_hit = row
                             .sample
@@ -964,11 +985,11 @@ fn solve_next_step<B: BV>(
                             row.sample.checks.written_memory.iter().any(|addr| state.written_addrs.contains(addr));
                         StepSolveOutcome::Solved { sample: row.sample, bytes, raw_hit, stl_hit, sts_hit }
                     }
-                    Ok(_) => StepSolveOutcome::Unsat,
+                    Ok(Some(_)) => StepSolveOutcome::Unsat,
+                    Ok(None) => StepSolveOutcome::Unknown,
                     Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
                         StepSolveOutcome::Cancelled
                     }
-                    Err(ExecError::Unproven(_)) => StepSolveOutcome::Unknown,
                     Err(_) => StepSolveOutcome::Unsat,
                 }
             }
@@ -1058,16 +1079,22 @@ fn solve_next_step<B: BV>(
             ret_val: String::new(),
             shadow: None,
         };
+        let remaining = chain_deadline.saturating_duration_since(Instant::now()).min(step_timeout);
+        if remaining.is_zero() {
+            return StepSolveOutcome::Unknown;
+        }
         let other_judged = context.with_solver(&other.checkpoint, |solver| {
-            other.path.judge(solver, shared, &step_input, &other.records, other.signature, |_, _| Ok(()))
+            isla_lib::smt::with_interruptible_query(remaining, || {
+                other.path.judge(solver, shared, &step_input, &other.records, other.signature, |_, _| Ok(())).map(Some)
+            })
         });
         match other_judged {
-            Ok(None) => continue,
-            Ok(Some(_)) => return StepSolveOutcome::Unsat,
+            Ok(Some(None)) => continue,
+            Ok(Some(Some(_))) => return StepSolveOutcome::Unsat,
+            Ok(None) => return StepSolveOutcome::Unknown,
             Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
                 return StepSolveOutcome::Cancelled
             }
-            Err(ExecError::Unproven(_)) => return StepSolveOutcome::Unknown,
             Err(_) => return StepSolveOutcome::Unsat,
         }
     }
@@ -1465,23 +1492,29 @@ impl<B: BV> ShadowCatalog<B> {
         paths: &[ResidentPath<B>],
         context: &mut ManagedContext,
         metrics: &mut ChainMetrics,
+        smt_timeout: Duration,
     ) -> ShadowSynthesizeOutcome {
         metrics.attempts += 1;
         let Some((pc_name, next_name)) = isa.chain_entry_registers() else {
+            metrics.parent_ineligible_skips += 1;
             return ShadowSynthesizeOutcome::NoCandidate;
         };
         if self.chain_candidates.is_empty() {
+            metrics.parent_ineligible_skips += 1;
             return ShadowSynthesizeOutcome::NoCandidate;
         }
         if let Some(prev) = &parent.shadow {
             if !prev.prelude.is_empty() {
+                metrics.parent_ineligible_skips += 1;
                 return ShadowSynthesizeOutcome::NoCandidate;
             }
             if prev.is_chained() && (!prev.chain_is_certified() || !config.allow_incremental_grow || credit == 0) {
+                metrics.parent_ineligible_skips += 1;
                 return ShadowSynthesizeOutcome::NoCandidate;
             }
         }
         let Some(mut state) = ChainState::from_parent(parent, pc_name, next_name, isa) else {
+            metrics.parent_ineligible_skips += 1;
             return ShadowSynthesizeOutcome::NoCandidate;
         };
         let inherited_len = 1 + state.suffix.len();
@@ -1513,9 +1546,17 @@ impl<B: BV> ShadowCatalog<B> {
         let mut sts_hits = 0usize;
         let mut terminated_reason: Option<&'static str> = None;
         let mut saw_unknown = false;
+        let chain_deadline = Instant::now() + smt_timeout.saturating_mul(2);
 
         let mut order = self.chain_candidates.clone();
         while 1 + state.suffix.len() < target_len {
+            if Instant::now() >= chain_deadline {
+                saw_unknown = true;
+                metrics.step_timeout_skips += 1;
+                metrics.step_unknown_truncations += 1;
+                terminated_reason = Some("step_unknown");
+                break;
+            }
             let prefer_mem_hazard = !state.recent_written_addrs.is_empty();
             let raw_target = state.last_written_regs.choose(rng).map(|(_, r)| r.clone());
             let target_mem_addr = state.recent_written_addrs.first().copied();
@@ -1551,14 +1592,20 @@ impl<B: BV> ShadowCatalog<B> {
 
             let mut step_done = false;
             let mut step_unknown = false;
-            // 单步最多探测 12 个排好序的候选路径，避免在大型路径池上做全表穷举。
+            // 单步最多探测 6 个排好序的候选路径，并受整次链合成墙钟上限约束。
             let mut tried = 0usize;
             for &idx in &order {
                 let sig = &self.signatures[idx];
                 if !self.node_allowed(sig, &io, isa) {
                     continue;
                 }
-                if tried >= 12 {
+                if tried >= MAX_CHAIN_CANDIDATES_PER_STEP {
+                    break;
+                }
+                if Instant::now() >= chain_deadline {
+                    step_unknown = true;
+                    saw_unknown = true;
+                    metrics.step_timeout_skips += 1;
                     break;
                 }
                 tried += 1;
@@ -1579,6 +1626,8 @@ impl<B: BV> ShadowCatalog<B> {
                     shared,
                     isa,
                     context,
+                    smt_timeout,
+                    chain_deadline,
                 );
                 match solved {
                     StepSolveOutcome::Solved { sample: step_sample, bytes, raw_hit, stl_hit, sts_hit } => {
@@ -1641,8 +1690,12 @@ impl<B: BV> ShadowCatalog<B> {
                     }
                     StepSolveOutcome::Unsat => continue,
                     StepSolveOutcome::Unknown => {
+                        metrics.step_timeout_skips += 1;
                         step_unknown = true;
                         saw_unknown = true;
+                        if Instant::now() >= chain_deadline {
+                            break;
+                        }
                         continue;
                     }
                     StepSolveOutcome::Cancelled => return ShadowSynthesizeOutcome::Cancelled,
@@ -1728,6 +1781,7 @@ mod tests {
 
     #[test]
     fn extract_encoding_mask_handles_128_bit_symbolic_segment() {
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
         let sym = solver.declare_const(Ty::BitVec(128), SourceLoc::unknown());
