@@ -14,11 +14,60 @@ use isla_lib::source_loc::SourceLoc;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(super) type Job = (usize, Sample, bool);
 pub(super) type Outcome = (usize, Option<Value>);
 const MODEL_BATCH_SIZE: usize = 256;
+
+fn stop_reason_label() -> &'static str {
+    isla_lib::executor::program_control::reason().unwrap_or_else(|| {
+        if isla_lib::executor::program_control::soft_stop_active() {
+            "time-limit"
+        } else {
+            "程序停止"
+        }
+    })
+}
+
+/// 保护初始语料枚举与认证启动阶段不受无限求解阻塞：
+/// 若启动阶段超出 `--fuzz-time-limit`，触发可复位软停止并持续打断在途 Z3 求解；
+/// 正常完成时先回收看门狗线程，再由 `SoftStopGuard` 清除软停止，不污染全局退出原因。
+struct StartupDeadlineWatchdog {
+    stop_tx: Option<crossbeam::channel::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    _soft_stop_guard: isla_lib::executor::program_control::SoftStopGuard,
+}
+
+impl StartupDeadlineWatchdog {
+    fn start(limit: Duration) -> Self {
+        let soft_stop_guard = isla_lib::executor::program_control::SoftStopGuard::new();
+        let (stop_tx, stop_rx) = crossbeam::channel::bounded::<()>(0);
+        let started = Instant::now();
+        let thread = std::thread::spawn(move || loop {
+            let remaining = limit.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                isla_lib::executor::program_control::request_soft_stop();
+                if stop_rx.recv_timeout(Duration::from_millis(20)) != Err(crossbeam::channel::RecvTimeoutError::Timeout)
+                {
+                    return;
+                }
+            } else if stop_rx.recv_timeout(remaining) != Err(crossbeam::channel::RecvTimeoutError::Timeout) {
+                return;
+            }
+        });
+        Self { stop_tx: Some(stop_tx), thread: Some(thread), _soft_stop_guard: soft_stop_guard }
+    }
+}
+
+impl Drop for StartupDeadlineWatchdog {
+    fn drop(&mut self) {
+        self.stop_tx.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 fn remaining_class_limit(class_limit: Option<usize>, exported: usize) -> Option<usize> {
     class_limit.map(|limit| limit.checked_sub(exported).expect("初始 corpus 守卫类数不得超过上限"))
@@ -467,34 +516,42 @@ pub(super) fn record_live_proof(sample: &mut Sample, installed: bool) {
     }
 }
 
+#[derive(Clone)]
+enum CertifyError {
+    Stopped,
+    Rejected(String),
+}
+
 // 只隔离外部活前导。保留原始行和编号，绝不去掉失效窗口后执行主指令。
-fn certify_corpus(
+fn certify_corpus_with(
     corpus: &mut Vec<Sample>,
     isolate_live: bool,
     rejected: &mut BTreeMap<u64, Value>,
-    mut certify: impl FnMut(&Sample) -> Result<Option<Value>, String>,
+    mut certify: impl FnMut(&Sample) -> Result<Option<Value>, CertifyError>,
 ) -> Result<Vec<Option<Value>>, String> {
+    let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
     let mut rows = Vec::with_capacity(corpus.len());
     let mut skipped = 0;
     for batch in corpus.chunks(MODEL_BATCH_SIZE) {
         for input in batch {
             let row = certify(input);
-            if isla_lib::executor::program_control::stopping() {
-                return Err(format!(
-                    "初始 corpus 认证因 {} 停止，未发布正式文件",
-                    isla_lib::executor::program_control::reason().unwrap_or("程序停止")
-                ));
+            if matches!(row, Err(CertifyError::Stopped)) || isla_lib::executor::program_control::stopping() {
+                return Err(format!("初始 corpus 认证因 {} 停止，未发布正式文件", stop_reason_label()));
             }
             match row {
-                Err(error) if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) => {
-                    skipped += 1;
-                    rejected.insert(input.sample_id, json!({"sample_id":input.sample_id,"reason":error}));
-                }
-                other => {
-                    rows.push(other?);
+                Ok(value) => {
+                    rows.push(value);
                     // 续跑可能不再包含上轮隔离的样本。仅撤销本轮重新通过认证的记录。
                     rejected.remove(&input.sample_id);
                 }
+                Err(CertifyError::Rejected(error))
+                    if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) =>
+                {
+                    skipped += 1;
+                    rejected.insert(input.sample_id, json!({"sample_id":input.sample_id,"reason":error}));
+                }
+                Err(CertifyError::Rejected(error)) => return Err(error),
+                Err(CertifyError::Stopped) => unreachable!("上方已拦截停止错误"),
             }
         }
         eprintln!("[FUZZ_PROGRESS] {}", json!({"certified":true,"completed":rows.len()+skipped,"total":corpus.len()}));
@@ -506,6 +563,65 @@ fn certify_corpus(
         return Err(incompatible("重认证后没有可用的语料条目"));
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+fn certify_corpus(
+    corpus: &mut Vec<Sample>,
+    isolate_live: bool,
+    rejected: &mut BTreeMap<u64, Value>,
+    mut certify: impl FnMut(&Sample) -> Result<Option<Value>, String>,
+) -> Result<Vec<Option<Value>>, String> {
+    certify_corpus_with(corpus, isolate_live, rejected, |input| certify(input).map_err(CertifyError::Rejected))
+}
+
+fn certify_corpus_parallel<S, M, F>(
+    corpus: &mut Vec<Sample>,
+    isolate_live: bool,
+    rejected: &mut BTreeMap<u64, Value>,
+    workers: usize,
+    make_state: M,
+    certify_one: F,
+) -> Result<Vec<Option<Value>>, String>
+where
+    M: Fn() -> S + Sync,
+    F: Fn(&mut S, &Sample) -> Result<Option<Value>, CertifyError> + Sync,
+{
+    if workers <= 1 {
+        let mut state = make_state();
+        return certify_corpus_with(corpus, isolate_live, rejected, |input| certify_one(&mut state, input));
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let outcomes: std::sync::Mutex<Vec<Option<Result<Option<Value>, CertifyError>>>> =
+        std::sync::Mutex::new(vec![None; corpus.len()]);
+    std::thread::scope(|scope| {
+        let corpus_ref = &*corpus;
+        let next = &next;
+        let outcomes = &outcomes;
+        let make_state = &make_state;
+        let certify_one = &certify_one;
+        for _ in 0..workers {
+            scope.spawn(move || {
+                let mut state = make_state();
+                let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
+                loop {
+                    if isla_lib::executor::program_control::stopping() {
+                        break;
+                    }
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= corpus_ref.len() {
+                        break;
+                    }
+                    let res = certify_one(&mut state, &corpus_ref[idx]);
+                    outcomes.lock().unwrap()[idx] = Some(res);
+                }
+            });
+        }
+    });
+    let mut outcomes = outcomes.into_inner().unwrap().into_iter();
+    certify_corpus_with(corpus, isolate_live, rejected, |_| {
+        outcomes.next().flatten().unwrap_or(Err(CertifyError::Stopped))
+    })
 }
 
 pub fn run<B: BV>(
@@ -527,6 +643,8 @@ pub fn run<B: BV>(
         return super::campaign::finish_empty(options, &cache.summary, "no-paths", std::time::Duration::ZERO);
     }
     paths.sort_by(|a, b| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
+    let startup_watchdog =
+        options.time_limit_seconds.map(|secs| StartupDeadlineWatchdog::start(Duration::from_secs(secs as u64)));
     let output = &options.output;
     let lazy_prestate = matches!(options.mode, Mode::Campaign) && options.corpus.is_none();
     let mut lazy_seed_paths = Vec::new();
@@ -614,6 +732,11 @@ pub fn run<B: BV>(
             }
             let mut clause_exported = 0usize;
             for (position, &path_index) in ordered.iter().enumerate() {
+                if isla_lib::executor::program_control::stopping() {
+                    drop(writer);
+                    std::fs::remove_file(&temporary_path).expect("删除已取消的初始 corpus 临时文件失败");
+                    return Err(format!("初始 corpus 枚举因 {} 停止，未将未认证输出作为 corpus", stop_reason_label()));
+                }
                 let resident = &paths[path_index];
                 if let Some(budget) = clause_budget {
                     let remaining = budget.checked_sub(clause_exported).expect("子句初始 corpus 守卫类数不得超过配额");
@@ -643,7 +766,7 @@ pub fn run<B: BV>(
                         std::fs::remove_file(&temporary_path).expect("删除已取消的初始 corpus 临时文件失败");
                         return Err(format!(
                             "初始 corpus 枚举因 {} 停止，未将未认证输出作为 corpus",
-                            isla_lib::executor::program_control::reason().unwrap_or("程序停止")
+                            stop_reason_label()
                         ));
                     }
                     Err(error) => panic!("缓存初始 corpus 枚举失败：{error}"),
@@ -753,88 +876,34 @@ pub fn run<B: BV>(
     } else {
         let mode = if external { Classification::ExternalCorpus } else { Classification::Certified };
         let workers = threads.max(1).min(corpus.len().max(1));
-        if workers <= 1 {
-            let mut context = ManagedContext::new(Config::for_model());
-            let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
-            certify_corpus(&mut corpus, isolate_live, &mut rejected, |input| {
+        certify_corpus_parallel(
+            &mut corpus,
+            isolate_live,
+            &mut rejected,
+            workers,
+            || ManagedContext::new(Config::for_model()),
+            |context, input| {
                 for path in &paths {
                     if input.clause_id.is_empty() || input.clause_id == path.clause_id {
-                        validate_input(input, &path.path.pre, shared, effective_isa, allow_prelude)?;
+                        validate_input(input, &path.path.pre, shared, effective_isa, allow_prelude)
+                            .map_err(CertifyError::Rejected)?;
                     }
                 }
-                let row =
-                    classify_with(input, mode, &paths, Solvers::Scan(&mut context), &facts, shared, target, replay)
-                        .map_err(|error| incompatible(format!("样本 {} 认证失败：{error}", input.sample_id)))?;
+                let row = classify_with(input, mode, &paths, Solvers::Scan(context), &facts, shared, target, replay)
+                    .map_err(|error| match error {
+                        ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped) => CertifyError::Stopped,
+                        other => {
+                            CertifyError::Rejected(incompatible(format!("样本 {} 认证失败：{other}", input.sample_id)))
+                        }
+                    })?;
                 if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
-                    Directory::checked_identity(&options.scenario, input, &row, effective_isa)?;
+                    Directory::checked_identity(&options.scenario, input, &row, effective_isa)
+                        .map_err(CertifyError::Rejected)?;
                 }
                 Ok(row)
-            })
-        } else {
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let outcomes: std::sync::Mutex<Vec<Option<Result<Option<Value>, String>>>> =
-                std::sync::Mutex::new(vec![None; corpus.len()]);
-            std::thread::scope(|scope| {
-                let paths = &paths;
-                let facts = &facts;
-                let corpus_ref = &corpus;
-                let next = &next;
-                let outcomes = &outcomes;
-                let scenario = &options.scenario;
-                for _ in 0..workers {
-                    scope.spawn(move || {
-                        let mut context = ManagedContext::new(Config::for_model());
-                        let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
-                        loop {
-                            if isla_lib::executor::program_control::stopping() {
-                                break;
-                            }
-                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if idx >= corpus_ref.len() {
-                                break;
-                            }
-                            let input = &corpus_ref[idx];
-                            let res = (|| -> Result<Option<Value>, String> {
-                                for path in paths {
-                                    if input.clause_id.is_empty() || input.clause_id == path.clause_id {
-                                        validate_input(input, &path.path.pre, shared, effective_isa, allow_prelude)?;
-                                    }
-                                }
-                                let row = classify_with(
-                                    input,
-                                    mode,
-                                    paths,
-                                    Solvers::Scan(&mut context),
-                                    facts,
-                                    shared,
-                                    target,
-                                    replay,
-                                )
-                                .map_err(|error| incompatible(format!("样本 {} 认证失败：{error}", input.sample_id)))?;
-                                if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
-                                    Directory::checked_identity(scenario, input, &row, effective_isa)?;
-                                }
-                                Ok(row)
-                            })();
-                            outcomes.lock().unwrap()[idx] = Some(res);
-                        }
-                    });
-                }
-            });
-            let mut outcomes = outcomes.into_inner().unwrap().into_iter();
-            certify_corpus(&mut corpus, isolate_live, &mut rejected, |_| {
-                outcomes.next().flatten().unwrap_or_else(|| {
-                    Err(format!(
-                        "初始 corpus 认证因 {} 停止，未发布正式文件",
-                        isla_lib::executor::program_control::reason().unwrap_or("程序停止")
-                    ))
-                })
-            })
-        }
+            },
+        )
     };
-    if isolate_live {
-        write_json(&output.join("rejected-live-prefix.json"), &rejected.into_values().collect::<Vec<_>>());
-    }
     let mut corpus_rows = match result {
         Ok(rows) => rows,
         Err(error) => {
@@ -844,6 +913,9 @@ pub fn run<B: BV>(
             return Err(error);
         }
     };
+    if isolate_live {
+        write_json(&output.join("rejected-live-prefix.json"), &rejected.into_values().collect::<Vec<_>>());
+    }
     if let Some((temporary_path, _, enumerations, _, _)) = &mut generated_initial_corpus {
         // 枚举阶段只有单个见证。仅新生成的语料在第一次认证时补齐非确定集合，外部语料必须原样复核。
         for (sample, row) in corpus.iter_mut().zip(&corpus_rows) {
@@ -916,6 +988,12 @@ pub fn run<B: BV>(
         reconfirm_seconds,
         json!({"entries":corpus.len(),"certified":!lazy_prestate,"skipped":lazy_prestate}),
     );
+    if isla_lib::executor::program_control::soft_stop_active() {
+        return Err(format!("启动阶段因 {} 停止，未进入后续执行", stop_reason_label()));
+    }
+    // 启动与认证阶段完成后立即卸载启动看门狗并清除软停止：
+    // Campaign 将启用独立完整时限，JudgeOnly/ReplayLog 也不再残留后台线程。
+    drop(startup_watchdog);
     if matches!(options.mode, Mode::Campaign) {
         cache_timing.to_campaign_seconds = cache.started.elapsed().as_secs_f64();
         write_json(&output.join("path-cache-timing.json"), &cache_timing);
@@ -1203,4 +1281,146 @@ fn 按需_prestate_符号路径队列按子句轮转且正常终态优先并遵�
     assert_eq!(order_lazy_seed_paths(&paths, None), vec![1, 3, 4, 0, 5]);
     assert_eq!(order_lazy_seed_paths(&paths, Some(3)), vec![1, 3, 4]);
     assert_eq!(order_lazy_seed_paths(&paths, Some(1)), vec![1]);
+}
+
+#[cfg(test)]
+#[test]
+fn startup_deadline_watchdog_triggers_soft_stop_and_clears_on_drop() {
+    if !super::campaign::tests::run_in_program_control_process(concat!(
+        module_path!(),
+        "::startup_deadline_watchdog_triggers_soft_stop_and_clears_on_drop"
+    )) {
+        return;
+    }
+    let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
+    {
+        let _watchdog = StartupDeadlineWatchdog::start(Duration::from_millis(25));
+        let wait_start = Instant::now();
+        while !isla_lib::executor::program_control::soft_stop_active() {
+            assert!(wait_start.elapsed() < Duration::from_secs(2), "启动看门狗超时未触发软停止");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(isla_lib::executor::program_control::stopping());
+        assert_eq!(isla_lib::executor::program_control::reason(), None);
+        assert_eq!(stop_reason_label(), "time-limit");
+    }
+    assert!(!isla_lib::executor::program_control::soft_stop_active());
+    assert!(!isla_lib::executor::program_control::stopping());
+}
+
+#[cfg(test)]
+#[test]
+fn startup_deadline_aborts_certify_corpus_with_time_limit_reason() {
+    if !super::campaign::tests::run_in_program_control_process(concat!(
+        module_path!(),
+        "::startup_deadline_aborts_certify_corpus_with_time_limit_reason"
+    )) {
+        return;
+    }
+    let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
+    let _watchdog = StartupDeadlineWatchdog::start(Duration::from_millis(20));
+    let mut corpus = vec![super::tests::example_sample(); 4];
+    for (idx, sample) in corpus.iter_mut().enumerate() {
+        sample.sample_id = idx as u64;
+    }
+    let mut rejected = BTreeMap::new();
+    let mut seen = 0usize;
+    let err = certify_corpus(&mut corpus, false, &mut rejected, |_| {
+        seen += 1;
+        std::thread::sleep(Duration::from_millis(30));
+        Ok(Some(json!(1)))
+    })
+    .unwrap_err();
+    assert_eq!(err, "初始 corpus 认证因 time-limit 停止，未发布正式文件");
+    assert!(seen < corpus.len(), "看门狗应在处理完全部样本前提前中止认证，实际已处理 {seen}");
+}
+
+#[cfg(test)]
+#[test]
+fn merge_enumeration_respects_soft_stop_during_unbounded_dfs() {
+    use isla_lib::{
+        bitvector::b64::B64,
+        config::MergeEnumerationMode,
+        executor::{ExecutionOptions, MergeEnumeration, TaskState},
+        ir::{Symtab, Val},
+        smt::{Config, Context, Solver},
+    };
+    if !super::campaign::tests::run_in_program_control_process(concat!(
+        module_path!(),
+        "::merge_enumeration_respects_soft_stop_during_unbounded_dfs"
+    )) {
+        return;
+    }
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
+    let _watchdog = StartupDeadlineWatchdog::start(Duration::ZERO);
+    let wait_start = Instant::now();
+    while !isla_lib::executor::program_control::soft_stop_active() {
+        assert!(wait_start.elapsed() < Duration::from_secs(2), "零时限看门狗未触发软停止");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let mut limits = ExecutionOptions::default();
+    limits.path_merge.merge_enumeration.enabled = true;
+    limits.path_merge.merge_enumeration.mode = MergeEnumerationMode::Samples;
+    limits.path_merge.merge_enumeration.class_cap = Some(1);
+    limits.path_merge.merge_enumeration.bounded_class_dfs = true;
+    limits.path_merge.merge_enumeration.path_cap = None;
+    limits.path_merge.merge_enumeration.sample_stride = 1;
+    let state = TaskState::new().with_execution_options(limits);
+    let result = MergeEnumeration { records: &[], pure_definitions: &[], signature: 7 }.enumerate_merges_output_with(
+        &mut solver,
+        &state,
+        &shared,
+        &Val::Unit,
+        &|_, _, _, _, _| Ok(()),
+        None,
+        false,
+        None,
+    );
+    assert!(matches!(result, Err(ExecError::ProgramStopped)), "软停止后初始语料枚举必须立即返回 ProgramStopped");
+}
+
+#[cfg(test)]
+#[test]
+fn multi_worker_certify_corpus_soft_stop_does_not_reject_live_prefix() {
+    if !super::campaign::tests::run_in_program_control_process(concat!(
+        module_path!(),
+        "::multi_worker_certify_corpus_soft_stop_does_not_reject_live_prefix"
+    )) {
+        return;
+    }
+    // 故意不在主线程手动进入 CheckScope，验证 certify_corpus_parallel/certify_corpus_with 自行启用检查。
+    let _watchdog = StartupDeadlineWatchdog::start(Duration::from_millis(25));
+    let mut base = super::tests::example_sample();
+    base.shadow = Some(isla_lib::executor::samples::ShadowSpec { live_prefix: vec![vec![0]; 2], ..Default::default() });
+    let mut corpus = vec![base; 4];
+    for (idx, sample) in corpus.iter_mut().enumerate() {
+        sample.sample_id = 100 + idx as u64;
+    }
+    let mut rejected = BTreeMap::new();
+    let err = certify_corpus_parallel(
+        &mut corpus,
+        true,
+        &mut rejected,
+        2,
+        || (),
+        |_, sample| {
+            if sample.sample_id == 100 {
+                return Ok(Some(json!(1)));
+            }
+            let wait_start = Instant::now();
+            while !isla_lib::executor::program_control::stopping() {
+                assert!(wait_start.elapsed() < Duration::from_secs(2), "工作线程未感知启动看门狗软停止");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(CertifyError::Stopped)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "初始 corpus 认证因 time-limit 停止，未发布正式文件");
+    assert!(rejected.is_empty(), "软停止中止认证不得把活前导样本写入 rejected 映射：{rejected:?}");
+    assert_eq!(corpus.len(), 4);
 }
