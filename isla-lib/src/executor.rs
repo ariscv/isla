@@ -226,7 +226,7 @@ fn get_id_and_initialize<'state, 'ir, B: BV>(
                     solver.record_memo_effect();
                     get_and_initialize(
                         id,
-                        cost::make_mut(&mut local_state.lets),
+                        &mut *cost::make_mut(&mut local_state.lets),
                         local_state.speculative_access.as_mut(),
                         true,
                         shared_state,

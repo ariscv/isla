@@ -82,7 +82,7 @@ pub struct LocalState<'ir, B> {
     /// 无序执行的架构周期数；空值表示尚未推进。
     pub(super) cycles: Option<Val<B>>,
     pub(super) regs: RegisterBindings<'ir, B>,
-    pub(super) lets: Arc<Bindings<'ir, B>>,
+    pub(super) lets: Arc<IndexedBindings<UVal<'ir, B>>>,
     pub(super) probes: LocalDebugProbes,
     // 记录输出或枚举开启时保存路径上纯计算的符号区间，随分叉、调用和保存点一起复制。
     pub(super) pure_definitions: Vec<(u32, u32)>,
@@ -237,7 +237,7 @@ pub struct Frame<'ir, B> {
     pub(super) local_state: Arc<LocalState<'ir, B>>,
     pub(super) memory: Arc<Memory<B>>,
     pub(super) instrs: &'ir [Instr<Name, B>],
-    pub(super) stack_vars: Arc<Vec<Arc<Bindings<'ir, B>>>>,
+    pub(super) stack_vars: Arc<Vec<Arc<IndexedBindings<UVal<'ir, B>>>>>,
     pub(super) stack_call: Stack<'ir, B>,
     pub(super) backtrace: Arc<Backtrace>,
     pub(super) function_assumptions: Arc<HashMap<Name, Vec<(Vec<Val<B>>, Val<B>)>>>,
@@ -334,7 +334,7 @@ pub struct LocalFrame<'ir, B> {
     pub(super) local_state: Arc<LocalState<'ir, B>>,
     pub(super) memory: Arc<Memory<B>>,
     pub(super) instrs: &'ir [Instr<Name, B>],
-    pub(super) stack_vars: Arc<Vec<Arc<Bindings<'ir, B>>>>,
+    pub(super) stack_vars: Arc<Vec<Arc<IndexedBindings<UVal<'ir, B>>>>>,
     pub(super) stack_call: Stack<'ir, B>,
     pub(super) backtrace: Arc<Backtrace>,
     pub(super) function_assumptions: Arc<HashMap<Name, Vec<(Vec<Val<B>>, Val<B>)>>>,
@@ -766,7 +766,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
     }
 
     pub fn lets_mut(&mut self) -> &mut Bindings<'ir, B> {
-        cost::make_mut(&mut cost::make_mut(&mut self.local_state).lets)
+        &mut *cost::make_mut(&mut cost::make_mut(&mut self.local_state).lets)
     }
 
     pub fn lets(&self) -> &Bindings<'ir, B> {
@@ -908,7 +908,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
                 vars,
                 cycles: None,
                 regs,
-                lets: Arc::new(lets),
+                lets: Arc::new(lets.into()),
                 probes,
                 speculative_access: None,
                 pure_definitions: Vec::new(),
@@ -1048,12 +1048,12 @@ pub(super) fn push_call_stack<B: BV>(frame: &mut LocalFrame<'_, B>) {
     let mut vars = HashMap::default();
     mem::swap(&mut vars, frame.vars_mut());
     // 进出调用只修改栈顶，各分支仍可共用暂停调用者的绑定。
-    cost::make_mut(&mut frame.stack_vars).push(Arc::new(vars))
+    cost::make_mut(&mut frame.stack_vars).push(Arc::new(vars.into()))
 }
 
 pub(super) fn pop_call_stack<B: BV>(frame: &mut LocalFrame<'_, B>) {
     if let Some(vars) = cost::make_mut(&mut frame.stack_vars).pop() {
-        *frame.vars_mut() = Arc::unwrap_or_clone(vars);
+        *frame.vars_mut() = Arc::unwrap_or_clone(vars).into_table();
     }
 }
 

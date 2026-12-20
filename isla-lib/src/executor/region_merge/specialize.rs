@@ -1,7 +1,7 @@
 //! 选定分支后，只特化随后执行所读取的状态。
 use crate::bitvector::BV;
 use crate::executor::{frame::LocalFrame, stats::region_cost as cost};
-use crate::ir::{Bindings, UVal, Val};
+use crate::ir::{BindingSymbols, Bindings, UVal, Val};
 use crate::smt::{smtlib::Exp, BranchSelection, Solver, Sym, SymRemap};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,18 +20,22 @@ pub(in crate::executor) fn branch<'ctx, B: BV>(
         Val::Symbolic(symbol) => solver.has_join_choice(*symbol),
         _ => value.symbolic_variables().into_iter().any(|symbol| solver.has_join_selector(symbol)),
     };
+    let has_candidate_in = |symbols: &BindingSymbols| {
+        symbols.direct.iter().any(|&sym| solver.has_join_choice(sym))
+            || symbols.nested.iter().any(|&sym| solver.has_join_selector(sym))
+    };
     let local = &frame.local_state;
     let has_candidate = frame.memory.any_symbolic_state(|slot| solver.has_join_choice(slot.symbol))
         || local.cycles.as_ref().is_some_and(val_is_candidate)
         || binding_values(&local.vars).any(val_is_candidate)
-        || binding_values(&local.lets).any(val_is_candidate)
-        || local.regs.any_value(val_is_candidate)
+        || has_candidate_in(local.lets.symbols())
+        || has_candidate_in(local.regs.symbols())
         || local
             .expression_values
             .values()
             .chain(local.expression_retry_operands.iter().flatten())
             .any(val_is_candidate)
-        || frame.stack_vars.iter().any(|bindings| binding_values(bindings).any(val_is_candidate))
+        || frame.stack_vars.iter().any(|bindings| has_candidate_in(bindings.symbols()))
         || frame.pending_retry_operand.as_ref().is_some_and(|(_, value)| val_is_candidate(value));
     if !has_candidate {
         return;
@@ -43,12 +47,12 @@ pub(in crate::executor) fn branch<'ctx, B: BV>(
     let matches = |value: &Val<B>| val_matches(value, solver, &selection);
     let cycles_match = local.cycles.as_ref().is_some_and(matches);
     let vars_match = binding_values(&local.vars).any(matches);
-    let lets_match = binding_values(&local.lets).any(matches);
-    let regs_match = local.regs.any_value(matches);
+    let lets_match = symbols_match(local.lets.symbols(), solver, &selection);
+    let regs_match = symbols_match(local.regs.symbols(), solver, &selection);
     let expressions_match =
         local.expression_values.values().chain(local.expression_retry_operands.iter().flatten()).any(matches);
     let local_matches = cycles_match || vars_match || lets_match || regs_match || expressions_match;
-    let stack_matches = frame.stack_vars.iter().any(|bindings| binding_values(bindings).any(matches));
+    let stack_matches = frame.stack_vars.iter().any(|bindings| symbols_match(bindings.symbols(), solver, &selection));
     let pending_matches = frame.pending_retry_operand.as_ref().is_some_and(|(_, value)| matches(value));
     if !(memory_matches || local_matches || stack_matches || pending_matches) {
         return;
@@ -103,7 +107,7 @@ pub(in crate::executor) fn branch<'ctx, B: BV>(
 
     if stack_matches {
         for bindings in Arc::make_mut(&mut frame.stack_vars) {
-            if binding_values(bindings).any(|val| val_matches(val, solver, &selection)) {
+            if symbols_match(bindings.symbols(), solver, &selection) {
                 for slot in Arc::make_mut(bindings).values_mut() {
                     if let UVal::Init(value) = slot {
                         select_value(value, solver, &mut selection);
@@ -123,6 +127,15 @@ fn binding_values<'a, B: BV>(bindings: &'a Bindings<'_, B>) -> impl Iterator<Ite
         UVal::Init(value) => Some(value),
         UVal::Uninit(_) => None,
     })
+}
+
+fn symbols_match<'ctx, B: BV>(
+    symbols: &BindingSymbols,
+    solver: &Solver<'ctx, B>,
+    selection: &BranchSelection<'ctx>,
+) -> bool {
+    symbols.direct.iter().any(|&sym| solver.choice_matches_selection(sym, selection))
+        || symbols.nested.iter().any(|&sym| solver.selector_matches_selection(sym, selection))
 }
 
 fn val_matches<'ctx, B: BV>(value: &Val<B>, solver: &Solver<'ctx, B>, selection: &BranchSelection<'ctx>) -> bool {

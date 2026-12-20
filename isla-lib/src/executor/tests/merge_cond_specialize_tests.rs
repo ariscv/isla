@@ -100,7 +100,7 @@ fn specialize_branch_matches_compound_val_and_stack_vars() {
     let bindings = |value| {
         let mut layer = Bindings::default();
         layer.insert(name, UVal::Init(value));
-        Arc::new(layer)
+        Arc::new(crate::ir::IndexedBindings::from(layer))
     };
     let first = bindings(Val::Symbolic(left));
     let middle = bindings(compound.clone());
@@ -359,4 +359,56 @@ fn merged_result_match_reuses_witnesses_for_both_sides() {
     let before = crate::smt::test_query_count();
     assert!(!region_merge::feasible(&frame, &mut solver, &matches, info(), &shared).unwrap());
     assert_eq!(crate::smt::test_query_count() - before, 0, "有限域排除旧 Ok 见证且无需查询");
+}
+
+#[test]
+fn specialize_branch_reuses_shared_values_but_checks_current_bindings() {
+    use crate::ir::VALUE_SYMBOL_VISITS;
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let guard = solver.declare_const(smtlib::Ty::Bool, info());
+    let other = solver.declare_const(smtlib::Ty::Bool, info());
+    let left = solver.declare_const(smtlib::Ty::BitVec(8), info());
+    let right = solver.declare_const(smtlib::Ty::BitVec(8), info());
+    let join = solver.fresh();
+    let term = Term::Ite(Box::new(Term::Var(guard)), Box::new(Term::Var(left)), Box::new(Term::Var(right)));
+    solver.add_join_definition(smtlib::Def::DefineConst(join, term), false, info());
+    let name = test_name(957);
+    let value = |sym| Val::Vector(vec![Val::Symbolic(sym); 64]);
+    let mut frame = make_frame(vec![Instr::End]);
+    frame.vars_mut().insert(name, UVal::Init(value(join)));
+    crate::executor::frame::push_call_stack(&mut frame);
+    frame.lets_mut().insert(name, UVal::Init(value(join)));
+    frame.regs_mut().insert(name, false, UVal::Init(value(join)));
+    region_merge::specialize::branch(&mut frame, &mut solver, &Term::Var(other), true);
+    let before = VALUE_SYMBOL_VISITS.get();
+    for _ in 0..32 {
+        region_merge::specialize::branch(&mut frame, &mut solver, &Term::Var(other), true);
+    }
+    assert_eq!(VALUE_SYMBOL_VISITS.get() - before, 0, "未写入的共享绑定只遍历一次");
+    let tx = solver.start_transaction();
+    solver.add(smtlib::Def::DefineConst(join, Term::Var(left)));
+    region_merge::specialize::branch(&mut frame, &mut solver, &Term::Var(guard), true);
+    assert_eq!(frame.regs().get_last_if_initialized(name), Some(&value(join)));
+    solver.rollback_transaction(tx);
+    let mut sibling = frame.clone();
+    frame.regs_mut().insert(name, false, UVal::Init(value(right)));
+    frame.lets_mut().insert(name, UVal::Init(value(right)));
+    region_merge::specialize::branch(&mut frame, &mut solver, &Term::Var(guard), true);
+    assert_eq!(frame.regs().get_last_if_initialized(name), Some(&value(right)));
+    assert!(matches!(&frame.lets()[&name], UVal::Init(v) if *v == value(right)));
+    assert!(matches!(&frame.stack_vars[0][&name], UVal::Init(v) if *v == value(left)));
+    region_merge::specialize::branch(&mut sibling, &mut solver, &Term::Var(guard), false);
+    assert_eq!(sibling.regs().get_last_if_initialized(name), Some(&value(right)));
+    assert!(matches!(&sibling.lets()[&name], UVal::Init(v) if *v == value(right)));
+    assert!(matches!(&sibling.stack_vars[0][&name], UVal::Init(v) if *v == value(right)));
+
+    // 在独占表上先缓存无候选的结果，然后原地写回新的汇合值。
+    region_merge::specialize::branch(&mut sibling, &mut solver, &Term::Var(guard), true);
+    sibling.regs_mut().insert(name, false, UVal::Init(value(join)));
+    sibling.lets_mut().insert(name, UVal::Init(value(join)));
+    region_merge::specialize::branch(&mut sibling, &mut solver, &Term::Var(guard), true);
+    assert_eq!(sibling.regs().get_last_if_initialized(name), Some(&value(left)));
+    assert!(matches!(&sibling.lets()[&name], UVal::Init(v) if *v == value(left)));
 }

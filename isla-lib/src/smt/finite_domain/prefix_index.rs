@@ -755,10 +755,20 @@ impl<'ctx> PrefixIndex<'ctx> {
         events: &[impl std::borrow::Borrow<Event<B>>],
         start: usize,
     ) {
+        self.remove_events(segment, start, &events[start..]);
+    }
+
+    /// 冻结投影只需提供从 start 起的差异部分，位置仍按整段计算。
+    pub(in crate::smt) fn remove_events<B>(
+        &mut self,
+        segment: usize,
+        start: usize,
+        suffix: &[impl std::borrow::Borrow<Event<B>>],
+    ) {
         self.rewind_actions(
             segment,
             start,
-            events.iter().enumerate().skip(start).rev().map(|(offset, event)| {
+            (start..start + suffix.len()).zip(suffix).rev().map(|(offset, event)| {
                 let event = event.borrow();
                 let action = match event {
                     Event::Smt(Def::Assert(exp), attrs, _) if attrs.is_abbreviation() => {

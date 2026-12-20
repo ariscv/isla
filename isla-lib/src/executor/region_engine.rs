@@ -248,14 +248,7 @@ pub(super) fn publish_committed_records<B: BV>(
         count += 1;
     }
     if count != 0 {
-        let offset = solver
-            .trace()
-            .to_vec()
-            .iter()
-            .filter(|event| event.is_memory_read_or_write())
-            .count()
-            .checked_sub(count)
-            .expect("提交事件必须属于主迹后缀");
+        let offset = solver.trace().memory_events_count().checked_sub(count).expect("提交事件必须属于主迹后缀");
         let root = frame.region_merge_records.last_mut().expect("提交必须有根记录");
         assert!(root.parent_record.is_none());
         for (index, _, _) in &mut reads {

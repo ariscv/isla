@@ -6,7 +6,7 @@ use crate::executor::{
 };
 use crate::{
     bitvector::BV,
-    ir::{UVal, Val},
+    ir::{IndexedBindings, UVal, Val},
     smt::{
         smtlib::{Def, Exp},
         Checkpoint, Event, Solver, Sym,
@@ -326,7 +326,7 @@ fn state_bytes<B: BV>(state: &LocalState<B>, seen: &mut HashSet<usize>) -> usize
     size_of_val(state)
         + bindings_bytes(&state.vars)
         + if seen.insert(std::sync::Arc::as_ptr(&state.lets) as usize) {
-            size_of_val(state.lets.as_ref()) + bindings_bytes(&state.lets)
+            size_of_val(state.lets.as_ref()) + bindings_bytes(&state.lets) + state.lets.index_bytes()
         } else {
             0
         }
@@ -338,7 +338,7 @@ fn state_bytes<B: BV>(state: &LocalState<B>, seen: &mut HashSet<usize>) -> usize
 // 同一份 census 内共享状态去重；活动线程的独立样本不能跨时间去重。
 fn shared_bytes<B: BV>(
     state: &std::sync::Arc<LocalState<B>>,
-    stack: &std::sync::Arc<Vec<std::sync::Arc<crate::ir::Bindings<B>>>>,
+    stack: &std::sync::Arc<Vec<std::sync::Arc<IndexedBindings<UVal<B>>>>>,
     seen: &mut HashSet<usize>,
 ) -> usize {
     let mut bytes = 0;
@@ -346,10 +346,10 @@ fn shared_bytes<B: BV>(
         bytes += state_bytes(state, seen);
     }
     if seen.insert(std::sync::Arc::as_ptr(stack) as usize) {
-        bytes += size_of_val(stack.as_ref()) + stack.capacity() * size_of::<std::sync::Arc<crate::ir::Bindings<B>>>();
+        bytes += size_of_val(stack.as_ref()) + stack.capacity() * size_of::<std::sync::Arc<IndexedBindings<UVal<B>>>>();
         for bindings in stack.iter() {
             if seen.insert(std::sync::Arc::as_ptr(bindings) as usize) {
-                bytes += size_of_val(bindings.as_ref()) + bindings_bytes(bindings);
+                bytes += size_of_val(bindings.as_ref()) + bindings_bytes(bindings) + bindings.index_bytes();
             }
         }
     }

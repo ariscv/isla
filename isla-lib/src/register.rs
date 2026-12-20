@@ -329,7 +329,7 @@ impl<'ir, B: BV> Register<'ir, B> {
 #[derive(Clone)]
 pub struct RegisterBindings<'ir, B> {
     // 帧只改局部变量时，各臂继续共享只读寄存器表。
-    map: Arc<HashMap<Name, Register<'ir, B>, ahash::RandomState>>,
+    map: Arc<IndexedBindings<Register<'ir, B>>>,
 }
 
 /// An iterator over registers in a [RegisterBindings]
@@ -569,11 +569,16 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         }
     }
 
-    pub(crate) fn any_value(&self, mut predicate: impl FnMut(&Val<B>) -> bool) -> bool {
-        self.map.values().any(|register| {
-            let RelaxedVal::Init { last_write, last_read, old_writes } = &register.value else { return false };
-            std::iter::once(last_write).chain(last_read).chain(old_writes).any(&mut predicate)
-        })
+    pub(crate) fn symbols(&self) -> &BindingSymbols {
+        self.map.index_values(
+            self.map
+                .values()
+                .flat_map(|register| {
+                    let RelaxedVal::Init { last_write, last_read, old_writes } = &register.value else { return None };
+                    Some(std::iter::once(last_write).chain(last_read).chain(old_writes))
+                })
+                .flatten(),
+        )
     }
 
     /// 给后续读取缓存普通向量槽，同时保留符号下标读取使用的写日志。
@@ -614,7 +619,7 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
     }
 
     pub fn new() -> Self {
-        RegisterBindings { map: Arc::default() }
+        RegisterBindings { map: Arc::new(HashMap::default().into()) }
     }
 
     pub fn insert(&mut self, id: Name, relaxed: bool, v: UVal<'ir, B>) {
@@ -1035,6 +1040,7 @@ impl<B: BV> RegisterBindings<'_, B> {
             return 0;
         }
         map_bytes::<Name, Register<B>>(self.map.capacity())
+            + self.map.index_bytes()
             + self
                 .map
                 .values()
