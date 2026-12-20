@@ -1020,7 +1020,7 @@ mod tests {
 
         let target = AdaptTestTarget { payload_addr: Some(0x8000_1000), csrs: Vec::new(), pre: Default::default() };
         let mut paths = vec![path0, path1];
-        adapt_paths_to_target(&mut paths, &shared, &target);
+        adapt_paths_to_target(&mut paths, &shared, &target, None);
 
         assert_eq!(paths[0].path.pre["PC"], Val::Bits(B64::new(0x8000_1000, 64)));
         assert_eq!(paths[0].path.pre["nextPC"], Val::Bits(B64::new(0x8000_1004, 64)));
@@ -1076,7 +1076,7 @@ mod tests {
 
         let target = AdaptTestTarget { payload_addr: Some(0x8000_1000), csrs: Vec::new(), pre: Default::default() };
         let mut paths = vec![resident];
-        adapt_paths_to_target(&mut paths, &shared, &target);
+        adapt_paths_to_target(&mut paths, &shared, &target, None);
 
         let mut replayed = Solver::<B64>::from_checkpoint(&ctx, paths[0].checkpoint.clone());
         assert!(replayed.check_sat(SourceLoc::unknown()).is_sat().unwrap());
@@ -1162,7 +1162,7 @@ mod tests {
         };
 
         let mut paths = vec![resident];
-        adapt_paths_to_target(&mut paths, &shared, &target);
+        adapt_paths_to_target(&mut paths, &shared, &target, None);
 
         let mut replayed = Solver::<B64>::from_checkpoint(&ctx, paths[0].checkpoint.clone());
         assert!(replayed.check_sat(SourceLoc::unknown()).is_sat().unwrap());
@@ -1184,6 +1184,140 @@ mod tests {
             Box::new(bits64(partial_val, 64)),
         );
         assert!(replayed.check_sat_with(&violate_partial, SourceLoc::unknown()).is_unsat().unwrap());
+    }
+
+    #[test]
+    fn adapt_paths_injects_commit_implies_valid_ram_bounds() {
+        use isla_lib::{
+            executor::samples::{SamplePath, Terminal},
+            ir::{SharedState, Val},
+            smt::{
+                checkpoint,
+                smtlib::{bits64, Exp, Ty},
+                Config, Event, Model, ReadOpts,
+            },
+            source_loc::SourceLoc,
+        };
+        use std::collections::BTreeMap;
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+
+        let shared = SharedState::<B64>::empty(Symtab::new());
+        let ctx = Context::new(Config::new());
+
+        // 路径 0：提交 8 字节读访存（commit == true），地址自由符号。
+        let mut solver0 = Solver::<B64>::new(&ctx);
+        let addr0 = solver0.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let val0 = solver0.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let ckpt0 = checkpoint(&mut solver0);
+        let path0 = ResidentPath {
+            clause_id: "zLOAD".into(),
+            signature: 21,
+            checkpoint: ckpt0,
+            path: SamplePath {
+                pre: BTreeMap::from([("addr".into(), Val::Symbolic(addr0))]),
+                post: BTreeMap::new(),
+                memory: vec![Event::ReadMem {
+                    value: Val::Symbolic(val0),
+                    read_kind: Val::Unit,
+                    address: Val::Symbolic(addr0),
+                    bytes: 8,
+                    tag_value: None,
+                    opts: ReadOpts::default(),
+                    region: "ram",
+                }],
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::new(),
+                result: Val::Unit,
+                terminal: Terminal::Normal,
+            },
+            records: Default::default(),
+            pure_definitions: Vec::new(),
+            coverage: Default::default(),
+        };
+
+        // 路径 1：早陷入路径，访存挂在 commit_flag 上且路径内 commit_flag == false，地址固定 0x0。
+        let mut solver1 = Solver::<B64>::new(&ctx);
+        let addr1 = solver1.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let val1 = solver1.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let commit_flag = solver1.declare_const(Ty::Bool, SourceLoc::unknown());
+        solver1.assert(Exp::Eq(Box::new(Exp::Var(addr1)), Box::new(bits64(0, 64))));
+        solver1.assert(Exp::Not(Box::new(Exp::Var(commit_flag))));
+        let ckpt1 = checkpoint(&mut solver1);
+        let path1 = ResidentPath {
+            clause_id: "zLOAD".into(),
+            signature: 22,
+            checkpoint: ckpt1,
+            path: SamplePath {
+                pre: BTreeMap::from([("addr".into(), Val::Symbolic(addr1))]),
+                post: BTreeMap::new(),
+                memory: vec![Event::ReadMem {
+                    value: Val::Symbolic(val1),
+                    read_kind: Val::Unit,
+                    address: Val::Symbolic(addr1),
+                    bytes: 8,
+                    tag_value: None,
+                    opts: ReadOpts::default(),
+                    region: "ram",
+                }],
+                memory_guards: BTreeMap::from([(0usize, Exp::Var(commit_flag))]),
+                register_write_guards: BTreeMap::new(),
+                result: Val::Unit,
+                terminal: Terminal::Normal,
+            },
+            records: Default::default(),
+            pure_definitions: Vec::new(),
+            coverage: Default::default(),
+        };
+
+        let target = AdaptTestTarget { payload_addr: None, csrs: Vec::new(), pre: Default::default() };
+        let ram_bounds = (0x8000_0000u64, 0x8010_0000u64, 0x8000_0000u64, 0x8000_2000u64);
+        let mut paths = vec![path0, path1];
+        adapt_paths_to_target(&mut paths, &shared, &target, Some(ram_bounds));
+
+        // 路径 0：模型必须落在 [0x8000_2000, 0x8010_0000 - 8]，且 0x0 / 保留区 / 越界均 UNSAT。
+        let mut replayed0 = Solver::<B64>::from_checkpoint(&ctx, paths[0].checkpoint.clone());
+        assert!(replayed0.check_sat(SourceLoc::unknown()).is_sat().unwrap());
+        {
+            let mut model = Model::new(&replayed0);
+            model.set_complete_model(true);
+            let Exp::Bits64(bits) = model.get_var(addr0).unwrap().unwrap_exp() else {
+                panic!("addr0 应为 64 位位向量");
+            };
+            let concrete = bits.lower_u64();
+            assert!(concrete >= 0x8000_2000 && concrete + 8 <= 0x8010_0000, "越界地址: {concrete:#x}");
+        }
+        assert!(replayed0
+            .check_sat_with(&Exp::Eq(Box::new(Exp::Var(addr0)), Box::new(bits64(0, 64))), SourceLoc::unknown())
+            .is_unsat()
+            .unwrap());
+        assert!(replayed0
+            .check_sat_with(
+                &Exp::Eq(Box::new(Exp::Var(addr0)), Box::new(bits64(0x8000_1000, 64))),
+                SourceLoc::unknown()
+            )
+            .is_unsat()
+            .unwrap());
+        assert!(replayed0
+            .check_sat_with(
+                &Exp::Eq(Box::new(Exp::Var(addr0)), Box::new(bits64(0x800f_fffc, 64))),
+                SourceLoc::unknown()
+            )
+            .is_unsat()
+            .unwrap());
+        assert!(replayed0
+            .check_sat_with(
+                &Exp::Eq(Box::new(Exp::Var(addr0)), Box::new(bits64(0x8000_2000, 64))),
+                SourceLoc::unknown()
+            )
+            .is_sat()
+            .unwrap());
+
+        // 路径 1：commit == false 的早陷入路径完全不受 RAM 边界约束影响，addr1 == 0x0 仍 SAT。
+        let mut replayed1 = Solver::<B64>::from_checkpoint(&ctx, paths[1].checkpoint.clone());
+        assert!(replayed1.check_sat(SourceLoc::unknown()).is_sat().unwrap());
+        let mut model1 = Model::new(&replayed1);
+        model1.set_complete_model(true);
+        assert_eq!(model1.get_var(addr1).unwrap().unwrap_exp(), Exp::Bits64(B64::new(0, 64)));
     }
 }
 
@@ -2017,15 +2151,45 @@ pub fn restore_target<B: BV>(manifest: &Manifest<B>, target: &mut dyn Target<B>)
     target.restore_model_bindings(&bindings).expect("缓存模型绑定与当前 target 配置不匹配");
 }
 
+/// 为一条活跃访存事件构造 `commit => valid_ram`（落入平台共同 RAM、无回绕、不触碰保留区）SMT 约束。
+pub fn ram_bound_assertion(
+    addr_exp: &isla_lib::smt::smtlib::Exp<Sym>,
+    commit: &isla_lib::smt::smtlib::Exp<Sym>,
+    count: u32,
+    ram_bounds: (u64, u64, u64, u64),
+) -> isla_lib::smt::smtlib::Exp<Sym> {
+    use isla_lib::{bitvector::b64::B64, smt::smtlib::Exp};
+    let (ram_base, ram_end, res_start, res_end) = ram_bounds;
+    let end_addr = Exp::Bvadd(Box::new(addr_exp.clone()), Box::new(Exp::Bits64(B64::new(u64::from(count), 64))));
+    let in_ram = Exp::And(
+        Box::new(Exp::Bvuge(Box::new(addr_exp.clone()), Box::new(Exp::Bits64(B64::new(ram_base, 64))))),
+        Box::new(Exp::Bvule(Box::new(end_addr.clone()), Box::new(Exp::Bits64(B64::new(ram_end, 64))))),
+    );
+    let no_wrap = Exp::Bvuge(Box::new(end_addr.clone()), Box::new(addr_exp.clone()));
+    let hits_reserved = Exp::And(
+        Box::new(Exp::Bvult(Box::new(addr_exp.clone()), Box::new(Exp::Bits64(B64::new(res_end, 64))))),
+        Box::new(Exp::Bvugt(Box::new(end_addr), Box::new(Exp::Bits64(B64::new(res_start, 64))))),
+    );
+    let valid_ram =
+        Exp::And(Box::new(Exp::And(Box::new(in_ram), Box::new(no_wrap))), Box::new(Exp::Not(Box::new(hits_reserved))));
+    Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(valid_ram))
+}
+
 /// 将从通用缓存读回的路径按当前目标配置的 `payload_addr` 完成入口 PC 重定位或符号 PC 约束注入，
-/// 并为当前目标 `[symbolic_registers]` 中带有 `pin_mask != 0` 的符号寄存器注入位级固定约束。
+/// 为当前目标 `[symbolic_registers]` 中带有 `pin_mask != 0` 的符号寄存器注入位级固定约束，
+/// 并在启用 `difftest`（提供 `ram_bounds`）时为活跃访存事件注入 `commit => valid_ram` 约束。
 /// 完全基于通用 IR/事件流数据流无关性，不硬编码任何 ISA 指令名或寄存器名。
-pub fn adapt_paths_to_target<B: BV>(paths: &mut [ResidentPath<B>], shared: &SharedState<B>, target: &dyn Target<B>) {
+pub fn adapt_paths_to_target<B: BV>(
+    paths: &mut [ResidentPath<B>],
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+    ram_bounds: Option<(u64, u64, u64, u64)>,
+) {
     use isla_lib::{ir::Val, smt::smtlib::Exp};
     let pc_entry = target.instruction_entry_registers().and_then(|entry| entry.payload_addr.map(|pc| (entry, pc)));
     let pinned_csrs: Vec<&isla_lib::config::SymbolicRegisterConfig> =
         target.symbolic_csrs().iter().filter(|csr| csr.pin_mask.bits() != 0).collect();
-    if pc_entry.is_none() && pinned_csrs.is_empty() {
+    if pc_entry.is_none() && pinned_csrs.is_empty() && ram_bounds.is_none() {
         return;
     }
 
@@ -2044,6 +2208,7 @@ pub fn adapt_paths_to_target<B: BV>(paths: &mut [ResidentPath<B>], shared: &Shar
     let mut relocated_concrete_pc = 0usize;
     let mut constrained_symbolic_pc = 0usize;
     let mut constrained_symbolic_registers = 0usize;
+    let mut constrained_ram_events = 0usize;
 
     for resident in paths.iter_mut() {
         let mut concrete_pc_candidate: Option<(u64, u32)> = None;
@@ -2118,7 +2283,12 @@ pub fn adapt_paths_to_target<B: BV>(paths: &mut [ResidentPath<B>], shared: &Shar
             }
         }
 
-        if concrete_pc_candidate.is_none() && symbolic_pc.is_none() && pinned_targets.is_empty() {
+        let ram_mem_events = if ram_bounds.is_some() { resident.path.active_memory_events() } else { Vec::new() };
+        if concrete_pc_candidate.is_none()
+            && symbolic_pc.is_none()
+            && pinned_targets.is_empty()
+            && ram_mem_events.is_empty()
+        {
             continue;
         }
 
@@ -2204,12 +2374,22 @@ pub fn adapt_paths_to_target<B: BV>(paths: &mut [ResidentPath<B>], shared: &Shar
             extra_assertions.push(assertion);
             constrained_symbolic_registers += 1;
         }
+        if let Some(bounds) = ram_bounds {
+            for (addr_exp, commit, count, _) in &ram_mem_events {
+                extra_assertions.push(ram_bound_assertion(addr_exp, commit, *count, bounds));
+                constrained_ram_events += 1;
+            }
+        }
         if !extra_assertions.is_empty() {
             resident.checkpoint = resident.checkpoint.with_extra_assertions(extra_assertions);
         }
     }
 
-    if relocated_concrete_pc > 0 || constrained_symbolic_pc > 0 || constrained_symbolic_registers > 0 {
+    if relocated_concrete_pc > 0
+        || constrained_symbolic_pc > 0
+        || constrained_symbolic_registers > 0
+        || constrained_ram_events > 0
+    {
         eprintln!(
             "[PATH_CACHE_ADAPT] {}",
             json!({
@@ -2217,6 +2397,7 @@ pub fn adapt_paths_to_target<B: BV>(paths: &mut [ResidentPath<B>], shared: &Shar
                 "relocated_concrete_pc": relocated_concrete_pc,
                 "constrained_symbolic_pc": constrained_symbolic_pc,
                 "constrained_symbolic_registers": constrained_symbolic_registers,
+                "constrained_ram_events": constrained_ram_events,
             })
         );
     }

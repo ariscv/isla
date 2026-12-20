@@ -832,28 +832,12 @@ fn solve_next_step<B: BV>(
             let code_end = state.start_pc.saturating_add(max_chain_bytes);
             let ram_bounds = isa.chain_ram_bounds();
             for (addr_exp, commit, count, is_write) in &mem_events {
-                let end_addr =
-                    Exp::Bvadd(Box::new(addr_exp.clone()), Box::new(Exp::Bits64(B64::new(u64::from(*count), 64))));
-                if let Some((ram_base, ram_end, res_start, res_end)) = ram_bounds {
-                    let in_ram = Exp::And(
-                        Box::new(Exp::Bvuge(Box::new(addr_exp.clone()), Box::new(Exp::Bits64(B64::new(ram_base, 64))))),
-                        Box::new(Exp::Bvule(Box::new(end_addr.clone()), Box::new(Exp::Bits64(B64::new(ram_end, 64))))),
-                    );
-                    let no_wrap = Exp::Bvuge(Box::new(end_addr.clone()), Box::new(addr_exp.clone()));
-                    let hits_reserved = Exp::And(
-                        Box::new(Exp::Bvult(Box::new(addr_exp.clone()), Box::new(Exp::Bits64(B64::new(res_end, 64))))),
-                        Box::new(Exp::Bvugt(
-                            Box::new(end_addr.clone()),
-                            Box::new(Exp::Bits64(B64::new(res_start, 64))),
-                        )),
-                    );
-                    let valid_ram = Exp::And(
-                        Box::new(Exp::And(Box::new(in_ram), Box::new(no_wrap))),
-                        Box::new(Exp::Not(Box::new(hits_reserved))),
-                    );
-                    solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(valid_ram)));
+                if let Some(bounds) = ram_bounds {
+                    solver.assert(crate::isarch::path_cache::ram_bound_assertion(addr_exp, commit, *count, bounds));
                 }
                 if *is_write {
+                    let end_addr =
+                        Exp::Bvadd(Box::new(addr_exp.clone()), Box::new(Exp::Bits64(B64::new(u64::from(*count), 64))));
                     let overlaps = Exp::And(
                         Box::new(Exp::Bvult(Box::new(addr_exp.clone()), Box::new(Exp::Bits64(B64::new(code_end, 64))))),
                         Box::new(Exp::Bvugt(Box::new(end_addr), Box::new(Exp::Bits64(B64::new(state.start_pc, 64))))),

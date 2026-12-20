@@ -173,6 +173,9 @@ impl Session {
     pub fn output(&self) -> &std::path::Path {
         &self.options.output
     }
+    pub fn difftest_ram_bounds(&self) -> Option<(u64, u64, u64, u64)> {
+        self.options.difftest.as_ref().and_then(|d| d.platform.isa().chain_ram_bounds())
+    }
     fn campaign_history(&self) -> (Option<&Path>, bool) {
         let (_, resume) = self.campaign_lock.as_ref().expect("campaign 缺少输出目录锁");
         (self.campaign_source.as_ref().map(|(path, _)| path.as_path()), *resume)
