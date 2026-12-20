@@ -6886,3 +6886,141 @@ fn shared_continuation_returns_a_single_native_scalar_binding() {
         );
     });
 }
+
+#[test]
+fn deferred_region_merge_symbolic_excluded_and_readonly_memory_no_deferred_reject() {
+    if !run_in_diagnostics_process(concat!(
+        module_path!(),
+        "::deferred_region_merge_symbolic_excluded_and_readonly_memory_no_deferred_reject"
+    )) {
+        return;
+    }
+    crate::config::RegionOptions { defer_exit_check: true, lazy_z3_scope: true, ..Default::default() }.configure();
+    let shared = empty_shared_state();
+    let addr_excl = test_name(1910);
+    let addr_ro = test_name(1911);
+    let addr_ram = test_name(1912);
+    let tmp_read = test_name(1913);
+    let tmp_write = test_name(1914);
+
+    // 延迟区域合并内的三路菱形汇聚：
+    // - input(0) == true: 符号地址读 Excluded 区域 [0x1000_0000, 0x2000_0000) -> 死臂
+    // - input(0) == false && input(1) == true: 符号地址写 SymbolicCode 区域 [0x4000_0000, 0x4000_1000) -> 死臂
+    // - input(0) == false && input(1) == false: 符号地址读写合法 Symbolic RAM [0x8000_0000, 0x9000_0000) -> 保留精确语义
+    let program = vec![
+        Instr::Decl(tmp_read, Ty::Bits(32), info()),
+        Instr::Decl(tmp_write, Ty::Bool, info()),
+        Instr::Jump(input(0), 9, info()),
+        Instr::Jump(input(1), 12, info()),
+        // 合法 RAM 写后读
+        Instr::PrimopVariadic(
+            Loc::Id(tmp_write),
+            primop::variadic_primops::<B64>()["write_mem"],
+            vec![Exp::Unit, Exp::I128(64), Exp::Id(addr_ram), Exp::I128(4), Exp::Bits(B64::new(0x1234_5678, 32))],
+            info(),
+        ),
+        Instr::PrimopVariadic(
+            Loc::Id(tmp_read),
+            primop::variadic_primops::<B64>()["read_mem"],
+            vec![Exp::Unit, Exp::I128(64), Exp::Id(addr_ram), Exp::I128(4)],
+            info(),
+        ),
+        Instr::Copy(Loc::Id(RETURN), Exp::Id(tmp_read), info()),
+        Instr::Goto(15),
+        // 占位不可达
+        Instr::Goto(15),
+        // Excluded 区域符号读 -> 死臂
+        Instr::PrimopVariadic(
+            Loc::Id(tmp_read),
+            primop::variadic_primops::<B64>()["read_mem"],
+            vec![Exp::Unit, Exp::I128(64), Exp::Id(addr_excl), Exp::I128(4)],
+            info(),
+        ),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bits(B64::new(0xbad0_0001, 32)), info()),
+        Instr::Goto(15),
+        // SymbolicCode 区域符号写 -> 死臂
+        Instr::PrimopVariadic(
+            Loc::Id(tmp_write),
+            primop::variadic_primops::<B64>()["write_mem"],
+            vec![Exp::Unit, Exp::I128(64), Exp::Id(addr_ro), Exp::I128(4), Exp::Bits(B64::new(0xdead_beef, 32))],
+            info(),
+        ),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bits(B64::new(0xbad0_0002, 32)), info()),
+        Instr::Goto(15),
+        Instr::End,
+    ];
+
+    let mut memory = crate::memory::Memory::<B64>::new();
+    memory.add_excluded_region(0x1000_0000..0x2000_0000);
+    memory.add_symbolic_code_region(0x4000_0000..0x4000_1000);
+    memory.add_symbolic_region(0x8000_0000..0x9000_0000);
+
+    let limits = ExecutionOptions::default().with_path_merging(true);
+    let (paths, errors, rejects) = paths_with_solver_state(
+        program,
+        &shared,
+        2,
+        limits,
+        memory,
+        |frame, solver| {
+            crate::memory::install_seq_memory(frame.memory_mut(), 64, solver, true);
+            let bind_range = |solver: &mut Solver<B64>, frame: &mut LocalFrame<'static, B64>, name, lo, hi| {
+                let sym = solver.declare_const(smtlib::Ty::BitVec(64), info());
+                solver.assert(Formula::Bvule(Box::new(smtlib::bits64(lo, 64)), Box::new(Formula::Var(sym))));
+                solver.assert(Formula::Bvult(Box::new(Formula::Var(sym)), Box::new(smtlib::bits64(hi, 64))));
+                frame.vars_mut().insert(name, UVal::Init(Val::Symbolic(sym)));
+            };
+            bind_range(solver, frame, addr_excl, 0x1000_0000, 0x1000_0100);
+            bind_range(solver, frame, addr_ro, 0x4000_0000, 0x4000_0100);
+            bind_range(solver, frame, addr_ram, 0x8000_0000, 0x8000_0100);
+        },
+        false,
+    );
+
+    let unknown_deferred_key = SpeculativeRejectReason::UnknownDeferredMode.to_string();
+    let unknown_deferred_count: u64 = rejects["rules"]
+        .as_object()
+        .map(|rules| rules.values().filter_map(|rule| rule["failure_reasons"][&unknown_deferred_key].as_u64()).sum())
+        .unwrap_or(0);
+    assert_eq!(unknown_deferred_count, 0, "延迟区域合并内访问排除/只读符号内存不得触发 UnknownDeferredMode: {rejects}");
+    assert_eq!(errors, 0, "死臂判死不得产生执行错误");
+    assert_eq!(paths.len(), 1, "菱形区域必须合并为单条路径: {rejects}");
+    assert_eq!(paths[0].records.len(), 2, "内外两层分支区域必须完整合并不得被打碎: {rejects}");
+
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::from_checkpoint(&ctx, paths[0].checkpoint.clone());
+    let g0 = Sym::from_u32(0);
+    let g1 = Sym::from_u32(1);
+    assert!(solver.check_sat_with(&Formula::Var(g0), info()).is_unsat().unwrap(), "Excluded 符号读臂必须被剪枝");
+    assert!(
+        solver
+            .check_sat_with(
+                &Formula::And(Box::new(Formula::Not(Box::new(Formula::Var(g0)))), Box::new(Formula::Var(g1))),
+                info(),
+            )
+            .is_unsat()
+            .unwrap(),
+        "SymbolicCode 符号写臂必须被剪枝"
+    );
+    assert!(
+        solver
+            .check_sat_with(
+                &Formula::And(
+                    Box::new(Formula::Not(Box::new(Formula::Var(g0)))),
+                    Box::new(Formula::Not(Box::new(Formula::Var(g1)))),
+                ),
+                info(),
+            )
+            .is_sat()
+            .unwrap(),
+        "合法 RAM 读写臂必须保持可满足"
+    );
+    let ret_exp = crate::primop_util::smt_value(&paths[0].value, info()).expect("返回值必须具有 SMT 表示");
+    assert!(
+        solver
+            .check_sat_with(&Formula::Neq(Box::new(ret_exp), Box::new(smtlib::bits64(0x1234_5678, 32))), info())
+            .is_unsat()
+            .unwrap(),
+        "合法 RAM 写后读必须返回精确值 0x1234_5678"
+    );
+}
