@@ -613,3 +613,33 @@ fn platform_dut_min_cpu_percent_parses_and_rejects_invalid_values() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn 链式序列遍历校验全部_csr_与_atomic_指令() {
+    let mut config = rv32_config("ibex");
+    config.architecture["const_primops"]["sys_pmp_count"] = "16 : %i64".into();
+    config.harness.as_table_mut().unwrap().insert("pmp_address_bits".into(), 32.into());
+    let platform = Platform::from_config(config, &Default::default()).unwrap();
+
+    // 1. 第 1 条为合法 CSR 读（csrrs x1, misa, x0），第 2 条为不可观测 CSR（csrrs x2, mscratch, x0）
+    let mut csr_input = rv32_sample(0x101000);
+    let misa_read = 0x3010_20f3u32;
+    csr_input.pre_registers.insert("$encoding".into(), json!({"bits": format!("{misa_read:032b}")}));
+    let mut csr_case = platform.isa().generate_case(&csr_input).unwrap();
+    let mscratch_read = 0x3400_2173u32.to_le_bytes().to_vec();
+    csr_case.chained_suffix = vec![mscratch_read];
+    let csr_err = runners::riscv::prepare(&csr_case, crate::isarch::isa::riscv::EntryMode::Mprv, None, true)
+        .err()
+        .expect("第 2 条非法 CSR 必须被拦截");
+    assert_eq!(csr_err.to_string(), "无法无损观测状态 mscratch");
+
+    // 2. 第 1 条为合法原子指令（amoadd.w x1, x2, (x3)），第 2 条为 SC（sc.w x4, x2, (x3)）
+    let mut amo_case = platform.isa().generate_case(&rv32_sample(0x101000)).unwrap();
+    amo_case.instruction_bytes = 0x0021_a0afu32.to_le_bytes().to_vec();
+    let sc_w = 0x1821_a22fu32.to_le_bytes().to_vec();
+    amo_case.chained_suffix = vec![sc_w];
+    let amo_err = runners::riscv::prepare(&amo_case, crate::isarch::isa::riscv::EntryMode::Mprv, None, true)
+        .err()
+        .expect("第 2 条 SC 指令必须被拦截");
+    assert_eq!(amo_err, crate::isarch::isa::CaseGenerationError::UnloadableReservation);
+}

@@ -284,14 +284,14 @@ pub(super) fn write(
     writer.finish();
 }
 
-pub(super) fn rejected_live_prefixes(output: &Path) -> BTreeMap<u64, Value> {
-    let path = output.join("rejected-live-prefix.json");
+pub(super) fn rejected_chained_sequences(output: &Path) -> BTreeMap<u64, Value> {
+    let path = output.join("rejected-chained-sequence.json");
     let rows: Vec<Value> = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).expect("活前导隔离清单损坏"),
+        Ok(bytes) => serde_json::from_slice(&bytes).expect("链式序列隔离清单损坏"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
         Err(error) => panic!("读取 {} 失败：{error}", path.display()),
     };
-    rows.into_iter().map(|row| (row["sample_id"].as_u64().expect("活前导隔离记录缺少样本编号"), row)).collect()
+    rows.into_iter().map(|row| (row["sample_id"].as_u64().expect("链式序列隔离记录缺少样本编号"), row)).collect()
 }
 
 pub(super) fn recorded_max_sample_id(output: &Path, difftest: &Path) -> Option<u64> {
@@ -305,7 +305,7 @@ pub(super) fn recorded_max_sample_id(output: &Path, difftest: &Path) -> Option<u
         let name = entry.unwrap().file_name();
         name.to_str()?.strip_prefix("input-")?.parse::<u64>().ok()
     });
-    ledger.chain(evidence).chain(rejected_live_prefixes(output).into_keys()).max()
+    ledger.chain(evidence).chain(rejected_chained_sequences(output).into_keys()).max()
 }
 
 pub(super) fn next_sample_id(output: &Path, difftest: &Path, corpus: &[Sample], history_max: Option<u64>) -> u64 {

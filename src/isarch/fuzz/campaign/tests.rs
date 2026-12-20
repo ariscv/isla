@@ -1793,7 +1793,7 @@ fn campaign_import_uses_history_maximum_and_attributes_control_to_mutant_parent(
     );
     io::write_lines(&source.join("ledger.jsonl"), &[json!({"sample_id":41})]);
     assert_eq!(super::super::report::recorded_max_sample_id(&source, &source.join("difftest")), Some(41));
-    io::write_json(&source.join("rejected-live-prefix.json"), &[json!({"sample_id":99,"reason":"拒绝签发"})]);
+    io::write_json(&source.join("rejected-chained-sequence.json"), &[json!({"sample_id":99,"reason":"拒绝签发"})]);
     let inputs = root.join("control.jsonl");
     let mutations = root.join("control.json");
     let mut witness = parent.clone();

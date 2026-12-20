@@ -276,11 +276,19 @@ impl ChainStepProfile {
         } else {
             false
         };
+        let reg_traced = |name: &str| {
+            shared.symtab.get(&zencode::encode(name)).is_some_and(|n| !shared.untraced_registers.contains(&n))
+        };
+        let guard_inactive = |name: &str| matches!(path.register_write_guards.get(name), None | Some(Exp::Bool(false)));
         let pc_preserved = isa.chain_entry_registers().is_some_and(|(pc_name, next_name)| {
-            path.pre.get(pc_name).is_some()
+            reg_traced(pc_name)
+                && reg_traced(next_name)
+                && path.pre.get(pc_name).is_some()
                 && path.post.get(pc_name) == path.pre.get(pc_name)
+                && guard_inactive(pc_name)
                 && path.pre.get(next_name).is_some()
                 && path.post.get(next_name) == path.pre.get(next_name)
+                && guard_inactive(next_name)
         });
         let has_mem_read = path.memory.iter().enumerate().any(|(idx, ev)| {
             matches!(ev, Event::ReadMem { .. }) && path.memory_guards.get(&idx) != Some(&Exp::Bool(false))
@@ -290,6 +298,40 @@ impl ChainStepProfile {
         });
         Self { pc_independent: has_trace && !reads_pc && pc_preserved, has_mem_read, has_mem_write }
     }
+}
+
+fn json_value_same_shape(a: &Value, b: &Value) -> bool {
+    let (Some(oa), Some(ob)) = (a.as_object(), b.as_object()) else {
+        return false;
+    };
+    if oa.len() != ob.len() {
+        return false;
+    }
+    if let (Some(ba), Some(bb)) = (oa.get("bits").and_then(Value::as_str), ob.get("bits").and_then(Value::as_str)) {
+        return ba.len() == bb.len() && ba.bytes().all(|c| c == b'0' || c == b'1');
+    }
+    if let (Some(sa), Some(sb)) =
+        (oa.get("struct").and_then(Value::as_object), ob.get("struct").and_then(Value::as_object))
+    {
+        return sa.len() == sb.len()
+            && sa.iter().all(|(k, va)| sb.get(k).is_some_and(|vb| json_value_same_shape(va, vb)));
+    }
+    for key in ["vector", "list"] {
+        if let (Some(va), Some(vb)) = (oa.get(key).and_then(Value::as_array), ob.get(key).and_then(Value::as_array)) {
+            return va.len() == vb.len() && va.iter().zip(vb).all(|(x, y)| json_value_same_shape(x, y));
+        }
+    }
+    if oa.get("ctor").is_some() && ob.get("ctor").is_some() {
+        return oa.get("ctor").and_then(Value::as_str).is_some()
+            && oa.get("value").is_some()
+            && ob.get("value").is_some();
+    }
+    for key in ["unit", "bool", "i64", "i128", "string", "enum"] {
+        if oa.contains_key(key) && ob.contains_key(key) {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn json_bits_u64(val: &Value) -> Option<(u64, u32)> {
@@ -417,6 +459,16 @@ struct ChainState {
     recent_written_addrs: Vec<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MergeReject {
+    AddrConflict,
+    StateConflict,
+}
+
+fn is_untraced_register<B: BV>(shared: &SharedState<B>, name: &str) -> bool {
+    shared.symtab.get(&zencode::encode(name)).is_some_and(|n| shared.untraced_registers.contains(&n))
+}
+
 impl ChainState {
     fn from_parent(parent: &Sample, pc_name: &str, next_name: &str, isa: &dyn Isa) -> Option<Self> {
         let start_pc = isa.chain_start_pc(parent)?;
@@ -484,18 +536,20 @@ impl ChainState {
     }
 
     /// 将一步物化后的 `step_sample` 合并到链式状态中。
-    /// 若发生内存地址越界/覆盖代码区或与已知状态冲突，返回 `false` 且不破坏原状态。
-    fn try_merge_step(
+    /// 先完成全部前置校验再写入状态，失败时绝不破坏原状态。
+    #[allow(clippy::too_many_arguments)]
+    fn try_merge_step<B: BV>(
         &mut self,
         base_sample: &Sample,
         step_sample: &Sample,
         step_bytes: Vec<u8>,
         pc_name: &str,
         next_name: &str,
+        shared: &SharedState<B>,
         isa: &dyn Isa,
-    ) -> bool {
+    ) -> Result<(), MergeReject> {
         let Some(new_payload_end) = self.current_pc.checked_add(step_bytes.len() as u64) else {
-            return false;
+            return Err(MergeReject::AddrConflict);
         };
         // 既有内存地址不能被新追加的指令字节覆盖。
         if self
@@ -503,31 +557,41 @@ impl ChainState {
             .keys()
             .any(|&a| !isa.chain_memory_addr_allowed(base_sample, a, self.start_pc, new_payload_end))
         {
-            return false;
+            return Err(MergeReject::AddrConflict);
         }
         for cell in step_sample.pre_memory.iter().chain(&step_sample.post_memory) {
             if !isa.chain_memory_addr_allowed(base_sample, cell.address, self.start_pc, new_payload_end) {
-                return false;
+                return Err(MergeReject::AddrConflict);
             }
+        }
+        if step_sample.post_memory.iter().any(|cell| cell.value.is_none()) {
+            return Err(MergeReject::StateConflict);
         }
         // 校验本步读到的字节与 current_mem 严格一致。
         for cell in &step_sample.pre_memory {
             if let Some(read_byte) = cell.value {
                 if let Some(&expected) = self.current_mem.get(&cell.address) {
                     if read_byte != expected {
-                        return false;
+                        return Err(MergeReject::StateConflict);
                     }
                 }
             }
         }
-        // 校验本步前态寄存器与 current_regs 严格一致。
+        // 校验本步不读取前步遗留的非确定寄存器，且前态寄存器与 current_regs 严格一致。
         for (name, val) in &step_sample.pre_registers {
-            if matches!(name.as_str(), "$instruction" | "$encoding") || name == pc_name || name == next_name {
+            if self.nondeterministic_registers.contains(name) {
+                return Err(MergeReject::StateConflict);
+            }
+            if matches!(name.as_str(), "$instruction" | "$encoding")
+                || name == pc_name
+                || name == next_name
+                || is_untraced_register(shared, name)
+            {
                 continue;
             }
             if let Some(cur) = self.current_regs.get(name) {
                 if cur != val {
-                    return false;
+                    return Err(MergeReject::StateConflict);
                 }
             }
         }
@@ -545,7 +609,7 @@ impl ChainState {
         }
         let mut new_written_addrs = Vec::new();
         for cell in &step_sample.post_memory {
-            let Some(post_byte) = cell.value else { return false };
+            let post_byte = cell.value.expect("前置校验已确保 post_memory 字节非空");
             self.initial_mem.entry(cell.address).or_insert(None);
             self.current_mem.insert(cell.address, post_byte);
             if step_sample.checks.written_memory.contains(&cell.address) {
@@ -576,6 +640,11 @@ impl ChainState {
             }
             self.current_regs.insert(name.clone(), val.clone());
         }
+        for name in &step_sample.checks.written_registers {
+            if !step_sample.checks.nondeterministic_registers.contains(name) {
+                self.nondeterministic_registers.remove(name);
+            }
+        }
         self.written_registers.extend(step_sample.checks.written_registers.iter().cloned());
         self.nondeterministic_registers.extend(step_sample.checks.nondeterministic_registers.iter().cloned());
 
@@ -597,7 +666,7 @@ impl ChainState {
         self.terminal = step_sample.terminal.clone();
         self.result = step_sample.result.clone();
         self.ret_val = step_sample.ret_val.clone();
-        true
+        Ok(())
     }
 
     fn finalize(self, base: &Sample, pc_name: &str, next_name: &str) -> Sample {
@@ -659,9 +728,11 @@ enum StepSolveOutcome {
 
 #[allow(clippy::too_many_arguments)]
 fn solve_next_step<B: BV>(
-    resident: &ResidentPath<B>,
+    paths: &[ResidentPath<B>],
+    path_index: usize,
     sig: &ClauseIoSignature,
-    profile: &ChainStepProfile,
+    profiles: &[ChainStepProfile],
+    encoding_masks: &[Option<EncodingMask>],
     state: &ChainState,
     base_sample: &Sample,
     pc_name: &str,
@@ -673,6 +744,11 @@ fn solve_next_step<B: BV>(
     isa: &dyn Isa,
     context: &mut ManagedContext,
 ) -> StepSolveOutcome {
+    let resident = &paths[path_index];
+    let profile = &profiles[path_index];
+    if resident.path.pre.keys().any(|name| state.nondeterministic_registers.contains(name)) {
+        return StepSolveOutcome::Unsat;
+    }
     let Some(enc_bits) = sig.encoding_bits else { return StepSolveOutcome::Unsat };
     if enc_bits % 8 != 0 {
         return StepSolveOutcome::Unsat;
@@ -692,7 +768,7 @@ fn solve_next_step<B: BV>(
     }
 
     let info = SourceLoc::unknown();
-    context.with_solver(&resident.checkpoint, |solver| {
+    let solved = context.with_solver(&resident.checkpoint, |solver| {
         assert_eq!(solver.transaction_depth(), 0, "链式步骤求解必须在顶层事务外发起");
         let tx = solver.start_transaction();
         let outcome = (|| -> StepSolveOutcome {
@@ -717,12 +793,10 @@ fn solve_next_step<B: BV>(
 
             // 2. 绑定当前具体寄存器表 current_regs 到候选路径 pre。
             for (name, reg_val) in &resident.path.pre {
-                let is_untraced =
-                    shared.symtab.get(&zencode::encode(name)).is_some_and(|n| shared.untraced_registers.contains(&n));
                 if matches!(name.as_str(), "$instruction" | "$encoding")
                     || name == pc_name
                     || name == next_name
-                    || is_untraced
+                    || is_untraced_register(shared, name)
                 {
                     continue;
                 }
@@ -825,13 +899,13 @@ fn solve_next_step<B: BV>(
             }
 
             // 优先尝试：Store-to-Load / Store-to-Store 精确同址 -> 同 64B 缓存行 -> RAW 寄存器依赖 -> 无软引导。
-            let mut candidate_attempts: Vec<(Vec<Exp<Sym>>, bool, bool, bool)> = Vec::new();
+            let mut candidate_attempts: Vec<(Vec<Exp<Sym>>, bool)> = Vec::new();
             if let Some(target_addr) = target_mem_addr {
-                if let Some((addr_exp, commit, _, is_write)) = mem_events.first() {
+                if let Some((addr_exp, commit, _, _)) = mem_events.first() {
                     let mut exact = raw_exprs.clone();
                     exact.push(commit.clone());
                     exact.push(Exp::Eq(Box::new(addr_exp.clone()), Box::new(Exp::Bits64(B64::new(target_addr, 64)))));
-                    candidate_attempts.push((exact, raw_guided, !*is_write, *is_write));
+                    candidate_attempts.push((exact, raw_guided));
 
                     let line_mask = Exp::Bits64(B64::new(!63u64, 64));
                     let mut same_line = raw_exprs.clone();
@@ -840,23 +914,23 @@ fn solve_next_step<B: BV>(
                         Box::new(Exp::Bvand(Box::new(addr_exp.clone()), Box::new(line_mask))),
                         Box::new(Exp::Bits64(B64::new(target_addr & !63, 64))),
                     ));
-                    candidate_attempts.push((same_line, raw_guided, !*is_write, *is_write));
+                    candidate_attempts.push((same_line, raw_guided));
                 }
             }
             if !raw_exprs.is_empty() {
-                candidate_attempts.push((raw_exprs, true, false, false));
+                candidate_attempts.push((raw_exprs, true));
             }
-            candidate_attempts.push((Vec::new(), false, false, false));
+            candidate_attempts.push((Vec::new(), false));
 
             let mut saw_unknown = false;
-            for (hints, raw_hit, stl_hit, sts_hit) in candidate_attempts {
+            for (hints, raw_hit) in candidate_attempts {
                 match try_solve_with_hints(&hints) {
                     Ok(Some(sample)) => {
                         let Some(bytes) = encoding_bytes_from_sample(&sample, isa) else { continue };
                         if bytes.len() as u64 != insn_len || !isa.chain_encoding_allowed(base_sample, &bytes) {
                             continue;
                         }
-                        return StepSolveOutcome::Solved { sample, bytes, raw_hit, stl_hit, sts_hit };
+                        return StepSolveOutcome::Solved { sample, bytes, raw_hit, stl_hit: false, sts_hit: false };
                     }
                     Ok(None) => continue,
                     Err(StepSolveOutcome::Unknown) => {
@@ -873,13 +947,21 @@ fn solve_next_step<B: BV>(
             }
         })();
         solver.rollback_transaction(tx);
-        // 6. 原地步级认证：复用当前已打开的 solver 校验本步守卫唯一与后态唯一，避免外部全表重扫。
+        // 6. 原地步级认证：复用当前已打开的 solver 校验本步守卫唯一与后态唯一（与重放一致去掉 $instruction）。
         match outcome {
-            StepSolveOutcome::Solved { sample, bytes, raw_hit, stl_hit, sts_hit } => {
+            StepSolveOutcome::Solved { mut sample, bytes, raw_hit, .. } => {
+                sample.pre_registers.remove("$instruction");
                 match resident.path.judge(solver, shared, &sample, &resident.records, resident.signature, |_, _| Ok(()))
                 {
                     Ok(Some(mut row)) if row.guard_unique && row.post_unique => {
                         apply_pc_translation(&mut row.sample, pc_name, next_name, pc_mode);
+                        let stl_hit = row
+                            .sample
+                            .pre_memory
+                            .iter()
+                            .any(|cell| cell.value.is_some() && state.written_addrs.contains(&cell.address));
+                        let sts_hit =
+                            row.sample.checks.written_memory.iter().any(|addr| state.written_addrs.contains(addr));
                         StepSolveOutcome::Solved { sample: row.sample, bytes, raw_hit, stl_hit, sts_hit }
                     }
                     Ok(_) => StepSolveOutcome::Unsat,
@@ -892,7 +974,105 @@ fn solve_next_step<B: BV>(
             }
             other => other,
         }
-    })
+    });
+
+    // 7. 跨路径唯一性认证：仅对 encoding_mask 命中的其他候选路径验证无第二条接纳路径，
+    // 确保在线合成与离线 prove_chain_with_context 100% 等价。
+    let StepSolveOutcome::Solved { sample, bytes, raw_hit, stl_hit, sts_hit } = solved else {
+        return solved;
+    };
+    let Some(step_bits) = isa.encoding_le_bytes_to_bitstring(&bytes) else {
+        return StepSolveOutcome::Unsat;
+    };
+    let mut probe_pre_regs = state.current_regs.clone();
+    for (name, val) in &sample.pre_registers {
+        if matches!(name.as_str(), "$instruction" | "$encoding") || name == pc_name || name == next_name {
+            continue;
+        }
+        probe_pre_regs.entry(name.clone()).or_insert_with(|| val.clone());
+    }
+    probe_pre_regs.remove("$instruction");
+    probe_pre_regs.insert("$encoding".into(), json!({"bits": step_bits}));
+
+    let mut probe_mem_map = state.current_mem.clone();
+    for cell in &sample.pre_memory {
+        if let Some(b) = cell.value {
+            probe_mem_map.entry(cell.address).or_insert(b);
+        }
+    }
+    let probe_pre_mem: Vec<MemoryCell> =
+        probe_mem_map.into_iter().map(|(address, b)| MemoryCell { address, value: Some(b), bytes: 1 }).collect();
+
+    for (other_idx, ((other, mask), other_profile)) in paths.iter().zip(encoding_masks).zip(profiles).enumerate() {
+        if other_idx == path_index {
+            continue;
+        }
+        if isla_lib::executor::program_control::stopping() {
+            return StepSolveOutcome::Cancelled;
+        }
+        if let Some(m) = mask {
+            if !m.matches(&step_bits) {
+                continue;
+            }
+        }
+        if other.path.pre.keys().any(|name| state.nondeterministic_registers.contains(name)) {
+            continue;
+        }
+        let other_pc_mode = resolve_pc_mode(
+            &other.path,
+            pc_name,
+            next_name,
+            state.current_pc,
+            insn_len,
+            state.pc_width,
+            other_profile.pc_independent,
+        );
+        let mut local_pre = probe_pre_regs.clone();
+        match other_pc_mode {
+            PcMode::Exact => {
+                local_pre.insert(pc_name.into(), u64_to_json_bits(state.current_pc, state.pc_width));
+                local_pre.insert(next_name.into(), u64_to_json_bits(state.current_pc + insn_len, state.pc_width));
+            }
+            PcMode::Translate { width, old_pc, old_next, .. } => {
+                local_pre.insert(pc_name.into(), u64_to_json_bits(old_pc, width));
+                local_pre.insert(next_name.into(), u64_to_json_bits(old_next, width));
+            }
+            PcMode::Incompatible => continue,
+        }
+        let step_input = Sample {
+            terminal: Terminal::Normal,
+            schema_version: 1,
+            sample_id: base_sample.sample_id,
+            mode: base_sample.mode.clone(),
+            path_signature: other.signature,
+            clause_id: other.clause_id.clone(),
+            class_id: None,
+            truncated: false,
+            pre_registers: local_pre,
+            post_registers: BTreeMap::new(),
+            checks: Default::default(),
+            isa_state: BTreeMap::new(),
+            pre_memory: probe_pre_mem.clone(),
+            post_memory: Vec::new(),
+            result: Value::Null,
+            ret_val: String::new(),
+            shadow: None,
+        };
+        let other_judged = context.with_solver(&other.checkpoint, |solver| {
+            other.path.judge(solver, shared, &step_input, &other.records, other.signature, |_, _| Ok(()))
+        });
+        match other_judged {
+            Ok(None) => continue,
+            Ok(Some(_)) => return StepSolveOutcome::Unsat,
+            Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
+                return StepSolveOutcome::Cancelled
+            }
+            Err(ExecError::Unproven(_)) => return StepSolveOutcome::Unknown,
+            Err(_) => return StepSolveOutcome::Unsat,
+        }
+    }
+
+    StepSolveOutcome::Solved { sample, bytes, raw_hit, stl_hit, sts_hit }
 }
 
 /// 独立重放认证整条前向链式序列 $S_0 \xrightarrow{I_1} S_1 \xrightarrow{I_2} \dots \xrightarrow{I_k} S_k$。
@@ -925,9 +1105,9 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
     let profiles: Vec<ChainStepProfile> = paths.iter().map(|p| ChainStepProfile::new(p, shared, isa)).collect();
 
     // 第 1 步：认证主指令 I_1（匹配 S_0 与 initial_mem）。
-    let mut step1_accepted: Option<(JudgedSample, String)> = None;
+    let mut step1_accepted: Option<(usize, JudgedSample, String)> = None;
     let main_bits = isa.encoding_le_bytes_to_bitstring(&main_bytes);
-    for (path, mask) in paths.iter().zip(&encoding_masks) {
+    for (path_idx, (path, mask)) in paths.iter().zip(&encoding_masks).enumerate() {
         if isla_lib::executor::program_control::stopping() {
             return Err(ExecError::ProgramStopped);
         }
@@ -954,10 +1134,10 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
                     SourceLoc::unknown(),
                 ));
             }
-            step1_accepted = Some((row, path.clause_id.clone()));
+            step1_accepted = Some((path_idx, row, path.clause_id.clone()));
         }
     }
-    let Some((mut step1_judged, step1_clause)) = step1_accepted else { return Ok(None) };
+    let Some((step1_path_idx, mut step1_judged, step1_clause)) = step1_accepted else { return Ok(None) };
 
     // 主指令必须顺序退休才能衔接后缀指令。
     let Some(mut current_pc) = sample_step_sequential_next(
@@ -1000,6 +1180,15 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
     let mut written_addrs = step1_judged.sample.checks.written_memory.clone();
     let mut written_registers = step1_judged.sample.checks.written_registers.clone();
     let mut nondeterministic_registers = step1_judged.sample.checks.nondeterministic_registers.clone();
+    let mut nondet_steps: Vec<(usize, Sample)> = Vec::new();
+    let mut nondet_origins: BTreeMap<String, usize> = BTreeMap::new();
+    if !nondeterministic_registers.is_empty() {
+        let step_id = nondet_steps.len();
+        nondet_steps.push((step1_path_idx, input.clone()));
+        for name in &nondeterministic_registers {
+            nondet_origins.insert(name.clone(), step_id);
+        }
+    }
     let mut final_terminal = step1_judged.sample.terminal.clone();
     let mut final_result = step1_judged.sample.result.clone();
     let mut final_ret_val = step1_judged.sample.ret_val.clone();
@@ -1019,8 +1208,8 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
         let step_pre_mem: Vec<MemoryCell> =
             current_mem.iter().map(|(&address, &b)| MemoryCell { address, value: Some(b), bytes: 1 }).collect();
 
-        let mut step_accepted: Option<Sample> = None;
-        for ((resident, mask), profile) in paths.iter().zip(&encoding_masks).zip(&profiles) {
+        let mut step_accepted: Option<(usize, Sample, Sample)> = None;
+        for (path_idx, ((resident, mask), profile)) in paths.iter().zip(&encoding_masks).zip(&profiles).enumerate() {
             if isla_lib::executor::program_control::stopping() {
                 return Err(ExecError::ProgramStopped);
             }
@@ -1028,6 +1217,9 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
                 if !m.matches(&step_bits) {
                     continue;
                 }
+            }
+            if resident.path.pre.keys().any(|name| nondeterministic_registers.contains(name)) {
+                continue;
             }
             let pc_mode = resolve_pc_mode(
                 &resident.path,
@@ -1086,10 +1278,10 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
                         SourceLoc::unknown(),
                     ));
                 }
-                step_accepted = Some(row.sample);
+                step_accepted = Some((path_idx, step_input, row.sample));
             }
         }
-        let Some(step_sample) = step_accepted else { return Ok(None) };
+        let Some((step_path_idx, step_input, step_sample)) = step_accepted else { return Ok(None) };
 
         for cell in step_sample.pre_memory.iter().chain(&step_sample.post_memory) {
             if !isa.chain_memory_addr_allowed(input, cell.address, start_pc, payload_end) {
@@ -1109,8 +1301,21 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
                 current_regs.insert(k.clone(), v.clone());
             }
         }
+        for name in &step_sample.checks.written_registers {
+            if !step_sample.checks.nondeterministic_registers.contains(name) {
+                nondeterministic_registers.remove(name);
+                nondet_origins.remove(name);
+            }
+        }
         written_registers.extend(step_sample.checks.written_registers.iter().cloned());
-        nondeterministic_registers.extend(step_sample.checks.nondeterministic_registers.iter().cloned());
+        if !step_sample.checks.nondeterministic_registers.is_empty() {
+            let step_id = nondet_steps.len();
+            nondet_steps.push((step_path_idx, step_input));
+            for name in &step_sample.checks.nondeterministic_registers {
+                nondeterministic_registers.insert(name.clone());
+                nondet_origins.insert(name.clone(), step_id);
+            }
+        }
         final_terminal = step_sample.terminal.clone();
         final_result = step_sample.result.clone();
         final_ret_val = step_sample.ret_val.clone();
@@ -1184,12 +1389,39 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
         {
             return Ok(None);
         }
+        let mut by_step: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
         for name in &input.checks.nondeterministic_registers {
-            if let Some(witness) = input.post_registers.get(name) {
-                if let Some(slot) = final_sample.post_registers.get_mut(name) {
-                    slot.clone_from(witness);
+            let Some(&step_id) = nondet_origins.get(name) else { return Ok(None) };
+            by_step.entry(step_id).or_default().push(name.as_str());
+        }
+        for (step_id, regs) in by_step {
+            let (path_idx, base_step_input) = &nondet_steps[step_id];
+            let resident = &paths[*path_idx];
+            let mut witness_sample = base_step_input.clone();
+            witness_sample.post_registers.clear();
+            witness_sample.checks.nondeterministic_registers.clear();
+            for name in regs {
+                let Some(witness) = input.post_registers.get(name) else { return Ok(None) };
+                let Some(expected_val) = final_sample.post_registers.get(name) else { return Ok(None) };
+                if !super::super::corpus::value_shape(witness, resident.path.post.get(name), shared)
+                    || !json_value_same_shape(witness, expected_val)
+                {
+                    return Ok(None);
                 }
+                witness_sample.post_registers.insert(name.to_owned(), witness.clone());
+                witness_sample.checks.nondeterministic_registers.insert(name.to_owned());
             }
+            let valid = ctx.with_solver(&resident.checkpoint, |solver| {
+                resident.path.check_register_witness(solver, shared, &witness_sample)
+            })?;
+            if !valid {
+                return Ok(None);
+            }
+        }
+        for name in &input.checks.nondeterministic_registers {
+            let Some(witness) = input.post_registers.get(name) else { return Ok(None) };
+            let Some(slot) = final_sample.post_registers.get_mut(name) else { return Ok(None) };
+            slot.clone_from(witness);
         }
     }
 
@@ -1262,7 +1494,16 @@ impl<B: BV> ShadowCatalog<B> {
             return ShadowSynthesizeOutcome::NoCandidate;
         }
 
-        let max_chain_bytes = (target_len as u64) * 4;
+        let max_step_bytes = self
+            .chain_candidates
+            .iter()
+            .filter_map(|&idx| self.signatures[idx].encoding_bits)
+            .map(|bits| u64::from(bits.div_ceil(8)))
+            .max()
+            .unwrap_or(0);
+        let remaining_steps = (target_len - inherited_len) as u64;
+        let existing_bytes = state.current_pc.saturating_sub(state.start_pc);
+        let max_chain_bytes = existing_bytes.saturating_add(remaining_steps.saturating_mul(max_step_bytes));
         let io = self.extract_main_io(parent, isa);
         let mut added_steps = 0usize;
         let mut used_clauses: Vec<String> = vec![parent.clause_id.clone()];
@@ -1322,11 +1563,12 @@ impl<B: BV> ShadowCatalog<B> {
                 }
                 tried += 1;
 
-                let prof = &self.chain_profiles[idx];
                 let solved = solve_next_step(
-                    &paths[sig.path_index],
+                    paths,
+                    sig.path_index,
                     sig,
-                    prof,
+                    &self.chain_profiles,
+                    &self.encoding_masks,
                     &state,
                     parent,
                     pc_name,
@@ -1342,9 +1584,13 @@ impl<B: BV> ShadowCatalog<B> {
                     StepSolveOutcome::Solved { sample: step_sample, bytes, raw_hit, stl_hit, sts_hit } => {
                         let step_pc = state.current_pc;
                         let step_len = bytes.len() as u64;
-                        if !state.try_merge_step(parent, &step_sample, bytes, pc_name, next_name, isa) {
-                            metrics.addr_conflict_rejects += 1;
-                            continue;
+                        match state.try_merge_step(parent, &step_sample, bytes, pc_name, next_name, shared, isa) {
+                            Ok(()) => (),
+                            Err(MergeReject::AddrConflict) => {
+                                metrics.addr_conflict_rejects += 1;
+                                continue;
+                            }
+                            Err(MergeReject::StateConflict) => continue,
                         }
                         added_steps += 1;
                         used_clauses.push(sig.clause_id.clone());

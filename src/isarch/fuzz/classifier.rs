@@ -518,10 +518,10 @@ enum CertifyError {
     Rejected(String),
 }
 
-// 只隔离外部活前导。保留原始行和编号，绝不去掉失效窗口后执行主指令。
+// 只隔离外部链式序列。保留原始行和编号，绝不去掉失效窗口后执行主指令。
 fn certify_corpus_with(
     corpus: &mut Vec<Sample>,
-    isolate_live: bool,
+    isolate_chained: bool,
     rejected: &mut BTreeMap<u64, Value>,
     mut certify: impl FnMut(&Sample) -> Result<Option<Value>, CertifyError>,
 ) -> Result<Vec<Option<Value>>, String> {
@@ -541,7 +541,7 @@ fn certify_corpus_with(
                     rejected.remove(&input.sample_id);
                 }
                 Err(CertifyError::Rejected(error))
-                    if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_chained()) =>
+                    if isolate_chained && input.shadow.as_ref().is_some_and(|s| s.is_chained()) =>
                 {
                     skipped += 1;
                     rejected.insert(input.sample_id, json!({"sample_id":input.sample_id,"reason":error}));
@@ -564,16 +564,16 @@ fn certify_corpus_with(
 #[cfg(test)]
 fn certify_corpus(
     corpus: &mut Vec<Sample>,
-    isolate_live: bool,
+    isolate_chained: bool,
     rejected: &mut BTreeMap<u64, Value>,
     mut certify: impl FnMut(&Sample) -> Result<Option<Value>, String>,
 ) -> Result<Vec<Option<Value>>, String> {
-    certify_corpus_with(corpus, isolate_live, rejected, |input| certify(input).map_err(CertifyError::Rejected))
+    certify_corpus_with(corpus, isolate_chained, rejected, |input| certify(input).map_err(CertifyError::Rejected))
 }
 
 fn certify_corpus_parallel<S, M, F>(
     corpus: &mut Vec<Sample>,
-    isolate_live: bool,
+    isolate_chained: bool,
     rejected: &mut BTreeMap<u64, Value>,
     workers: usize,
     make_state: M,
@@ -585,7 +585,7 @@ where
 {
     if workers <= 1 {
         let mut state = make_state();
-        return certify_corpus_with(corpus, isolate_live, rejected, |input| certify_one(&mut state, input));
+        return certify_corpus_with(corpus, isolate_chained, rejected, |input| certify_one(&mut state, input));
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let outcomes: std::sync::Mutex<Vec<Option<Result<Option<Value>, CertifyError>>>> =
@@ -615,7 +615,7 @@ where
         }
     });
     let mut outcomes = outcomes.into_inner().unwrap().into_iter();
-    certify_corpus_with(corpus, isolate_live, rejected, |_| {
+    certify_corpus_with(corpus, isolate_chained, rejected, |_| {
         outcomes.next().flatten().unwrap_or(Err(CertifyError::Stopped))
     })
 }
@@ -865,8 +865,9 @@ pub fn run<B: BV>(
     #[cfg(not(feature = "fuzz-ablation"))]
     let allow_prelude = true;
     let external = options.corpus.is_some();
-    let isolate_live = external && matches!(options.mode, Mode::Campaign);
-    let mut rejected = if isolate_live { super::report::rejected_live_prefixes(output) } else { BTreeMap::new() };
+    let isolate_chained = external && matches!(options.mode, Mode::Campaign);
+    let mut rejected =
+        if isolate_chained { super::report::rejected_chained_sequences(output) } else { BTreeMap::new() };
     let result = if lazy_prestate {
         Ok(Vec::new())
     } else {
@@ -874,7 +875,7 @@ pub fn run<B: BV>(
         let workers = threads.max(1).min(corpus.len().max(1));
         certify_corpus_parallel(
             &mut corpus,
-            isolate_live,
+            isolate_chained,
             &mut rejected,
             workers,
             || ManagedContext::new(Config::for_model()),
@@ -892,7 +893,7 @@ pub fn run<B: BV>(
                             CertifyError::Rejected(incompatible(format!("样本 {} 认证失败：{other}", input.sample_id)))
                         }
                     })?;
-                if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_chained()) {
+                if isolate_chained && input.shadow.as_ref().is_some_and(|s| s.is_chained()) {
                     Directory::checked_identity(&options.scenario, input, &row, effective_isa)
                         .map_err(CertifyError::Rejected)?;
                 }
@@ -909,8 +910,8 @@ pub fn run<B: BV>(
             return Err(error);
         }
     };
-    if isolate_live {
-        write_json(&output.join("rejected-live-prefix.json"), &rejected.into_values().collect::<Vec<_>>());
+    if isolate_chained {
+        write_json(&output.join("rejected-chained-sequence.json"), &rejected.into_values().collect::<Vec<_>>());
     }
     if let Some((temporary_path, _, enumerations, _, _)) = &mut generated_initial_corpus {
         // 枚举阶段只有单个见证。仅新生成的语料在第一次认证时补齐非确定集合，外部语料必须原样复核。
@@ -1192,7 +1193,7 @@ fn 初始_corpus_报告与正式语料共用规范类号() {
 
 #[cfg(test)]
 #[test]
-fn 续跑隔离失效活前导并保留有效样本() {
+fn 续跑隔离失效链式序列并保留有效样本() {
     let mut valid = super::tests::example_sample();
     valid.sample_id = 98;
     let mut invalid = valid.clone();
@@ -1213,11 +1214,11 @@ fn 续跑隔离失效活前导并保留有效样本() {
     assert_eq!(corpus.iter().map(|s| s.sample_id).collect::<Vec<_>>(), [98]);
     assert_eq!(rejected, BTreeMap::from([(99, json!({"sample_id":99,"reason":"拒绝签发"}))]));
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let output = std::env::temp_dir().join(format!("rejected-live-prefix-{nonce}"));
+    let output = std::env::temp_dir().join(format!("rejected-chained-sequence-{nonce}"));
     std::fs::create_dir(&output).unwrap();
-    write_json(&output.join("rejected-live-prefix.json"), &rejected.values().collect::<Vec<_>>());
+    write_json(&output.join("rejected-chained-sequence.json"), &rejected.values().collect::<Vec<_>>());
     assert_eq!(super::report::next_sample_id(&output, &output.join("difftest"), &corpus, None), 100);
-    let mut previous = super::report::rejected_live_prefixes(&output);
+    let mut previous = super::report::rejected_chained_sequences(&output);
     certify_corpus(&mut corpus, true, &mut previous, |_| Ok(Some(json!(1)))).unwrap();
     assert_eq!(previous, rejected);
     corpus.push(invalid);
@@ -1414,6 +1415,6 @@ fn multi_worker_certify_corpus_soft_stop_does_not_reject_chained() {
     )
     .unwrap_err();
     assert_eq!(err, "初始 corpus 认证因 time-limit 停止，未发布正式文件");
-    assert!(rejected.is_empty(), "软停止中止认证不得把活前导样本写入 rejected 映射：{rejected:?}");
+    assert!(rejected.is_empty(), "软停止中止认证不得把链式序列样本写入 rejected 映射：{rejected:?}");
     assert_eq!(corpus.len(), 4);
 }

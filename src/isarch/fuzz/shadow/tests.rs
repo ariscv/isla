@@ -915,6 +915,8 @@ fn build_chain_raw_paths() -> (SharedState<'static, B64>, Vec<ResidentPath<B64>>
         symtab.intern(encoded)
     };
     let ctor_retire = intern(&mut symtab, "Retire_Success");
+    intern(&mut symtab, "PC");
+    intern(&mut symtab, "nextPC");
     let shared = SharedState::<B64>::empty(symtab);
     let ctx = Context::new(Config::new());
 
@@ -1136,6 +1138,8 @@ fn 前向链式_store_to_load_真实内存前递与认证() {
         symtab.intern(encoded)
     };
     let ctor_retire = intern(&mut symtab, "Retire_Success");
+    intern(&mut symtab, "PC");
+    intern(&mut symtab, "nextPC");
     let shared = SharedState::<B64>::empty(symtab);
     let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
     let target = crate::isarch::target::riscv::RV64::<B64>::default();
@@ -1341,6 +1345,8 @@ fn 前向链式中途触发_trap_自然收口() {
     };
     let ctor_retire = intern(&mut symtab, "Retire_Success");
     let ctor_trap = intern(&mut symtab, "Memory_Exception");
+    intern(&mut symtab, "PC");
+    intern(&mut symtab, "nextPC");
     let shared = SharedState::<B64>::empty(symtab);
     let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
     let target = crate::isarch::target::riscv::RV64::<B64>::default();
@@ -1542,4 +1548,476 @@ fn incremental_grow_returns_unknown_when_no_node_added_under_no_smt() {
         }
     }
     assert!(saw_unproven_or_err, "应观察到增量生长返回 Unknown 或 SolverError");
+}
+
+#[test]
+fn untraced_registers_与写守卫非假时_pc_independent_必须为假() {
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let ctx = Context::new(Config::new());
+
+    let mk_resident = |write_guards: BTreeMap<String, Exp<Sym>>| {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let x1 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let pre = BTreeMap::from([
+            ("$encoding".into(), Val::Bits(B64::new(0x0100_8293, 32))),
+            ("PC".into(), Val::Bits(B64::new(0x8000_1000, 64))),
+            ("nextPC".into(), Val::Bits(B64::new(0x8000_1004, 64))),
+            ("x1".into(), Val::Symbolic(x1)),
+        ]);
+        let post = pre.clone();
+        ResidentPath {
+            coverage: crate::isarch::resident::ClauseCoverage::complete(1),
+            clause_id: "zPC_TEST".into(),
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Terminal::Normal,
+                pre,
+                post,
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: write_guards,
+            },
+            records: Vec::new().into(),
+            signature: 401,
+            pure_definitions: Vec::new(),
+        }
+    };
+
+    let intern = |symtab: &mut Symtab<'static>, raw: &str| {
+        let encoded: &'static str = Box::leak(zencode::encode(raw).into_boxed_str());
+        symtab.intern(encoded)
+    };
+
+    // 1. PC / nextPC 均已登记、均被追踪且写守卫为空/false -> pc_independent == true
+    let mut symtab_ok = Symtab::new();
+    let pc_sym = intern(&mut symtab_ok, "PC");
+    let next_sym = intern(&mut symtab_ok, "nextPC");
+    let shared_ok = SharedState::<B64>::empty(symtab_ok);
+    let resident_ok = mk_resident(BTreeMap::from([("PC".into(), Exp::Bool(false))]));
+    assert!(chain::ChainStepProfile::new(&resident_ok, &shared_ok, &isa).pc_independent);
+
+    // 2. PC 位于 untraced_registers -> pc_independent == false
+    let mut shared_untraced_pc = SharedState::<B64>::empty(Symtab::new());
+    let pc_u = intern(&mut shared_untraced_pc.symtab, "PC");
+    let _ = intern(&mut shared_untraced_pc.symtab, "nextPC");
+    let _ = (pc_sym, next_sym);
+    shared_untraced_pc.untraced_registers.insert(pc_u);
+    assert!(!chain::ChainStepProfile::new(&resident_ok, &shared_untraced_pc, &isa).pc_independent);
+
+    // 3. nextPC 位于 untraced_registers -> pc_independent == false
+    let mut shared_untraced_next = SharedState::<B64>::empty(Symtab::new());
+    let _ = intern(&mut shared_untraced_next.symtab, "PC");
+    let next_u = intern(&mut shared_untraced_next.symtab, "nextPC");
+    shared_untraced_next.untraced_registers.insert(next_u);
+    assert!(!chain::ChainStepProfile::new(&resident_ok, &shared_untraced_next, &isa).pc_independent);
+
+    // 4. symtab 中缺少 PC -> pc_independent == false
+    let mut symtab_missing = Symtab::new();
+    intern(&mut symtab_missing, "nextPC");
+    let shared_missing = SharedState::<B64>::empty(symtab_missing);
+    assert!(!chain::ChainStepProfile::new(&resident_ok, &shared_missing, &isa).pc_independent);
+
+    // 5. PC 或 nextPC 写守卫非 false -> pc_independent == false
+    let resident_pc_guard = mk_resident(BTreeMap::from([("PC".into(), Exp::Bool(true))]));
+    assert!(!chain::ChainStepProfile::new(&resident_pc_guard, &shared_ok, &isa).pc_independent);
+    let resident_next_guard = mk_resident(BTreeMap::from([("nextPC".into(), Exp::Bool(true))]));
+    assert!(!chain::ChainStepProfile::new(&resident_next_guard, &shared_ok, &isa).pc_independent);
+}
+
+#[test]
+fn 链式序列拦截跨步读取非确定寄存器并校验确定性覆写与外部见证() {
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let mut symtab = Symtab::new();
+    let intern = |symtab: &mut Symtab<'static>, raw: &str| {
+        let encoded: &'static str = Box::leak(zencode::encode(raw).into_boxed_str());
+        symtab.intern(encoded)
+    };
+    let ctor_retire = intern(&mut symtab, "Retire_Success");
+    intern(&mut symtab, "PC");
+    intern(&mut symtab, "nextPC");
+    let shared = SharedState::<B64>::empty(symtab);
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let target = crate::isarch::target::riscv::RV64::<B64>::default();
+    let ctx = Context::new(Config::new());
+
+    // Path 0: 写非确定寄存器 x5（仅约束 x5 低位为 0，即合法见证必为偶数）
+    let nondet_path = {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let x1 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let x5_pre = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let x5_nondet = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        solver.assert(Exp::Eq(
+            Box::new(Exp::Extract(0, 0, Box::new(Exp::Var(x5_nondet)))),
+            Box::new(Exp::Bits64(B64::new(0, 1))),
+        ));
+        let pre = BTreeMap::from([
+            ("$encoding".into(), Val::Bits(B64::new(0x0100_8293, 32))),
+            ("PC".into(), Val::Bits(B64::new(0x8000_1000, 64))),
+            ("nextPC".into(), Val::Bits(B64::new(0x8000_1004, 64))),
+            ("x1".into(), Val::Symbolic(x1)),
+            ("x5".into(), Val::Symbolic(x5_pre)),
+        ]);
+        let mut post = pre.clone();
+        post.insert("x5".into(), Val::Symbolic(x5_nondet));
+        ResidentPath {
+            coverage: crate::isarch::resident::ClauseCoverage::complete(1),
+            clause_id: "zNONDET_X5".into(),
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Terminal::Normal,
+                pre,
+                post,
+                result: Val::Ctor(ctor_retire, Box::new(Val::Unit)),
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::from([
+                    ("x1".into(), Exp::Bool(false)),
+                    ("x5".into(), Exp::Bool(true)),
+                ]),
+            },
+            records: Vec::new().into(),
+            signature: 501,
+            pure_definitions: Vec::new(),
+        }
+    };
+
+    // Path 1: 读 x5 并写 x6（跨步读取前步非确定寄存器 x5，必须被拦截）
+    let read_x5_path = {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let x5 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let x6 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let res = solver.define_const(
+            Exp::Bvadd(Box::new(Exp::Var(x5)), Box::new(Exp::Bits64(B64::new(0x20, 64)))),
+            SourceLoc::unknown(),
+        );
+        let pre = BTreeMap::from([
+            ("$encoding".into(), Val::Bits(B64::new(0x0202_8313, 32))),
+            ("PC".into(), Val::Bits(B64::new(0x8000_1000, 64))),
+            ("nextPC".into(), Val::Bits(B64::new(0x8000_1004, 64))),
+            ("x5".into(), Val::Symbolic(x5)),
+            ("x6".into(), Val::Symbolic(x6)),
+        ]);
+        let mut post = pre.clone();
+        post.insert("x6".into(), Val::Symbolic(res));
+        ResidentPath {
+            coverage: crate::isarch::resident::ClauseCoverage::complete(1),
+            clause_id: "zREAD_X5".into(),
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Terminal::Normal,
+                pre,
+                post,
+                result: Val::Ctor(ctor_retire, Box::new(Val::Unit)),
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::from([
+                    ("x5".into(), Exp::Bool(false)),
+                    ("x6".into(), Exp::Bool(true)),
+                ]),
+            },
+            records: Vec::new().into(),
+            signature: 502,
+            pure_definitions: Vec::new(),
+        }
+    };
+
+    // Path 2: 不读 x5，确定性覆写 x5 = x1 + 0x30（应从链级 nondeterministic_registers 移除 x5）
+    let overwrite_x5_path = {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let x1 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let res = solver.define_const(
+            Exp::Bvadd(Box::new(Exp::Var(x1)), Box::new(Exp::Bits64(B64::new(0x30, 64)))),
+            SourceLoc::unknown(),
+        );
+        let pre = BTreeMap::from([
+            ("$encoding".into(), Val::Bits(B64::new(0x0300_8293, 32))),
+            ("PC".into(), Val::Bits(B64::new(0x8000_1000, 64))),
+            ("nextPC".into(), Val::Bits(B64::new(0x8000_1004, 64))),
+            ("x1".into(), Val::Symbolic(x1)),
+        ]);
+        let mut post = pre.clone();
+        post.insert("x5".into(), Val::Symbolic(res));
+        ResidentPath {
+            coverage: crate::isarch::resident::ClauseCoverage::complete(1),
+            clause_id: "zOVERWRITE_X5".into(),
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Terminal::Normal,
+                pre,
+                post,
+                result: Val::Ctor(ctor_retire, Box::new(Val::Unit)),
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::from([
+                    ("x1".into(), Exp::Bool(false)),
+                    ("x5".into(), Exp::Bool(true)),
+                ]),
+            },
+            records: Vec::new().into(),
+            signature: 503,
+            pure_definitions: Vec::new(),
+        }
+    };
+
+    // Path 3: 不碰 x5，写 x6 = x1 + 0x05（x5 保持在链级 nondeterministic_registers 中）
+    let touch_x6_path = {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let x1 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let res = solver.define_const(
+            Exp::Bvadd(Box::new(Exp::Var(x1)), Box::new(Exp::Bits64(B64::new(0x05, 64)))),
+            SourceLoc::unknown(),
+        );
+        let pre = BTreeMap::from([
+            ("$encoding".into(), Val::Bits(B64::new(0x0050_8313, 32))),
+            ("PC".into(), Val::Bits(B64::new(0x8000_1000, 64))),
+            ("nextPC".into(), Val::Bits(B64::new(0x8000_1004, 64))),
+            ("x1".into(), Val::Symbolic(x1)),
+        ]);
+        let mut post = pre.clone();
+        post.insert("x6".into(), Val::Symbolic(res));
+        ResidentPath {
+            coverage: crate::isarch::resident::ClauseCoverage::complete(1),
+            clause_id: "zTOUCH_X6".into(),
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Terminal::Normal,
+                pre,
+                post,
+                result: Val::Ctor(ctor_retire, Box::new(Val::Unit)),
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::from([
+                    ("x1".into(), Exp::Bool(false)),
+                    ("x6".into(), Exp::Bool(true)),
+                ]),
+            },
+            records: Vec::new().into(),
+            signature: 504,
+            pure_definitions: Vec::new(),
+        }
+    };
+
+    let bits64 = |v: u64| json!({"bits": format!("{v:064b}")});
+    let parent = Sample {
+        terminal: Terminal::Normal,
+        schema_version: 1,
+        sample_id: 10,
+        mode: "fork".into(),
+        path_signature: 501,
+        clause_id: "zNONDET_X5".into(),
+        class_id: Some(0),
+        truncated: false,
+        pre_registers: BTreeMap::from([
+            ("$encoding".into(), json!({"bits": format!("{:032b}", 0x0100_8293u32)})),
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x0)),
+        ]),
+        post_registers: BTreeMap::from([
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x42)),
+        ]),
+        checks: isla_lib::executor::samples::ExpectedStateChecks {
+            written_registers: BTreeSet::from(["x5".into()]),
+            preserved_registers: BTreeSet::from(["x1".into()]),
+            written_memory: BTreeSet::new(),
+            nondeterministic_registers: BTreeSet::from(["x5".into()]),
+        },
+        isa_state: BTreeMap::new(),
+        pre_memory: Vec::new(),
+        post_memory: Vec::new(),
+        result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+        ret_val: "Retire_Success(())".into(),
+        shadow: None,
+    };
+
+    let cfg = ShadowGrowthConfig { initial_chain_len: 2, max_chain_len: 2, ..Default::default() };
+    let mut mctx = ManagedContext::new(Config::for_model());
+    let mut rng = ChaCha8Rng::seed_from_u64(1);
+    let mut metrics = ChainMetrics::default();
+
+    // (a) 仅提供读取 x5 的后续路径：在线合成必须拦截
+    let read_paths = vec![nondet_path.clone(), read_x5_path.clone()];
+    let read_catalog = ShadowCatalog::from_paths(&read_paths, &shared, 1, &isa);
+    assert!(matches!(
+        read_catalog.synthesize_chained_sequence(
+            &parent,
+            0,
+            cfg,
+            &shared,
+            &isa,
+            &mut rng,
+            &read_paths,
+            &mut mctx,
+            &mut metrics,
+        ),
+        ShadowSynthesizeOutcome::NoCandidate
+    ));
+
+    // (b) 离线 prove_chain 对读取非确定寄存器 x5 的手工链同样必须拒绝
+    let mut manual_bad = parent.clone();
+    manual_bad.shadow = Some(ShadowSpec {
+        topology: "chained_sequence".into(),
+        chained_suffix: vec![0x0202_8313u32.to_le_bytes().to_vec()],
+        ..Default::default()
+    });
+    assert!(prove_chain(&manual_bad, &read_paths, &shared, &target, &isa, None).unwrap().is_none());
+
+    // (c) 确定性覆写 x5 后，nondeterministic_registers 必须清空
+    let overwrite_paths = vec![nondet_path.clone(), overwrite_x5_path];
+    let overwrite_catalog = ShadowCatalog::from_paths(&overwrite_paths, &shared, 1, &isa);
+    let (mut cleared_child, cleared_spec, _, _) = match overwrite_catalog.synthesize_chained_sequence(
+        &parent,
+        0,
+        cfg,
+        &shared,
+        &isa,
+        &mut rng,
+        &overwrite_paths,
+        &mut mctx,
+        &mut metrics,
+    ) {
+        ShadowSynthesizeOutcome::Synthesized(c, s, r, st) => (c, s, r, st),
+        _ => panic!("确定性覆写 x5 的链应合成成功"),
+    };
+    assert_eq!(cleared_child.checks.nondeterministic_registers, BTreeSet::new());
+    assert_eq!(cleared_child.post_registers["x5"], bits64(0x130));
+    cleared_child.shadow = Some(cleared_spec);
+    let (cleared_proved, _) = prove_chain(&cleared_child, &overwrite_paths, &shared, &target, &isa, None)
+        .unwrap()
+        .expect("确定性覆写后的链应通过重放认证");
+    assert_eq!(cleared_proved.sample.checks.nondeterministic_registers, BTreeSet::new());
+    assert_eq!(cleared_proved.sample.post_registers["x5"], bits64(0x130));
+
+    // (d) 未覆写 x5 的链在 external_corpus 路径下必须校验外部见证的形状与可达性
+    let keep_paths = vec![nondet_path, touch_x6_path];
+    let keep_catalog = ShadowCatalog::from_paths(&keep_paths, &shared, 1, &isa);
+    let (mut kept_child, kept_spec, _, _) = match keep_catalog.synthesize_chained_sequence(
+        &parent,
+        0,
+        cfg,
+        &shared,
+        &isa,
+        &mut rng,
+        &keep_paths,
+        &mut mctx,
+        &mut metrics,
+    ) {
+        ShadowSynthesizeOutcome::Synthesized(c, s, r, st) => (c, s, r, st),
+        _ => panic!("不读写 x5 的链应合成成功"),
+    };
+    assert_eq!(kept_child.checks.nondeterministic_registers, BTreeSet::from(["x5".into()]));
+    kept_child.shadow = Some(kept_spec);
+
+    // 合法偶数见证 0x84 -> 通过并保留外部见证
+    let mut valid_ext = kept_child.clone();
+    valid_ext.post_registers.insert("x5".into(), bits64(0x84));
+    let (ext_ok, _) = prove_chain_with_context(&valid_ext, true, &keep_paths, &shared, &target, &isa, None, &mut mctx)
+        .unwrap()
+        .expect("合法偶数见证应通过 external_corpus 认证");
+    assert_eq!(ext_ok.sample.post_registers["x5"], bits64(0x84));
+
+    // 不可达奇数见证 0x85 -> 拒绝
+    let mut bad_witness = kept_child.clone();
+    bad_witness.post_registers.insert("x5".into(), bits64(0x85));
+    assert!(prove_chain_with_context(&bad_witness, true, &keep_paths, &shared, &target, &isa, None, &mut mctx)
+        .unwrap()
+        .is_none());
+
+    // 错误形状见证 -> 拒绝
+    let mut bad_shape = kept_child;
+    bad_shape.post_registers.insert("x5".into(), json!({"bool": true}));
+    assert!(prove_chain_with_context(&bad_shape, true, &keep_paths, &shared, &target, &isa, None, &mut mctx)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn 在线合成拒绝同编码多路径接纳() {
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let target = crate::isarch::target::riscv::RV64::<B64>::default();
+    let (shared, mut paths) = build_chain_raw_paths();
+    let path0 = paths.remove(0);
+    let path1 = paths.remove(0);
+    // 复制路径 1（0x0202_8313）形成两条对同一编码与同一前态均可接纳的竞争路径。
+    let mut dup = path1.clone();
+    dup.clause_id = "zADD_X6_DUP".into();
+    dup.signature = 199;
+    let synth_paths = vec![path1.clone(), dup.clone()];
+    let catalog = ShadowCatalog::from_paths(&synth_paths, &shared, 1, &isa);
+
+    let bits64 = |v: u64| json!({"bits": format!("{v:064b}")});
+    let parent = Sample {
+        terminal: Terminal::Normal,
+        schema_version: 1,
+        sample_id: 20,
+        mode: "fork".into(),
+        path_signature: 101,
+        clause_id: "zADD_X5".into(),
+        class_id: Some(0),
+        truncated: false,
+        pre_registers: BTreeMap::from([
+            ("$encoding".into(), json!({"bits": format!("{:032b}", 0x0100_8293u32)})),
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x0)),
+            ("x6".into(), bits64(0x0)),
+            ("x7".into(), bits64(0x0)),
+        ]),
+        post_registers: BTreeMap::from([
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x110)),
+            ("x6".into(), bits64(0x0)),
+            ("x7".into(), bits64(0x0)),
+        ]),
+        checks: isla_lib::executor::samples::ExpectedStateChecks {
+            written_registers: BTreeSet::from(["x5".into()]),
+            preserved_registers: BTreeSet::from(["x1".into(), "x6".into(), "x7".into()]),
+            written_memory: BTreeSet::new(),
+            nondeterministic_registers: BTreeSet::new(),
+        },
+        isa_state: BTreeMap::new(),
+        pre_memory: Vec::new(),
+        post_memory: Vec::new(),
+        result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+        ret_val: "Retire_Success(())".into(),
+        shadow: None,
+    };
+
+    let cfg = ShadowGrowthConfig { initial_chain_len: 2, max_chain_len: 2, ..Default::default() };
+    let mut ctx = ManagedContext::new(Config::for_model());
+    let mut rng = ChaCha8Rng::seed_from_u64(7);
+    let mut metrics = ChainMetrics::default();
+    assert!(matches!(
+        catalog.synthesize_chained_sequence(
+            &parent,
+            0,
+            cfg,
+            &shared,
+            &isa,
+            &mut rng,
+            &synth_paths,
+            &mut ctx,
+            &mut metrics,
+        ),
+        ShadowSynthesizeOutcome::NoCandidate
+    ));
+
+    // 与离线 prove_chain 报错口径保持一致
+    let ambiguous_paths = vec![path0, path1, dup];
+    let mut manual = parent;
+    manual.shadow = Some(ShadowSpec {
+        topology: "chained_sequence".into(),
+        chained_suffix: vec![0x0202_8313u32.to_le_bytes().to_vec()],
+        ..Default::default()
+    });
+    assert!(prove_chain(&manual, &ambiguous_paths, &shared, &target, &isa, None).is_err());
 }

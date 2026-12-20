@@ -533,11 +533,11 @@ pub(in crate::isarch::fuzz) fn prepare(
     );
     let any_vector = case.all_instructions().any(uses_vector);
     let any_float = case.all_instructions().any(|b| uses_float(b, instruction_csr(b), xlen));
-    let csr = case.all_instructions().find_map(instruction_csr);
+    let csrs: Vec<(u16, bool)> = case.all_instructions().filter_map(instruction_csr).collect();
     if rv32 && (sys.vector.is_some() || any_float) {
         return Err(unobservable("RV32IMC 测试桩无法装载该扩展"));
     }
-    if let Some((address, write)) = csr {
+    for &(address, write) in &csrs {
         let min_priv = (address >> 8) & 3;
         if matches!(case.expected, ExpectedOutcome::Retired { .. })
             && (u64::from(min_priv) > trap_source(sys.privilege) || write && address >> 10 == 3)
@@ -568,11 +568,14 @@ pub(in crate::isarch::fuzz) fn prepare(
             return Err(unobservable(resource));
         }
     }
-    let atomic = case.all_instructions().find_map(|b| match b {
-        [a, b, c, d] if a & 127 == 0x2f => Some(u32::from_le_bytes([*a, *b, *c, *d])),
-        _ => None,
-    });
-    if let Some(word) = atomic {
+    let atomic_words: Vec<u32> = case
+        .all_instructions()
+        .filter_map(|b| match b {
+            [a, b, c, d] if a & 127 == 0x2f => Some(u32::from_le_bytes([*a, *b, *c, *d])),
+            _ => None,
+        })
+        .collect();
+    for &word in &atomic_words {
         if !atomics {
             return Err(unobservable("原子扩展"));
         }
@@ -660,8 +663,8 @@ pub(in crate::isarch::fuzz) fn prepare(
                 _ => 0,
             }
     };
-    let checked_csr = |number| csr.is_some_and(|(address, _)| number == address);
-    let writes_csr = |number| csr == Some((number, true));
+    let checked_csr = |number| csrs.iter().any(|&(address, _)| number == address);
+    let writes_csr = |number| csrs.iter().any(|&(address, write)| address == number && write);
     let writes_register =
         |name: &str| case.expected.checks().is_some_and(|checks| checks.written_registers.contains(name));
     let mret = case.all_instructions().any(|b| b == [0x73, 0, 0x20, 0x30]);
@@ -687,7 +690,7 @@ pub(in crate::isarch::fuzz) fn prepare(
     if any_float {
         misa_mask |= misa_extension(b'F');
     }
-    if atomic.is_some() {
+    if !atomic_words.is_empty() {
         misa_mask |= misa_extension(b'A');
     }
     for insn in case.all_instructions() {
@@ -860,18 +863,23 @@ pub(in crate::isarch::fuzz) fn prepare(
             _ => (),
         }
         if !has_s && number >> 8 == 1
-            || rv32 && csr.is_none() && !(mret && name == "mepc") && !preserved(name) && !writes_register(name)
+            || rv32 && csrs.is_empty() && !(mret && name == "mepc") && !preserved(name) && !writes_register(name)
         {
             continue;
         }
-        if let Some((address, _)) = csr {
+        if !csrs.is_empty() {
             // 合并路径的前态包含其他 CSR 分支读到的寄存器。写入无关的可选 CSR
             // 可能在载荷前陷入。保留直接访问、模型写入及计数器的间接依赖。
-            let user_counter = matches!(address, 0xc00..=0xc1f | 0xc80..=0xc9f);
+            let user_counter = csrs.iter().any(|&(address, _)| matches!(address, 0xc00..=0xc1f | 0xc80..=0xc9f));
             let indirect = match name {
                 "scounteren" => source_priv == Privilege::User && user_counter,
-                "mcounteren" => source_priv != Privilege::Machine && (user_counter || matches!(address, 0x14d | 0x15d)), // stimecmp、stimecmph
-                "mcountinhibit" => user_counter || matches!(address, 0xb00..=0xb1f | 0xb80..=0xb9f),
+                "mcounteren" => {
+                    source_priv != Privilege::Machine
+                        && (user_counter || csrs.iter().any(|&(address, _)| matches!(address, 0x14d | 0x15d)))
+                } // stimecmp、stimecmph
+                "mcountinhibit" => {
+                    user_counter || csrs.iter().any(|&(address, _)| matches!(address, 0xb00..=0xb1f | 0xb80..=0xb9f))
+                }
                 "menvcfg" => true, // 取指翻译及下级 CSR 的访问权限
                 _ => false,
             };

@@ -1619,6 +1619,7 @@ pub struct ShadowCatalog<B: BV = B64> {
     pub signatures: Vec<ClauseIoSignature>,
     pub(super) chain_candidates: Vec<usize>,
     chain_profiles: Vec<chain::ChainStepProfile>,
+    encoding_masks: Vec<Option<chain::EncodingMask>>,
     by_key: BTreeMap<(String, u64), usize>,
     cluster_index: BTreeMap<SemanticClusterKey, BTreeMap<String, Vec<usize>>>,
     encoding_checkpoints: Vec<Option<Checkpoint<B>>>,
@@ -1641,6 +1642,7 @@ impl<B: BV> ShadowCatalog<B> {
             signatures: Vec::new(),
             chain_candidates: Vec::new(),
             chain_profiles: Vec::new(),
+            encoding_masks: Vec::new(),
             by_key: BTreeMap::new(),
             cluster_index: BTreeMap::new(),
             encoding_checkpoints: Vec::new(),
@@ -1738,6 +1740,7 @@ impl<B: BV> ShadowCatalog<B> {
         }
         let chain_profiles: Vec<chain::ChainStepProfile> =
             paths.iter().map(|path| chain::ChainStepProfile::new(path, shared, isa)).collect();
+        let encoding_masks: Vec<Option<chain::EncodingMask>> = paths.iter().map(chain::extract_encoding_mask).collect();
         let chain_candidates: Vec<usize> = signatures
             .iter()
             .enumerate()
@@ -1753,6 +1756,7 @@ impl<B: BV> ShadowCatalog<B> {
             signatures,
             chain_candidates,
             chain_profiles,
+            encoding_masks,
             by_key,
             cluster_index,
             encoding_checkpoints,
