@@ -563,6 +563,14 @@ impl StopProgress {
 
 type MutationKey = (usize, usize, usize, MutationOperator);
 
+const LAZY_RETRY_MAX_IN_FLIGHT: usize = 2;
+
+#[cfg(test)]
+fn test_lazy_deferred_modes() -> &'static Mutex<BTreeMap<String, u8>> {
+    static MODES: std::sync::OnceLock<Mutex<BTreeMap<String, u8>>> = std::sync::OnceLock::new();
+    MODES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
 struct Schedule {
     classes: Vec<ClassIdentity>,
     initial_classes_len: usize,
@@ -582,7 +590,10 @@ struct Schedule {
     unexhausted_paths_count: usize,
     lazy_prestate: bool,
     lazy_seed_queue: VecDeque<usize>,
+    lazy_retry_queue: VecDeque<usize>,
+    lazy_retry_enqueued: BTreeSet<usize>,
     lazy_in_flight: usize,
+    lazy_retry_in_flight: usize,
     lazy_round_progressed: bool,
     path_priors: Vec<SemanticPriorClass>,
     class_priors: Vec<SemanticPriorClass>,
@@ -658,7 +669,10 @@ impl Schedule {
             unexhausted_paths_count: 0,
             lazy_prestate: false,
             lazy_seed_queue: VecDeque::new(),
+            lazy_retry_queue: VecDeque::new(),
+            lazy_retry_enqueued: BTreeSet::new(),
             lazy_in_flight: 0,
+            lazy_retry_in_flight: 0,
             lazy_round_progressed: true,
             path_priors: Vec::new(),
             class_priors: vec![SemanticPriorClass::PlainAlu; classes],
@@ -811,6 +825,21 @@ impl Schedule {
             }
         }
         None
+    }
+
+    fn pop_lazy_retry(&mut self) -> Option<usize> {
+        while let Some(pidx) = self.lazy_retry_queue.pop_front() {
+            if self.path_hits.get(pidx).copied().unwrap_or(0) == 0
+                && !self.path_exhausted.get(pidx).copied().unwrap_or(false)
+            {
+                return Some(pidx);
+            }
+        }
+        None
+    }
+
+    fn has_lazy_pending(&self) -> bool {
+        !self.lazy_seed_queue.is_empty() || !self.lazy_retry_queue.is_empty() || self.lazy_in_flight != 0
     }
 
     pub(super) fn targets_for_class(&self, class_idx: usize) -> Vec<usize> {
@@ -1197,7 +1226,7 @@ impl CampaignSchedule {
         {
             self.trigger_deadline();
         }
-        let lazy_pending = !state.lazy_seed_queue.is_empty() || state.lazy_in_flight != 0;
+        let lazy_pending = state.has_lazy_pending();
         let reason = if options.budget.is_some_and(|budget| state.progress.completed >= budget) {
             Some("budget-exhausted")
         } else if self.deadline_reached.load(std::sync::atomic::Ordering::Acquire) {
@@ -1236,7 +1265,7 @@ impl CampaignSchedule {
         }
     }
 
-    fn complete(&self, class: Option<usize>) {
+    fn complete(&self, class: Option<usize>, is_lazy_retry: bool) {
         let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
         state.pending = state.pending.checked_sub(1).expect("已完成结果必须先经过调度");
         if let Some(class) = class {
@@ -1249,6 +1278,10 @@ impl CampaignSchedule {
             }
         } else {
             state.lazy_in_flight = state.lazy_in_flight.checked_sub(1).expect("按需前态结果必须先经过调度");
+            if is_lazy_retry {
+                state.lazy_retry_in_flight =
+                    state.lazy_retry_in_flight.checked_sub(1).expect("按需前态重试结果必须先经过调度");
+            }
         }
         self.changed.notify_all();
     }
@@ -1257,6 +1290,7 @@ impl CampaignSchedule {
 struct Reservation {
     schedule: Arc<CampaignSchedule>,
     class: Option<usize>,
+    is_lazy_retry: bool,
     mutation: Option<MutationKey>,
 }
 
@@ -1281,7 +1315,7 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.generated(None);
-        self.schedule.complete(self.class);
+        self.schedule.complete(self.class, self.is_lazy_retry);
     }
 }
 
@@ -1292,6 +1326,9 @@ struct LazyPrestateStats {
     unsat: usize,
     deferred: usize,
     duplicates: usize,
+    retried: usize,
+    retry_succeeded: usize,
+    retry_deferred: usize,
 }
 
 impl LazyPrestateStats {
@@ -1301,6 +1338,9 @@ impl LazyPrestateStats {
         self.unsat += other.unsat;
         self.deferred += other.deferred;
         self.duplicates += other.duplicates;
+        self.retried += other.retried;
+        self.retry_succeeded += other.retry_succeeded;
+        self.retry_deferred += other.retry_deferred;
     }
 }
 
@@ -1357,6 +1397,7 @@ enum Scheduled {
     LazyPrestate {
         path_index: usize,
         sample_id_hint: u64,
+        is_retry: bool,
     },
     Control(Sample, Value, (usize, usize)),
     Mutation {
@@ -2111,7 +2152,7 @@ pub(super) fn run<B: BV>(
                                     break 'produce;
                                 }
                                 // 最后一圈只等待已经可能结算该圈的在途结果。
-                                let lazy_pending = !state.lazy_seed_queue.is_empty() || state.lazy_in_flight != 0;
+                                let lazy_pending = state.has_lazy_pending();
                                 let awaiting_final_round = options.max_rounds == Some(state.rounds.completed + 1)
                                     && state.pending != 0
                                     && !state.rounds.active.is_empty()
@@ -2157,7 +2198,29 @@ pub(super) fn run<B: BV>(
                                     if prefer_lazy {
                                         if let Some(path_index) = state.pop_lazy_seed() {
                                             selected = Some((
-                                                Scheduled::LazyPrestate { path_index, sample_id_hint: attempt },
+                                                Scheduled::LazyPrestate {
+                                                    path_index,
+                                                    sample_id_hint: attempt,
+                                                    is_retry: false,
+                                                },
+                                                None,
+                                                None,
+                                            ));
+                                        }
+                                    }
+                                    if selected.is_none()
+                                        && state.lazy_seed_queue.is_empty()
+                                        && !state.lazy_retry_queue.is_empty()
+                                        && state.lazy_retry_in_flight < LAZY_RETRY_MAX_IN_FLIGHT
+                                        && (state.classes.is_empty() || attempt % 4 == 0)
+                                    {
+                                        if let Some(path_index) = state.pop_lazy_retry() {
+                                            selected = Some((
+                                                Scheduled::LazyPrestate {
+                                                    path_index,
+                                                    sample_id_hint: attempt,
+                                                    is_retry: true,
+                                                },
                                                 None,
                                                 None,
                                             ));
@@ -2702,10 +2765,28 @@ pub(super) fn run<B: BV>(
                                     if selected.is_none() {
                                         if let Some(path_index) = state.pop_lazy_seed() {
                                             selected = Some((
-                                                Scheduled::LazyPrestate { path_index, sample_id_hint: attempt },
+                                                Scheduled::LazyPrestate {
+                                                    path_index,
+                                                    sample_id_hint: attempt,
+                                                    is_retry: false,
+                                                },
                                                 None,
                                                 None,
                                             ));
+                                        } else if state.lazy_seed_queue.is_empty()
+                                            && state.lazy_retry_in_flight < LAZY_RETRY_MAX_IN_FLIGHT
+                                        {
+                                            if let Some(path_index) = state.pop_lazy_retry() {
+                                                selected = Some((
+                                                    Scheduled::LazyPrestate {
+                                                        path_index,
+                                                        sample_id_hint: attempt,
+                                                        is_retry: true,
+                                                    },
+                                                    None,
+                                                    None,
+                                                ));
+                                            }
                                         }
                                     }
                                 }
@@ -2729,6 +2810,8 @@ pub(super) fn run<B: BV>(
                                     if let Some(key) = mutation {
                                         assert!(state.generating.insert(key));
                                     }
+                                    let is_lazy_retry =
+                                        matches!(scheduled, Scheduled::LazyPrestate { is_retry: true, .. });
                                     if let Some(parent) = parent {
                                         if let Some(weighted) = &mut state.weighted {
                                             weighted.scheduled(parent);
@@ -2737,13 +2820,21 @@ pub(super) fn run<B: BV>(
                                         state.rounds.in_flight[parent] += 1;
                                     } else {
                                         state.lazy_in_flight += 1;
+                                        if is_lazy_retry {
+                                            state.lazy_retry_in_flight += 1;
+                                        }
                                     }
                                     state.attempts += 1;
                                     state.pending += 1;
                                     break (
                                         scheduled,
                                         parent,
-                                        Reservation { schedule: schedule.clone(), class: parent, mutation },
+                                        Reservation {
+                                            schedule: schedule.clone(),
+                                            class: parent,
+                                            is_lazy_retry,
+                                            mutation,
+                                        },
                                     );
                                 }
                                 if state.pending == 0 {
@@ -2758,6 +2849,7 @@ pub(super) fn run<B: BV>(
                                             .filter(|&pidx| {
                                                 state.path_hits.get(pidx).copied().unwrap_or(0) == 0
                                                     && !state.path_exhausted.get(pidx).copied().unwrap_or(false)
+                                                    && !state.lazy_retry_enqueued.contains(&pidx)
                                             })
                                             .collect();
                                         if !refill.is_empty() {
@@ -3300,9 +3392,14 @@ pub(super) fn run<B: BV>(
                         let mut already_certified = false;
                         let (mut sample, mut record, parent_entry, in_place_judged) = match scheduled {
                             Scheduled::Shadow { .. } => unreachable!("Shadow 分支已提前处理"),
-                            Scheduled::LazyPrestate { path_index, sample_id_hint } => {
+                            Scheduled::LazyPrestate { path_index, sample_id_hint, is_retry } => {
                                 let resident = &paths[path_index];
-                                let smt_timeout = Duration::from_secs(options.mut_smt_timeout_secs.unwrap_or(5));
+                                let base_timeout_secs = options.mut_smt_timeout_secs.unwrap_or(5);
+                                let smt_timeout = if is_retry {
+                                    Duration::from_secs(base_timeout_secs.saturating_mul(6).max(30))
+                                } else {
+                                    Duration::from_secs(base_timeout_secs)
+                                };
                                 let witness_seed = isla_lib::smt::sample_witness_seed(
                                     options.random_seed,
                                     resident.signature,
@@ -3310,70 +3407,101 @@ pub(super) fn run<B: BV>(
                                     sample_id_hint as usize,
                                 );
                                 let solve_started = Instant::now();
-                                let attempt = context.with_ephemeral_context(|isolated| {
-                                    solve_attempt(smt_timeout, || {
-                                        let mut solver = isla_lib::smt::Solver::from_randomized_witness_checkpoint(
-                                            isolated,
-                                            resident.checkpoint.clone(),
-                                            witness_seed,
-                                        );
-                                        if !solver.check_sat(isla_lib::source_loc::SourceLoc::unknown()).is_sat()? {
-                                            return Ok(Err(()));
-                                        }
-                                        let sample = {
-                                            let mut model = isla_lib::smt::Model::new(&solver);
-                                            model.set_complete_model(true);
-                                            let mode = if resident.records.is_empty() { "fork" } else { "merge" };
-                                            let mut sample = resident.path.materialize(
-                                                &mut model,
-                                                shared,
-                                                mode,
-                                                resident.signature,
-                                                None,
-                                            )?;
-                                            sample.clause_id.clone_from(&resident.clause_id);
-                                            sample.isa_state =
-                                                crate::isarch::samples::isa_state(target, &sample, &mut model, shared)?;
-                                            sample.path_signature = 0;
-                                            sample.class_id = None;
-                                            sample.post_registers.clear();
-                                            sample.post_memory.clear();
-                                            sample.result = Value::Null;
-                                            sample.ret_val.clear();
-                                            sample.sample_id = sample_id_hint;
-                                            sample
-                                        };
-                                        // 直接在已恢复的同一求解器上完成认证（证明 guard_unique 与 post_unique），
-                                        // 避免把已确定归属路径的样本再送回全子句逐路径重放检查点。
-                                        let certified_row = if !options.certify_all {
-                                            let consume = |s: &mut Sample, model: &mut isla_lib::smt::Model<B>| {
-                                                s.clause_id.clone_from(&resident.clause_id);
-                                                s.isa_state =
-                                                    crate::isarch::samples::isa_state(target, s, model, shared)?;
-                                                Ok(())
+                                #[cfg(test)]
+                                let force_deferred = match test_lazy_deferred_modes()
+                                    .lock()
+                                    .unwrap()
+                                    .get(&options.scenario)
+                                    .copied()
+                                    .unwrap_or(0)
+                                {
+                                    1 => !is_retry,
+                                    2 => true,
+                                    _ => false,
+                                };
+                                #[cfg(not(test))]
+                                let force_deferred = false;
+                                let attempt = if force_deferred {
+                                    Attempt::Deferred
+                                } else {
+                                    context.with_ephemeral_context(|isolated| {
+                                        solve_attempt(smt_timeout, || {
+                                            let mut solver = isla_lib::smt::Solver::from_randomized_witness_checkpoint(
+                                                isolated,
+                                                resident.checkpoint.clone(),
+                                                witness_seed,
+                                            );
+                                            if !solver.check_sat(isla_lib::source_loc::SourceLoc::unknown()).is_sat()? {
+                                                return Ok(Err(()));
+                                            }
+                                            let sample = {
+                                                let mut model = isla_lib::smt::Model::new(&solver);
+                                                model.set_complete_model(true);
+                                                let mode = if resident.records.is_empty() { "fork" } else { "merge" };
+                                                let mut sample = resident.path.materialize(
+                                                    &mut model,
+                                                    shared,
+                                                    mode,
+                                                    resident.signature,
+                                                    None,
+                                                )?;
+                                                sample.clause_id.clone_from(&resident.clause_id);
+                                                sample.isa_state = crate::isarch::samples::isa_state(
+                                                    target, &sample, &mut model, shared,
+                                                )?;
+                                                sample.path_signature = 0;
+                                                sample.class_id = None;
+                                                sample.post_registers.clear();
+                                                sample.post_memory.clear();
+                                                sample.result = Value::Null;
+                                                sample.ret_val.clear();
+                                                sample.sample_id = sample_id_hint;
+                                                sample
                                             };
-                                            let row = resident.path.judge(
-                                                &mut solver,
-                                                shared,
-                                                &sample,
-                                                &resident.records,
-                                                resident.signature,
-                                                consume,
-                                            )?;
-                                            Some(row.expect("刚由本路径求解出的前态必须被本路径认证接纳"))
-                                        } else {
-                                            None
-                                        };
-                                        Ok(Ok((sample, certified_row)))
+                                            // 直接在已恢复的同一求解器上完成认证（证明 guard_unique 与 post_unique），
+                                            // 避免把已确定归属路径的样本再送回全子句逐路径重放检查点。
+                                            let certified_row = if !options.certify_all {
+                                                let consume = |s: &mut Sample, model: &mut isla_lib::smt::Model<B>| {
+                                                    s.clause_id.clone_from(&resident.clause_id);
+                                                    s.isa_state =
+                                                        crate::isarch::samples::isa_state(target, s, model, shared)?;
+                                                    Ok(())
+                                                };
+                                                let row = resident.path.judge(
+                                                    &mut solver,
+                                                    shared,
+                                                    &sample,
+                                                    &resident.records,
+                                                    resident.signature,
+                                                    consume,
+                                                )?;
+                                                Some(row.expect("刚由本路径求解出的前态必须被本路径认证接纳"))
+                                            } else {
+                                                None
+                                            };
+                                            Ok(Ok((sample, certified_row)))
+                                        })
                                     })
-                                });
+                                };
                                 preparation.lazy_prestate.solve.record(solve_started.elapsed());
+                                if is_retry && !matches!(attempt, Attempt::Stopped) {
+                                    preparation.lazy_prestate.retried += 1;
+                                }
                                 match attempt {
                                     Attempt::Stopped => break 'produce,
                                     Attempt::Deferred => {
-                                        // 超时/未知不放回队尾，避免高难路径反复入队造成活锁。
                                         preparation.lazy_prestate.deferred += 1;
-                                        schedule.state.lock().unwrap().lazy_round_progressed = true;
+                                        if is_retry {
+                                            // 第 2 阶段仍超时/未知不再入队，每条路径最多重试 1 次，避免活锁。
+                                            preparation.lazy_prestate.retry_deferred += 1;
+                                        } else {
+                                            // 第 1 阶段快筛超时：入队后台重试队列（最多 1 次）。
+                                            let mut st = schedule.state.lock().unwrap();
+                                            if st.lazy_retry_enqueued.insert(path_index) {
+                                                st.lazy_retry_queue.push_back(path_index);
+                                                schedule.changed.notify_all();
+                                            }
+                                        }
                                         continue;
                                     }
                                     Attempt::ProvenExhausted(()) => {
@@ -3394,6 +3522,9 @@ pub(super) fn run<B: BV>(
                                         }
                                         schedule.state.lock().unwrap().lazy_round_progressed = true;
                                         preparation.lazy_prestate.succeeded += 1;
+                                        if is_retry {
+                                            preparation.lazy_prestate.retry_succeeded += 1;
+                                        }
                                         already_certified = certified_row.is_some();
                                         let record = json!({
                                             "sample_id": sample_id_hint,
@@ -4103,10 +4234,14 @@ pub(super) fn run<B: BV>(
         "skipped_pre_enumeration": lazy_prestate,
         "symbolic_seed_paths": lazy_seed_paths.len(),
         "remaining_symbolic_paths": state.lazy_seed_queue.len(),
+        "remaining_retry_paths": state.lazy_retry_queue.len(),
         "attempts": preparation.lazy_prestate.solve.count,
         "succeeded": preparation.lazy_prestate.succeeded,
         "unsat": preparation.lazy_prestate.unsat,
         "deferred": preparation.lazy_prestate.deferred,
+        "retried": preparation.lazy_prestate.retried,
+        "retry_succeeded": preparation.lazy_prestate.retry_succeeded,
+        "retry_deferred": preparation.lazy_prestate.retry_deferred,
         "duplicates": preparation.lazy_prestate.duplicates,
         "solve_seconds": lazy_solve_seconds,
         "mean_solve_ms": lazy_mean_ms,

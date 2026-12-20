@@ -657,7 +657,12 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
             Submission {
                 input,
                 cluster_id: Some(0),
-                reservation: Reservation { schedule: schedule.clone(), class: Some(0), mutation: None },
+                reservation: Reservation {
+                    schedule: schedule.clone(),
+                    class: Some(0),
+                    is_lazy_retry: false,
+                    mutation: None,
+                },
             },
             Some(ExecutionResult::from_json(index, observed)),
         );
@@ -1366,7 +1371,12 @@ fn check_stub_campaign(stop_on_round: bool) {
                     mab_arm: None,
                 },
                 cluster_id: Some(schedule.state.lock().unwrap().baseline.next_batch(1)[0]),
-                reservation: Reservation { schedule: schedule.clone(), class: Some(0), mutation: None },
+                reservation: Reservation {
+                    schedule: schedule.clone(),
+                    class: Some(0),
+                    is_lazy_retry: false,
+                    mutation: None,
+                },
             })
             .unwrap();
     }
@@ -1375,7 +1385,12 @@ fn check_stub_campaign(stop_on_round: bool) {
         .send(Submission {
             input: prepared_for_reassignment(8),
             cluster_id: Some(0),
-            reservation: Reservation { schedule: schedule.clone(), class: Some(0), mutation: None },
+            reservation: Reservation {
+                schedule: schedule.clone(),
+                class: Some(0),
+                is_lazy_retry: false,
+                mutation: None,
+            },
         })
         .unwrap();
     drop(sender);
@@ -2001,7 +2016,12 @@ fn record_feedback_cases(
                     mab_arm: None,
                 },
                 cluster_id: Some(0),
-                reservation: Reservation { schedule: schedule.clone(), class: Some(0), mutation: None },
+                reservation: Reservation {
+                    schedule: schedule.clone(),
+                    class: Some(0),
+                    is_lazy_retry: false,
+                    mutation: None,
+                },
             },
             result,
         );
@@ -2109,7 +2129,12 @@ fn 硬件专用样本只奖励父条目且不写入模型认证账本() {
         Submission {
             input,
             cluster_id: Some(0),
-            reservation: Reservation { schedule: schedule.clone(), class: Some(0), mutation: None },
+            reservation: Reservation {
+                schedule: schedule.clone(),
+                class: Some(0),
+                is_lazy_retry: false,
+                mutation: None,
+            },
         },
         Some(result),
     );
@@ -2892,7 +2917,8 @@ fn 类内耗尽只关闭任务且软超时释放预约() {
         ));
         state.generating.insert(key);
     }
-    let request = || Reservation { schedule: schedule.clone(), class: Some(0), mutation: Some(key) };
+    let request =
+        || Reservation { schedule: schedule.clone(), class: Some(0), is_lazy_retry: false, mutation: Some(key) };
     let first = request();
     let timed_out: Attempt<(), ()> = solve_attempt(Duration::ZERO, || {
         Err(ExecError::Unproven(SmtError::DeferredQuery {
@@ -4334,6 +4360,185 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
     assert_eq!(unsat_timing["lazy_prestate"]["attempts"], 2);
     assert_eq!(unsat_timing["lazy_prestate"]["succeeded"], 0);
     assert_eq!(unsat_timing["lazy_prestate"]["unsat"], 2);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn campaign_lazy_prestate_retries_deferred_once_and_stops_without_loop() {
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_lazy_prestate_retries_deferred_once_and_stops_without_loop"
+    )) {
+        return;
+    }
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    use isla_lib::{
+        executor::samples::SamplePath,
+        ir::{SharedState, Symtab, Val},
+        smt::{checkpoint, Config, ManagedContext},
+        source_loc::SourceLoc,
+    };
+
+    struct DeferredModeGuard(String);
+    impl DeferredModeGuard {
+        fn set(scenario: &str, mode: u8) -> Self {
+            super::test_lazy_deferred_modes().lock().unwrap().insert(scenario.to_owned(), mode);
+            Self(scenario.to_owned())
+        }
+    }
+    impl Drop for DeferredModeGuard {
+        fn drop(&mut self) {
+            super::test_lazy_deferred_modes().lock().unwrap().remove(&self.0);
+        }
+    }
+
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("isla-lazy-retry-deferred-{nonce}"));
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let mut managed = ManagedContext::new(Config::for_model());
+
+    let paths: Vec<ResidentPath<B64>> = managed.with_context(|ctx| {
+        (0..2usize)
+            .map(|idx| {
+                let mut solver = isla_lib::smt::Solver::<B64>::new(ctx);
+                let x = solver.declare_bitvector(16, SourceLoc::unknown());
+                solver.assert_eq(
+                    isla_lib::smt::smtlib::Exp::Var(x),
+                    isla_lib::smt::smtlib::bits64(0x2000 + idx as u64, 16),
+                );
+                let point = checkpoint(&mut solver);
+                ResidentPath {
+                    coverage: Default::default(),
+                    clause_id: format!("clause_deferred_{idx}"),
+                    signature: 800 + idx as u64,
+                    checkpoint: point,
+                    path: SamplePath {
+                        terminal: isla_lib::executor::samples::Terminal::Normal,
+                        pre: [("x".into(), Val::Symbolic(x))].into(),
+                        post: Default::default(),
+                        result: Val::Symbolic(x),
+                        memory: Vec::new(),
+                        memory_guards: Default::default(),
+                        register_write_guards: Default::default(),
+                    },
+                    records: Vec::new().into(),
+                    pure_definitions: Vec::new(),
+                }
+            })
+            .collect()
+    });
+    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
+    let lazy_seed_paths = super::super::classifier::order_lazy_seed_paths(&paths, None);
+    assert_eq!(lazy_seed_paths, vec![0, 1]);
+
+    // 1. 第 1 阶段全部 Deferred 后进入 lazy_retry_queue，第 2 阶段全部成功进入 corpus。
+    let ok_dir = root.join("retry-ok");
+    std::fs::create_dir_all(&ok_dir).unwrap();
+    let ok_scenario = "lazy-retry-stage2-ok";
+    let _ok_guard = DeferredModeGuard::set(ok_scenario, 1);
+    let ok_directory = Directory::reconfirm(ok_scenario, &[], &[], &ok_dir, None).unwrap();
+    let ok_options = Options {
+        mode: Mode::Campaign,
+        scenario: ok_scenario.into(),
+        corpus: None,
+        inputs: None,
+        mutations: None,
+        output: ok_dir.clone(),
+        random_seed: 31,
+        budget: Some(2),
+        fuzz_producers: Some(1),
+        fuzz_init_workers: None,
+        fuzz_core_budget: None,
+        fuzz_control_file: None,
+        class_limit: None,
+        control_percent: 0,
+        certify_all: false,
+        #[cfg(feature = "fuzz-ablation")]
+        ablation: Default::default(),
+        #[cfg(feature = "fuzz-drvfuzz")]
+        drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
+        #[cfg(feature = "fuzz-simfuzz")]
+        simfuzz_mode: Default::default(),
+        path_jump_mode: crate::isarch::fuzz::PathJumpMode::Off,
+        prior_table_mode: Default::default(),
+        shadow_prob: None,
+        mut_smt_timeout_secs: Some(5),
+        feedback: FeedbackSelection::None,
+        feedback_mode: Default::default(),
+        max_rounds: None,
+        stop_on_bugs: None,
+        stall_samples: None,
+        stall_seconds: None,
+        time_limit_seconds: None,
+        known_bug_policy: KnownBugPolicy::Filter,
+        difftest: None,
+    };
+    let ok_timing = run(
+        &ok_options,
+        (None, false),
+        &[],
+        &[],
+        &ok_directory,
+        &paths,
+        &facts,
+        &shared,
+        &target,
+        &lazy_seed_paths,
+        &mut NoModel,
+        1,
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(ok_timing["stop_reason"], "budget-exhausted");
+    assert_eq!(ok_timing["corpus_added"], 2);
+    assert_eq!(ok_timing["lazy_prestate"]["attempts"], 4);
+    assert_eq!(ok_timing["lazy_prestate"]["deferred"], 2);
+    assert_eq!(ok_timing["lazy_prestate"]["retried"], 2);
+    assert_eq!(ok_timing["lazy_prestate"]["retry_succeeded"], 2);
+    assert_eq!(ok_timing["lazy_prestate"]["retry_deferred"], 0);
+    assert_eq!(ok_timing["lazy_prestate"]["succeeded"], 2);
+    assert_eq!(ok_timing["lazy_prestate"]["remaining_symbolic_paths"], 0);
+    assert_eq!(ok_timing["lazy_prestate"]["remaining_retry_paths"], 0);
+
+    // 2. 两阶段全部 Deferred 时，每条路径只重试 1 次即以 candidates-exhausted 退出，绝不死循环。
+    let stop_dir = root.join("retry-stop");
+    std::fs::create_dir_all(&stop_dir).unwrap();
+    let stop_scenario = "lazy-retry-stage2-deferred";
+    let _stop_guard = DeferredModeGuard::set(stop_scenario, 2);
+    let stop_directory = Directory::reconfirm(stop_scenario, &[], &[], &stop_dir, None).unwrap();
+    let stop_options = Options { scenario: stop_scenario.into(), output: stop_dir.clone(), ..ok_options };
+    let stop_timing = run(
+        &stop_options,
+        (None, false),
+        &[],
+        &[],
+        &stop_directory,
+        &paths,
+        &facts,
+        &shared,
+        &target,
+        &lazy_seed_paths,
+        &mut NoModel,
+        1,
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(stop_timing["stop_reason"], "candidates-exhausted");
+    assert_eq!(stop_timing["corpus_added"], 0);
+    assert_eq!(stop_timing["lazy_prestate"]["attempts"], 4);
+    assert_eq!(stop_timing["lazy_prestate"]["deferred"], 4);
+    assert_eq!(stop_timing["lazy_prestate"]["retried"], 2);
+    assert_eq!(stop_timing["lazy_prestate"]["retry_succeeded"], 0);
+    assert_eq!(stop_timing["lazy_prestate"]["retry_deferred"], 2);
+    assert_eq!(stop_timing["lazy_prestate"]["succeeded"], 0);
+    assert_eq!(stop_timing["lazy_prestate"]["remaining_symbolic_paths"], 0);
+    assert_eq!(stop_timing["lazy_prestate"]["remaining_retry_paths"], 0);
 
     std::fs::remove_dir_all(root).unwrap();
 }
