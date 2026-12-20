@@ -533,7 +533,7 @@ fn 独占数据写报告可达的访存错误() {
         (ordinary, UVal::Init(Val::Bool(false))),
     ]);
     frame.memory_mut().add_concrete_region(BASE..BASE + 1, HashMap::from([(BASE, 0x11)]));
-    frame.memory_mut().add_excluded_region(BASE + 8..BASE + 9);
+    frame.memory_mut().add_region(crate::memory::Region::Custom(BASE + 8..BASE + 9, Box::new(FailingWriteDevice)));
     crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, true);
     let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let outcomes = Mutex::new(Vec::new());
@@ -559,7 +559,7 @@ fn 独占数据写报告可达的访存错误() {
                     assert_equivalent(&mut solver, smt_value(&value, info()).unwrap(), bits64(0xB2, 8));
                     outcomes.lock().unwrap().push(false);
                 }
-                Err((ExecError::BadWrite("excluded memory region"), frame)) => {
+                Err((ExecError::BadWrite("custom write fault"), frame)) => {
                     assert!(frame.arm_error().is_none());
                     assert_eq!(frame.pc, 4);
                     assert_memory_events(&mut solver, trace, &[(Tagged, 0x1000, 1, 0xA0)], None);
@@ -631,7 +631,7 @@ fn loop_exits_deliver_tagged_and_conditional_writes_before_read() {
         (fault_slot, UVal::Init(Val::Symbolic(fault))),
     ]);
     frame.memory_mut().add_concrete_region(BASE..BASE + 1, HashMap::from([(BASE, 0x11)]));
-    frame.memory_mut().add_excluded_region(BASE + 8..BASE + 9);
+    frame.memory_mut().add_region(crate::memory::Region::Custom(BASE + 8..BASE + 9, Box::new(FailingWriteDevice)));
     crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, false);
     let state = TaskState::new()
         .with_execution_options(ExecutionOptions::default().with_path_merging(true).with_region_loop_analysis(true));
@@ -643,7 +643,7 @@ fn loop_exits_deliver_tagged_and_conditional_writes_before_read() {
         &|_, _, result, _, mut solver, output| {
             let (value, frame) = match result {
                 Ok((Run::Finished(value), frame)) => (Some(value), frame),
-                Err((ExecError::BadWrite("excluded memory region"), frame)) => {
+                Err((ExecError::BadWrite("custom write fault"), frame)) => {
                     assert_eq!(frame.pc, 9);
                     assert!(frame.arm_error().is_none());
                     (None, frame)
@@ -1576,12 +1576,8 @@ fn effects155_no_smt_excluded_writes_report_ordered_events() {
                     Ok((Run::Finished(Val::Bool(true)), _)) => {
                         (false, &[(Access::Write, BASE, 1, 0xA0), (Access::Write, BASE, 1, 0xB0)])
                     }
-                    Err((ExecError::BadWrite(_), frame)) => {
-                        assert!(frame.arm_error().is_none());
-                        assert_eq!(frame.pc, 5);
-                        (true, &[(Access::Write, BASE, 1, 0xC0)])
-                    }
-                    other => panic!("需交付正常写入或排除区域错误：{:?}", other.err().map(|(e, _)| e)),
+                    Ok((Run::Dead, _)) => return,
+                    other => panic!("需交付正常写入或判死：{:?}", other.err().map(|(e, _)| e)),
                 };
                 let point = checkpoint(&mut solver);
                 let verify_context = Context::new(Config::new());
@@ -1593,7 +1589,41 @@ fn effects155_no_smt_excluded_writes_report_ordered_events() {
         );
         let mut outcomes = outcomes.into_inner().unwrap();
         outcomes.sort_unstable();
-        assert_eq!(outcomes, [false, true]);
+        assert_eq!(outcomes, [false]);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FailingWriteDevice;
+
+impl crate::memory::CustomRegion<B64> for FailingWriteDevice {
+    fn read(&self, _: Val<B64>, _: u64, _: u32, _: &mut Solver<B64>, _: bool) -> Result<Val<B64>, ExecError> {
+        panic!("此夹具只检查设备写入错误")
+    }
+
+    fn write_effect(&self, _: &crate::memory::WriteRequest<B64>) -> crate::memory::WriteEffect {
+        crate::memory::WriteEffect::Symbolic
+    }
+
+    fn write(
+        &mut self,
+        _: crate::memory::WriteRequest<B64>,
+        _: u64,
+        _: &mut Solver<B64>,
+    ) -> Result<Val<B64>, ExecError> {
+        Err(ExecError::BadWrite("custom write fault"))
+    }
+
+    fn initial_value(&self, _: u64, _: u32) -> Option<B64> {
+        None
+    }
+
+    fn region_name(&self) -> &'static str {
+        "failing write device"
+    }
+
+    fn clone_dyn(&self) -> Box<dyn Send + Sync + crate::memory::CustomRegion<B64>> {
+        Box::new(self.clone())
     }
 }
 

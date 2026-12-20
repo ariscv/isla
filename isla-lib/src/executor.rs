@@ -2617,7 +2617,7 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             instruction.take().unwrap().roll_back(rejection, frame, solver);
             return Ok(Run::Suspended);
         }
-        if matches!(error, ExecError::SolverDroppedPath)
+        if matches!(error, ExecError::Dead | ExecError::SolverDroppedPath)
             || stats::solver_failures::handle_solver_path_failure(
                 solver.exploration_on_unknown(),
                 &error,
@@ -2718,7 +2718,7 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         match retry {
             Ok(true) if !frame.region_arrivals.is_empty() => return Ok(Run::Suspended),
             Ok(true) => (),
-            Ok(false) | Err(ExecError::SolverDroppedPath) => return Ok(Run::Dead),
+            Ok(false) | Err(ExecError::Dead | ExecError::SolverDroppedPath) => return Ok(Run::Dead),
             Err(error)
                 if stats::solver_failures::handle_solver_path_failure(
                     solver.exploration_on_unknown(),
@@ -3433,6 +3433,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 ) {
                     Ok(value) => value,
                     Err(error) => {
+                        if matches!(error, ExecError::Dead | ExecError::SolverDroppedPath) {
+                            return Ok(Run::Dead);
+                        }
                         if matches!(
                             &error,
                             ExecError::SymbolicLength(..)
@@ -3553,7 +3556,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 ) {
                     Ok(value) => value,
                     Err(error) => {
-                        if matches!(error, ExecError::SolverDroppedPath) {
+                        if matches!(error, ExecError::Dead | ExecError::SolverDroppedPath) {
                             return Ok(Run::Dead);
                         }
                         if matches!(
@@ -3611,6 +3614,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 ) {
                     Ok(value) => value,
                     Err(error) => {
+                        if matches!(error, ExecError::Dead | ExecError::SolverDroppedPath) {
+                            return Ok(Run::Dead);
+                        }
                         if matches!(
                             &error,
                             ExecError::SymbolicLength(..)
@@ -5742,7 +5748,7 @@ mod tests {
                 &|_, _, result, _, mut solver, out| {
                     let finished = match result {
                         Ok((Run::Finished(_), _)) => true,
-                        Err((ExecError::BadWrite(_), _)) => false,
+                        Ok((Run::Dead, _)) => false,
                         Err((error, _)) => panic!("标签写入出现意外错误：{error:?}"),
                         Ok(_) => panic!("标签写入路径未正常结束"),
                     };
@@ -8933,6 +8939,7 @@ mod tests {
                 start_single(frame.task(TaskId::fresh(), &state), &shared, &results, &|_, _, result, _, _, results| {
                     let value = match result {
                         Ok((Run::Finished(value), _)) => format!("完成 {value:?}"),
+                        Ok((Run::Dead, _)) => "判死".to_string(),
                         Err((error, _)) => format!("错误 {error:?}"),
                         _ => panic!("异常结果"),
                     };
@@ -8940,7 +8947,7 @@ mod tests {
                 });
                 let results = results.into_inner().unwrap();
                 eprintln!("跨越排除内存：合并={enabled}，结果={results:?}");
-                assert!(results.iter().all(|v| v.starts_with("错误 BadWrite")), "排除内存必须始终拒绝");
+                assert!(results.iter().all(|v| v == "判死"), "排除内存必须始终判死");
             }
         }
 
@@ -9193,6 +9200,7 @@ mod tests {
                 start_single(frame.task(TaskId::fresh(), &state), &shared, &results, &|_, _, result, _, _, results| {
                     let value = match result {
                         Ok((Run::Finished(value), _)) => format!("完成 {value:?}"),
+                        Ok((Run::Dead, _)) => "判死".to_string(),
                         Err((error, _)) => format!("错误 {error:?}"),
                         _ => panic!("异常结果"),
                     };
@@ -9200,7 +9208,7 @@ mod tests {
                 });
                 let results = results.into_inner().unwrap();
                 eprintln!("跨越排除内存：合并={enabled}，结果={results:?}");
-                assert!(results.iter().all(|v| v.starts_with("错误 BadRead")), "排除内存必须始终拒绝");
+                assert!(results.iter().all(|v| v == "判死"), "排除内存必须始终判死");
             }
         }
 
