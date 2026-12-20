@@ -101,6 +101,8 @@ pub struct ExecutionResult {
     pub parsed_coverage: Option<BTreeMap<String, u64>>,
     pub(super) execution_time: Duration,
     pub perf_counters: BTreeMap<String, u64>,
+    pub dut_cpu_secs: Option<f64>,
+    pub dut_wall_secs: Option<f64>,
 }
 
 pub(in crate::isarch::fuzz) fn env_flag_enabled(name: &str) -> bool {
@@ -122,7 +124,19 @@ impl ExecutionResult {
             parsed_coverage: None,
             perf_counters: BTreeMap::new(),
             execution_time: Duration::ZERO,
+            dut_cpu_secs: None,
+            dut_wall_secs: None,
         }
+    }
+
+    pub(super) fn dut_cpu_cores(&self) -> Option<f64> {
+        let cpu = self.dut_cpu_secs?;
+        let wall = self.dut_wall_secs?;
+        (cpu.is_finite() && wall.is_finite() && wall > 0.0).then_some(cpu / wall)
+    }
+
+    pub(super) fn dut_cpu_percent(&self) -> Option<f64> {
+        self.dut_cpu_cores().map(|cores| cores * 100.0)
     }
 
     #[cfg(test)]

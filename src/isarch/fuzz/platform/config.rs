@@ -13,6 +13,8 @@ pub struct SideConfig {
     pub executable: PathBuf,
     #[serde(default)]
     pub verilator_coverage: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_cpu_percent: Option<f64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -94,6 +96,14 @@ impl PlatformConfig {
             section.clone().try_into().map_err(|error| format!("{} 的 [platform]：{error}", path.display()))?;
         for side in [&mut dut, &mut reference] {
             side.executable = asset_dir.join(&side.executable);
+            if let Some(min_cpu_percent) = side.min_cpu_percent {
+                if !min_cpu_percent.is_finite() || min_cpu_percent <= 0.0 {
+                    return Err(format!(
+                        "{} 的 [platform]：min_cpu_percent 必须是大于 0 的有限浮点数，收到 {min_cpu_percent}",
+                        path.display()
+                    ));
+                }
+            }
         }
         let allowed_mismatches_path = rules.allowed_mismatches.map(|path| directory.join(path));
         let known_bugs_path = rules.known_bugs.map(|path| directory.join(path));

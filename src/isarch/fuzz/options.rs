@@ -110,6 +110,7 @@ pub struct Options {
     pub random_seed: u64,
     pub budget: Option<usize>,
     pub fuzz_producers: Option<usize>,
+    pub fuzz_init_workers: Option<usize>,
     pub fuzz_core_budget: Option<usize>,
     pub fuzz_control_file: Option<PathBuf>,
     pub class_limit: Option<usize>,
@@ -219,29 +220,39 @@ impl Options {
         };
         let fuzz_producers = matches
             .opt_str("fuzz-producers")
-            .map(|value| value.parse::<usize>())
-            .transpose()
-            .map_err(|e| format!("--fuzz-producers 无效：{e}"))?;
+            .map(|value| {
+                let count = value.parse::<usize>().map_err(|e| format!("--fuzz-producers 无效：{e}"))?;
+                if count == 0 {
+                    return Err("--fuzz-producers 必须大于零".to_owned());
+                }
+                Ok(count)
+            })
+            .transpose()?;
         let fuzz_core_budget = match option("fuzz-core-budget") {
             None => None,
             Some(value) => {
-                let cores =
-                    value.parse::<usize>().map_err(|_| "--fuzz-core-budget 必须是大于等于 2 的整数".to_owned())?;
-                if cores < 2 {
-                    return Err("--fuzz-core-budget 必须大于等于 2".into());
+                let cores = value.parse::<i64>().map_err(|_| {
+                    "--fuzz-core-budget 必须是大于等于 2 的整数，或为负数（如 -1）表示关闭自平衡".to_owned()
+                })?;
+                if cores < 0 {
+                    None
+                } else if cores < 2 {
+                    return Err("--fuzz-core-budget 必须大于等于 2，或为负数（如 -1）表示关闭自平衡".into());
+                } else {
+                    Some(cores as usize)
                 }
-                Some(cores)
             }
         };
-        let explicit_difftest_workers = option("difftest-workers");
-        if fuzz_core_budget.is_some() {
-            if fuzz_producers.is_some() {
-                return Err("--fuzz-core-budget 与 --fuzz-producers 互斥，请只指定其一".into());
-            }
-            if explicit_difftest_workers.is_some() {
-                return Err("--fuzz-core-budget 与 --difftest-workers 互斥，请只指定其一".into());
-            }
-        }
+        let fuzz_init_workers = option("difftest-workers")
+            .as_deref()
+            .map(|value| {
+                let count = value.parse::<usize>().map_err(|error| error.to_string())?;
+                if count == 0 {
+                    return Err("差分执行并发度必须大于零".to_owned());
+                }
+                Ok(count)
+            })
+            .transpose()?;
         let fuzz_control_file = option("fuzz-control-file").map(PathBuf::from);
         let has_fuzz_control_file = fuzz_control_file.is_some();
         let options = Self {
@@ -262,6 +273,7 @@ impl Options {
                 .transpose()
                 .map_err(|e| format!("预算无效：{e}"))?,
             fuzz_producers,
+            fuzz_init_workers,
             fuzz_core_budget,
             fuzz_control_file,
             class_limit: match matches.opt_str("fuzz-class-limit") {
@@ -374,14 +386,9 @@ impl Options {
                                 .into(),
                         );
                     }
-                    let workers = explicit_difftest_workers
-                        .as_deref()
-                        .map(str::parse::<usize>)
-                        .transpose()
-                        .map_err(|error| error.to_string())?
-                        .unwrap_or_else(|| {
-                            fuzz_core_budget.map_or_else(|| host.default_workers(), |budget| budget - budget / 2)
-                        });
+                    let workers = fuzz_init_workers.unwrap_or_else(|| {
+                        fuzz_core_budget.map_or_else(|| host.default_workers(), |budget| budget - budget / 2)
+                    });
                     let timeout = option("difftest-timeout")
                         .map(|value| value.parse::<u64>())
                         .transpose()

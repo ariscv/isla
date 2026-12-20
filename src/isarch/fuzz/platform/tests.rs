@@ -570,3 +570,46 @@ fn real_hardware_only_checks_both_pc_paths_and_float() {
         }
     }
 }
+
+#[test]
+fn platform_dut_min_cpu_percent_parses_and_rejects_invalid_values() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let base_cfg = PlatformConfig::load(&root.join("configs/riscv64_xiangshan.toml"), None).unwrap().unwrap();
+    assert_eq!(base_cfg.dut.min_cpu_percent, None);
+
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("isla-platform-min-cpu-{nonce}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let include_path = root.join("configs/riscv64_xiangshan.toml");
+    let known_bugs_path = root.join("configs/rules/xiangshan-known-bugs.json");
+
+    let valid_path = dir.join("valid.toml");
+    std::fs::write(
+        &valid_path,
+        format!(
+            "includes = [\"{}\"]\n\n[platform.dut]\nname = \"XiangShan\"\nexecutable = \"emu\"\nmin_cpu_percent = 350\n\n[platform.rules]\nknown_bugs = \"{}\"\n",
+            include_path.display(),
+            known_bugs_path.display()
+        ),
+    )
+    .unwrap();
+    let loaded = PlatformConfig::load(&valid_path, None).unwrap().unwrap();
+    assert_eq!(loaded.dut.min_cpu_percent, Some(350.0));
+
+    for bad in ["0", "-1", "-350.5", "inf", "nan"] {
+        let bad_path = dir.join(format!("bad-{bad}.toml"));
+        std::fs::write(
+            &bad_path,
+            format!(
+                "includes = [\"{}\"]\n\n[platform.dut]\nname = \"XiangShan\"\nexecutable = \"emu\"\nmin_cpu_percent = {bad}\n\n[platform.rules]\nknown_bugs = \"{}\"\n",
+                include_path.display(),
+                known_bugs_path.display()
+            ),
+        )
+        .unwrap();
+        let err = PlatformConfig::load(&bad_path, None).unwrap_err();
+        assert!(err.contains("min_cpu_percent"), "预期报错包含 min_cpu_percent，实际：{err}");
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -1,6 +1,6 @@
 //! 生产者并行制备，消费线程按提交记录单次入账。
 use super::{
-    balance::{AutoBalancer, DynamicConcurrencyGate, GatePermit},
+    balance::{AutoBalancer, DutCpuParallelismGuard, DynamicConcurrencyGate, GatePermit},
     corpus::{self, ClassIdentity, Directory},
     data_diversity::DataObservation,
     difftest::{self, DifftestExecutor, ExecutionResult, Selection},
@@ -1391,13 +1391,16 @@ fn consume(
     prepared: Receiver<Submission>,
     workers: usize,
     auto_balancer: Option<&AutoBalancer>,
+    min_cpu_percent: Option<f64>,
     mut next_id: usize,
-) -> (f64, Option<Box<dyn std::any::Any + Send>>) {
+) -> (f64, Option<Box<dyn std::any::Any + Send>>, Option<String>) {
     let mut prepared = Some(prepared);
     let mut in_flight = BTreeMap::new();
     let mut busy_since = None::<Instant>;
     let mut hardware_seconds = 0.0;
     let mut panic = None;
+    let mut fatal_error: Option<String> = None;
+    let mut cpu_guard = min_cpu_percent.map(DutCpuParallelismGuard::new);
     loop {
         if let Some(balancer) = auto_balancer {
             while balancer.worker_wakeup_rx().try_recv().is_ok() {}
@@ -1408,7 +1411,7 @@ fn consume(
         }
         let mut progressed = false;
         if let Some(hardware) = hardware.as_mut() {
-            if difftest::cancelled_requested() || schedule.deadline_exceeded(options) {
+            if difftest::cancelled_requested() || schedule.deadline_exceeded(options) || fatal_error.is_some() {
                 hardware.cancel();
             }
             if let Some((index, result)) = hardware.try_recv() {
@@ -1419,10 +1422,21 @@ fn consume(
                 match result {
                     Ok(result) => {
                         assert_eq!(result.submit_index, index);
-                        if let Some(balancer) = auto_balancer {
-                            if result.observation.status == super::platform::observation::RunStatus::Completed {
+                        let completed = result.observation.status == super::platform::observation::RunStatus::Completed;
+                        if completed {
+                            if let Some(balancer) = auto_balancer {
                                 let ready_queue = prepared.as_ref().map_or(0, Receiver::len);
-                                balancer.record_execute(result.execution_time, ready_queue);
+                                balancer.record_execute(result.execution_time, result.dut_cpu_cores(), ready_queue);
+                            }
+                            if let Some(guard) = cpu_guard.as_mut() {
+                                let wall_secs =
+                                    result.dut_wall_secs.unwrap_or_else(|| result.execution_time.as_secs_f64());
+                                if let Err(err) = guard.observe(wall_secs, result.dut_cpu_percent()) {
+                                    eprintln!("[FUZZ_DUT_CPU_GUARD] {err}");
+                                    fatal_error.get_or_insert(err);
+                                    schedule.stop("dut-cpu-underutilized");
+                                    hardware.cancel();
+                                }
                             }
                         }
                         writer.record(options, classes, schedule, submission, Some(result));
@@ -1553,7 +1567,7 @@ fn consume(
             select.ready();
         }
     }
-    (hardware_seconds, panic)
+    (hardware_seconds, panic, fatal_error)
 }
 
 fn budget_warning(budget: Option<usize>, initial_corpus_len: usize) -> Option<String> {
@@ -1590,11 +1604,12 @@ pub(super) fn finish_empty(
     }
     let mut stages = timing::Stages::default();
     stages.initial_corpus_solve.total = initial_solve;
+    let min_cpu_percent = options.difftest.as_ref().and_then(|sel| sel.platform.config().dut.min_cpu_percent);
     write_stop(
         options,
         &json!({
             "campaign_seconds":0.0,"producers":0,"prepared_capacity":0,"stages":stages.snapshot(),
-            "auto_balance":options.fuzz_core_budget.map(|budget| AutoBalancer::new(budget, None).summary_json()),
+            "auto_balance":options.fuzz_core_budget.map(|budget| AutoBalancer::new_auto(budget, min_cpu_percent, options.fuzz_producers, options.fuzz_init_workers, None).summary_json()),
             "generate_seconds":0.0,"fast_seconds":0.0,"hardware_seconds":0.0,"certify_seconds":0.0,
             "solver_attempts":0,"duplicate_candidates":0,"exhausted_requests":0,"certified":0,"corpus_added":0,
             "completed_samples":0,"stalled":0,"consecutive_invalid":0,"attempts":0,"rounds":0,"mutants":0,
@@ -1618,7 +1633,7 @@ pub(super) fn run<B: BV>(
     #[cfg(test)] executor: &mut (impl Executor<Input = super::classifier::Job, Output = super::classifier::Outcome> + Send),
     threads: usize,
     initial_solve: Duration,
-) -> Value {
+) -> Result<Value, String> {
     if let Some(warning) = budget_warning(options.budget, corpus.len()) {
         eprintln!("{warning}");
     }
@@ -1836,11 +1851,18 @@ pub(super) fn run<B: BV>(
     let fixed_producers =
         options.fuzz_producers.unwrap_or_else(|| threads.max(1).min(options.budget.unwrap_or(threads.max(1)).max(1)));
     let fixed_workers = options.difftest.as_ref().map_or(threads, Selection::workers);
+    let min_cpu_percent = options.difftest.as_ref().and_then(|sel| sel.platform.config().dut.min_cpu_percent);
     let control_file = options.fuzz_control_file.clone().unwrap_or_else(|| options.output.join("runtime-control.toml"));
     let auto_balancer = if let Some(core_budget) = options.fuzz_core_budget {
-        Some(AutoBalancer::new(core_budget, Some(control_file)))
+        Some(AutoBalancer::new_auto(
+            core_budget,
+            min_cpu_percent,
+            options.fuzz_producers,
+            options.fuzz_init_workers,
+            Some(control_file),
+        ))
     } else if options.fuzz_control_file.is_some() {
-        Some(AutoBalancer::new_manual(fixed_producers.max(1), fixed_workers.max(1), control_file))
+        Some(AutoBalancer::new_manual(fixed_producers.max(1), fixed_workers.max(1), min_cpu_percent, control_file))
     } else {
         None
     };
@@ -1889,7 +1911,7 @@ pub(super) fn run<B: BV>(
         .zip(facts)
         .map(|(path, fact)| ((path.clause_id.as_str(), path.signature), fact))
         .collect::<BTreeMap<_, _>>();
-    let (preparation, hardware_seconds, panic) = std::thread::scope(|scope| {
+    let (preparation, hardware_seconds, panic, fatal_error) = std::thread::scope(|scope| {
         let classes = &classes;
         let dag_catalog = &dag_catalog;
         let facts_by_key = &facts_by_key;
@@ -1936,8 +1958,18 @@ pub(super) fn run<B: BV>(
         });
         let consumer = scope.spawn(move || {
             let guard = CampaignStopGuard::new(schedule, "consumer-panic");
-            let result =
-                consume(options, classes, schedule, writer, hardware, prepared_rx, workers, auto_balancer, next_id);
+            let result = consume(
+                options,
+                classes,
+                schedule,
+                writer,
+                hardware,
+                prepared_rx,
+                workers,
+                auto_balancer,
+                min_cpu_percent,
+                next_id,
+            );
             guard.disarm();
             result
         });
@@ -2006,7 +2038,7 @@ pub(super) fn run<B: BV>(
                             return false;
                         }
                         if let Some(balancer) = auto_balancer {
-                            balancer.record_produce(elapsed, prepared_tx.len());
+                            balancer.record_produce(elapsed, None, prepared_tx.len());
                         }
                         true
                     };
@@ -3941,16 +3973,16 @@ pub(super) fn run<B: BV>(
                 }
             }
         }
-        let hardware_seconds = match consumer.join() {
-            Ok((seconds, worker_panic)) => {
+        let (hardware_seconds, fatal_error) = match consumer.join() {
+            Ok((seconds, worker_panic, fatal_err)) => {
                 if let Some(payload) = worker_panic {
                     panic.get_or_insert(payload);
                 }
-                seconds
+                (seconds, fatal_err)
             }
             Err(payload) => {
                 panic.get_or_insert(payload);
-                0.0
+                (0.0, None)
             }
         };
         drop(watchdog_stop_tx);
@@ -3959,7 +3991,7 @@ pub(super) fn run<B: BV>(
                 panic.get_or_insert(payload);
             }
         }
-        (preparation, hardware_seconds, panic)
+        (preparation, hardware_seconds, panic, fatal_error)
     });
     drop(stop_listener);
     let cancelled = model_cancellation
@@ -4009,7 +4041,7 @@ pub(super) fn run<B: BV>(
     });
     let auto_balance_summary = auto_balancer.as_ref().map(|balancer| balancer.summary_json());
     let reported_producers = auto_balancer.as_ref().map_or(producer_threads, |balancer| balancer.target_producers());
-    let timing = json!({
+    let mut timing = json!({
         "campaign_seconds":started.elapsed().as_secs_f64(),"producers":reported_producers,"prepared_capacity":capacity,
         "stages":stages,"lazy_prestate":lazy_prestate_summary,"auto_balance":auto_balance_summary,
         "generate_seconds":preparation.mutate.total.as_secs_f64(),
@@ -4024,11 +4056,17 @@ pub(super) fn run<B: BV>(
         "attempts":writer.attempts,"rounds":state.rounds.completed,"mutants":writer.attempts,
         "cancelled":cancelled.is_some(),"stop_reason":stop_reason,"stop_signal":stop_signal,"panic":panic_message
     });
+    if let Some(err) = &fatal_error {
+        timing["fatal_error"] = json!(err);
+    }
     write_stop(options, &timing);
     if let Some(payload) = panic {
         std::panic::resume_unwind(payload);
     }
-    timing
+    if let Some(err) = fatal_error {
+        return Err(err);
+    }
+    Ok(timing)
 }
 
 #[cfg(test)]
