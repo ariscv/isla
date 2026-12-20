@@ -3839,6 +3839,7 @@ mod tests {
                 fuzz_core_budget: None,
                 fuzz_control_file: None,
                 class_limit: None,
+                target_scope: crate::isarch::fuzz::TargetScope::default(),
                 control_percent: 0,
                 certify_all: true,
                 #[cfg(feature = "fuzz-ablation")]

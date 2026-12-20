@@ -94,7 +94,8 @@ pub(super) fn certify_rematerialized_on_path<'a, 'ctx, 'ir, B: BV>(
     }
 }
 
-pub(super) struct FeedbackScheduler {
+pub struct FeedbackScheduler {
+    initial_len: usize,
     counts: Vec<usize>,
     scores: Vec<f64>,
     last_served: Vec<usize>,
@@ -102,10 +103,11 @@ pub(super) struct FeedbackScheduler {
     cached_order: Vec<usize>,
 }
 impl FeedbackScheduler {
-    pub(super) fn new(scores: Vec<f64>) -> Self {
+    pub fn new(scores: Vec<f64>) -> Self {
         assert!(scores.iter().all(|s| s.is_finite() && *s > 0.0));
         let len = scores.len();
         let mut sched = Self {
+            initial_len: len,
             counts: vec![0; len],
             last_served: vec![0; len],
             scores,
@@ -116,16 +118,52 @@ impl FeedbackScheduler {
         sched
     }
 
+    /// 锚定初始类数的饥饿保底窗口，防止动态 `grow()` 将类数撑大后稀释初始冷门类与未访问类的保底触发。
+    #[inline]
+    pub fn initial_overdue_window(&self) -> usize {
+        (2 * self.initial_len).max(64).min(2 * self.counts.len().max(1))
+    }
+
+    #[inline]
+    pub fn overdue_threshold(&self, class: usize) -> usize {
+        if class < self.initial_len || self.counts[class] == 0 {
+            self.initial_overdue_window()
+        } else {
+            2 * self.counts.len()
+        }
+    }
+
+    #[inline]
+    pub fn is_overdue(&self, class: usize) -> bool {
+        self.position.saturating_sub(self.last_served[class]) >= self.overdue_threshold(class)
+    }
+
+    #[inline]
+    pub fn count(&self, class: usize) -> usize {
+        self.counts[class]
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.counts.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.counts.is_empty()
+    }
+
     #[inline]
     fn cmp_classes(&self, a: usize, b: usize) -> std::cmp::Ordering {
-        let len2 = 2 * self.counts.len();
-        let overdue_a = self.position.saturating_sub(self.last_served[a]) >= len2;
-        let overdue_b = self.position.saturating_sub(self.last_served[b]) >= len2;
+        let overdue_a = self.is_overdue(a);
+        let overdue_b = self.is_overdue(b);
         overdue_b
             .cmp(&overdue_a)
             .then_with(|| {
                 if overdue_a && overdue_b {
-                    self.last_served[a].cmp(&self.last_served[b])
+                    self.last_served[a]
+                        .cmp(&self.last_served[b])
+                        .then_with(|| (self.counts[a] > 0).cmp(&(self.counts[b] > 0)))
                 } else {
                     ((self.counts[a] + 1) as f64 / self.scores[a])
                         .total_cmp(&((self.counts[b] + 1) as f64 / self.scores[b]))
@@ -135,25 +173,9 @@ impl FeedbackScheduler {
     }
 
     fn resort(&mut self) {
-        let counts = &self.counts;
-        let scores = &self.scores;
-        let last_served = &self.last_served;
-        let position = self.position;
-        let len2 = 2 * counts.len();
-        self.cached_order.sort_by(|&a, &b| {
-            let overdue_a = position.saturating_sub(last_served[a]) >= len2;
-            let overdue_b = position.saturating_sub(last_served[b]) >= len2;
-            overdue_b
-                .cmp(&overdue_a)
-                .then_with(|| {
-                    if overdue_a && overdue_b {
-                        last_served[a].cmp(&last_served[b])
-                    } else {
-                        ((counts[a] + 1) as f64 / scores[a]).total_cmp(&((counts[b] + 1) as f64 / scores[b]))
-                    }
-                })
-                .then(a.cmp(&b))
-        });
+        let mut order = std::mem::take(&mut self.cached_order);
+        order.sort_by(|&a, &b| self.cmp_classes(a, b));
+        self.cached_order = order;
     }
 
     fn reposition(&mut self, class: usize) {
@@ -180,7 +202,7 @@ impl FeedbackScheduler {
         self.reposition(class);
     }
 
-    pub(super) fn order_slice(&self) -> &[usize] {
+    pub fn order_slice(&self) -> &[usize] {
         &self.cached_order
     }
 
@@ -189,43 +211,82 @@ impl FeedbackScheduler {
         self.cached_order.clone()
     }
 
-    pub(super) fn scheduled(&mut self, class: usize) {
+    pub fn scheduled(&mut self, class: usize) {
         self.position += 1;
         self.counts[class] += 1;
         self.last_served[class] = self.position;
-        let len2 = 2 * self.counts.len();
-        if let Some(threshold) = self.position.checked_sub(len2) {
-            if threshold == 0 {
-                // 首次跨过 2*C 阈值时可能有多个初始类同时过期，一次性重排。
+        let win_init = self.initial_overdue_window();
+        let win_dyn = 2 * self.counts.len();
+        if self.position == win_init || self.position == win_dyn {
+            // 首次跨过过期阈值时可能有多个初始类同时过期，一次性重排。
+            self.resort();
+            return;
+        }
+        // grow() 可能让多个类共享同一个 last_served；先收集全部新晋过期类并连同 class 一并移出，
+        // 确保剩余 cached_order 严格有序后再逐个用 partition_point 插回。
+        let newly_overdue: Vec<usize> = (0..self.counts.len())
+            .filter(|&c| {
+                c != class && self.position.checked_sub(self.overdue_threshold(c)) == Some(self.last_served[c])
+            })
+            .collect();
+        if !newly_overdue.is_empty() {
+            if newly_overdue.len() > 8 {
                 self.resort();
                 return;
             }
-            // grow() 可能让多个类共享同一个 last_served；先收集全部新晋过期类并连同 class 一并移出，
-            // 确保剩余 cached_order 严格有序后再逐个用 partition_point 插回。
-            let newly_overdue: Vec<usize> =
-                self.last_served.iter().enumerate().filter_map(|(c, &t)| (t == threshold).then_some(c)).collect();
-            if !newly_overdue.is_empty() {
-                self.cached_order.retain(|&c| c != class && self.last_served[c] != threshold);
-                for c in newly_overdue.into_iter().chain(std::iter::once(class)) {
-                    let insert_at = self.cached_order.partition_point(|&other| self.cmp_classes(other, c).is_lt());
-                    self.cached_order.insert(insert_at, c);
-                }
-                return;
+            self.cached_order.retain(|&c| c != class && !newly_overdue.contains(&c));
+            for c in newly_overdue.into_iter().chain(std::iter::once(class)) {
+                let insert_at = self.cached_order.partition_point(|&other| self.cmp_classes(other, c).is_lt());
+                self.cached_order.insert(insert_at, c);
             }
+            return;
         }
         self.reposition(class);
     }
 
-    pub(super) fn grow(&mut self, initial_score: f64) {
+    pub fn grow(&mut self, initial_score: f64) {
         assert!(initial_score.is_finite() && initial_score > 0.0);
         let new_idx = self.counts.len();
         self.counts.push(0);
         self.scores.push(initial_score);
         self.last_served.push(self.position);
-        // 类别总数变化会改变 2*C 过期阈值，同步重排一次。
+        // 类别总数变化会改变过期阈值，同步重排一次。
         self.cached_order.push(new_idx);
         self.resort();
     }
+}
+
+pub const COMBINED_FEEDBACK_MULT_MIN: f64 = 0.25;
+pub const COMBINED_FEEDBACK_MULT_MAX: f64 = 16.0;
+
+/// 向量反馈模式下的统一类得分与停滞衰减计算（供 `Schedule::compute_class_score` 与外部行为测试共用）。
+/// 返回 `(final_score, decay)`。
+#[allow(clippy::too_many_arguments)]
+pub fn compute_vector_feedback_score(
+    base_score: f64,
+    scheduled_count: usize,
+    completed_rounds: usize,
+    last_gain_round: usize,
+    combined_energy: f64,
+    flush_boost: f64,
+    dag_boost: f64,
+    prior_boost: f64,
+) -> (f64, f64) {
+    let vec_mult = 1.0 + (1.0 + combined_energy).ln();
+    let decay = if scheduled_count == 0 {
+        // 从未被调度过的冷门类绝不施加停滞衰减，避免未跑即被 4x 误罚。
+        1.0
+    } else {
+        let stagnant_rounds = completed_rounds.saturating_sub(last_gain_round);
+        if stagnant_rounds >= 1 {
+            (-0.25 * (stagnant_rounds as f64)).exp().max(0.25)
+        } else {
+            1.0
+        }
+    };
+    let combined_mult = (vec_mult * decay * flush_boost * dag_boost * prior_boost)
+        .clamp(COMBINED_FEEDBACK_MULT_MIN, COMBINED_FEEDBACK_MULT_MAX);
+    (base_score * combined_mult, decay)
 }
 
 const SHADOW_EXHAUST_LIMIT: usize = 16;
@@ -616,6 +677,8 @@ struct Schedule {
     hits: Vec<usize>,
     class_vector_gain: Vec<[f64; CORE_SUBSPACE_COUNT]>,
     last_vector_gain_round: Vec<usize>,
+    /// 每个类实际完成回传的变异尝试次数（用于停滞衰减判定；在途未完成不计入）。
+    class_completed_attempts: Vec<usize>,
     findings: Vec<(bool, bool)>,
     weighted: Option<FeedbackScheduler>,
     baseline: ReplayScheduler,
@@ -695,6 +758,7 @@ impl Schedule {
             hits: vec![0; classes],
             class_vector_gain: vec![[0.0; CORE_SUBSPACE_COUNT]; classes],
             last_vector_gain_round: vec![0; classes],
+            class_completed_attempts: vec![0; classes],
             findings: vec![(false, false); classes],
             weighted: weighted.then(|| FeedbackScheduler::new(vec![1.0; classes])),
             baseline: ReplayScheduler::round_robin(classes),
@@ -807,6 +871,7 @@ impl Schedule {
         self.class_priors.push(init_prior);
         self.class_vector_gain.push([0.0; CORE_SUBSPACE_COUNT]);
         self.last_vector_gain_round.push(self.rounds.completed);
+        self.class_completed_attempts.push(0);
         self.findings.push((false, false));
         self.rounds.active.push(false);
         self.rounds.in_flight.push(0);
@@ -936,6 +1001,17 @@ impl Schedule {
         }
     }
 
+    /// 在某父类的变异结果实际完成回传时调用：
+    /// 首次完成（`0 -> 1`）时以当前 `rounds.completed` 锚定停滞起点，避免首次在途期间被提前衰减。
+    pub(super) fn record_class_attempt_completed(&mut self, class: usize) {
+        if let Some(slot) = self.class_completed_attempts.get_mut(class) {
+            if *slot == 0 {
+                self.last_vector_gain_round[class] = self.rounds.completed;
+            }
+            *slot = slot.saturating_add(1);
+        }
+    }
+
     fn compute_class_score(&self, index: usize, class: &ClassIdentity) -> f64 {
         #[cfg(feature = "fuzz-drvfuzz")]
         let drvfuzz_only = self.drvfuzz_mode.is_only();
@@ -1012,16 +1088,26 @@ impl Schedule {
                 })
                 .sum();
             let combined_energy = 0.5 * (direct_energy + entry_energy);
-            let vec_mult = 1.0 + (1.0 + combined_energy).ln();
-            let stagnant_rounds = self.rounds.completed.saturating_sub(self.last_vector_gain_round[index]);
-            let decay = if stagnant_rounds >= 1 { (-0.25 * (stagnant_rounds as f64)).exp().max(0.25) } else { 1.0 };
-            score * vec_mult * decay * flush_boost * dag_boost * prior_boost
+            let (final_score, _decay) = compute_vector_feedback_score(
+                score,
+                self.class_completed_attempts[index],
+                self.rounds.completed,
+                self.last_vector_gain_round[index],
+                combined_energy,
+                flush_boost,
+                dag_boost,
+                prior_boost,
+            );
+            final_score
         } else {
             let reward = self.entries[index]
                 .iter()
                 .map(|entry| entry.children_novel_buckets + entry.children_new_disagreements)
                 .sum::<usize>();
-            score * (1.0 + (reward.min(8) as f64) / 8.0) * flush_boost * dag_boost * prior_boost
+            let reward_mult = 1.0 + (reward.min(8) as f64) / 8.0;
+            let combined_mult = (reward_mult * flush_boost * dag_boost * prior_boost)
+                .clamp(COMBINED_FEEDBACK_MULT_MIN, COMBINED_FEEDBACK_MULT_MAX);
+            score * combined_mult
         }
     }
 
@@ -1730,6 +1816,7 @@ pub(super) fn run<B: BV>(
     threads: usize,
     initial_solve: Duration,
 ) -> Result<Value, String> {
+    options.target_scope.validate_against_paths(paths)?;
     if let Some(warning) = budget_warning(options.budget, corpus.len()) {
         eprintln!("{warning}");
     }
@@ -1739,7 +1826,7 @@ pub(super) fn run<B: BV>(
     let replay_isa = options.difftest.as_ref().map(|selection| selection.platform.isa());
     let isa = replay_isa.or_else(|| target.sample_isa());
     let classes = directory.classes.keys().cloned().collect::<Vec<_>>();
-    let dag_catalog = super::path_jump::DagCatalog::from_paths(paths);
+    let dag_catalog = super::path_jump::DagCatalog::from_paths_with_scope(paths, &options.target_scope);
     let paths_by_key =
         paths.iter().map(|path| ((path.clause_id.as_str(), path.signature), path)).collect::<BTreeMap<_, _>>();
     assert_eq!(paths_by_key.len(), paths.len(), "子句内路径签名重复");

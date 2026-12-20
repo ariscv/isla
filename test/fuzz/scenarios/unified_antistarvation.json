@@ -1,0 +1,64 @@
+{
+  "name": "unified_antistarvation",
+  "kind": "antistarvation",
+  "description": "2 hot multi-path targets (high feedback + dynamic grow) vs 2 cold single-path targets (zero feedback): verifies zero starvation, decay==1.0 when unscheduled, bounded multiplier, and anchored overdue window after grow().",
+  "steps": 120,
+  "rounds_per_step": 1,
+  "initial_nodes": [
+    {
+      "id": "hot_store_0",
+      "clause": "zSTORE",
+      "role": "hot",
+      "base_score": 1.0,
+      "flush_boost": 2.5,
+      "dag_boost": 4.0,
+      "prior_boost": 2.0,
+      "energy_per_hit": 120.0,
+      "grow_per_hit": 6,
+      "max_grows": 120
+    },
+    {
+      "id": "hot_branch_0",
+      "clause": "zBTYPE",
+      "role": "hot",
+      "base_score": 1.0,
+      "flush_boost": 2.5,
+      "dag_boost": 3.5,
+      "prior_boost": 2.0,
+      "energy_per_hit": 100.0,
+      "grow_per_hit": 6,
+      "max_grows": 120
+    },
+    {
+      "id": "cold_add_0",
+      "clause": "zADD",
+      "role": "cold",
+      "base_score": 1.0,
+      "flush_boost": 1.0,
+      "dag_boost": 1.0,
+      "prior_boost": 1.0,
+      "energy_per_hit": 0.0,
+      "grow_per_hit": 0,
+      "max_grows": 0
+    },
+    {
+      "id": "cold_lui_0",
+      "clause": "zLUI",
+      "role": "cold",
+      "base_score": 1.0,
+      "flush_boost": 1.0,
+      "dag_boost": 1.0,
+      "prior_boost": 1.0,
+      "energy_per_hit": 0.0,
+      "grow_per_hit": 0,
+      "max_grows": 0
+    }
+  ],
+  "expectations": {
+    "min_cold_schedules_each": 1,
+    "require_unscheduled_decay_eq_one": true,
+    "max_hot_score_multiplier": 16.0,
+    "max_hot_to_cold_schedule_ratio": 40.0,
+    "max_overdue_window_after_grow": 64
+  }
+}

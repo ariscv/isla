@@ -367,8 +367,11 @@ impl<'a> CampaignOutput<'a> {
         let mut history_max = None;
         if let Some(source) = source_dir {
             if !resume {
+                let kept_ids: BTreeSet<u64> = corpus.iter().map(|sample| sample.sample_id).collect();
                 for row in admissions.as_ref().unwrap() {
-                    output.journal.streams.get_mut(ADMISSIONS).unwrap().record(row);
+                    if row["sample_id"].as_u64().is_some_and(|id| kept_ids.contains(&id)) {
+                        output.journal.streams.get_mut(ADMISSIONS).unwrap().record(row);
+                    }
                 }
                 history_max = report::recorded_max_sample_id(source, &source.join("difftest"));
             }
@@ -561,7 +564,7 @@ impl<'a> CampaignOutput<'a> {
             let mut was_new_dynamic_class = false;
             let actual_class = if dynamic_classes_enabled {
                 identity.as_ref().and_then(|id| {
-                    if effective {
+                    if effective && options.target_scope.matches_clause(&id.clause_id) {
                         let (idx, newly_registered) = state.ensure_class(id);
                         was_new_dynamic_class = newly_registered;
                         Some(idx)
@@ -662,6 +665,9 @@ impl<'a> CampaignOutput<'a> {
                 if let Some(arm) = input.mab_arm {
                     state.mab.update(arm, new_coverage != 0, new_bug);
                 }
+            }
+            if let Some((parent, _)) = input.parent_entry {
+                state.record_class_attempt_completed(parent);
             }
             if let Some(class) = actual_class {
                 state.hits[class] += usize::from(effective);
@@ -1035,6 +1041,8 @@ impl<'a> CampaignOutput<'a> {
             feedback_summary["path_jump"] = json!({
                 "mode": options.effective_path_jump_mode().as_str(),
                 "shadow_prob": options.shadow_prob,
+                "target_scope": options.target_scope.specs(),
+                "scoped_executable_paths": state.executable_paths.len(),
                 "total_solved_paths": state.total_solved_paths,
                 "initial_seeded_paths": state.seeded_paths_count,
                 "visited_paths_total": visited_paths,

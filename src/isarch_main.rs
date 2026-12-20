@@ -570,6 +570,12 @@ fn isla_main() -> i32 {
         "<path>",
     );
     opts.optopt("", "fuzz-class-limit", "初始 corpus 导出的守卫类上限，缺省全量枚举", "<number>");
+    opts.optmulti(
+        "",
+        "fuzz-target-scope",
+        "限定被测 payload 的子句范围（逗号分隔或重复传参，如 LOAD,STORE 或 zLOAD,zSTORE；缺省为全部已加载路径，辅助上下文池仍使用全量缓存）",
+        "<clauses>",
+    );
     opts.optopt(
         "",
         "fuzz-control-percent",

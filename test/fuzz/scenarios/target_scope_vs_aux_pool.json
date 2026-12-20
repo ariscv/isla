@@ -1,0 +1,82 @@
+{
+  "name": "target_scope_vs_aux_pool",
+  "kind": "target_scope",
+  "description": "4-clause virtual DAG (zLOAD, zSTORE, zMUL, zADD) with rw-sets & shadow flags: compares scoped payload isolation + full aux pool, full-CPU unscoped baseline, and fail-fast on invalid scope.",
+  "steps": 24,
+  "paths": [
+    {
+      "clause": "zLOAD",
+      "sig": 101,
+      "terminal": "normal",
+      "reads": ["rs1", "mem"],
+      "writes": ["rd"],
+      "shadow_usable": true
+    },
+    {
+      "clause": "zLOAD",
+      "sig": 102,
+      "terminal": "normal",
+      "reads": ["rs1", "mem"],
+      "writes": ["rd"],
+      "shadow_usable": true
+    },
+    {
+      "clause": "zSTORE",
+      "sig": 201,
+      "terminal": "normal",
+      "reads": ["rs1", "rs2"],
+      "writes": ["mem"],
+      "shadow_usable": true
+    },
+    {
+      "clause": "zSTORE",
+      "sig": 202,
+      "terminal": "normal",
+      "reads": ["rs1", "rs2"],
+      "writes": ["mem"],
+      "shadow_usable": true
+    },
+    {
+      "clause": "zMUL",
+      "sig": 301,
+      "terminal": "normal",
+      "reads": ["rs1", "rs2"],
+      "writes": ["rd"],
+      "shadow_usable": true
+    },
+    {
+      "clause": "zADD",
+      "sig": 401,
+      "terminal": "normal",
+      "reads": ["rs1", "rs2"],
+      "writes": ["rd"],
+      "shadow_usable": true
+    }
+  ],
+  "cases": [
+    {
+      "label": "scoped_load_store",
+      "target_scope": ["LOAD", "STORE"],
+      "expect_error": false,
+      "expected_payload_clauses": ["zLOAD", "zSTORE"],
+      "forbidden_payload_clauses": ["zMUL", "zADD"],
+      "expected_aux_pool_clauses": ["zLOAD", "zSTORE", "zMUL", "zADD"],
+      "require_aux_non_target_used": true
+    },
+    {
+      "label": "unscoped_full_cpu",
+      "target_scope": [],
+      "expect_error": false,
+      "expected_payload_clauses": ["zLOAD", "zSTORE", "zMUL", "zADD"],
+      "forbidden_payload_clauses": [],
+      "expected_aux_pool_clauses": ["zLOAD", "zSTORE", "zMUL", "zADD"],
+      "require_aux_non_target_used": false
+    },
+    {
+      "label": "invalid_scope_fail_fast",
+      "target_scope": ["NO_SUCH_OP"],
+      "expect_error": true,
+      "expected_error_substring": "NO_SUCH_OP"
+    }
+  ]
+}

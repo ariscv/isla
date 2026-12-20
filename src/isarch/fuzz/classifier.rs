@@ -121,12 +121,24 @@ fn group_paths_by_clause<T>(
 }
 
 /// 按子句轮转、正常终态优先构造按需 `pre_state` 符号路径队列（纯元数据遍历，零 SMT）。
+#[cfg(test)]
 pub(super) fn order_lazy_seed_paths<B: BV>(paths: &[ResidentPath<B>], class_limit: Option<usize>) -> Vec<usize> {
+    order_lazy_seed_paths_in_scope(paths, class_limit, &super::options::TargetScope::default())
+}
+
+/// 在 `target_scope` 范围内按子句轮转、正常终态优先构造按需 `pre_state` 符号路径队列；
+/// 返回的下标严格指向全量 `paths` 切片中的原始位置。
+pub fn order_lazy_seed_paths_in_scope<B: BV>(
+    paths: &[ResidentPath<B>],
+    class_limit: Option<usize>,
+    target_scope: &super::options::TargetScope,
+) -> Vec<usize> {
     let executable: Vec<(usize, &ResidentPath<B>)> = paths
         .iter()
         .enumerate()
         .filter(|(_, resident)| {
-            !matches!(resident.path.terminal, isla_lib::executor::samples::Terminal::ExecutionError { .. })
+            target_scope.matches_clause(&resident.clause_id)
+                && !matches!(resident.path.terminal, isla_lib::executor::samples::Terminal::ExecutionError { .. })
         })
         .collect();
     if executable.is_empty() {
@@ -791,10 +803,11 @@ pub fn run<B: BV>(
     let options = &session.options;
     let replay = options.difftest.as_ref().map(|d| d.platform.isa());
     let effective_isa = replay.or_else(|| target.sample_isa());
+    paths.sort_by(|a, b| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
+    options.target_scope.validate_against_paths(&paths)?;
     if paths.is_empty() {
         return super::campaign::finish_empty(options, &cache.summary, "no-paths", std::time::Duration::ZERO);
     }
-    paths.sort_by(|a, b| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
     let startup_watchdog =
         options.time_limit_seconds.map(|secs| StartupDeadlineWatchdog::start(Duration::from_secs(secs as u64)));
     let output = &options.output;
@@ -802,12 +815,24 @@ pub fn run<B: BV>(
     let mut lazy_seed_paths = Vec::new();
     let mut generated_initial_corpus = None;
     let mut corpus = if options.corpus.is_some() {
-        session.corpus.clone()
+        let mut loaded = session.corpus.clone();
+        if !options.target_scope.is_empty() {
+            loaded.retain(|sample| {
+                sample.clause_id.is_empty() || options.target_scope.matches_clause(&sample.clause_id)
+            });
+            if loaded.is_empty() {
+                return Err(format!(
+                    "外部 --fuzz-corpus 经 --fuzz-target-scope ({}) 过滤后为空，没有任何目标范围内的父种子",
+                    options.target_scope.display_list()
+                ));
+            }
+        }
+        loaded
     } else if lazy_prestate {
         if cache.loaded.is_none() {
             return Err("没有 --fuzz-corpus 时需要 --path-cache-read 生成初始 corpus".into());
         }
-        lazy_seed_paths = order_lazy_seed_paths(&paths, options.class_limit);
+        lazy_seed_paths = order_lazy_seed_paths_in_scope(&paths, options.class_limit, &options.target_scope);
         if lazy_seed_paths.is_empty() {
             return super::campaign::finish_empty(options, &cache.summary, "no-corpus", std::time::Duration::ZERO);
         }
@@ -818,6 +843,7 @@ pub fn run<B: BV>(
                 "symbolic_seed_paths": lazy_seed_paths.len(),
                 "total_paths": paths.len(),
                 "class_limit": options.class_limit,
+                "target_scope": options.target_scope.specs(),
             })
         );
         cache.stages.record(
@@ -829,6 +855,7 @@ pub fn run<B: BV>(
                 "symbolic_seed_paths": lazy_seed_paths.len(),
                 "total_paths": paths.len(),
                 "class_limit": options.class_limit,
+                "target_scope": options.target_scope.specs(),
             }),
         );
         Vec::new()
@@ -864,10 +891,15 @@ pub fn run<B: BV>(
         let mut exported = 0;
         let mut stopped_by_class_limit = false;
         let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
+        let scoped_refs: Vec<(usize, &ResidentPath<B>)> = paths
+            .iter()
+            .enumerate()
+            .filter(|(_, resident)| options.target_scope.matches_clause(&resident.clause_id))
+            .collect();
         let clause_groups = group_paths_by_clause(
-            &paths,
-            |resident| resident.clause_id.as_str(),
-            |resident| resident.path.terminal == isla_lib::executor::samples::Terminal::Normal,
+            &scoped_refs,
+            |(_, resident)| resident.clause_id.as_str(),
+            |(_, resident)| resident.path.terminal == isla_lib::executor::samples::Terminal::Normal,
         );
         let total_clauses = clause_groups.len();
         'clauses: for (clause_position, (ordered, normal_count)) in clause_groups.into_iter().enumerate() {
@@ -883,7 +915,8 @@ pub fn run<B: BV>(
                 break;
             }
             let mut clause_exported = 0usize;
-            for (position, &path_index) in ordered.iter().enumerate() {
+            for (position, &group_pos) in ordered.iter().enumerate() {
+                let path_index = scoped_refs[group_pos].0;
                 if isla_lib::executor::program_control::stopping() {
                     drop(writer);
                     std::fs::remove_file(&temporary_path).expect("删除已取消的初始 corpus 临时文件失败");
@@ -1067,6 +1100,28 @@ pub fn run<B: BV>(
             return Err(error);
         }
     };
+    if external && !options.target_scope.is_empty() {
+        let mut filtered_corpus = Vec::with_capacity(corpus.len());
+        let mut filtered_rows = Vec::with_capacity(corpus_rows.len());
+        for (sample, row) in corpus.into_iter().zip(corpus_rows.into_iter()) {
+            let in_scope = row
+                .as_ref()
+                .and_then(|r| r["clause_id"].as_str())
+                .map_or_else(|| options.target_scope.matches_clause(&sample.clause_id), |cid| options.target_scope.matches_clause(cid));
+            if in_scope {
+                filtered_corpus.push(sample);
+                filtered_rows.push(row);
+            }
+        }
+        if filtered_corpus.is_empty() {
+            return Err(format!(
+                "外部 --fuzz-corpus 经认证与 --fuzz-target-scope ({}) 过滤后为空，没有任何目标范围内的父种子",
+                options.target_scope.display_list()
+            ));
+        }
+        corpus = filtered_corpus;
+        corpus_rows = filtered_rows;
+    }
     if isolate_chained {
         write_json(&output.join("rejected-chained-sequence.json"), &rejected.into_values().collect::<Vec<_>>());
     }

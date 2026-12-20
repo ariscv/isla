@@ -206,6 +206,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
+        target_scope: super::super::TargetScope::default(),
         control_percent: 0,
         certify_all: false,
         #[cfg(feature = "fuzz-ablation")]
@@ -411,6 +412,7 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
+        target_scope: super::super::TargetScope::default(),
         control_percent: 0,
         certify_all: false,
         #[cfg(feature = "fuzz-ablation")]
@@ -685,6 +687,7 @@ pub(super) fn test_options(output: &Path) -> Options {
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
+        target_scope: super::super::TargetScope::default(),
         control_percent: 0,
         certify_all: false,
         #[cfg(feature = "fuzz-ablation")]
@@ -1025,6 +1028,7 @@ sys.exit(7)
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
+        target_scope: super::super::TargetScope::default(),
         control_percent: 100,
         certify_all,
         #[cfg(feature = "fuzz-ablation")]
@@ -2645,9 +2649,9 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
     let (fb_guided, stats_guided, _) = run_fixture(PathJumpMode::Near75Far25Guided, "path-jump-near75-far25-guided");
     assert_eq!(fb_guided["path_jump"]["mode"], "near75_far25_guided");
     assert_eq!(fb_guided["path_jump"]["visited_paths_total"], 3);
-    assert_eq!(fb_guided["path_jump"]["hscheduler_throttled_pulls"], 47);
-    assert_eq!(stats_guided["dag-jump-test/near_jump"]["total"], 38);
-    assert_eq!(stats_guided["dag-jump-test/far_jump"]["total"], 22);
+    assert_eq!(fb_guided["path_jump"]["hscheduler_throttled_pulls"], 49);
+    assert_eq!(stats_guided["dag-jump-test/near_jump"]["total"], 36);
+    assert_eq!(stats_guided["dag-jump-test/far_jump"]["total"], 24);
 }
 
 #[test]
@@ -2778,9 +2782,18 @@ fn ensure_class_grows_vector_gain_and_round_tracking_in_lockstep() {
     let mut gain = [0.0; CORE_SUBSPACE_COUNT];
     gain[UarchSubspace::MmuPtwPmp as usize] = 4.0;
     state.record_class_vector_gain(idx, &gain, false);
-    state.update_scores(&[c0]);
+    state.update_scores(&[c0.clone()]);
     let scores = &state.weighted.as_ref().unwrap().scores;
     assert_eq!(scores.len(), 2);
+    // 未完成过尝试的冷门类 c0 绝不施加停滞衰减（decay == 1.0）。
+    assert_eq!(scores.as_slice(), &[1.0, 1.0 + 3.0_f64.ln()]);
+    // 一旦 c0 首次尝试完成回传（锚定 last_vector_gain_round=3），再经过 3 轮无新增益后正常衰减。
+    state.record_class_attempt_completed(0);
+    assert_eq!(state.last_vector_gain_round[0], 3);
+    state.rounds.completed = 6;
+    state.record_class_vector_gain(idx, &[0.0; CORE_SUBSPACE_COUNT], true);
+    state.update_scores(&[c0]);
+    let scores = &state.weighted.as_ref().unwrap().scores;
     assert_eq!(scores.as_slice(), &[(-0.75_f64).exp(), 1.0 + 3.0_f64.ln()]);
     let sibling = ClassIdentity { guard_vector: "1".into(), ..state.classes[0].clone() };
     assert_eq!(state.ensure_class(&sibling), (2, true));
@@ -3549,6 +3562,7 @@ fn campaign_lazy_prestate_zero_startup_smt_concurrent_producers_admit_corpus_and
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
+        target_scope: super::super::TargetScope::default(),
         control_percent: 0,
         certify_all: false,
         #[cfg(feature = "fuzz-ablation")]
@@ -3748,6 +3762,7 @@ fn campaign_lazy_prestate_with_control_percent_terminates_without_deadlock() {
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
+        target_scope: super::super::TargetScope::default(),
         control_percent: 50,
         certify_all: false,
         #[cfg(feature = "fuzz-ablation")]
@@ -3900,6 +3915,7 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
+        target_scope: super::super::TargetScope::default(),
         control_percent: 0,
         certify_all: false,
         #[cfg(feature = "fuzz-ablation")]
@@ -4244,6 +4260,7 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
+        target_scope: super::super::TargetScope::default(),
         control_percent: 0,
         certify_all: false,
         #[cfg(feature = "fuzz-ablation")]
@@ -4453,6 +4470,7 @@ fn campaign_lazy_prestate_retries_deferred_once_and_stops_without_loop() {
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
+        target_scope: super::super::TargetScope::default(),
         control_percent: 0,
         certify_all: false,
         #[cfg(feature = "fuzz-ablation")]
@@ -4783,4 +4801,349 @@ sys.exit(7)
     assert_eq!(stop_json["auto_balance"], timing["auto_balance"]);
     let _ = std::fs::remove_file(control_file);
     std::fs::remove_dir_all(output).unwrap();
+}
+
+#[test]
+fn unscheduled_class_decay_is_one_and_scheduled_stagnant_decays() {
+    use crate::isarch::fuzz::{FeedbackMode, UarchSubspace};
+    let c0 = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "zLOAD".into(),
+        path_signature: 1,
+        guard_vector: "0".into(),
+    };
+    let c1 = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "zSTORE".into(),
+        path_signature: 2,
+        guard_vector: "0".into(),
+    };
+    let e0 = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "seed:0".into(),
+        "initial",
+        ShadowSlots::Unreplayable,
+        true,
+    );
+    let e1 = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "seed:1".into(),
+        "initial",
+        ShadowSlots::Unreplayable,
+        true,
+    );
+    let fb = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
+    let mut state = Schedule::new(vec![vec![e0], vec![e1]], fb, true, Instant::now());
+    let directory = Directory {
+        classes: BTreeMap::from([(c0.clone(), (0, 0)), (c1.clone(), (1, 1))]),
+        entries: BTreeMap::new(),
+    };
+    state.init_classes(&[c0.clone(), c1.clone()], &directory);
+
+    // 1. 全局已跑满 20 轮：c0 从未调度，decay 必须为 1.0。
+    state.rounds.completed = 20;
+    assert_eq!(state.compute_class_score(0, &c0), 1.0, "从未被调度的类 decay 必须为 1.0，绝不能误罚为 0.25");
+
+    // 2. 回归 P0-1/P1-1：c0 首次派发且 item.selections 已自增、weighted.scheduled(0) 已调用，
+    //    同时并发线程将 rounds.completed 推进到 30，但 c0 首跑结果尚未回传 -> decay 仍恒为 1.0。
+    state.entries[0][0].selections += 1;
+    state.weighted.as_mut().unwrap().scheduled(0);
+    state.rounds.completed = 30;
+    assert_eq!(state.class_completed_attempts[0], 0);
+    assert_eq!(
+        state.compute_class_score(0, &c0),
+        1.0,
+        "首次派发在途（尚未完成结果回传）时绝不能被提前衰减"
+    );
+
+    // 3. 首次结果在第 30 轮完成回传且无增益：锚定 last_vector_gain_round = 30，当轮 decay 仍为 1.0。
+    state.record_class_attempt_completed(0);
+    assert_eq!(state.class_completed_attempts[0], 1);
+    assert_eq!(state.last_vector_gain_round[0], 30);
+    assert_eq!(state.compute_class_score(0, &c0), 1.0);
+
+    // 4. 完成后再推进 4 轮无增益 -> 正常衰减 exp(-1.0)；推进 10 轮 -> 衰减至 0.25 下限。
+    state.rounds.completed = 34;
+    assert!((state.compute_class_score(0, &c0) - (-1.0_f64).exp()).abs() < 1e-12);
+    state.rounds.completed = 40;
+    assert_eq!(state.compute_class_score(0, &c0), 0.25, "已完成尝试且长期停滞的类应正常衰减至 0.25");
+
+    // 5. 当 c0 在第 40 轮获得向量增益后，衰减立即复位为 1.0 且分数升高。
+    let mut gain = [0.0; CORE_SUBSPACE_COUNT];
+    gain[UarchSubspace::MmuPtwPmp as usize] = 2.0;
+    state.record_class_vector_gain(0, &gain, false);
+    let score_recovered = state.compute_class_score(0, &c0);
+    assert!(score_recovered > 1.0, "获得新增益后衰减应清零，实际分数={score_recovered}");
+}
+
+#[test]
+fn in_place_resume_with_narrower_target_scope_never_reuses_filtered_sample_ids() {
+    use crate::isarch::fuzz::io;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let source_dir = std::env::temp_dir().join(format!("isla-scope-resume-src-{nonce}"));
+    let import_dir = std::env::temp_dir().join(format!("isla-scope-resume-dst-{nonce}"));
+    std::fs::create_dir_all(&source_dir).unwrap();
+    std::fs::create_dir_all(&import_dir).unwrap();
+
+    let mut s_load = super::super::tests::example_sample();
+    s_load.sample_id = 0;
+    s_load.clause_id = "zLOAD".into();
+    let mut s_mul = super::super::tests::example_sample();
+    s_mul.sample_id = 42;
+    s_mul.clause_id = "zMUL".into();
+
+    // 磁盘 corpus.jsonl 含 0(zLOAD) 与 42(zMUL)，而 ledger.jsonl 尚无 42。
+    io::write_lines(&source_dir.join("corpus.jsonl"), &[s_load.clone(), s_mul.clone()]);
+    io::write_lines(
+        &source_dir.join("corpus-added.jsonl"),
+        &[
+            json!({"sample_id": 0, "origin": "novel", "input_id": "novel:0"}),
+            json!({"sample_id": 42, "origin": "novel", "input_id": "novel:42"}),
+        ],
+    );
+
+    // 1. 模拟原地 --resume 叠加更窄 --fuzz-target-scope LOAD（内存中仅保留 s_load）。
+    let filtered_corpus = vec![s_load.clone()];
+    let next_id = super::super::report::next_sample_id(
+        &source_dir,
+        &source_dir.join("difftest"),
+        &filtered_corpus,
+        None,
+    );
+    assert_eq!(next_id, 43, "原地续跑叠加更窄 scope 绝不能复用被过滤掉的磁盘 sample_id=42");
+
+    // 2. 模拟跨目录导入（resume = false）：新目录 corpus-added.jsonl 仅保留过滤后样本 0，
+    //    且 history_max 仍记录源目录最大 sample_id=42。
+    let id_load = ClassIdentity {
+        scenario_config_id: "场景".into(),
+        clause_id: "zLOAD".into(),
+        path_signature: 123,
+        guard_vector: String::new(),
+    };
+    let directory = Directory {
+        entries: BTreeMap::from([(0u64, id_load.clone())]),
+        classes: BTreeMap::from([(id_load.clone(), (0, 0))]),
+    };
+    let options = test_options(&import_dir);
+    let selection = FeedbackSelection::None;
+    let feedback = FeedbackState::with_mode(&selection, super::super::FeedbackMode::Scalar);
+    let (_writer, _state, history_max) = CampaignOutput::open(
+        &options,
+        None,
+        &directory,
+        &filtered_corpus,
+        &[id_load],
+        feedback,
+        &selection,
+        (Some(source_dir.as_path()), false),
+        Instant::now(),
+        false,
+    );
+    assert_eq!(history_max, Some(42));
+    let imported_admissions: Vec<Value> = io::read_lines(&import_dir.join("corpus-added.jsonl")).collect();
+    assert_eq!(imported_admissions.len(), 1);
+    assert_eq!(imported_admissions[0]["sample_id"], 0);
+
+    let _ = std::fs::remove_dir_all(&source_dir);
+    let _ = std::fs::remove_dir_all(&import_dir);
+}
+
+#[test]
+fn combined_score_multiplier_is_bounded_and_scheduler_never_starves_after_grow() {
+    use crate::isarch::fuzz::FeedbackMode;
+    // 1. 验证合成反馈倍率严格钳制在 [0.25, 16.0]，防止极端热类产生 200-300x 马太效应。
+    let hot = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "zSTORE".into(),
+        path_signature: 10,
+        guard_vector: "0".into(),
+    };
+    let cold = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "zLOAD".into(),
+        path_signature: 11,
+        guard_vector: "0".into(),
+    };
+    let mut hot_entry = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "seed:hot".into(),
+        "initial",
+        ShadowSlots::FlushSlots(super::super::FlushSlots {
+            fallthrough: true,
+            untaken_target: false,
+            is_sync_trap: false,
+        }),
+        true,
+    );
+    hot_entry.children_new_disagreements = 500;
+    hot_entry.children_vector_gain = [1000.0; CORE_SUBSPACE_COUNT];
+    let cold_entry = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "seed:cold".into(),
+        "initial",
+        ShadowSlots::Unreplayable,
+        true,
+    );
+    let fb = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
+    let mut state = Schedule::new(vec![vec![hot_entry], vec![cold_entry]], fb, true, Instant::now());
+    let directory = Directory {
+        classes: BTreeMap::from([(hot.clone(), (0, 0)), (cold.clone(), (1, 1))]),
+        entries: BTreeMap::new(),
+    };
+    state.init_classes(&[hot.clone(), cold.clone()], &directory);
+    state.shadow_enabled = true;
+    state.dead_enabled = true;
+    state.entries[0][0].configure_shadow(true, 0, None);
+    state.class_vector_gain[0] = [10_000.0; CORE_SUBSPACE_COUNT];
+    let hot_score = state.compute_class_score(0, &hot);
+    let cold_score = state.compute_class_score(1, &cold);
+    assert!(
+        hot_score <= COMBINED_FEEDBACK_MULT_MAX + 1e-9,
+        "热类合成倍率必须有上界 {COMBINED_FEEDBACK_MULT_MAX}，实际={hot_score}"
+    );
+    assert_eq!(cold_score, 1.0, "未调度冷类不应被误罚");
+    assert!(hot_score / cold_score <= COMBINED_FEEDBACK_MULT_MAX + 1e-9);
+
+    // 2. 验证动态 grow() 扩类数百次后，FeedbackScheduler 仍保持缓存同步且所有初始冷类均被调度（无一饿死）。
+    let assert_matches_full_sort = |scheduler: &FeedbackScheduler| {
+        let mut expected: Vec<usize> = (0..scheduler.counts.len()).collect();
+        expected.sort_by(|&a, &b| scheduler.cmp_classes(a, b));
+        assert_eq!(scheduler.order(), expected);
+    };
+
+    let initial_len = 12;
+    let mut initial_scores = vec![1.0; initial_len];
+    initial_scores[0] = 1000.0;
+    initial_scores[1] = 1000.0;
+    let mut scheduler = FeedbackScheduler::new(initial_scores);
+    assert_matches_full_sort(&scheduler);
+
+    for step in 0..250 {
+        if step < 150 {
+            // 每步动态新增 2 个高分新类，总计扩充 300 个动态类（总类数达到 312）。
+            scheduler.grow(16.0);
+            scheduler.grow(16.0);
+            assert_matches_full_sort(&scheduler);
+        }
+        let next = scheduler.order()[0];
+        scheduler.scheduled(next);
+        assert_matches_full_sort(&scheduler);
+    }
+    assert_eq!(scheduler.counts.len(), initial_len + 300);
+    assert_eq!(
+        scheduler.initial_overdue_window(),
+        64,
+        "动态扩类 300 次后初始类过期窗口应锚定在 64，而非膨胀到 2*312=624"
+    );
+    for cold_idx in 2..initial_len {
+        assert!(
+            scheduler.counts[cold_idx] >= 1,
+            "初始冷门类 {cold_idx} 在 250 步调度后仍被饿死（counts == 0）"
+        );
+    }
+}
+
+#[test]
+fn target_scope_separates_payload_from_full_auxiliary_context_pool() {
+    use crate::isarch::fuzz::{
+        classifier::order_lazy_seed_paths_in_scope,
+        path_jump::{DagCatalog, PathJumpStep},
+        TargetScope,
+    };
+    use isla_lib::{
+        executor::samples::{SamplePath, Terminal},
+        smt::{checkpoint, Config, Context, Solver},
+    };
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::for_model());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let cp = checkpoint(&mut solver);
+
+    let make_path = |clause_id: &str, signature: u64, terminal: Terminal| -> ResidentPath<B64> {
+        ResidentPath {
+            coverage: Default::default(),
+            clause_id: clause_id.to_owned(),
+            signature,
+            checkpoint: cp.clone(),
+            path: SamplePath {
+                terminal,
+                pre: Default::default(),
+                post: Default::default(),
+                result: isla_lib::ir::Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        }
+    };
+
+    let paths = vec![
+        make_path("zFADD", 1, Terminal::Normal),
+        make_path("zLOAD", 2, Terminal::Normal),
+        make_path("zLOAD", 3, Terminal::ExecutionError { message: "err".into(), location: String::new() }),
+        make_path("zMUL", 4, Terminal::Normal),
+        make_path("zSTORE", 5, Terminal::Normal),
+        make_path("zSTORE", 6, Terminal::Normal),
+        make_path("zSUBW", 7, Terminal::Normal),
+    ];
+
+    let scope = TargetScope::from_specs(["LOAD", "zSTORE"]).unwrap();
+    scope.validate_against_paths(&paths).unwrap();
+
+    // 1. 全量路径池仍保留全部 7 条路径供辅助上下文（ShadowCatalog）使用。
+    assert_eq!(paths.len(), 7);
+
+    // 2. DagCatalog 保持与全量 paths 严格 1:1 下标映射，但 executable_indices/by_clause 仅含目标范围。
+    let dag = DagCatalog::from_paths_with_scope(&paths, &scope);
+    assert_eq!(dag.paths.len(), paths.len());
+    assert_eq!(dag.by_key.len(), paths.len());
+    for (idx, meta) in dag.paths.iter().enumerate() {
+        assert_eq!(meta.path_index, idx);
+        assert_eq!(dag.path_index(&paths[idx].clause_id, paths[idx].signature), Some(idx));
+    }
+    assert_eq!(dag.executable_indices, vec![1, 4, 5]);
+    for &idx in &dag.executable_indices {
+        assert!(
+            scope.matches_clause(&paths[idx].clause_id),
+            "executable_indices 泄漏了辅助路径 {}",
+            paths[idx].clause_id
+        );
+    }
+    assert!(dag.by_clause.keys().all(|cid| scope.matches_clause(cid)));
+
+    // 3. plan_near_jump 与 plan_far_jump 绝不跳转到辅助路径（zFADD/zMUL/zSUBW）。
+    let parent = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "zLOAD".into(),
+        path_signature: 2,
+        guard_vector: String::new(),
+    };
+    let path_hits = vec![0usize; paths.len()];
+    let path_exhausted: Vec<bool> = dag.paths.iter().map(|m| !m.executable).collect();
+    let empty_set = BTreeSet::new();
+    for seed in 0..16u64 {
+        let mut rng = crate::isarch::fuzz::random_stream(seed, "scope-test", seed);
+        let near_steps = dag.plan_near_jump(&parent, &path_hits, &path_exhausted, &empty_set, &empty_set, &mut rng);
+        let far_steps = dag.plan_far_jump(&parent, &path_hits, &path_exhausted, &empty_set, &mut rng);
+        assert!(!near_steps.is_empty());
+        assert!(!far_steps.is_empty());
+        for step in near_steps.into_iter().chain(far_steps) {
+            let pidx = match step {
+                PathJumpStep::SamePathGuardFlip { path_index, .. }
+                | PathJumpStep::CrossResidentPath { path_index, .. } => path_index,
+            };
+            assert!(
+                scope.matches_clause(&paths[pidx].clause_id),
+                "path_jump 越界跳到了辅助路径 {} (idx={pidx})",
+                paths[pidx].clause_id
+            );
+        }
+    }
+
+    // 4. lazy_seed_paths 仅产出目标范围内的可执行路径下标，且严格指向全量 paths 位置。
+    let lazy_seeds = order_lazy_seed_paths_in_scope(&paths, None, &scope);
+    assert_eq!(lazy_seeds, vec![1, 4, 5]);
+    assert!(lazy_seeds.iter().all(|&idx| scope.matches_clause(&paths[idx].clause_id)));
 }
