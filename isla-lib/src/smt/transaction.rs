@@ -97,7 +97,9 @@ pub struct SolverTransaction {
 
 /// 同一最外层汇合组的已提交条件事件和周期。
 pub(crate) struct RegionGroupEffects<B> {
-    events: Vec<(Option<Arc<EventGuard>>, Event<B>)>,
+    projected: Option<Arc<error_snapshot::Segment<B>>>,
+    guards: Vec<Option<Arc<EventGuard>>>,
+    prefix_depth: usize,
     cycles: i128,
 }
 
@@ -105,7 +107,7 @@ pub(crate) struct RegionGroupEffects<B> {
 pub(super) struct CommittedEvents<B> {
     start: usize,
     guards: Vec<Option<Arc<EventGuard>>>,
-    detached: Option<Vec<Event<B>>>,
+    detached: Option<Arc<error_snapshot::Segment<B>>>,
     owned: OnceCell<Vec<(Option<Exp<Sym>>, Event<B>)>>,
 }
 
@@ -680,6 +682,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub fn commit_transaction(&mut self) {
+        self.finish_transaction(false);
+    }
+
+    fn finish_transaction(&mut self, split_groups: bool) {
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::EventBuffer,
         );
@@ -775,17 +781,26 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let start = self.trace.head.len();
             let guards = std::mem::take(&mut self.transaction_event_guards);
             assert_eq!(guards.len(), events.len());
-            self.trace
-                .record_event_guards(start, guards.iter().map(Option::as_ref).zip(events.iter().map(Arc::as_ref)));
-            self.trace.head.extend(events.drain(..).map(Arc::unwrap_or_clone));
-            self.trace.memory_events += memory_events;
+            if split_groups {
+                // 汇合组各自持有可见事件。保留完整提交视图，但不把它发布到随后要共用的入口迹。
+                let detached = error_snapshot::SnapshotBlocks::freeze_all(&events);
+                self.committed_transaction_events = CommittedEvents { guards, detached, ..CommittedEvents::default() };
+                self.trace.checkpoint(self.next_var);
+                self.last_committed_transaction = None;
+                events.clear();
+            } else {
+                self.trace
+                    .record_event_guards(start, guards.iter().map(Option::as_ref).zip(events.iter().map(Arc::as_ref)));
+                self.trace.head.extend(events.drain(..).map(Arc::unwrap_or_clone));
+                self.trace.memory_events += memory_events;
+                self.committed_transaction_events = CommittedEvents { start, guards, ..CommittedEvents::default() };
+                self.index_published_suffix(start);
+                self.last_committed_transaction = Some((savepoint.token, self.trace.head.len()));
+            }
             self.transaction_events = events;
-            self.committed_transaction_events = CommittedEvents { start, guards, ..CommittedEvents::default() };
             if let Some(footprint) = &mut self.transaction_footprint {
                 footprint.clear();
             }
-            self.index_published_suffix(start);
-            self.last_committed_transaction = Some((savepoint.token, self.trace.head.len()));
             self.logical_arms.clear();
             self.rebase_deferred_assertions(0);
             self.call_memo.commit_outermost();
@@ -806,21 +821,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return None;
         }
         assert!(!savepoint.order_register_reads && savepoint.guard.is_none(), "组迹从无条件区域入口分离");
-        let prefix = savepoint.token.head_len;
         let groups = arms.iter().map(|arm| self.project_logical_arm(*arm, stats)).collect();
-        let pre_commit_memory_events = self.trace.memory_events;
-        self.commit_transaction();
-        self.remove_published_suffix(prefix);
-        // 主迹即将放弃整个发布后缀，直接移交事件以保留提交快照。
-        let committed = &mut self.committed_transaction_events;
-        assert_eq!(committed.range(), prefix..self.trace.head.len());
-        committed.detached = Some(self.trace.head.drain(prefix..).collect());
-        self.trace.memory_events = pre_commit_memory_events;
-        committed.start = 0;
-        self.trace.event_guards.retain(|(index, _)| *index < prefix);
-        self.trace.checkpoint(self.next_var);
-        self.last_committed_transaction = None;
-        self.rebase_deferred_assertions(0);
+        self.finish_transaction(true);
         Some(groups)
     }
 
@@ -830,29 +832,33 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         stats: &crate::executor::stats::ExecutionStats,
     ) -> RegionGroupEffects<B> {
         let mut scan = stats.measure_merge_scan(crate::executor::stats::merge_scan::Kind::GroupTrace);
-        let mut events = Vec::new();
-        assert_eq!(self.transaction_events.len(), self.transaction_event_guards.len());
-        let mut cycles = self.savepoints.first().expect("投影必须处于区域事务中").cycles;
+        use error_snapshot::BLOCK;
+        let root = self.savepoints.first().expect("投影必须处于区域事务中");
+        let mut cycles = root.cycles;
+        let len = self.transaction_events.len();
+        assert_eq!(len, self.transaction_event_guards.len());
+        let mut masks = vec![0u64; len.div_ceil(BLOCK)];
+        let mut guards = Vec::with_capacity(len);
         let (mut reads, inspected) = self.project_register_reads(Some(arm), None);
-        scan.items = inspected + self.transaction_events.len();
-        for (index, ((event, guard), (selected, owner))) in self
-            .transaction_events
-            .iter()
-            .map(Arc::as_ref)
-            .zip(&self.transaction_event_guards)
-            .zip(self.logical_arms.group_owners(Some(arm)))
-            .enumerate()
-        {
+        scan.items = inspected + len;
+        let owners = self.logical_arms.group_owners(Some(arm));
+        assert_eq!(owners.len(), len);
+        for (index, (selected, owner)) in owners.enumerate() {
             cycles += i128::from(selected && owner.cycle);
-            if owner.register_read.is_some() {
-                if let Some(condition) = reads.remove(&index) {
-                    events.push((condition, event.clone()));
-                }
+            let guard = if owner.register_read.is_some() {
+                let Some(condition) = reads.remove(&index) else { continue };
+                condition
             } else if selected || owner.is_smt() {
-                events.push((guard.clone(), event.clone()));
-            }
+                self.transaction_event_guards[index].clone()
+            } else {
+                continue;
+            };
+            masks[index / BLOCK] |= 1 << (index % BLOCK);
+            guards.push(guard);
         }
-        RegionGroupEffects { events, cycles }
+        assert!(reads.is_empty());
+        let projected = root.arm_error_blocks.borrow_mut().project(&self.transaction_events, &masks);
+        RegionGroupEffects { projected, guards, cycles, prefix_depth: self.trace.checkpoints + 1 }
     }
 
     pub(crate) fn add_region_register_read(&mut self, event: Event<B>, occurrence: usize) {
@@ -1134,18 +1140,33 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.clear_call_memo();
         self.remove_published_suffix(0);
         self.trace.event_guards.clear();
-        self.trace.record_event_guards(0, effects.events.iter().map(|(guard, event)| (guard.as_ref(), event)));
-        let mut memory_events = 0;
-        let (guards, head) = effects
-            .events
-            .into_iter()
-            .inspect(|(_, event)| memory_events += usize::from(event.is_memory_read_or_write()))
-            .unzip();
-        self.trace.memory_events = self.trace.memory_events - self.trace.unsealed_head_memory_events() + memory_events;
-        self.trace.head = head;
-        self.index_published_suffix(0);
-        self.committed_transaction_events = CommittedEvents { guards, ..CommittedEvents::default() };
-        self.cycles = effects.cycles;
+        self.trace.memory_events -= self.trace.unsealed_head_memory_events();
+        self.trace.head.clear();
+        // 组迹单独封存，随后新事件仍从空的可写头开始。切组时撤去上一组，保留入口属性改写。
+        if self.trace.checkpoints != effects.prefix_depth {
+            assert_eq!(self.trace.checkpoints, effects.prefix_depth + 1, "汇合组必须共用同一入口");
+            let previous = self.trace.tail.as_ref().as_ref().unwrap();
+            if let Some(prefix) = &mut self.finite_prefix {
+                prefix.remove_suffix(previous.checkpoints, &previous.head_events().collect::<Vec<_>>(), 0);
+            }
+            self.trace.set_tail(previous.tail.clone());
+            self.trace.checkpoints -= 1;
+        }
+        let RegionGroupEffects { projected, guards, cycles, .. } = effects;
+        assert_eq!(projected.as_ref().map_or(0, |s| s.len), guards.len());
+        self.trace
+            .record_event_guards(0, guards.iter().map(Option::as_ref).zip(projected.iter().flat_map(|s| s.iter())));
+        self.trace.set_projected(projected.clone());
+        if let Some(prefix) = &mut self.finite_prefix {
+            let trace = finite_domain::TraceEvents::new(&self.trace);
+            for (offset, event) in self.trace.head_events().enumerate() {
+                prefix.push(self.trace.checkpoints, offset, event, &trace, &[], None);
+            }
+        }
+        self.trace.checkpoint(self.next_var);
+        self.committed_transaction_events =
+            CommittedEvents { guards, detached: projected, ..CommittedEvents::default() };
+        self.cycles = cycles;
     }
 
     pub(crate) fn region_group_checkpoint(&self) -> Checkpoint<B> {
@@ -1216,9 +1237,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     ) -> impl Iterator<Item = (Option<&Exp<Sym>>, &Event<B>)> {
         let committed = &self.committed_transaction_events;
         let owned = committed.owned.get();
-        let head = owned
-            .is_none()
-            .then(|| committed.detached.as_deref().unwrap_or_else(|| &self.trace.head[committed.range()]));
+        let head = owned.is_none().then(|| {
+            self.trace.head[committed.range()]
+                .iter()
+                .chain(committed.detached.iter().flat_map(|segment| segment.iter()))
+        });
         committed
             .guards
             .iter()
@@ -1242,7 +1265,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if committed.owned.get().is_some() {
                 committed.guards = Vec::new();
             } else {
-                committed.detached = Some(self.trace.head[committed.range()].to_vec());
+                let events: Vec<_> = self.trace.head[committed.range()].iter().cloned().map(Arc::new).collect();
+                committed.detached = error_snapshot::SnapshotBlocks::freeze_all(&events);
             }
         }
         committed.start = 0;
@@ -1613,9 +1637,11 @@ impl<B: BV> Solver<'_, B> {
                 .flatten()
                 .map(|guard| guard.heap_bytes(seen))
                 .sum::<usize>()
-            + self.committed_transaction_events.detached.as_ref().map_or(0, |events| {
-                events.capacity() * size_of::<Event<B>>() + events.iter().map(event_heap_bytes).sum::<usize>()
-            })
+            + self
+                .committed_transaction_events
+                .detached
+                .as_ref()
+                .map_or(0, |events| error_snapshot::Segment::estimated_bytes(events, seen))
             + self.committed_transaction_events.owned.get().map_or(0, |events| {
                 events.capacity() * size_of::<(Option<Exp<Sym>>, Event<B>)>()
                     + events

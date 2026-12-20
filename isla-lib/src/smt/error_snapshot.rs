@@ -1,4 +1,4 @@
-//! 一个根事务内，按事件缓冲的位置冻结不可变分段。错误叶只引用本臂可见的位置。
+//! 一个根事务内，按事件缓冲的位置冻结不可变分段。错误叶和汇合组只引用各自可见的位置。
 use super::{arm_replay::TraceHeadReplayCache, Event, BV};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -275,6 +275,10 @@ impl<B> Default for SnapshotBlocks<B> {
 }
 
 impl<B: BV> SnapshotBlocks<B> {
+    pub(super) fn freeze_all(events: &[Arc<Event<B>>]) -> Option<Arc<Segment<B>>> {
+        Self::default().project(events, &vec![u64::MAX; events.len().div_ceil(BLOCK)])
+    }
+
     /// 保留改写点前面的槽位。被截短的最后一段仍引用原数组，旧叶不受影响。
     pub(super) fn truncate(&mut self, start: usize) {
         if self.0.last().is_none_or(|block| block.end <= start) {

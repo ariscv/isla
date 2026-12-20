@@ -3659,3 +3659,53 @@ fn constraint_dag_keeps_active_guard_after_compact_stable_prefix() {
     solver.rollback_transaction(arm);
     assert_eq!(solver.check_sat_with(&Not(Box::new(Var(guard))), info), Sat);
 }
+
+#[test]
+fn group_projection_shares_definitions_and_isolates_rebindings() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let bits = |n| Bits64(B64::new(n, 16));
+    let input = solver.define_const(bits(1), loc);
+    solver.start_transaction();
+    let left = solver.new_logical_arm(None);
+    let right = solver.new_logical_arm(None);
+    let mut last = input;
+    for _ in 0..130 {
+        last = solver.define_const(Bvadd(Box::new(Var(last)), Box::new(bits(1))), loc);
+    }
+    let tx = solver.start_transaction();
+    solver.add(DefineConst(input, bits(42)));
+    solver.add_event(Event::Instr(Val::I64(99)));
+    solver.rollback_transaction(tx);
+    solver.add(DefineConst(input, bits(7)));
+    solver.with_logical_arm(left, |s| s.add_event(Event::Instr(Val::I64(10))));
+    solver.with_logical_arm(right, |s| s.add_event(Event::Instr(Val::I64(20))));
+    let before = smtlib::EXP_CLONES.get();
+    let groups =
+        solver.commit_region_groups(&[left, right], &crate::executor::stats::ExecutionStats::new(false)).unwrap();
+    let mut points = Vec::new();
+    for group in groups {
+        solver.select_region_group(group);
+        points.push(solver.region_group_checkpoint());
+    }
+    assert_eq!(smtlib::EXP_CLONES.get() - before, 0, "投影和检查点不得深拷贝公共定义");
+    let mut addresses = Vec::new();
+    for (point, expected) in points.iter().zip([10, 20]) {
+        let trace = point.trace().as_ref().unwrap();
+        let instructions: Vec<_> = trace
+            .events_rev()
+            .filter_map(|event| match event {
+                Event::Instr(Val::I64(n)) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(instructions, [expected]);
+        addresses.push(trace.events_rev().find(|e| e.defines() == Some(last)).unwrap() as *const _);
+        let mut replay = Solver::from_checkpoint(&ctx, point.clone());
+        assert_eq!(replay.structural_i128(input), Some(7));
+        assert_eq!(replay.structural_i128(last), Some(131));
+    }
+    assert_eq!(addresses[0], addresses[1]);
+}

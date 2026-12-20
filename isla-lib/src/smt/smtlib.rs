@@ -809,8 +809,15 @@ impl<V> Exp<V> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static EXP_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<V: Clone> Clone for Exp<V> {
     fn clone(&self) -> Self {
+        #[cfg(test)]
+        EXP_CLONES.set(EXP_CLONES.get() + 1);
         self.try_fold(|node, args| node.rebuild(args, &mut |v| Ok::<_, std::convert::Infallible>(Exp::Var(v.clone()))))
             .unwrap()
     }
