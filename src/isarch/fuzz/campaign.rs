@@ -1981,29 +1981,28 @@ pub(super) fn run<B: BV>(
         }
         struct ProduceWorkTimer<'a> {
             started: Instant,
-            acc: &'a mut Duration,
+            auto_balancer: Option<&'a AutoBalancer>,
             finished: bool,
         }
         impl Drop for ProduceWorkTimer<'_> {
             fn drop(&mut self) {
                 if !self.finished {
-                    *self.acc += self.started.elapsed();
+                    if let Some(balancer) = self.auto_balancer {
+                        balancer.record_produce_waste(self.started.elapsed());
+                    }
                 }
             }
         }
         impl ProduceWorkTimer<'_> {
-            fn finish_and_take(mut self) -> Duration {
+            fn finish(mut self) -> Duration {
                 self.finished = true;
-                let total = *self.acc + self.started.elapsed();
-                *self.acc = Duration::ZERO;
-                total
+                self.started.elapsed()
             }
         }
         let produce = move |prepared_tx: Sender<Submission>| {
             let guard = CampaignStopGuard::new(schedule, "producer-panic");
             let _checks = program_control::CheckScope::enter(program_checks);
             let mut preparation = Preparation::default();
-            let mut produce_work_elapsed = Duration::ZERO;
             let producer_gate = auto_balancer.map(AutoBalancer::producer_gate);
             loop {
                 if schedule.producer_stop.requested() || difftest::cancelled_requested() {
@@ -2033,7 +2032,7 @@ pub(super) fn run<B: BV>(
                         scan(sample, mode)
                     };
                     let submit_prepared = |submission: Submission, work_timer: ProduceWorkTimer<'_>| -> bool {
-                        let elapsed = work_timer.finish_and_take();
+                        let elapsed = work_timer.finish();
                         if !send_prepared(&prepared_tx, submission, schedule) {
                             return false;
                         }
@@ -2729,11 +2728,7 @@ pub(super) fn run<B: BV>(
                                 state = schedule.changed.wait(state).unwrap();
                             }
                         };
-                        let work_timer = ProduceWorkTimer {
-                            started: Instant::now(),
-                            acc: &mut produce_work_elapsed,
-                            finished: false,
-                        };
+                        let work_timer = ProduceWorkTimer { started: Instant::now(), auto_balancer, finished: false };
                         if let Scheduled::Shadow {
                             mut job,
                             slots,
