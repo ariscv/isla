@@ -124,23 +124,67 @@ fn pma_regions_list_value<B: BV>(
     if struct_def.len() != 4 {
         return Err("IR PMA_Region record 缺少字段或包含未知字段".to_string());
     }
-    let mut items = Vec::with_capacity(regions.len());
+    struct PmaEntry<B> {
+        base: u64,
+        size_value: Val<B>,
+        concrete_size: Option<u64>,
+        forbidden: bool,
+        attributes: PmaAttributes,
+    }
+    let mut entries: Vec<PmaEntry<B>> = Vec::with_capacity(regions.len());
     for (region, size_value) in regions.iter().zip(size_values) {
+        let concrete_size = match region.size {
+            PmaSize::Concrete(size) => Some(size),
+            PmaSize::Symbolic { .. } => None,
+        };
+        // 连续相邻的具体大小 forbidden 区域共享完全相同的全放行属性，合并为单条 zpma_regions 条目，
+        // 减少 Sail 遍历 PMA 列表时的无效分支拆裂，同时保持 zpmaCheck 语义 100% 等价。
+        if region.forbidden {
+            if let (Some(cur_size), Some(prev)) = (concrete_size, entries.last_mut()) {
+                if prev.forbidden {
+                    if let Some(prev_size) = prev.concrete_size {
+                        let merged_base = if region.base.checked_add(cur_size) == Some(prev.base) {
+                            Some(region.base)
+                        } else if prev.base.checked_add(prev_size) == Some(region.base) {
+                            Some(prev.base)
+                        } else {
+                            None
+                        };
+                        if let (Some(base), Some(total_size)) = (merged_base, prev_size.checked_add(cur_size)) {
+                            prev.base = base;
+                            prev.concrete_size = Some(total_size);
+                            prev.size_value = Val::Bits(B::new(total_size, 64));
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
         // 凡 forbidden（含 attr="forbidden"/"excluded" 与 backing="denied"），在 zpma_regions 侧一律注入
         // 全放行属性，确保 zpmaCheck 不抢先产生 Access/Alignment Fault，交由 SeqMemory 的 Region::Excluded
         // 立即判死为 UNSAT。
-        let effective_attributes =
+        let attributes =
             if region.forbidden { PmaAttributes::permissive_for_excluded() } else { region.attributes.clone() };
+        entries.push(PmaEntry {
+            base: region.base,
+            size_value: size_value.clone(),
+            concrete_size,
+            forbidden: region.forbidden,
+            attributes,
+        });
+    }
+    let mut items = Vec::with_capacity(entries.len());
+    for entry in &entries {
         let mut fields = StructFields::with_capacity(struct_def.len());
         for (field_name, field_ty) in struct_def {
             let field = zencode::decode(symtab.to_str(*field_name));
             let value = match (field.as_str(), field_ty) {
                 ("attributes", Ty::Struct(pma_struct_name)) => {
-                    pma_attributes_value(&effective_attributes, *pma_struct_name, symtab, type_info)?
+                    pma_attributes_value(&entry.attributes, *pma_struct_name, symtab, type_info)?
                 }
-                ("base", Ty::Bits(64)) => Val::Bits(B::new(region.base, 64)),
-                ("size", Ty::Bits(64)) => size_value.clone(),
-                ("include_in_device_tree", Ty::Bool) => Val::Bool(effective_attributes.include_in_device_tree),
+                ("base", Ty::Bits(64)) => Val::Bits(B::new(entry.base, 64)),
+                ("size", Ty::Bits(64)) => entry.size_value.clone(),
+                ("include_in_device_tree", Ty::Bool) => Val::Bool(entry.attributes.include_in_device_tree),
                 _ => {
                     return Err(format!(
                         "zPMA_Region 字段 {}（类型 {:?}）无法从 [[pma_regions]] 配置映射",

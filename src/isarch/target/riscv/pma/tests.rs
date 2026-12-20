@@ -1085,3 +1085,113 @@ fn pma_regions_atomic_levels_and_conflicts() {
     let regions = get_pma_regions(&base.parse().unwrap()).unwrap().unwrap();
     assert_eq!(regions[0].attributes.atomic_support, PmaAtomicSupport::CasQ);
 }
+
+#[test]
+fn pma_regions_coalesces_adjacent_concrete_forbidden_entries_only() {
+    let toml_text = r#"
+[[pma_regions]]
+name = "denied_0"
+base = "0x0000"
+size = "0x1000"
+attr = "mmio"
+backing = "denied"
+
+[[pma_regions]]
+name = "forbidden_1"
+base = "0x1000"
+size = "0x1000"
+attr = "forbidden"
+
+[[pma_regions]]
+name = "denied_2"
+base = "0x2000"
+size = "0x1000"
+attr = "rom"
+backing = "denied"
+
+[[pma_regions]]
+name = "excluded_3"
+base = "0x3000"
+size = "0x1000"
+attr = "excluded"
+
+[[pma_regions]]
+name = "denied_4"
+base = "0x4000"
+size = "0x1000"
+attr = "hole"
+backing = "denied"
+
+[[pma_regions]]
+name = "disjoint_forbidden"
+base = "0x6000"
+size = "0x1000"
+attr = "forbidden"
+
+[[pma_regions]]
+name = "ram_low"
+base = "0x80000000"
+size = "0x10000000"
+attr = "ram"
+
+[[pma_regions]]
+name = "ram_high"
+base = "0x90000000"
+size = "0x10000000"
+attr = "ram"
+"#;
+    let (symtab, types) = pma_type_fixture();
+    let regions = get_pma_regions(&toml_text.parse().unwrap()).unwrap().unwrap();
+    assert_eq!(regions.len(), 8);
+
+    let value = normalized(&encoded(&regions, &symtab, &types), &symtab);
+    let list = value.as_array().unwrap();
+    assert_eq!(list.len(), 4);
+
+    // 两个相邻非 forbidden 的 ram 区域保持各自独立。
+    assert_eq!(list[0]["base"], serde_json::json!(0x9000_0000u64));
+    assert_eq!(list[0]["size"], serde_json::json!(0x1000_0000u64));
+    assert_eq!(list[0]["include_in_device_tree"], serde_json::json!(true));
+    assert_eq!(list[1]["base"], serde_json::json!(0x8000_0000u64));
+    assert_eq!(list[1]["size"], serde_json::json!(0x1000_0000u64));
+    assert_eq!(list[1]["include_in_device_tree"], serde_json::json!(true));
+
+    // 非相邻的 forbidden 区域保持独立。
+    assert_eq!(list[2]["base"], serde_json::json!(0x6000u64));
+    assert_eq!(list[2]["size"], serde_json::json!(0x1000u64));
+    assert_eq!(list[2]["include_in_device_tree"], serde_json::json!(false));
+
+    // 5 段相邻 denied/forbidden 区域合并为单条 [0x0, 0x5000) 全放行条目。
+    assert_eq!(list[3]["base"], serde_json::json!(0x0u64));
+    assert_eq!(list[3]["size"], serde_json::json!(0x5000u64));
+    assert_eq!(list[3]["include_in_device_tree"], serde_json::json!(false));
+    assert_eq!(list[3]["attributes"]["readable"], serde_json::json!(true));
+    assert_eq!(list[3]["attributes"]["writable"], serde_json::json!(true));
+    assert_eq!(list[3]["attributes"]["executable"], serde_json::json!(true));
+    assert_eq!(list[3]["attributes"]["misaligned_fault"], serde_json::json!({"enum": 0}));
+    assert_eq!(list[3]["attributes"]["atomic_support"], serde_json::json!({"enum": 6}));
+    assert_eq!(list[3]["attributes"]["reservability"], serde_json::json!({"enum": 2}));
+
+    // 含符号 size 的 forbidden 区域不得与相邻具体 forbidden 区域合并。
+    let sym_toml = r#"
+[[pma_regions]]
+name = "concrete_forb"
+base = "0x0000"
+size = "0x1000"
+attr = "forbidden"
+
+[[pma_regions]]
+name = "sym_forb"
+base = "0x1000"
+size = "symbolic"
+size_bounds = ["0x1000", "0x2000"]
+attr = "forbidden"
+"#;
+    let sym_regions = get_pma_regions(&sym_toml.parse().unwrap()).unwrap().unwrap();
+    assert_eq!(sym_regions.len(), 2);
+    let sym_sizes = vec![Val::Symbolic(Sym::from_u32(7)), Val::Bits(B64::new(0x1000, 64))];
+    let Val::List(sym_items) = pma_regions_list_value(&sym_regions, &sym_sizes, &symtab, &types).unwrap() else {
+        panic!("预期 Val::List");
+    };
+    assert_eq!(sym_items.len(), 2);
+}
