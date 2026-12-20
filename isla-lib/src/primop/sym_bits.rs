@@ -19,8 +19,14 @@ pub(crate) fn concrete_length<B: BV>(
     CONCRETE_LENGTH_CALLS.with(|count| count.set(count.get() + 1));
     match concretize_proven_i128(Val::Symbolic(len), solver, info)? {
         Val::I128(len) => {
-            let len = u32::try_from(len).expect("符号长度必须能表示为非负 u32");
-            assert!(len <= cap, "符号长度超过容量");
+            let Ok(len) = u32::try_from(len) else {
+                solver.check_domain_error_path(info)?;
+                panic!("符号长度必须能表示为非负 u32");
+            };
+            if len > cap {
+                solver.check_domain_error_path(info)?;
+                panic!("符号长度超过容量");
+            }
             Ok(len)
         }
         Val::Symbolic(len) => Err(ExecError::SymbolicNatural {
@@ -61,7 +67,10 @@ fn concretize_value<B: BV>(
 ) -> Result<(), ExecError> {
     let mut length = |len: Sym, cap: u32| -> Result<u32, ExecError> {
         if let Some(&concrete) = lengths.get(&len) {
-            assert!(concrete <= cap, "符号长度超过容量");
+            if concrete > cap {
+                solver.check_domain_error_path(info)?;
+                panic!("符号长度超过容量");
+            }
             return Ok(concrete);
         }
         let concrete = concrete_length(len, cap, solver, info)?;
@@ -272,8 +281,14 @@ fn finish<B: BV>(
         },
     };
     if let Some(length) = constant {
-        let length = u32::try_from(length).expect("已验证的位宽必须能表示为 u32");
-        assert!(length <= cap, "已验证的位宽超过容量");
+        let Ok(length) = u32::try_from(length) else {
+            solver.check_domain_error_path(info)?;
+            panic!("已验证的位宽必须能表示为 u32");
+        };
+        if length > cap {
+            solver.check_domain_error_path(info)?;
+            panic!("已验证的位宽超过容量");
+        }
         return if length == 0 {
             Ok(Val::Bits(B::zeros(0)))
         } else {
