@@ -57,11 +57,12 @@ pub(super) fn verify(
                 })
         })
     };
+    let payload_bytes = case.payload_bytes();
     let shadow_bytes = case.fallthrough_shadow_bytes();
     let shadow_end = after.checked_add(shadow_bytes.len() as u64).ok_or("ELF 阴影区地址溢出")?;
     if payload != case.riscv().pc
-        || payload.checked_add(case.instruction_bytes.len() as u64) != Some(after)
-        || load(payload, after.saturating_sub(payload), ph::PF_X) != Some(case.instruction_bytes.as_slice())
+        || payload.checked_add(payload_bytes.len() as u64) != Some(after)
+        || load(payload, after.saturating_sub(payload), ph::PF_X) != Some(payload_bytes.as_slice())
         || (!shadow_bytes.is_empty()
             && load(after, shadow_bytes.len() as u64, ph::PF_X) != Some(shadow_bytes.as_slice()))
     {
@@ -130,7 +131,7 @@ pub(super) fn verify(
             } else {
                 u32::from_le_bytes(raw.try_into().unwrap())
             };
-            if (pc != payload && word == 0) || first & 31 == 31 {
+            if (!(payload..after).contains(&pc) && word == 0) || first & 31 == 31 {
                 return Err("测试桩包含零填充或非法长度".into());
             }
             if instructions.insert(pc, (word, width)).is_some() {
@@ -213,7 +214,7 @@ pub(super) fn verify(
     }
     let exit_jump_pc = shadow_end;
     for (&pc, &(word, width)) in &instructions {
-        if pc == payload || (after..shadow_end).contains(&pc) {
+        if (payload..after).contains(&pc) || (after..shadow_end).contains(&pc) {
             continue;
         }
         if let Some(destination) = direct_target(pc, word, width)? {

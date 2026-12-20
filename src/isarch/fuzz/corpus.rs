@@ -100,15 +100,13 @@ pub(super) fn validate_sample_prelude(
     #[allow(unused_variables)] isa: Option<&dyn Isa>,
     #[allow(unused_variables)] allow_prelude: bool,
 ) -> Result<(), String> {
-    if let Some(spec) = sample.shadow.as_ref().filter(|s| s.is_live_prefix()) {
-        if !cfg!(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))
-            || !allow_prelude
+    if let Some(spec) = sample.shadow.as_ref().filter(|s| s.is_chained()) {
+        if !cfg!(feature = "fuzz-shadow")
             || !spec.prelude.is_empty()
-            || !(2..=6).contains(&spec.live_prefix.len())
-            || !isa
-                .is_some_and(|isa| spec.live_prefix.iter().all(|bytes| isa.live_prefix_encoding_allowed(sample, bytes)))
+            || !(1..=5).contains(&spec.chained_suffix.len())
+            || !isa.is_some_and(|isa| spec.chained_suffix.iter().all(|bytes| isa.chain_encoding_allowed(sample, bytes)))
         {
-            return Err(incompatible(format!("样本 {} 活前导不合法", sample.sample_id)));
+            return Err(incompatible(format!("样本 {} 链式序列不合法", sample.sample_id)));
         }
     }
     let Some(prelude) = sample.shadow.as_ref().map(|s| s.prelude.as_slice()).filter(|p| !p.is_empty()) else {
@@ -371,10 +369,10 @@ pub(super) fn input_key_on_path(sample: &Sample, signature: u64) -> u128 {
             (cell.address, cell.bytes, cell.value).hash(&mut hash);
         }
         if let Some(shadow) = sample.shadow.as_ref().filter(|s| {
-            s.is_live_prefix() || !s.prelude.is_empty() || !s.fallthrough.is_empty() || !s.untaken_target.is_empty()
+            s.is_chained() || !s.prelude.is_empty() || !s.fallthrough.is_empty() || !s.untaken_target.is_empty()
         }) {
             true.hash(&mut hash);
-            shadow.live_prefix.hash(&mut hash);
+            shadow.chained_suffix.hash(&mut hash);
             shadow.prelude.hash(&mut hash);
             shadow.fallthrough.hash(&mut hash);
             shadow.untaken_target.hash(&mut hash);

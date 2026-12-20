@@ -824,8 +824,33 @@ pub(super) fn generate_case(
         }
     }
 
-    let uses_vector = super::vector::uses_vector(&instruction_bytes);
-    let requires_vector_configuration = super::vector::requires_vector_configuration(&instruction_bytes);
+    let chained_suffix: Vec<Vec<u8>> = if let Some(shadow) = &sample.shadow {
+        if shadow.is_chained() {
+            if !cfg!(feature = "fuzz-shadow")
+                || !shadow.prelude.is_empty()
+                || !(1..=5).contains(&shadow.chained_suffix.len())
+                || !shadow.main_certified
+                || !shadow.chain_certified
+                || (!preflight && !shadow.chain_is_certified())
+                || super::fuzz_support::chain_start_pc(sample, xlen).is_none()
+                || !shadow
+                    .chained_suffix
+                    .iter()
+                    .all(|bytes| super::fuzz_support::shadow_encoding_allowed(sample, bytes, xlen, Some(platform)))
+            {
+                return Err("链式序列缺少独立证明、混入屏障或编码不合法".into());
+            }
+            shadow.chained_suffix.clone()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let all_chain_insns =
+        || std::iter::once(instruction_bytes.as_slice()).chain(chained_suffix.iter().map(Vec::as_slice));
+    let uses_vector = all_chain_insns().any(super::vector::uses_vector);
+    let requires_vector_configuration = all_chain_insns().any(super::vector::requires_vector_configuration);
     if uses_vector && status & (3 << 9) == 0 && matches!(expected, ExpectedOutcome::Retired { .. }) {
         return Err("预期正常退休的向量样本要求 mstatus.VS 非 Off".into());
     }
@@ -844,8 +869,7 @@ pub(super) fn generate_case(
     if before.keys().ne(post.keys()) || post.values().any(Option::is_none) {
         return Err("前后内存地址集合必须相同且后态字节必须已知".into());
     }
-    let reads_atomic_memory = matches!(instruction_bytes.as_slice(), [a, _, _, d]
-        if a & 127 == 0x2f && d >> 3 != 3);
+    let reads_atomic_memory = all_chain_insns().any(|b| matches!(b, [a, _, _, d] if a & 127 == 0x2f && d >> 3 != 3));
     for (address, byte) in &mut before {
         if !platform.ram(*address & !7) {
             return Err(CaseGenerationError::OutsideCommonRam(*address));
@@ -965,29 +989,25 @@ pub(super) fn generate_case(
             .map_err(CaseGenerationError::from)?;
         Ok(seq.to_vec())
     };
-    let next_seq_pc = pc.wrapping_add(instruction_bytes.len() as u64);
+    let payload_len = instruction_bytes.len() as u64 + chained_suffix.iter().map(|i| i.len() as u64).sum::<u64>();
+    if !chained_suffix.is_empty() {
+        let Some(payload_end) = pc.checked_add(payload_len) else {
+            return Err(CaseGenerationError::UnobservableState("链式载荷地址溢出".into()));
+        };
+        if payload_end.checked_add(256).is_none_or(|limit| limit >= platform.harness.reserved[1])
+            || !platform.region(pc, payload_len).is_some_and(|r| r.is_ram() && r.attributes.executable)
+            || memory_writes.iter().any(|w| w.address < payload_end && w.address.saturating_add(8) > pc)
+        {
+            return Err(CaseGenerationError::UnobservableState("链式载荷安装地址窗口不可用或与访存冲突".into()));
+        }
+    }
+    let next_seq_pc = pc.wrapping_add(payload_len);
     let redirects_or_traps = matches!(expected, ExpectedOutcome::SyncTrap { .. })
         || matches!(expected, ExpectedOutcome::Retired { next_pc, .. } if next_pc != next_seq_pc);
     let sequential_retired = matches!(expected, ExpectedOutcome::Retired { next_pc, .. } if next_pc == next_seq_pc);
     let (prelude, fallthrough_shadow, target_shadow) = if let Some(shadow) = &sample.shadow {
-        let pre = if !shadow.prelude.is_empty() || shadow.is_live_prefix() {
-            let validated = if shadow.is_live_prefix() {
-                if !cfg!(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))
-                    || !shadow.prelude.is_empty()
-                    || !shadow.main_certified
-                    || !shadow.live_prefix_certified
-                    || !preflight && !shadow.live_prefix_is_certified()
-                    || !shadow.live_prefix.iter().all(|bytes| {
-                        super::fuzz_support::live_prefix_encoding_allowed(sample, bytes, xlen, Some(platform))
-                    })
-                {
-                    return Err("活前导缺少独立证明、混入屏障或编码不合法".into());
-                }
-                shadow.live_prefix.clone()
-            } else {
-                validate_prelude_seq(&shadow.prelude)?
-            };
-            let lengths = if shadow.is_live_prefix() { 2..=6 } else { 1..=6 };
+        let pre = if !shadow.prelude.is_empty() {
+            let validated = validate_prelude_seq(&shadow.prelude)?;
             let total_bytes: u64 = validated.iter().map(|i| i.len() as u64).sum();
             let start = pc.checked_sub(total_bytes);
             if start.is_some_and(|s| {
@@ -995,7 +1015,7 @@ pub(super) fn generate_case(
                     && pc < end
                     && s % 4 == 0
                     && pc % 4 == 0
-                    && lengths.contains(&validated.len())
+                    && (1..=6).contains(&validated.len())
                     && platform.region(s, total_bytes).is_some_and(|r| r.is_ram() && r.attributes.executable)
                     && !memory_writes.iter().any(|w| w.address < pc && w.address.saturating_add(8) > s)
             }) {
@@ -1015,9 +1035,7 @@ pub(super) fn generate_case(
         let ft = if !shadow.fallthrough.is_empty() {
             let validated = validate_shadow_seq(&shadow.fallthrough)?;
             let total_bytes: u64 = validated.iter().map(|i| i.len() as u64).sum();
-            if pc
-                .checked_add(instruction_bytes.len() as u64 + total_bytes + 256)
-                .is_some_and(|limit| limit < platform.harness.reserved[1])
+            if pc.checked_add(payload_len + total_bytes + 256).is_some_and(|limit| limit < platform.harness.reserved[1])
             {
                 validated
             } else {
@@ -1035,6 +1053,7 @@ pub(super) fn generate_case(
     let display_comment = sample.isa_state.get("$instruction").cloned().unwrap_or_default();
     let case = GeneratedCase {
         instruction_bytes,
+        chained_suffix,
         prelude,
         fallthrough_shadow,
         target_shadow,

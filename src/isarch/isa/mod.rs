@@ -168,24 +168,33 @@ pub trait FuzzIsa {
         true
     }
 
-    /// 活前导要求必然退休。未声明该能力的模型不能签发证明。
-    fn outcome_ctor_must_retire(&self, ctor: &str) -> bool {
-        let _ = ctor;
-        false
-    }
-    fn live_prefix_pc(&self, sample: &Sample) -> Option<u64> {
-        let _ = sample;
+    /// 前向链式多指令序列所需的入口程序计数器寄存器对 `(pc_name, next_pc_name)`。
+    fn chain_entry_registers(&self) -> Option<(&'static str, &'static str)> {
         None
     }
-    fn live_prefix_encoding_allowed(&self, sample: &Sample, bytes: &[u8]) -> bool {
-        let _ = (sample, bytes);
+
+    /// 若样本可作为前向链式序列的起点，返回其入口 PC。
+    fn chain_start_pc(&self, _sample: &Sample) -> Option<u64> {
+        None
+    }
+
+    /// 校验链式后缀中的单条指令机器码是否合法且被当前样本/平台扩展允许。
+    fn chain_encoding_allowed(&self, _sample: &Sample, _bytes: &[u8]) -> bool {
         false
     }
-    fn live_prefix_installable(&self, sample: &Sample) -> bool {
-        let _ = sample;
+
+    /// 预检完整链式样本能否在当前回放平台安装。
+    fn chain_installable(&self, _sample: &Sample) -> bool {
         false
     }
-    fn live_prefix_entry_registers(&self) -> Option<(&'static str, &'static str)> {
+
+    /// 检查链式序列访存字节地址是否位于合法 RAM 且不覆盖载荷代码区与平台保留区。
+    fn chain_memory_addr_allowed(&self, _sample: &Sample, addr: u64, payload_start: u64, payload_end: u64) -> bool {
+        !(payload_start..payload_end).contains(&addr)
+    }
+
+    /// 返回平台共同 RAM 与保留区边界 `(ram_base, ram_end, reserved_start, reserved_end)`，供链式求解直接约束访存落点。
+    fn chain_ram_bounds(&self) -> Option<(u64, u64, u64, u64)> {
         None
     }
 
@@ -335,6 +344,7 @@ pub enum IsaSystemState {
 pub struct GeneratedCase {
     pub memory_writes: Vec<MemoryWrite>,
     pub instruction_bytes: Vec<u8>,
+    pub chained_suffix: Vec<Vec<u8>>,
     pub prelude: Vec<Vec<u8>>,
     pub fallthrough_shadow: Vec<Vec<u8>>,
     pub target_shadow: Vec<Vec<u8>>,
@@ -344,6 +354,25 @@ pub struct GeneratedCase {
 }
 
 impl GeneratedCase {
+    pub fn payload_bytes(&self) -> Vec<u8> {
+        let mut out = self.instruction_bytes.clone();
+        for insn in &self.chained_suffix {
+            out.extend_from_slice(insn);
+        }
+        out
+    }
+    pub fn payload_len(&self) -> u64 {
+        self.instruction_bytes.len() as u64 + self.chained_suffix.iter().map(|i| i.len() as u64).sum::<u64>()
+    }
+    pub fn all_instructions(&self) -> impl Iterator<Item = &[u8]> {
+        std::iter::once(self.instruction_bytes.as_slice()).chain(self.chained_suffix.iter().map(Vec::as_slice))
+    }
+    pub fn last_instruction_bytes(&self) -> &[u8] {
+        self.chained_suffix.last().map(Vec::as_slice).unwrap_or(self.instruction_bytes.as_slice())
+    }
+    pub fn last_instruction_pc(&self, start_pc: u64) -> u64 {
+        start_pc.wrapping_add(self.payload_len()).wrapping_sub(self.last_instruction_bytes().len() as u64)
+    }
     pub fn prelude_bytes(&self) -> Vec<u8> {
         self.prelude.iter().flat_map(|insn| insn.iter().copied()).collect()
     }

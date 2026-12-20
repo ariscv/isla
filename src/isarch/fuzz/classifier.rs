@@ -385,11 +385,50 @@ fn classify_with<B: BV>(
     target: &dyn Target<B>,
     replay: Option<&dyn Isa>,
 ) -> Result<Option<Value>, ExecError> {
-    let live = input.shadow.as_ref().is_some_and(|s| s.is_live_prefix());
+    let chained = input.shadow.as_ref().is_some_and(|s| s.is_chained());
     let isa = replay.or_else(|| target.sample_isa());
-    if live {
+    if chained {
         if super::corpus::validate_sample_prelude(input, isa, true).is_err() {
             return Ok(None);
+        }
+        #[cfg(not(feature = "fuzz-shadow"))]
+        {
+            let _ = (paths, &mut solvers, facts, shared, target, replay, mode);
+            return Ok(None);
+        }
+        #[cfg(feature = "fuzz-shadow")]
+        {
+            let Some(isa) = isa else { return Ok(None) };
+            let proved = match &mut solvers {
+                Solvers::Scan(context) => super::shadow::prove_chain_with_context(
+                    input,
+                    mode == Classification::ExternalCorpus,
+                    paths,
+                    shared,
+                    target,
+                    isa,
+                    replay,
+                    context,
+                )?,
+                Solvers::Single(_) => {
+                    let mut ctx = ManagedContext::new(Config::for_model());
+                    super::shadow::prove_chain_with_context(
+                        input,
+                        mode == Classification::ExternalCorpus,
+                        paths,
+                        shared,
+                        target,
+                        isa,
+                        replay,
+                        &mut ctx,
+                    )?
+                }
+            };
+            let Some((row, clause_id)) = proved else { return Ok(None) };
+            let mut row = serde_json::to_value(row).unwrap();
+            row["clause_id"] = json!(clause_id);
+            canonical_coordinates(&mut row);
+            return Ok(Some(row));
         }
     } else {
         super::corpus::validate_sample_prelude(input, isa, true)
@@ -410,7 +449,7 @@ fn classify_with<B: BV>(
                     sample.isa_state = crate::isarch::samples::isa_state(target, sample, model, shared)?;
                     Ok(())
                 };
-                let row = if live || mode != Classification::Fast {
+                let row = if mode != Classification::Fast {
                     path.path.judge(solver, shared, input, &path.records, path.signature, consume)
                 } else {
                     path.path.classify(solver, shared, input, &path.records, path.signature, fact, consume)
@@ -453,50 +492,7 @@ fn classify_with<B: BV>(
             Solvers::Single(solver) => visit(solver),
             Solvers::Scan(context) => with_path_solver(context, path, visit),
         }?;
-        #[allow(unused_mut)]
-        if let Some(mut row) = candidate {
-            if live {
-                #[cfg(not(all(feature = "fuzz-shadow", feature = "fuzz-prelude")))]
-                continue;
-                #[cfg(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))]
-                {
-                    let live_ok = if !row.guard_unique || !row.post_unique {
-                        false
-                    } else {
-                        match &mut solvers {
-                            Solvers::Scan(context) => super::shadow::prove_live_prefix_with_context(
-                                &row.sample,
-                                paths,
-                                shared,
-                                isa.unwrap(),
-                                context,
-                            ),
-                            Solvers::Single(_) => {
-                                let mut ctx = ManagedContext::new(Config::for_model());
-                                super::shadow::prove_live_prefix_with_context(
-                                    &row.sample,
-                                    paths,
-                                    shared,
-                                    isa.unwrap(),
-                                    &mut ctx,
-                                )
-                            }
-                        }
-                    };
-                    if !live_ok {
-                        continue;
-                    }
-                    let spec = row.sample.shadow.as_mut().unwrap();
-                    spec.main_certified = true;
-                    spec.live_prefix_certified = true;
-                    spec.installed = false;
-                    spec.actual_certified = false;
-                    if replay.is_some_and(|isa| !isa.live_prefix_installable(&row.sample)) {
-                        continue;
-                    }
-                    record_live_proof(&mut row.sample, replay.is_some());
-                }
-            }
+        if let Some(row) = candidate {
             let mut row = serde_json::to_value(row).unwrap();
             row["clause_id"] = json!(path.clause_id);
             canonical_coordinates(&mut row);
@@ -507,10 +503,10 @@ fn classify_with<B: BV>(
 }
 
 /// 只在当前分类器已返回完整证明后调用。跨 JSON 边界不复制任何认证位。
-pub(super) fn record_live_proof(sample: &mut Sample, installed: bool) {
-    if let Some(spec) = sample.shadow.as_mut().filter(|s| s.is_live_prefix()) {
+pub(super) fn record_chain_proof(sample: &mut Sample, installed: bool) {
+    if let Some(spec) = sample.shadow.as_mut().filter(|s| s.is_chained()) {
         spec.main_certified = true;
-        spec.live_prefix_certified = true;
+        spec.chain_certified = true;
         spec.actual_certified = true;
         spec.installed = installed;
     }
@@ -545,7 +541,7 @@ fn certify_corpus_with(
                     rejected.remove(&input.sample_id);
                 }
                 Err(CertifyError::Rejected(error))
-                    if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) =>
+                    if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_chained()) =>
                 {
                     skipped += 1;
                     rejected.insert(input.sample_id, json!({"sample_id":input.sample_id,"reason":error}));
@@ -896,7 +892,7 @@ pub fn run<B: BV>(
                             CertifyError::Rejected(incompatible(format!("样本 {} 认证失败：{other}", input.sample_id)))
                         }
                     })?;
-                if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
+                if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_chained()) {
                     Directory::checked_identity(&options.scenario, input, &row, effective_isa)
                         .map_err(CertifyError::Rejected)?;
                 }
@@ -942,7 +938,7 @@ pub fn run<B: BV>(
     };
     // 外部语料的类号只用于定位其来源；认证后所有执行路径均使用本地连续类号。
     for sample in &mut corpus {
-        record_live_proof(sample, replay.is_some());
+        record_chain_proof(sample, replay.is_some());
     }
     let source_corpus = corpus.clone();
     for sample in &mut corpus {
@@ -1048,10 +1044,6 @@ pub fn run<B: BV>(
                     let mut context = ManagedContext::new(Config::for_model());
                     ready_tx.send(()).unwrap();
                     for (index, input, certified) in input_rx {
-                        if !allow_prelude && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
-                            output_tx.send(Ok((index, None))).unwrap();
-                            continue;
-                        }
                         let accepted = classify_with(
                             &input,
                             Classification::for_mutant(certified),
@@ -1206,7 +1198,7 @@ fn 续跑隔离失效活前导并保留有效样本() {
     let mut invalid = valid.clone();
     invalid.sample_id = 99;
     invalid.shadow =
-        Some(isla_lib::executor::samples::ShadowSpec { live_prefix: vec![vec![0]; 2], ..Default::default() });
+        Some(isla_lib::executor::samples::ShadowSpec { chained_suffix: vec![vec![0]; 2], ..Default::default() });
     let mut corpus = vec![invalid.clone(), valid];
     let mut rejected = BTreeMap::new();
     let rows = certify_corpus(&mut corpus, true, &mut rejected, |sample| {
@@ -1385,17 +1377,18 @@ fn merge_enumeration_respects_soft_stop_during_unbounded_dfs() {
 
 #[cfg(test)]
 #[test]
-fn multi_worker_certify_corpus_soft_stop_does_not_reject_live_prefix() {
+fn multi_worker_certify_corpus_soft_stop_does_not_reject_chained() {
     if !super::campaign::tests::run_in_program_control_process(concat!(
         module_path!(),
-        "::multi_worker_certify_corpus_soft_stop_does_not_reject_live_prefix"
+        "::multi_worker_certify_corpus_soft_stop_does_not_reject_chained"
     )) {
         return;
     }
     // 故意不在主线程手动进入 CheckScope，验证 certify_corpus_parallel/certify_corpus_with 自行启用检查。
     let _watchdog = StartupDeadlineWatchdog::start(Duration::from_millis(25));
     let mut base = super::tests::example_sample();
-    base.shadow = Some(isla_lib::executor::samples::ShadowSpec { live_prefix: vec![vec![0]; 2], ..Default::default() });
+    base.shadow =
+        Some(isla_lib::executor::samples::ShadowSpec { chained_suffix: vec![vec![0]; 2], ..Default::default() });
     let mut corpus = vec![base; 4];
     for (idx, sample) in corpus.iter_mut().enumerate() {
         sample.sample_id = 100 + idx as u64;

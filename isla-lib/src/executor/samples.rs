@@ -172,11 +172,11 @@ pub struct ExpectedStateChecks {
 pub struct ShadowSpec {
     pub topology: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub live_prefix: Vec<Vec<u8>>,
+    pub chained_suffix: Vec<Vec<u8>>,
     #[serde(default, deserialize_with = "discard_certificate", skip_serializing_if = "std::ops::Not::not")]
     pub main_certified: bool,
     #[serde(default, deserialize_with = "discard_certificate", skip_serializing_if = "std::ops::Not::not")]
-    pub live_prefix_certified: bool,
+    pub chain_certified: bool,
     #[serde(default, deserialize_with = "discard_certificate", skip_serializing_if = "std::ops::Not::not")]
     pub actual_certified: bool,
     #[serde(default, deserialize_with = "discard_certificate", skip_serializing_if = "std::ops::Not::not")]
@@ -197,15 +197,14 @@ fn discard_certificate<'de, D: serde::Deserializer<'de>>(input: D) -> Result<boo
 }
 
 impl ShadowSpec {
-    pub fn is_live_prefix(&self) -> bool {
-        !self.live_prefix.is_empty()
+    pub fn is_chained(&self) -> bool {
+        !self.chained_suffix.is_empty()
     }
-    pub fn live_prefix_is_certified(&self) -> bool {
-        self.is_live_prefix()
-            && self.main_certified
-            && self.live_prefix_certified
-            && self.actual_certified
-            && self.installed
+    pub fn chain_len(&self) -> usize {
+        1 + self.chained_suffix.len()
+    }
+    pub fn chain_is_certified(&self) -> bool {
+        self.is_chained() && self.main_certified && self.chain_certified && self.actual_certified && self.installed
     }
 }
 
@@ -405,6 +404,67 @@ fn bytes<B: BV>(event: &Event<B>) -> Vec<(Exp<Sym>, Exp<Sym>, Exp<Sym>, bool)> {
 }
 
 impl<B: BV> SamplePath<B> {
+    /// 将已知字节内存约束进当前路径的活跃读事件（支持 Store-to-Load 前递与步内写覆盖），
+    /// 对未出现在 `known_mem` 中的新地址不施加限制以便后续回填到链初始内存。
+    pub fn bind_known_memory(&self, solver: &mut Solver<B>, known_mem: &BTreeMap<u64, u8>) {
+        if known_mem.is_empty() || self.memory.is_empty() {
+            return;
+        }
+        let accesses = self.accesses();
+        let mut writes = Vec::new();
+        for (address, value, commit, read) in &accesses {
+            if !read {
+                writes.push((address, value, commit));
+                continue;
+            }
+            let known_constraint = known_mem.iter().fold(Exp::Bool(true), |acc, (&a, &byte)| {
+                let hit = Exp::Eq(Box::new(address.clone()), Box::new(Exp::Bits64(B64::new(a, 64))));
+                let val_eq = Exp::Eq(Box::new(value.clone()), Box::new(Exp::Bits64(B64::new(u64::from(byte), 8))));
+                Exp::And(Box::new(acc), Box::new(Exp::Or(Box::new(Exp::Not(Box::new(hit))), Box::new(val_eq))))
+            });
+            let effective = writes.iter().copied().fold(known_constraint, |fallback, (w_addr, w_data, w_commit)| {
+                let hit = Exp::And(
+                    Box::new(w_commit.clone()),
+                    Box::new(Exp::Eq(Box::new(address.clone()), Box::new(w_addr.clone()))),
+                );
+                Exp::Ite(
+                    Box::new(hit),
+                    Box::new(Exp::Eq(Box::new(value.clone()), Box::new(w_data.clone()))),
+                    Box::new(fallback),
+                )
+            });
+            solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(effective)));
+        }
+    }
+
+    /// 返回当前路径每个非零宽度访存事件的 `(base_addr, commit_guard, bytes, is_write)`。
+    pub fn active_memory_events(&self) -> Vec<(Exp<Sym>, Exp<Sym>, u32, bool)> {
+        let info = SourceLoc::unknown();
+        let mut out = Vec::new();
+        for (index, event) in self.memory.iter().enumerate() {
+            let (address, count, mut commit, is_write) = match event {
+                Event::ReadMem { address, bytes, .. } => (address, *bytes, Exp::Bool(true), false),
+                Event::WriteMem { address, bytes, value, opts, .. } => {
+                    (address, *bytes, if opts.is_exclusive() { Exp::Var(*value) } else { Exp::Bool(true) }, true)
+                }
+                _ => continue,
+            };
+            if count == 0 {
+                continue;
+            }
+            if let Some(guard) = self.memory_guards.get(&index) {
+                if *guard == Exp::Bool(false) {
+                    continue;
+                }
+                commit = Exp::And(Box::new(guard.clone()), Box::new(commit));
+            }
+            if let Ok(addr_exp) = smt_value(address, info) {
+                out.push((addr_exp, commit, count, is_write));
+            }
+        }
+        out
+    }
+
     fn accesses(&self) -> Vec<(Exp<Sym>, Exp<Sym>, Exp<Sym>, bool)> {
         for index in self.memory_guards.keys() {
             assert!(self.memory.get(*index).expect("访存条件的序号必须存在").is_memory_read_or_write());

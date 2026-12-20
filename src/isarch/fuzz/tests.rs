@@ -1068,26 +1068,26 @@ fn simfuzz_mode_cli_flag_defaults_to_off_and_parses_all_modes() {
 }
 
 #[test]
-fn 活前导外部标志一律失效且不参与输入去重() {
+fn 链式序列外部标志一律失效且不参与输入去重() {
     let mut sample = example_sample();
     let mut raw = serde_json::to_value(&sample).unwrap();
-    raw["shadow"] = json!({"topology":"任意标签","live_prefix":[[1,2,3,4],[4,3,2,1]],
-        "main_certified":true,"live_prefix_certified":true,"actual_certified":true,"installed":true});
+    raw["shadow"] = json!({"topology":"任意标签","chained_suffix":[[1,2,3,4],[4,3,2,1]],
+        "main_certified":true,"chain_certified":true,"actual_certified":true,"installed":true});
     sample = serde_json::from_value(raw).unwrap();
     let key = super::corpus::input_key(&sample);
     let spec = sample.shadow.as_mut().unwrap();
     assert_eq!(
-        (spec.main_certified, spec.live_prefix_certified, spec.actual_certified, spec.installed),
+        (spec.main_certified, spec.chain_certified, spec.actual_certified, spec.installed),
         (false, false, false, false)
     );
     spec.main_certified = true;
-    spec.live_prefix_certified = true;
+    spec.chain_certified = true;
     spec.actual_certified = true;
     spec.installed = true;
     assert_eq!(key, super::corpus::input_key(&sample));
     let mut child = example_sample();
     assert!(!super::path_jump::inherit_compatible_shadow(&sample, &mut child, Some(&Riscv64Isa::new())));
     assert!(child.shadow.is_none());
-    sample.shadow.as_mut().unwrap().live_prefix.reverse();
+    sample.shadow.as_mut().unwrap().chained_suffix.reverse();
     assert_ne!(key, super::corpus::input_key(&sample));
 }

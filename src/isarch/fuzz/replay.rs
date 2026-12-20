@@ -76,10 +76,10 @@ impl Mutator for ReplayMutator<'_> {
             memory.insert(address + i, (value >> (8 * i)) as u8);
         }
         let mut changed = parent.clone();
-        if let Some(spec) = changed.shadow.as_mut().filter(|s| s.is_live_prefix()) {
+        if let Some(spec) = changed.shadow.as_mut().filter(|s| s.is_chained()) {
             // 改动内存后须按新输入重新证明，父本安装结论不能沿用。
             spec.main_certified = false;
-            spec.live_prefix_certified = false;
+            spec.chain_certified = false;
             spec.actual_certified = false;
             spec.installed = false;
         }

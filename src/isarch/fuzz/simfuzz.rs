@@ -525,11 +525,11 @@ pub fn apply_simfuzz_block_mutation(
             }
         }
     } else if !ops.is_empty() {
-        // ops 只记录主指令编码和通用寄存器变异，两者都会使原活前导证明失效。
+        // ops 只记录主指令编码和通用寄存器变异，两者都会使原链式序列证明失效。
         if let Some(spec) = &mut sample.shadow {
-            spec.live_prefix.clear();
+            spec.chained_suffix.clear();
             spec.main_certified = false;
-            spec.live_prefix_certified = false;
+            spec.chain_certified = false;
             spec.actual_certified = false;
             spec.installed = false;
         }
@@ -840,9 +840,9 @@ mod tests {
         let jalr = 0x0000_8067;
         let mut sample = sample_with_insns(addi, vec![fence_i], vec![jalr]);
         let spec = sample.shadow.as_mut().unwrap();
-        spec.live_prefix = vec![0x33u32.to_le_bytes().to_vec(); 2];
+        spec.chained_suffix = vec![0x33u32.to_le_bytes().to_vec(); 2];
         spec.main_certified = true;
-        spec.live_prefix_certified = true;
+        spec.chain_certified = true;
         spec.actual_certified = true;
         spec.installed = true;
         let mut rng = ChaCha8Rng::seed_from_u64(0x51aF_u64);
@@ -875,9 +875,9 @@ mod tests {
         assert!(stats.blocks_mutated >= 1);
 
         let spec = sample.shadow.as_ref().unwrap();
-        assert_eq!(spec.live_prefix, Vec::<Vec<u8>>::new());
+        assert_eq!(spec.chained_suffix, Vec::<Vec<u8>>::new());
         assert_eq!(
-            (spec.main_certified, spec.live_prefix_certified, spec.actual_certified, spec.installed),
+            (spec.main_certified, spec.chain_certified, spec.actual_certified, spec.installed),
             (false, false, false, false)
         );
         assert_eq!(spec.prelude, vec![fence_i.to_le_bytes().to_vec()]);
@@ -902,9 +902,9 @@ mod tests {
                 sample.pre_registers.retain(|name, _| name == "$encoding");
             }
             sample.shadow = Some(ShadowSpec {
-                live_prefix: vec![0x33u32.to_le_bytes().to_vec(); 2],
+                chained_suffix: vec![0x33u32.to_le_bytes().to_vec(); 2],
                 main_certified: true,
-                live_prefix_certified: true,
+                chain_certified: true,
                 actual_certified: true,
                 installed: true,
                 ..Default::default()

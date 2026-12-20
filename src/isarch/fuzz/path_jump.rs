@@ -448,10 +448,10 @@ impl PathJumpStep {
 /// 在跨路径跳转后，将父样本已演化的 `ShadowSpec`（前导序列化屏障 + 投机冲刷死路径指令列）
 /// 适配并继承到新语义路径子样本上，并用 `isa.generate_case` 校验 100% 可重放。
 pub fn inherit_compatible_shadow(parent: &Sample, child: &mut Sample, isa: Option<&dyn Isa>) -> bool {
-    if child.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
+    if child.shadow.as_ref().is_some_and(|s| s.is_chained()) {
         child.shadow = None;
     }
-    if child.shadow.is_some() || parent.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
+    if child.shadow.is_some() || parent.shadow.as_ref().is_some_and(|s| s.is_chained()) {
         return false;
     }
     let Some(prev) = parent.shadow.as_ref() else {
@@ -526,12 +526,12 @@ pub(super) fn inherit_judged_shadow(
     certificate: &mut Option<Value>,
     isa: Option<&dyn Isa>,
 ) -> bool {
-    if parent.shadow.as_ref().is_some_and(|spec| spec.is_live_prefix()) {
-        if input.shadow.as_ref().is_some_and(|spec| spec.is_live_prefix()) {
+    if parent.shadow.as_ref().is_some_and(|spec| spec.is_chained()) {
+        if input.shadow.as_ref().is_some_and(|spec| spec.is_chained()) {
             input.shadow = None;
         }
         for row in [judged, certificate].into_iter().flatten() {
-            if row["sample"]["shadow"]["live_prefix"].as_array().is_some_and(|bytes| !bytes.is_empty()) {
+            if row["sample"]["shadow"]["chained_suffix"].as_array().is_some_and(|bytes| !bytes.is_empty()) {
                 row["sample"].as_object_mut().unwrap().remove("shadow");
             }
         }

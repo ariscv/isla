@@ -212,10 +212,12 @@ SECTIONS {{
                 return Err("香山出口指令或符号错误".into());
             }
         }
+        let payload_start = case.riscv().pc;
+        let payload_end = payload_start.wrapping_add(case.payload_len());
         let actual = words
             .iter()
             .filter_map(|(&pc, &(word, width))| {
-                (pc != case.riscv().pc && width == 4 && word & 0x7f == 0x6b).then_some(pc)
+                (!(payload_start..payload_end).contains(&pc) && width == 4 && word & 0x7f == 0x6b).then_some(pc)
             })
             .collect();
         if exits != actual

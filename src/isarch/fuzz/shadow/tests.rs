@@ -903,292 +903,611 @@ fn early_trap_x0_dst_rematerializes_and_shadow_auto_grows() {
     assert!(max_seen_len > 6, "自动生长后的阴影长度应突破初始 6 条上限，实际最大={max_seen_len}");
 }
 
-#[cfg(feature = "fuzz-prelude")]
+/// 构造前向链式序列测试所需的独立路径：
+/// 0 (`zADD_X5`): `addi x5, x1, 0x10` (0x0100_8293), 写非零寄存器 x5 = x1 + 0x10
+/// 1 (`zADD_X6`): `addi x6, x5, 0x20` (0x0202_8313), 读 x5 并写 x6 = x5 + 0x20
+/// 2 (`zADD_X7`): `addi x7, x6, 0x05` (0x0053_0393), 读 x6 并写 x7 = x6 + 0x05
+fn build_chain_raw_paths() -> (SharedState<'static, B64>, Vec<ResidentPath<B64>>) {
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let mut symtab = Symtab::new();
+    let intern = |symtab: &mut Symtab<'static>, raw: &str| {
+        let encoded: &'static str = Box::leak(zencode::encode(raw).into_boxed_str());
+        symtab.intern(encoded)
+    };
+    let ctor_retire = intern(&mut symtab, "Retire_Success");
+    let shared = SharedState::<B64>::empty(symtab);
+    let ctx = Context::new(Config::new());
+
+    let mk_addi_path = |clause: &str, sig: u64, enc: u32, src_reg: &str, dst_reg: &str, imm: u64| {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let x1 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let x5 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let x6 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let x7 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let src_sym = match src_reg {
+            "x1" => x1,
+            "x5" => x5,
+            "x6" => x6,
+            _ => unreachable!(),
+        };
+        let res_sym = solver.define_const(
+            Exp::Bvadd(Box::new(Exp::Var(src_sym)), Box::new(Exp::Bits64(B64::new(imm, 64)))),
+            SourceLoc::unknown(),
+        );
+        let mut pre = BTreeMap::from([
+            ("$encoding".into(), Val::Bits(B64::new(u64::from(enc), 32))),
+            ("PC".into(), Val::Bits(B64::new(0x8000_1000, 64))),
+            ("nextPC".into(), Val::Bits(B64::new(0x8000_1004, 64))),
+            ("x1".into(), Val::Symbolic(x1)),
+            ("x5".into(), Val::Symbolic(x5)),
+            ("x6".into(), Val::Symbolic(x6)),
+            ("x7".into(), Val::Symbolic(x7)),
+        ]);
+        let mut post = pre.clone();
+        post.insert(dst_reg.into(), Val::Symbolic(res_sym));
+        pre.remove("$instruction");
+        let mut write_guards = BTreeMap::new();
+        for reg in ["x1", "x5", "x6", "x7"] {
+            write_guards.insert(reg.into(), Exp::Bool(reg == dst_reg));
+        }
+        ResidentPath {
+            coverage: crate::isarch::resident::ClauseCoverage::complete(1),
+            clause_id: clause.into(),
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Terminal::Normal,
+                pre,
+                post,
+                result: Val::Ctor(ctor_retire, Box::new(Val::Unit)),
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: write_guards,
+            },
+            records: Vec::new().into(),
+            signature: sig,
+            pure_definitions: Vec::new(),
+        }
+    };
+
+    let paths = vec![
+        mk_addi_path("zADD_X5", 101, 0x0100_8293, "x1", "x5", 0x10),
+        mk_addi_path("zADD_X6", 102, 0x0202_8313, "x5", "x6", 0x20),
+        mk_addi_path("zADD_X7", 103, 0x0053_0393, "x6", "x7", 0x05),
+    ];
+    (shared, paths)
+}
+
 #[test]
-fn 活前导独立严格退休与完整路径反例() {
+fn 前向链式非零寄存器_raw_推进与增量生长及重认证() {
     let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
-    let (shared, mut paths) = build_fixture_paths();
-    let success = paths[0].path.result.clone();
-    let exception = paths[4].path.result.clone();
-    let decode = |n| zencode::decode(shared.symtab.to_str(n));
-    let guard = Sym::from_u32(1);
-    let Val::Ctor(ok, _) = success.clone() else { unreachable!() };
-    let Val::Ctor(err, _) = exception.clone() else { unreachable!() };
-    let choices =
-        |names: Vec<Name>| Val::<B64>::SymbolicCtor(guard, names.into_iter().map(|n| (n, Val::Unit)).collect());
-    assert!(val_must_retire(&choices(vec![ok]), &decode, &isa));
-    assert!(!val_must_retire(&choices(vec![ok, err]), &decode, &isa));
-    assert!(!val_must_retire(&choices(vec![]), &decode, &isa));
-    let mixed = Val::Guarded(guard, Box::new((success.clone(), exception)));
-    assert!(val_can_retire(&mixed, &decode, &isa));
-    assert!(val_must_retire(&success, &decode, &isa));
-    for val in [mixed, Val::Poison, Val::Symbolic(guard), Val::Unit, Val::Bool(true)] {
-        assert!(!val_must_retire(&val, &decode, &isa));
-    }
-    paths.truncate(1);
-    for (name, addr) in [("PC", 0x80001000), ("nextPC", 0x80001004)] {
-        paths[0].path.pre.insert(name.into(), Val::Bits(B64::new(addr, 64)));
-        paths[0].path.post.insert(name.into(), Val::Bits(B64::new(addr, 64)));
-    }
-    paths[0].coverage = crate::isarch::resident::ClauseCoverage::complete(1);
-    let mut sample = crate::isarch::fuzz::tests::example_sample();
-    for i in 1..32 {
-        sample.checks.preserved_registers.insert(format!("x{i}"));
-        sample.pre_registers.insert(format!("x{i}"), json!({"bits":"0".repeat(64)}));
-    }
-    sample.pre_registers.insert("$encoding".into(), json!({"bits":format!("{:032b}",0x33)}));
-    sample.pre_registers.insert("PC".into(), json!({"bits":format!("{:064b}",0x80001000u64)}));
-    sample.pre_registers.insert("nextPC".into(), json!({"bits":format!("{:064b}",0x80001004u64)}));
-    let checks = sample.checks.clone();
-    let mut ctx = ManagedContext::new(Config::for_model());
+    let target = crate::isarch::target::riscv::RV64::<B64>::default();
+    let (shared, paths) = build_chain_raw_paths();
     let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
-    assert_eq!(catalog.live_candidates, vec![0]);
-    let profile = live::LivePrefixProfile::new(&paths[0], &shared, &isa);
-    let mut sig = catalog.signatures[0].clone();
-    for width in [None, Some(16), Some(24), Some(32), Some(64)] {
-        sig.encoding_bits = width;
-        assert_eq!(profile.candidate(&sig, &isa), width == Some(32));
-    }
-    let mut rng = rand::rngs::mock::StepRng::new(1, 0);
-    let mut no_smt = Config::for_model();
-    no_smt.solver_options.no_smt = true;
+    assert_eq!(catalog.chain_candidates, vec![0, 1, 2]);
+
+    // 构造已认证的 S_0 -> S_1 父样本：addi x5, x1, 0x10 (x1 = 0x100 -> x5 = 0x110)
+    let bits64 = |v: u64| json!({"bits": format!("{v:064b}")});
+    let parent = Sample {
+        terminal: Terminal::Normal,
+        schema_version: 1,
+        sample_id: 1,
+        mode: "fork".into(),
+        path_signature: 101,
+        clause_id: "zADD_X5".into(),
+        class_id: Some(0),
+        truncated: false,
+        pre_registers: BTreeMap::from([
+            ("$encoding".into(), json!({"bits": format!("{:032b}", 0x0100_8293u32)})),
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x0)),
+            ("x6".into(), bits64(0x0)),
+            ("x7".into(), bits64(0x0)),
+        ]),
+        post_registers: BTreeMap::from([
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x110)),
+            ("x6".into(), bits64(0x0)),
+            ("x7".into(), bits64(0x0)),
+        ]),
+        checks: isla_lib::executor::samples::ExpectedStateChecks {
+            written_registers: BTreeSet::from(["x5".into()]),
+            preserved_registers: BTreeSet::from(["x1".into(), "x6".into(), "x7".into()]),
+            written_memory: BTreeSet::new(),
+            nondeterministic_registers: BTreeSet::new(),
+        },
+        isa_state: BTreeMap::new(),
+        pre_memory: Vec::new(),
+        post_memory: Vec::new(),
+        result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+        ret_val: "Retire_Success(())".into(),
+        shadow: None,
+    };
+
+    // 第 1 轮：仅允许 zADD_X6 作为后续（通过只保留 [0, 1] 验证确定性 RAW 链 x5 -> x6）
+    let two_paths = paths[..2].to_vec();
+    let two_catalog = ShadowCatalog::from_paths(&two_paths, &shared, 1, &isa);
+    let mut ctx = ManagedContext::new(Config::for_model());
+    let mut rng = ChaCha8Rng::seed_from_u64(42);
+    let mut metrics = ChainMetrics::default();
+    let cfg = ShadowGrowthConfig { initial_chain_len: 2, max_chain_len: 3, ..Default::default() };
+    let (mut child, mut spec, remat, stats) = match two_catalog.synthesize_chained_sequence(
+        &parent,
+        0,
+        cfg,
+        &shared,
+        &isa,
+        &mut rng,
+        &two_paths,
+        &mut ctx,
+        &mut metrics,
+    ) {
+        ShadowSynthesizeOutcome::Synthesized(c, s, r, st) => (c, s, r, st),
+        _ => panic!("应成功合成非零寄存器 RAW 链"),
+    };
+    assert!(!remat);
+    assert_eq!(spec.topology, "chained_sequence");
+    assert_eq!(spec.chained_suffix, vec![0x0202_8313u32.to_le_bytes().to_vec()]);
+    assert_eq!(stats["chain_len"], 2);
+    assert_eq!(child.pre_registers["x1"], bits64(0x100));
+    assert_eq!(child.pre_registers["x5"], bits64(0x0));
+    assert_eq!(child.post_registers["x5"], bits64(0x110));
+    assert_eq!(child.post_registers["x6"], bits64(0x130));
+    assert_eq!(child.post_registers["nextPC"], bits64(0x8000_1008));
+    assert_eq!(child.checks.written_registers, BTreeSet::from(["x5".into(), "x6".into()]));
+    assert_eq!(metrics.attempts, 1);
+    assert_eq!(metrics.synthesized, 1);
+    assert_eq!(metrics.length_hist, BTreeMap::from([(2, 1)]));
+
+    // 独立认证 + JSON 往返（模拟 --fuzz-corpus 续跑）
+    child.shadow = Some(spec.clone());
+    let (proved, clause) = prove_chain(&child, &paths, &shared, &target, &isa, None).unwrap().unwrap();
+    assert_eq!(clause, "zADD_X5");
+    assert_eq!(proved.sample.post_registers["x5"], bits64(0x110));
+    assert_eq!(proved.sample.post_registers["x6"], bits64(0x130));
+    assert_eq!(proved.sample.post_registers["nextPC"], bits64(0x8000_1008));
+    assert!(proved.sample.shadow.as_ref().unwrap().chain_certified);
+
+    let roundtripped: Sample = serde_json::from_value(serde_json::to_value(&proved.sample).unwrap()).unwrap();
+    assert!(!roundtripped.shadow.as_ref().unwrap().chain_certified);
+    let (resumed, _) =
+        prove_chain_with_context(&roundtripped, true, &paths, &shared, &target, &isa, None, &mut ctx).unwrap().unwrap();
+    assert_eq!(resumed.sample.post_registers["x6"], bits64(0x130));
+
+    // 增量生长：credit == 0 或 allow_incremental_grow == false 必须拒绝；credit == 1 生长到长度 3 (x5 -> x6 -> x7)
+    spec.main_certified = true;
+    spec.chain_certified = true;
+    spec.actual_certified = true;
+    spec.installed = true;
+    child.shadow = Some(spec);
     assert!(matches!(
-        catalog.synthesize_live_prefix(
-            &sample,
+        catalog.synthesize_chained_sequence(&child, 0, cfg, &shared, &isa, &mut rng, &paths, &mut ctx, &mut metrics),
+        ShadowSynthesizeOutcome::NoCandidate
+    ));
+    assert!(matches!(
+        catalog.synthesize_chained_sequence(
+            &child,
             1,
-            ShadowGrowthConfig::default(),
+            cfg.frozen_initial(),
+            &shared,
             &isa,
             &mut rng,
             &paths,
-            &mut ManagedContext::new(no_smt)
+            &mut ctx,
+            &mut metrics,
         ),
-        ShadowSynthesizeOutcome::Unknown | ShadowSynthesizeOutcome::SolverError(_)
+        ShadowSynthesizeOutcome::NoCandidate
     ));
-    assert!(catalog.encoding_cache.lock().unwrap().is_empty());
-    for expected in [2, 4, 6] {
-        let ShadowSynthesizeOutcome::Synthesized(child, spec, false, _) =
-            catalog.synthesize_live_prefix(&sample, 1, ShadowGrowthConfig::default(), &isa, &mut rng, &paths, &mut ctx)
-        else {
-            panic!("应生成活前导");
-        };
-        assert_eq!(child.checks, checks);
-        assert_eq!(spec.live_prefix.len(), expected);
-        assert!(!spec.live_prefix_is_certified());
-        for bytes in &spec.live_prefix {
-            assert_eq!(u32::from_le_bytes(bytes.as_slice().try_into().unwrap()) & 0xfff, 0x33);
-        }
-        sample.shadow = Some(spec);
-        assert!(prove_live_prefix(&sample, &paths, &shared, &isa));
-        let spec = sample.shadow.as_mut().unwrap();
-        spec.main_certified = true;
-        spec.live_prefix_certified = true;
-        spec.actual_certified = true;
-        spec.installed = true;
-        assert!(matches!(
-            catalog.synthesize_live_prefix(&sample, 0, ShadowGrowthConfig::default(), &isa, &mut rng, &paths, &mut ctx),
-            ShadowSynthesizeOutcome::NoCandidate
-        ));
-    }
-    let bytes = serde_json::to_vec(&sample).unwrap();
-    let restored: Sample = serde_json::from_slice(&bytes).unwrap();
-    assert!(!restored.shadow.as_ref().unwrap().live_prefix_is_certified());
-    assert!(prove_live_prefix(&restored, &paths, &shared, &isa));
-    {
-        // 验证静态 `$encoding` 位掩码预过滤：追加 10 条固定编码不兼容的路径，with_solver 调用次数仍严格等于活前导长度 * 1。
-        let mut mixed_paths = paths.clone();
-        for idx in 1u64..=10 {
-            let mut decoy = paths[0].clone();
-            decoy.clause_id = format!("zDECOY_{idx}");
-            decoy.signature = 1000 + idx;
-            decoy.path.pre.insert("$encoding".into(), Val::Bits(B64::new(0x0000_0073 | ((idx as u64) << 20), 32)));
-            mixed_paths.push(decoy);
-        }
-        live::LIVE_SOLVER_CHECKS.with(|c| c.set(0));
-        assert!(prove_live_prefix(&restored, &mixed_paths, &shared, &isa));
-        let checks = live::LIVE_SOLVER_CHECKS.with(|c| c.get());
-        assert_eq!(checks, restored.shadow.as_ref().unwrap().live_prefix.len());
-    }
-    use crate::isarch::fuzz::classifier::{classify_input, Classification};
-    let facts = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
-    let target = crate::isarch::target::RV64::default();
-    let classify = |paths: &[ResidentPath<B64>], mode| {
-        classify_input(
-            &restored,
-            mode,
-            paths,
-            &mut ManagedContext::new(Config::for_model()),
-            &facts,
-            &shared,
-            &target,
-            None,
-        )
-        .unwrap()
+    let (mut grown, grown_spec, _, grown_stats) = match catalog.synthesize_chained_sequence(
+        &child,
+        1,
+        cfg,
+        &shared,
+        &isa,
+        &mut rng,
+        &paths,
+        &mut ctx,
+        &mut metrics,
+    ) {
+        ShadowSynthesizeOutcome::Synthesized(c, s, r, st) => (c, s, r, st),
+        _ => panic!("应成功从长度 2 增量生长到长度 3"),
     };
-    for mode in [Classification::Fast, Classification::Certified, Classification::ExternalCorpus] {
-        let row = classify(&paths, mode).unwrap();
-        let proof = &row["sample"]["shadow"];
-        assert_eq!(proof["main_certified"], true);
-        assert_eq!(proof["live_prefix_certified"], true);
-        assert_eq!(proof["actual_certified"], true);
-        assert_eq!(proof.get("installed"), None);
-    }
-    let mut partial = paths.clone();
-    partial[0].coverage.complete = false;
-    assert!(classify(&partial, Classification::Fast).is_none());
-    for (filtered, source_matches) in [(true, true), (false, false)] {
-        let mut invalid = paths.clone();
-        invalid[0].coverage.filtered = filtered;
-        invalid[0].coverage.source_matches = source_matches;
-        assert!(!prove_live_prefix(&sample, &invalid, &shared, &isa));
-    }
-    let mut impossible = paths.clone();
-    let Val::Symbolic(reg) = paths[0].path.pre["x1"] else { unreachable!() };
-    impossible[0].checkpoint = paths[0]
-        .checkpoint
-        .with_assertion(Exp::Eq(Box::new(Exp::Var(reg)), Box::new(Exp::Bits64(B64::new(1, 64)))), SourceLoc::unknown());
-    assert!(!prove_live_prefix(&sample, &impossible, &shared, &isa));
-    for name in ["fflags", "vstart", "reservation_valid", "unknown"] {
-        paths[0].path.register_write_guards.insert(name.into(), Exp::Bool(true));
-        assert!(!prove_live_prefix(&sample, &paths, &shared, &isa));
-        paths[0].path.register_write_guards.remove(name);
-    }
-    let mut changed = paths.clone();
-    changed[0].path.post.insert("x1".into(), Val::Bits(B64::new(1, 64)));
-    assert!(!prove_live_prefix(&sample, &changed, &shared, &isa));
-    changed = paths.clone();
-    changed[0].path.memory_guards.insert(0, Exp::Bool(false));
-    assert!(!prove_live_prefix(&sample, &changed, &shared, &isa));
-    let context = Context::new(Config::new());
-    let mut shared = shared;
-    let pc_name = shared.symtab.intern("zPC");
-    for event in [
-        Event::ReadReg(pc_name, vec![], Val::Bits(B64::new(0x80001000, 64))),
-        Event::Branch { address: Val::Bits(B64::new(0x80001004, 64)) },
-        Event::WriteReg(pc_name, vec![], Val::Bits(B64::new(0x80001000, 64))),
-    ] {
-        let mut side_effect = paths.clone();
-        let mut solver = Solver::from_checkpoint(&context, side_effect[0].checkpoint.clone());
-        solver.add_event(event);
-        side_effect[0].checkpoint = checkpoint(&mut solver);
-        assert!(!prove_live_prefix(&sample, &side_effect, &shared, &isa));
-    }
-    let mut untraced = shared.untraced_registers.clone();
-    untraced.insert(ok);
-    shared.untraced_registers = untraced;
-    assert!(!prove_live_prefix(&sample, &paths, &shared, &isa));
-    shared.untraced_registers.clear();
-    paths[0].coverage = Default::default();
-    assert!(!prove_live_prefix(&sample, &paths, &shared, &isa));
-    paths[0].coverage = crate::isarch::resident::ClauseCoverage::complete(2);
-    assert!(!prove_live_prefix(&sample, &paths, &shared, &isa));
-    let mut bad = paths[0].clone();
-    bad.signature += 1;
-    bad.path.terminal = Terminal::SailException { throw_location: String::new() };
-    paths.push(bad);
-    let mut missing = paths.clone();
-    missing[1].coverage.filtered = true;
-    missing[1].checkpoint = missing[1].checkpoint.with_assertion(Exp::Bool(false), SourceLoc::unknown());
-    assert!(!prove_live_prefix(&sample, &missing, &shared, &isa));
-    assert_eq!(ShadowCatalog::from_paths(&missing, &shared, 1, &isa).live_candidates, Vec::<usize>::new());
-    assert!(!prove_live_prefix(&sample, &paths, &shared, &isa));
+    assert_eq!(grown_spec.chain_len(), 3);
+    assert_eq!(grown_stats["inherited_len"], 2);
+    assert_eq!(grown_stats["added_steps"], 1);
+    assert_eq!(grown.post_registers["x5"], bits64(0x110));
+    assert_eq!(grown.post_registers["x6"], bits64(0x130));
+    assert_eq!(grown.post_registers["x7"], bits64(0x135));
+    assert_eq!(grown.post_registers["nextPC"], bits64(0x8000_100c));
+    grown.shadow = Some(grown_spec);
+    let (grown_proved, _) = prove_chain(&grown, &paths, &shared, &target, &isa, None).unwrap().unwrap();
+    assert_eq!(grown_proved.sample.post_registers["x7"], bits64(0x135));
 }
 
-#[cfg(feature = "fuzz-prelude")]
 #[test]
-fn 活前导跨子句生成与安装后逐轮重认证() {
-    use crate::isarch::{
-        fuzz::{
-            classifier::{record_live_proof, with_campaign_classifier, Classification},
-            platform::PlatformConfig,
-        },
-        isa::{riscv::Riscv64Isa, SampleCodec},
+fn 前向链式_store_to_load_真实内存前递与认证() {
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let mut symtab = Symtab::new();
+    let intern = |symtab: &mut Symtab<'static>, raw: &str| {
+        let encoded: &'static str = Box::leak(zencode::encode(raw).into_boxed_str());
+        symtab.intern(encoded)
     };
-    let cfg = PlatformConfig::load(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_rocket.toml"),
-        None,
-    )
-    .unwrap()
-    .unwrap();
-    let isa = Riscv64Isa::with_replay(Riscv64Isa::replay_config(&cfg.architecture, &cfg.harness).unwrap());
-    let (mut shared, mut paths) = build_fixture_paths();
-    paths.truncate(1);
-    let machine = shared.symtab.intern("zMachine");
-    let privilege = shared.symtab.intern("zPrivilege");
-    shared.type_info.enums.insert(privilege, vec![machine]);
-    shared.type_info.enum_members.insert(machine, (0, 1, privilege));
-    let path = &mut paths[0];
-    path.coverage = crate::isarch::resident::ClauseCoverage::complete(1);
-    for (name, value) in [
-        ("PC", Val::Bits(B64::new(0x80001000, 64))),
-        ("nextPC", Val::Bits(B64::new(0x80001004, 64))),
-        ("mstatus", Val::Bits(B64::new(0xa00000000, 64))),
-        ("cur_privilege", Val::Enum(isla_lib::smt::EnumMember::from_name(machine, &shared))),
-    ] {
-        path.path.pre.insert(name.into(), value.clone());
-        path.path.post.insert(name.into(), value);
-        path.path.register_write_guards.insert(name.into(), Exp::Bool(false));
-    }
-    let mut sample = crate::isarch::fuzz::tests::example_sample();
-    sample.pre_memory.clear();
-    sample.clause_id = path.clause_id.clone();
-    sample.path_signature = path.signature;
-    for (name, value) in [("PC", 0x80001000u64), ("nextPC", 0x80001004)] {
-        sample.pre_registers.insert(name.into(), json!({"bits":format!("{value:064b}")}));
-    }
-    sample.pre_registers.insert("$encoding".into(), json!({"bits":format!("{:032b}",0x33)}));
-    for i in 1..32 {
-        sample.pre_registers.insert(format!("x{i}"), json!({"bits":"0".repeat(64)}));
-    }
-    let mut other = path.clone();
-    other.clause_id = "zSECOND".into();
-    paths.push(other);
-    let target = crate::isarch::target::RV64::default();
-    let facts = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
-    let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
-    assert_eq!(catalog.live_candidates, vec![0, 1]);
-    let mut ctx = ManagedContext::new(Config::for_model());
-    let mut rng = rand::rngs::mock::StepRng::new(1, 0);
-    with_campaign_classifier(&paths, &facts, &shared, &target, Some(&isa), |classify| {
-        for (size, credit) in [(2, 0), (4, 1), (6, 1)] {
-            let ShadowSynthesizeOutcome::Synthesized(mut candidate, spec, false, stats) = catalog
-                .synthesize_live_prefix(
-                    &sample,
-                    credit,
-                    ShadowGrowthConfig::default(),
-                    &isa,
-                    &mut rng,
-                    &paths,
-                    &mut ctx,
-                )
-            else {
-                panic!("应生成活前导");
-            };
-            assert_eq!(
-                stats["paths"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|row| row["clause_id"].as_str().unwrap())
-                    .collect::<BTreeSet<_>>(),
-                BTreeSet::from(["zRTYPE", "zSECOND"])
-            );
-            candidate.shadow = Some(spec);
-            let row = classify(&candidate, Classification::Fast).unwrap().unwrap();
-            assert_eq!(row["sample"]["shadow"]["installed"], true);
-            sample = serde_json::from_value(row["sample"].clone()).unwrap();
-            assert!(isa.generate_case(&sample).is_err());
-            let proof = classify(&sample, Classification::ExternalCorpus).unwrap().unwrap();
-            assert_eq!(proof["sample"]["shadow"], row["sample"]["shadow"]);
-            record_live_proof(&mut sample, true);
-            let case = isa.generate_case(&sample).unwrap();
-            assert_eq!(case.prelude.len(), size);
-            assert_eq!(case.prelude_bytes().len(), size * 4);
+    let ctor_retire = intern(&mut symtab, "Retire_Success");
+    let shared = SharedState::<B64>::empty(symtab);
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let target = crate::isarch::target::riscv::RV64::<B64>::default();
+    let ctx = Context::new(Config::new());
+
+    // Path 0: sw x2, 0(x1) -> 0x0020_a023，向地址 x1 写入 x2 低 32 位
+    let store_path = {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let x1 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let x2 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let x6 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let data32 = solver.define_const(Exp::Extract(31, 0, Box::new(Exp::Var(x2))), SourceLoc::unknown());
+        let write_ok = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        solver.assert(Exp::Var(write_ok));
+        let pre = BTreeMap::from([
+            ("$encoding".into(), Val::Bits(B64::new(0x0020_a023, 32))),
+            ("PC".into(), Val::Bits(B64::new(0x8000_1000, 64))),
+            ("nextPC".into(), Val::Bits(B64::new(0x8000_1004, 64))),
+            ("x1".into(), Val::Symbolic(x1)),
+            ("x2".into(), Val::Symbolic(x2)),
+            ("x6".into(), Val::Symbolic(x6)),
+        ]);
+        let post = pre.clone();
+        ResidentPath {
+            coverage: crate::isarch::resident::ClauseCoverage::complete(1),
+            clause_id: "zSTORE_W".into(),
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Terminal::Normal,
+                pre,
+                post,
+                result: Val::Ctor(ctor_retire, Box::new(Val::Unit)),
+                memory: vec![Event::WriteMem {
+                    value: write_ok,
+                    write_kind: Val::Unit,
+                    address: Val::Symbolic(x1),
+                    data: Val::Symbolic(data32),
+                    bytes: 4,
+                    tag_value: None,
+                    opts: isla_lib::smt::WriteOpts::default(),
+                    region: "ram",
+                }],
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::from([
+                    ("x1".into(), Exp::Bool(false)),
+                    ("x2".into(), Exp::Bool(false)),
+                    ("x6".into(), Exp::Bool(false)),
+                ]),
+            },
+            records: Vec::new().into(),
+            signature: 201,
+            pure_definitions: Vec::new(),
         }
-        assert!(matches!(
-            catalog.synthesize_live_prefix(&sample, 1, ShadowGrowthConfig::default(), &isa, &mut rng, &paths, &mut ctx),
-            ShadowSynthesizeOutcome::NoCandidate
-        ));
-    });
+    };
+
+    // Path 1: lw x6, 0(x1) -> 0x0000_a303，从地址 x1 读取 4 字节并零/符号扩展写入 x6
+    let load_path = {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let x1 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let x2 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let x6 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let loaded32 = solver.declare_const(Ty::BitVec(32), SourceLoc::unknown());
+        let loaded64 = solver.define_const(Exp::SignExtend(32, Box::new(Exp::Var(loaded32))), SourceLoc::unknown());
+        let pre = BTreeMap::from([
+            ("$encoding".into(), Val::Bits(B64::new(0x0000_a303, 32))),
+            ("PC".into(), Val::Bits(B64::new(0x8000_1000, 64))),
+            ("nextPC".into(), Val::Bits(B64::new(0x8000_1004, 64))),
+            ("x1".into(), Val::Symbolic(x1)),
+            ("x2".into(), Val::Symbolic(x2)),
+            ("x6".into(), Val::Symbolic(x6)),
+        ]);
+        let mut post = pre.clone();
+        post.insert("x6".into(), Val::Symbolic(loaded64));
+        ResidentPath {
+            coverage: crate::isarch::resident::ClauseCoverage::complete(1),
+            clause_id: "zLOAD_W".into(),
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Terminal::Normal,
+                pre,
+                post,
+                result: Val::Ctor(ctor_retire, Box::new(Val::Unit)),
+                memory: vec![Event::ReadMem {
+                    value: Val::Symbolic(loaded32),
+                    read_kind: Val::Unit,
+                    address: Val::Symbolic(x1),
+                    bytes: 4,
+                    tag_value: None,
+                    opts: isla_lib::smt::ReadOpts::default(),
+                    region: "ram",
+                }],
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::from([
+                    ("x1".into(), Exp::Bool(false)),
+                    ("x2".into(), Exp::Bool(false)),
+                    ("x6".into(), Exp::Bool(true)),
+                ]),
+            },
+            records: Vec::new().into(),
+            signature: 202,
+            pure_definitions: Vec::new(),
+        }
+    };
+
+    let paths = vec![store_path, load_path];
+    let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+    let addr = 0x8020_0000u64;
+    let stored_val = 0x1234_5678u64;
+    let bits64 = |v: u64| json!({"bits": format!("{v:064b}")});
+    let parent = Sample {
+        terminal: Terminal::Normal,
+        schema_version: 1,
+        sample_id: 2,
+        mode: "fork".into(),
+        path_signature: 201,
+        clause_id: "zSTORE_W".into(),
+        class_id: Some(0),
+        truncated: false,
+        pre_registers: BTreeMap::from([
+            ("$encoding".into(), json!({"bits": format!("{:032b}", 0x0020_a023u32)})),
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(addr)),
+            ("x2".into(), bits64(stored_val)),
+            ("x6".into(), bits64(0)),
+        ]),
+        post_registers: BTreeMap::from([
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(addr)),
+            ("x2".into(), bits64(stored_val)),
+            ("x6".into(), bits64(0)),
+        ]),
+        checks: isla_lib::executor::samples::ExpectedStateChecks {
+            written_registers: BTreeSet::new(),
+            preserved_registers: BTreeSet::from(["x1".into(), "x2".into(), "x6".into()]),
+            written_memory: (0..4).map(|o| addr + o).collect(),
+            nondeterministic_registers: BTreeSet::new(),
+        },
+        isa_state: BTreeMap::new(),
+        pre_memory: (0..4)
+            .map(|o| isla_lib::executor::samples::MemoryCell { address: addr + o, value: None, bytes: 1 })
+            .collect(),
+        post_memory: [0x78u8, 0x56, 0x34, 0x12]
+            .into_iter()
+            .enumerate()
+            .map(|(o, b)| isla_lib::executor::samples::MemoryCell {
+                address: addr + o as u64,
+                value: Some(b),
+                bytes: 1,
+            })
+            .collect(),
+        result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+        ret_val: "Retire_Success(())".into(),
+        shadow: None,
+    };
+
+    let mut mctx = ManagedContext::new(Config::for_model());
+    let mut rng = ChaCha8Rng::seed_from_u64(7);
+    let mut metrics = ChainMetrics::default();
+    let cfg = ShadowGrowthConfig { initial_chain_len: 2, max_chain_len: 2, ..Default::default() };
+    let (mut child, spec, _, stats) = match catalog.synthesize_chained_sequence(
+        &parent,
+        0,
+        cfg,
+        &shared,
+        &isa,
+        &mut rng,
+        &paths,
+        &mut mctx,
+        &mut metrics,
+    ) {
+        ShadowSynthesizeOutcome::Synthesized(c, s, r, st) => (c, s, r, st),
+        _ => panic!("应成功合成 STORE -> LOAD 内存前递链"),
+    };
+    assert_eq!(spec.chained_suffix, vec![0x0000_a303u32.to_le_bytes().to_vec()]);
+    assert_eq!(stats["stl_forward_hits"], 1);
+    assert_eq!(metrics.stl_forward_hits, 1);
+    // LOAD 必须精确读出 STORE 写入的 0x1234_5678，且初始 pre_memory 保持 None（写前未读）
+    assert_eq!(child.post_registers["x6"], bits64(stored_val));
+    assert_eq!(
+        child.pre_memory.iter().map(|c| (c.address, c.value)).collect::<Vec<_>>(),
+        vec![(addr, None), (addr + 1, None), (addr + 2, None), (addr + 3, None),]
+    );
+    assert_eq!(
+        child.post_memory.iter().map(|c| (c.address, c.value)).collect::<Vec<_>>(),
+        vec![(addr, Some(0x78)), (addr + 1, Some(0x56)), (addr + 2, Some(0x34)), (addr + 3, Some(0x12)),]
+    );
+
+    child.shadow = Some(spec);
+    let (proved, _) = prove_chain(&child, &paths, &shared, &target, &isa, None).unwrap().unwrap();
+    assert_eq!(proved.sample.post_registers["x6"], bits64(stored_val));
+    assert_eq!(proved.sample.post_registers["nextPC"], bits64(0x8000_1008));
+}
+
+#[test]
+fn 前向链式中途触发_trap_自然收口() {
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let mut symtab = Symtab::new();
+    let intern = |symtab: &mut Symtab<'static>, raw: &str| {
+        let encoded: &'static str = Box::leak(zencode::encode(raw).into_boxed_str());
+        symtab.intern(encoded)
+    };
+    let ctor_retire = intern(&mut symtab, "Retire_Success");
+    let ctor_trap = intern(&mut symtab, "Memory_Exception");
+    let shared = SharedState::<B64>::empty(symtab);
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let target = crate::isarch::target::riscv::RV64::<B64>::default();
+    let ctx = Context::new(Config::new());
+
+    // Path 0: addi x5, x1, 0x10（顺序退休）
+    let retire_path = {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let x1 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let x5 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let res = solver.define_const(
+            Exp::Bvadd(Box::new(Exp::Var(x1)), Box::new(Exp::Bits64(B64::new(0x10, 64)))),
+            SourceLoc::unknown(),
+        );
+        let pre = BTreeMap::from([
+            ("$encoding".into(), Val::Bits(B64::new(0x0100_8293, 32))),
+            ("PC".into(), Val::Bits(B64::new(0x8000_1000, 64))),
+            ("nextPC".into(), Val::Bits(B64::new(0x8000_1004, 64))),
+            ("x1".into(), Val::Symbolic(x1)),
+            ("x5".into(), Val::Symbolic(x5)),
+        ]);
+        let mut post = pre.clone();
+        post.insert("x5".into(), Val::Symbolic(res));
+        ResidentPath {
+            coverage: crate::isarch::resident::ClauseCoverage::complete(1),
+            clause_id: "zADD_X5".into(),
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Terminal::Normal,
+                pre,
+                post,
+                result: Val::Ctor(ctor_retire, Box::new(Val::Unit)),
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::from([
+                    ("x1".into(), Exp::Bool(false)),
+                    ("x5".into(), Exp::Bool(true)),
+                ]),
+            },
+            records: Vec::new().into(),
+            signature: 301,
+            pure_definitions: Vec::new(),
+        }
+    };
+
+    // Path 1: 同步异常路径（仅在 x5 == 0x110 时触发 Memory_Exception）
+    let trap_path = {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let x1 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let x5 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        solver.assert(Exp::Eq(Box::new(Exp::Var(x5)), Box::new(Exp::Bits64(B64::new(0x110, 64)))));
+        let pre = BTreeMap::from([
+            ("$encoding".into(), Val::Bits(B64::new(0x0002_a303, 32))), // lw x6, 0(x5)
+            ("PC".into(), Val::Bits(B64::new(0x8000_1000, 64))),
+            ("nextPC".into(), Val::Bits(B64::new(0x8000_1004, 64))),
+            ("x1".into(), Val::Symbolic(x1)),
+            ("x5".into(), Val::Symbolic(x5)),
+        ]);
+        let post = pre.clone();
+        ResidentPath {
+            coverage: crate::isarch::resident::ClauseCoverage::complete(1),
+            clause_id: "zTRAP".into(),
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Terminal::Normal,
+                pre,
+                post,
+                result: Val::Ctor(ctor_trap, Box::new(Val::Unit)),
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::from([
+                    ("x1".into(), Exp::Bool(false)),
+                    ("x5".into(), Exp::Bool(false)),
+                ]),
+            },
+            records: Vec::new().into(),
+            signature: 302,
+            pure_definitions: Vec::new(),
+        }
+    };
+
+    let paths = vec![retire_path, trap_path];
+    let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+    let bits64 = |v: u64| json!({"bits": format!("{v:064b}")});
+    let parent = Sample {
+        terminal: Terminal::Normal,
+        schema_version: 1,
+        sample_id: 3,
+        mode: "fork".into(),
+        path_signature: 301,
+        clause_id: "zADD_X5".into(),
+        class_id: Some(0),
+        truncated: false,
+        pre_registers: BTreeMap::from([
+            ("$encoding".into(), json!({"bits": format!("{:032b}", 0x0100_8293u32)})),
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x0)),
+        ]),
+        post_registers: BTreeMap::from([
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x110)),
+        ]),
+        checks: isla_lib::executor::samples::ExpectedStateChecks {
+            written_registers: BTreeSet::from(["x5".into()]),
+            preserved_registers: BTreeSet::from(["x1".into()]),
+            written_memory: BTreeSet::new(),
+            nondeterministic_registers: BTreeSet::new(),
+        },
+        isa_state: BTreeMap::new(),
+        pre_memory: Vec::new(),
+        post_memory: Vec::new(),
+        result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+        ret_val: "Retire_Success(())".into(),
+        shadow: None,
+    };
+
+    let mut mctx = ManagedContext::new(Config::for_model());
+    let mut rng = ChaCha8Rng::seed_from_u64(9);
+    let mut metrics = ChainMetrics::default();
+    // 即使目标长度为 4，第 2 步触发 trap 后也必须立即自然收口于长度 2。
+    let cfg = ShadowGrowthConfig { initial_chain_len: 4, max_chain_len: 4, ..Default::default() };
+    let (mut child, spec, _, stats) = match catalog.synthesize_chained_sequence(
+        &parent,
+        0,
+        cfg,
+        &shared,
+        &isa,
+        &mut rng,
+        &paths,
+        &mut mctx,
+        &mut metrics,
+    ) {
+        ShadowSynthesizeOutcome::Synthesized(c, s, r, st) => (c, s, r, st),
+        _ => panic!("应成功合成中途 trap 收口链"),
+    };
+    assert_eq!(spec.chained_suffix, vec![0x0002_a303u32.to_le_bytes().to_vec()]);
+    assert_eq!(stats["chain_len"], 2);
+    assert_eq!(stats["terminated_reason"], "trap");
+    assert_eq!(metrics.trap_terminations, 1);
+    assert_eq!(metrics.length_hist, BTreeMap::from([(2, 1)]));
+    assert_eq!(child.result, json!({"ctor": "Memory_Exception", "value": {"unit": true}}));
+    assert_eq!(child.post_registers["x5"], bits64(0x110));
+
+    child.shadow = Some(spec);
+    let (proved, _) = prove_chain(&child, &paths, &shared, &target, &isa, None).unwrap().unwrap();
+    assert_eq!(proved.sample.result, json!({"ctor": "Memory_Exception", "value": {"unit": true}}));
+    assert_eq!(proved.sample.post_registers["x5"], bits64(0x110));
+}
+
+#[test]
+fn shadow_growth_config_parses_chain_length_bounds() {
+    let harness: toml::Value = toml::from_str(
+        r#"
+[shadow]
+initial_chain_len = 3
+max_chain_len = 5
+"#,
+    )
+    .unwrap();
+    let cfg = ShadowGrowthConfig::from_harness(&harness);
+    assert_eq!((cfg.initial_chain_len, cfg.max_chain_len, cfg.allow_incremental_grow), (3, 5, true));
+    let frozen = cfg.frozen_initial();
+    assert_eq!((frozen.initial_chain_len, frozen.max_chain_len, frozen.allow_incremental_grow), (3, 3, false));
 }
 
 #[test]
