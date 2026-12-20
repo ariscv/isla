@@ -1,7 +1,6 @@
 use super::super::{CheckRow, ScenarioReport};
 use isla::isarch::{
     fuzz::{
-        feedback::FeedbackSelection,
         platform::observation::{
             compare, ComparisonScope, DifftestObservation, MismatchCategory, ObservedSideOutcome, RunStatus,
             SideObservation, SideStatus,
@@ -241,8 +240,10 @@ pub fn run_round_and_stop(spec: &RoundAndStopScenario, simulate_broken: bool) ->
         sp.invalid_attempt();
     }
     let before_reset_none = sp.reason(None, None, None, None, 0, t0).is_none();
-    sp.record(false, false, t0);
-    let after_reset_zero = if simulate_broken { false } else { sp.consecutive_invalid == 0 };
+    if !simulate_broken {
+        sp.record(false, false, t0);
+    }
+    let after_reset_zero = sp.consecutive_invalid == 0;
     for _ in 0..spec.invalid_fuse_threshold {
         sp.invalid_attempt();
     }
@@ -257,52 +258,40 @@ pub fn run_round_and_stop(spec: &RoundAndStopScenario, simulate_broken: bool) ->
         passed: before_reset_none && after_reset_zero && fuse_reason == Some("consecutive-invalid-attempts"),
     });
 
-    // 3. feedback=none suppresses stall_samples / stall_seconds stops
+    // 3. StopProgress stall thresholds (disabled vs enabled) and progress reset
     let mut sp_stall = StopProgress::new(t0);
     for _ in 0..(spec.stall_samples_limit + 5) {
         sp_stall.record(false, false, t0);
     }
     let t_later = t0 + Duration::from_secs((spec.stall_seconds_limit as u64) + 10);
-    let fb_none_enabled = FeedbackSelection::None != FeedbackSelection::None;
-    let reason_none = if simulate_broken {
-        sp_stall.reason(None, None, Some(spec.stall_samples_limit), Some(spec.stall_seconds_limit), 0, t_later)
-    } else {
-        sp_stall.reason(
-            None,
-            None,
-            Some(spec.stall_samples_limit).filter(|_| fb_none_enabled),
-            Some(spec.stall_seconds_limit).filter(|_| fb_none_enabled),
-            0,
-            t_later,
-        )
-    };
-    let fb_all_enabled = FeedbackSelection::All != FeedbackSelection::None;
-    let reason_all_samples = sp_stall.reason(
+    let reason_disabled = sp_stall.reason(None, None, None, None, 0, t_later);
+    let reason_samples = sp_stall.reason(None, None, Some(spec.stall_samples_limit), None, 0, t0);
+    let reason_secs = sp_stall.reason(None, None, None, Some(spec.stall_seconds_limit), 0, t_later);
+    // Recording new coverage progress must reset `stalled = 0` and refresh `last_progress = t_later`.
+    // In simulate_broken, record a non-progress sample instead so stall thresholds still fire.
+    sp_stall.record(!simulate_broken, false, t_later);
+    let reason_after_progress = sp_stall.reason(
         None,
         None,
-        Some(spec.stall_samples_limit).filter(|_| fb_all_enabled),
-        None,
-        0,
-        t0,
-    );
-    let reason_all_secs = sp_stall.reason(
-        None,
-        None,
-        None,
-        Some(spec.stall_seconds_limit).filter(|_| fb_all_enabled),
+        Some(spec.stall_samples_limit),
+        Some(spec.stall_seconds_limit),
         0,
         t_later,
     );
     trace.push(format!(
-        "feedback_none_suppresses_stall | none={reason_none:?}, samples={reason_all_samples:?}, secs={reason_all_secs:?}"
+        "stop_progress_stall_and_reset  | disabled={reason_disabled:?}, samples={reason_samples:?}, secs={reason_secs:?}, after_prog={reason_after_progress:?}"
     ));
     checks.push(CheckRow {
-        rule: "feedback_none_suppresses_stall_stop".into(),
-        expected: "none=None, samples=stall-samples, secs=stall-seconds".into(),
-        actual: format!("none={reason_none:?}, samples={reason_all_samples:?}, secs={reason_all_secs:?}"),
-        passed: reason_none.is_none()
-            && reason_all_samples == Some("stall-samples")
-            && reason_all_secs == Some("stall-seconds"),
+        rule: "stop_progress_stall_and_reset".into(),
+        expected: "disabled=None, samples/secs fire, after_prog=None".into(),
+        actual: format!(
+            "dis={reason_disabled:?}, s={reason_samples:?}, t={reason_secs:?}, prog={reason_after_progress:?}"
+        ),
+        passed: reason_disabled.is_none()
+            && reason_samples == Some("stall-samples")
+            && reason_secs == Some("stall-seconds")
+            && reason_after_progress.is_none()
+            && sp_stall.stalled == 0,
     });
 
     // 4. ReplayScheduler linear batch + round-robin + grow

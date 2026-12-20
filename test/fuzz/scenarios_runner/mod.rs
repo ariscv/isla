@@ -16,7 +16,8 @@ use isla_lib::{
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    ops::Deref,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -46,13 +47,29 @@ pub fn make_abstract_sample(clause: &str, path_sig: u64, sample_id: u64, class_i
     }
 }
 
-pub fn unique_temp_dir(tag: &str) -> PathBuf {
+pub struct TempDirGuard(PathBuf);
+
+impl Deref for TempDirGuard {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn unique_temp_dir(tag: &str) -> TempDirGuard {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("isla-fuzz-beh-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("创建临时行为测试目录失败");
-    dir
+    TempDirGuard(dir)
 }
 
 pub fn build_resident_paths_simple(specs: &[(String, u64, String)]) -> Vec<ResidentPath<B64>> {

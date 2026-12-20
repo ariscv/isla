@@ -17,7 +17,7 @@ Lightweight, zero-Verilator, pure-abstract external behavioral test suite driven
 | 9 | `lazy_seed_fair_ordering.json` | `order_lazy_seed_paths_in_scope` (`ExecutionError` exclusion, ascending clause size, Normal-first round-robin, `class_limit` fairness) |
 | 10 | `autobalance_and_gates.json` | `BalancerCore` + `DynamicConcurrencyGate` + `DutCpuParallelismGuard` + `AutoBalancer` hot reload (non-yielding budget, floor, smooth step, invalid TOML preservation) |
 | 11 | `three_way_oracle_and_policy.json` | `platform::observation::compare` + `ThreeWayOracle::compare` + `KnownBugPolicy` (`source_priv`, `Hang`/`AssertionCrash`, `UnmodeledSailException`, `Filter`/`Guide`/`Seed`) |
-| 12 | `round_and_stop_invariants.json` | `RoundProgress` + `StopProgress` + `ReplayScheduler` (inactive class non-blocking, 1024 invalid fuse, `feedback=none` stall suppression, batch/RR/grow) |
+| 12 | `round_and_stop_invariants.json` | `RoundProgress` + `StopProgress` + `ReplayScheduler` (inactive class non-blocking, 1024 invalid fuse, stall threshold & progress reset, batch/RR/grow) |
 
 ## Quick Run
 

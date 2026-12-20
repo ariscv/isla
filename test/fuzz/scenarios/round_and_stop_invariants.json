@@ -1,7 +1,7 @@
 {
   "name": "round_and_stop_invariants",
   "kind": "round_and_stop_invariants",
-  "description": "Tests RoundProgress, StopProgress, and ReplayScheduler: dynamically added inactive class does not block round completion, consecutive_invalid resets on valid record and trips 1024 fuse, feedback=none suppresses stall stops, and ReplayScheduler linear/round-robin/grow progression.",
+  "description": "Tests RoundProgress, StopProgress, and ReplayScheduler: dynamically added inactive class does not block round completion, consecutive_invalid resets on valid record and trips 1024 fuse, StopProgress stall thresholds (disabled vs enabled) and coverage progress reset, and ReplayScheduler linear/round-robin/grow progression.",
   "initial_active_classes": 2,
   "invalid_fuse_threshold": 1024,
   "stall_samples_limit": 2,

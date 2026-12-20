@@ -224,7 +224,9 @@ pub fn run_autobalance_and_gates(spec: &AutobalanceScenario, simulate_broken: bo
     let short_ok = g_fail.observe(1.0, Some(50.0)).is_ok();
     let long1_ok = g_fail.observe(4.0, Some(100.0)).is_ok();
     let long2_ok = g_fail.observe(4.0, Some(100.0)).is_ok();
-    let long3_err = if simulate_broken { false } else { g_fail.observe(4.0, Some(100.0)).is_err() };
+    // In simulate_broken, misclassify 3rd run as short (wall=1.0s) so guard fails to trip
+    let long3_wall = if simulate_broken { 1.0 } else { 4.0 };
+    let long3_err = g_fail.observe(long3_wall, Some(100.0)).is_err();
 
     let mut g_pass = DutCpuParallelismGuard::new(spec.guard_min_cpu_percent);
     let pass_first = g_pass.observe(4.0, Some(spec.guard_min_cpu_percent + 50.0)).is_ok();
@@ -244,9 +246,14 @@ pub fn run_autobalance_and_gates(spec: &AutobalanceScenario, simulate_broken: bo
     std::fs::write(&ctrl, "producers = 3\nworkers = 5\n").unwrap();
     let reload1 = ab.poll_control_file(true);
     let t1 = (ab.target_producers(), ab.target_workers());
-    // Write invalid TOML (mutually exclusive core_budget + producers)
-    std::fs::write(&ctrl, "core_budget = 16\nproducers = 2\n").unwrap();
-    let reload_bad = if simulate_broken { true } else { ab.poll_control_file(true) };
+    // Write invalid TOML (mutually exclusive core_budget + producers); in simulate_broken, overwrite with valid (1,1)
+    let second_toml = if simulate_broken {
+        "producers = 1\nworkers = 1\n"
+    } else {
+        "core_budget = 16\nproducers = 2\n"
+    };
+    std::fs::write(&ctrl, second_toml).unwrap();
+    let reload_bad = ab.poll_control_file(true);
     let t_after_bad = (ab.target_producers(), ab.target_workers());
     trace.push(format!("hot_reload_toml            | valid={reload1}->{t1:?}, bad={reload_bad}->{t_after_bad:?}"));
     checks.push(CheckRow {
@@ -255,8 +262,6 @@ pub fn run_autobalance_and_gates(spec: &AutobalanceScenario, simulate_broken: bo
         actual: format!("valid={reload1}->{t1:?}, bad={reload_bad}->{t_after_bad:?}"),
         passed: reload1 && t1 == (3, 5) && !reload_bad && t_after_bad == (3, 5),
     });
-
-    let _ = std::fs::remove_dir_all(&dir);
 
     ScenarioReport {
         name: spec.name.clone(),

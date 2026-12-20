@@ -52,10 +52,13 @@ pub fn run_compact_journal(spec: &CompactJournalScenario, simulate_broken: bool)
 
     let mut decoder = PointTable::load(&dir);
     let dec1 = decoder.decode(&mut rec1).unwrap();
+    if simulate_broken {
+        // Broken baseline: lose point_drop delta so dropped baseline point leaks back into decoded map
+        rec2.point_drop.clear();
+    }
     let dec2 = decoder.decode(&mut rec2).unwrap();
     let dec3 = decoder.decode(&mut rec3).unwrap();
-    let lossless = !simulate_broken
-        && dec1 == spec.baseline_points
+    let lossless = dec1 == spec.baseline_points
         && dec2 == spec.delta_points
         && dec3 == spec.unchanged_points;
     trace.push(format!("point_table_sparse         | sparse={sparse_ok}, lossless={lossless}"));
@@ -128,13 +131,11 @@ pub fn run_compact_journal(spec: &CompactJournalScenario, simulate_broken: bool)
 
     // 3. Tamper detection: mutating committed stream bytes must fail-fast
     let tampered = ledger_after_1.replace("\"ok\"", "\"XX\"");
-    std::fs::write(jdir.join("ledger.jsonl"), &tampered).unwrap();
-    let tamper_rejected = if simulate_broken {
-        false
-    } else {
-        std::panic::catch_unwind(|| recover_history(&jdir)).is_err()
-            && std::fs::read_to_string(jdir.join("ledger.jsonl")).unwrap() == tampered
-    };
+    if !simulate_broken {
+        std::fs::write(jdir.join("ledger.jsonl"), &tampered).unwrap();
+    }
+    let tamper_rejected = std::panic::catch_unwind(|| recover_history(&jdir)).is_err()
+        && std::fs::read_to_string(jdir.join("ledger.jsonl")).unwrap() == tampered;
     trace.push(format!("tamper_fail_fast           | rejected={tamper_rejected}"));
     checks.push(CheckRow {
         rule: "tamper_committed_stream_fails_fast".into(),
@@ -142,9 +143,6 @@ pub fn run_compact_journal(spec: &CompactJournalScenario, simulate_broken: bool)
         actual: format!("rejected={tamper_rejected}"),
         passed: tamper_rejected,
     });
-
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&jdir);
 
     ScenarioReport {
         name: spec.name.clone(),
@@ -291,9 +289,6 @@ pub fn run_corpus_dedup(spec: &CorpusDedupScenario, simulate_broken: bool) -> Sc
         actual: format!("disk_max={rec_max:?}, next={next_id}"),
         passed: rec_max == Some(expected_max) && next_id == expected_max + 1,
     });
-
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&rdir);
 
     ScenarioReport {
         name: spec.name.clone(),

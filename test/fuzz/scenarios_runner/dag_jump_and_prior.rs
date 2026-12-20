@@ -350,15 +350,11 @@ pub fn run_semantic_prior(spec: &SemanticPriorScenario, simulate_broken: bool) -
         passed: win_len == spec.window_size && rebound_w > low_w,
     });
 
-    // 4. Disabled returns exact 1.0
-    let mut disabled = SemanticPriorTracker::new(false);
+    // 4. Disabled returns exact 1.0 (in simulate_broken, leave enabled=true so weights diverge from 1.0)
+    let mut disabled = SemanticPriorTracker::new(simulate_broken);
     disabled.record(high, 5.0);
     disabled.record(low, 0.0);
-    let all_unit = if simulate_broken {
-        false
-    } else {
-        SemanticPriorClass::ALL.iter().all(|&c| (disabled.weight(c) - 1.0).abs() < 1e-12)
-    };
+    let all_unit = SemanticPriorClass::ALL.iter().all(|&c| (disabled.weight(c) - 1.0).abs() < 1e-12);
     checks.push(CheckRow {
         rule: "disabled_returns_unit_weight".into(),
         expected: "all 7 classes weight == 1.0".into(),

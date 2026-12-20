@@ -178,7 +178,7 @@ fn behavioral_round_and_stop_invariants() {
         &[
             "[VIOLATION] round_inactive_class_non_blocking",
             "[VIOLATION] stop_consecutive_invalid_reset_and_fuse",
-            "[VIOLATION] feedback_none_suppresses_stall_stop",
+            "[VIOLATION] stop_progress_stall_and_reset",
             "[VIOLATION] replay_scheduler_batch_and_rr",
         ],
     );
