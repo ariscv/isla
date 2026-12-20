@@ -99,6 +99,123 @@ impl Default for AblationOptions {
     }
 }
 
+/// 被测 payload 子句范围（与全量辅助上下文池正交）。
+/// 为空时表示不限范围，全部已加载路径均参与被测调度。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TargetScope {
+    specs: Vec<String>,
+}
+
+impl TargetScope {
+    /// 去掉 Sail 指令子句常见的 `z` 前缀以便与用户传入的裸子句名互配（如 `zLOAD` <-> `LOAD`）。
+    #[inline]
+    pub fn canonical_clause_name(name: &str) -> &str {
+        match name.strip_prefix('z') {
+            Some(rest) if !rest.is_empty() => rest,
+            _ => name,
+        }
+    }
+
+    /// 精确匹配子句名，自动兼容带或不带 Sail `z` 前缀。
+    #[inline]
+    pub fn clause_matches_spec(clause_id: &str, spec: &str) -> bool {
+        clause_id == spec || Self::canonical_clause_name(clause_id) == Self::canonical_clause_name(spec)
+    }
+
+    /// 解析来自 CLI 的零个或多个 `--fuzz-target-scope` 参数（支持逗号分隔与重复传参）。
+    pub fn parse_raw(raw_values: &[String]) -> Result<Self, String> {
+        let mut specs = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for raw in raw_values {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("--fuzz-target-scope 不能为空，请指定有效的子句名（例如 LOAD,STORE 或 zLOAD,zSTORE）".into());
+            }
+            for part in trimmed.split(',') {
+                let item = part.trim();
+                if item.is_empty() {
+                    return Err(format!(
+                        "--fuzz-target-scope 包含空的目标项：{raw:?}；请使用逗号分隔的有效子句名（例如 LOAD,STORE）"
+                    ));
+                }
+                let canonical = Self::canonical_clause_name(item).to_owned();
+                if seen.insert(canonical) {
+                    specs.push(item.to_owned());
+                }
+            }
+        }
+        Ok(Self { specs })
+    }
+
+    pub fn from_specs<I, S>(specs: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let raw: Vec<String> = specs.into_iter().map(Into::into).collect();
+        Self::parse_raw(&raw)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.specs.is_empty()
+    }
+
+    #[inline]
+    pub fn specs(&self) -> &[String] {
+        &self.specs
+    }
+
+    pub fn display_list(&self) -> String {
+        self.specs.join(",")
+    }
+
+    #[inline]
+    pub fn matches_clause(&self, clause_id: &str) -> bool {
+        self.specs.is_empty() || self.specs.iter().any(|spec| Self::clause_matches_spec(clause_id, spec))
+    }
+
+    /// 启动时 fail-fast 校验：用户指定的每一个目标项都必须至少匹配到一条可执行路径。
+    pub fn validate_against_paths<B: isla_lib::bitvector::BV>(
+        &self,
+        paths: &[crate::isarch::resident::ResidentPath<B>],
+    ) -> Result<(), String> {
+        if self.specs.is_empty() {
+            return Ok(());
+        }
+        let mut unmatched = Vec::new();
+        for spec in &self.specs {
+            let has_executable = paths.iter().any(|p| {
+                Self::clause_matches_spec(&p.clause_id, spec)
+                    && !matches!(p.path.terminal, isla_lib::executor::samples::Terminal::ExecutionError { .. })
+            });
+            if !has_executable {
+                unmatched.push(spec.as_str());
+            }
+        }
+        if !unmatched.is_empty() {
+            let mut available: Vec<&str> = paths
+                .iter()
+                .filter(|p| !matches!(p.path.terminal, isla_lib::executor::samples::Terminal::ExecutionError { .. }))
+                .map(|p| p.clause_id.as_str())
+                .collect();
+            available.sort_unstable();
+            available.dedup();
+            let preview = if available.len() > 24 {
+                format!("{}, ...（共 {} 个子句）", available[..24].join(", "), available.len())
+            } else {
+                available.join(", ")
+            };
+            return Err(format!(
+                "--fuzz-target-scope 中存在未匹配到任何可执行路径的目标项：{}；当前已加载的可执行子句：[{}]",
+                unmatched.join(", "),
+                preview
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub mode: Mode,
@@ -114,6 +231,7 @@ pub struct Options {
     pub fuzz_core_budget: Option<usize>,
     pub fuzz_control_file: Option<PathBuf>,
     pub class_limit: Option<usize>,
+    pub target_scope: TargetScope,
     pub control_percent: usize,
     pub certify_all: bool,
     #[cfg(feature = "fuzz-ablation")]
@@ -285,6 +403,11 @@ impl Options {
                     }
                     Some(limit)
                 }
+            },
+            target_scope: if matches.opt_defined("fuzz-target-scope") {
+                TargetScope::parse_raw(&matches.opt_strs("fuzz-target-scope"))?
+            } else {
+                TargetScope::default()
             },
             control_percent: matches
                 .opt_str("fuzz-control-percent")

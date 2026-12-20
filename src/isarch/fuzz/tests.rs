@@ -159,6 +159,7 @@ fn p1b_path_aliases_start_at_one() {
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
+        target_scope: super::TargetScope::default(),
         control_percent: 0,
         certify_all: false,
         #[cfg(feature = "fuzz-ablation")]
@@ -554,6 +555,7 @@ fn replay_按源类号定位父样本后记录本地类号() {
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
+        target_scope: super::TargetScope::default(),
         control_percent: 0,
         certify_all: false,
         #[cfg(feature = "fuzz-ablation")]
@@ -647,6 +649,7 @@ fn session_rejects_old_corpus_missing_isa_state() {
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
+        target_scope: super::TargetScope::default(),
         control_percent: 0,
         certify_all: false,
         #[cfg(feature = "fuzz-ablation")]
@@ -734,6 +737,7 @@ fn mutation_metadata_identifies_current_corpus_entry() {
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
+        target_scope: super::TargetScope::default(),
         control_percent: 0,
         certify_all: false,
         #[cfg(feature = "fuzz-ablation")]
@@ -808,6 +812,7 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
         fuzz_core_budget: None,
         fuzz_control_file: None,
         class_limit: None,
+        target_scope: super::TargetScope::default(),
         control_percent: 0,
         certify_all: false,
         #[cfg(feature = "fuzz-ablation")]
@@ -1090,4 +1095,140 @@ fn 链式序列外部标志一律失效且不参与输入去重() {
     assert!(child.shadow.is_none());
     sample.shadow.as_mut().unwrap().chained_suffix.reverse();
     assert_ne!(key, super::corpus::input_key(&sample));
+}
+
+#[test]
+fn target_scope_cli_parsing_prefix_matching_and_fail_fast_validation() {
+    use super::TargetScope;
+    use crate::isarch::resident::ResidentPath;
+    use isla_lib::{
+        bitvector::b64::B64,
+        executor::samples::{SamplePath, Terminal},
+        smt::{checkpoint, Config, Context, Solver},
+    };
+
+    let mut opts = getopts::Options::new();
+    for flag in [
+        "fuzz-mode",
+        "fuzz-scenario",
+        "fuzz-corpus",
+        "fuzz-inputs",
+        "fuzz-mutations",
+        "fuzz-output",
+        "fuzz-seed",
+        "fuzz-budget",
+        "fuzz-producers",
+        "fuzz-class-limit",
+        "fuzz-control-percent",
+        "fuzz-known-bug-policy",
+        "difftest-known-bugs",
+        "path-cache-read",
+    ] {
+        opts.optopt("", flag, "", "");
+    }
+    opts.optmulti("", "fuzz-target-scope", "", "");
+    opts.optflag("", "fuzz-certify-all", "");
+    for flag in [
+        "check-samples",
+        "check-samples-judge",
+        "judge-resident",
+        "judge-resident-out",
+        "judge-resident-fast",
+        "judge-resident-batch-size",
+    ] {
+        opts.optflag("", flag, "");
+    }
+
+    // 1. 缺省为空：全部子句均在被测范围内。
+    let base_args = [
+        "--fuzz-mode",
+        "campaign",
+        "--fuzz-scenario",
+        "scope-cli",
+        "--fuzz-output",
+        "/tmp/target-scope-cli-test",
+    ];
+    let parsed_default = Options::parse(&opts.parse(&base_args).unwrap()).unwrap();
+    assert!(parsed_default.target_scope.is_empty());
+    assert!(parsed_default.target_scope.matches_clause("zLOAD"));
+    assert!(parsed_default.target_scope.matches_clause("zMUL"));
+
+    // 2. 支持逗号分隔与重复传参，且按规范名去重并兼容带/不带 Sail `z` 前缀。
+    let multi_args = [
+        "--fuzz-mode",
+        "campaign",
+        "--fuzz-scenario",
+        "scope-cli",
+        "--fuzz-output",
+        "/tmp/target-scope-cli-test",
+        "--fuzz-target-scope",
+        "LOAD,zSTORE",
+        "--fuzz-target-scope",
+        "zLOAD",
+    ];
+    let parsed = Options::parse(&opts.parse(&multi_args).unwrap()).unwrap();
+    assert_eq!(parsed.target_scope.specs(), &["LOAD".to_owned(), "zSTORE".to_owned()]);
+    assert!(parsed.target_scope.matches_clause("zLOAD"));
+    assert!(parsed.target_scope.matches_clause("LOAD"));
+    assert!(parsed.target_scope.matches_clause("zSTORE"));
+    assert!(parsed.target_scope.matches_clause("STORE"));
+    assert!(!parsed.target_scope.matches_clause("zMUL"));
+    assert!(!parsed.target_scope.matches_clause("zLOAD_FP"));
+
+    // 3. 空目标项必须立即报错。
+    for bad in ["", " , ", "LOAD,,STORE"] {
+        let bad_args = [
+            "--fuzz-mode",
+            "campaign",
+            "--fuzz-scenario",
+            "scope-cli",
+            "--fuzz-output",
+            "/tmp/target-scope-cli-test",
+            "--fuzz-target-scope",
+            bad,
+        ];
+        assert!(Options::parse(&opts.parse(&bad_args).unwrap()).is_err(), "bad spec={bad:?} should fail");
+    }
+
+    // 4. validate_against_paths 对无效目标或仅含 ExecutionError 的目标 fail-fast 报错。
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::for_model());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let cp = checkpoint(&mut solver);
+    let make_path = |clause_id: &str, sig: u64, terminal: Terminal| -> ResidentPath<B64> {
+        ResidentPath {
+            coverage: Default::default(),
+            clause_id: clause_id.to_owned(),
+            signature: sig,
+            checkpoint: cp.clone(),
+            path: SamplePath {
+                terminal,
+                pre: Default::default(),
+                post: Default::default(),
+                result: isla_lib::ir::Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        }
+    };
+    let paths = vec![
+        make_path("zLOAD", 1, Terminal::Normal),
+        make_path("zSTORE", 2, Terminal::Normal),
+        make_path("zBROKEN", 3, Terminal::ExecutionError { message: "bad".into(), location: String::new() }),
+    ];
+    assert!(parsed.target_scope.validate_against_paths(&paths).is_ok());
+
+    let missing_scope = TargetScope::from_specs(["LOAD", "NO_SUCH_CLAUSE"]).unwrap();
+    let err = missing_scope.validate_against_paths(&paths).unwrap_err();
+    assert!(err.contains("NO_SUCH_CLAUSE"), "unexpected error: {err}");
+
+    let non_exec_scope = TargetScope::from_specs(["BROKEN"]).unwrap();
+    let err = non_exec_scope.validate_against_paths(&paths).unwrap_err();
+    assert!(err.contains("BROKEN"), "unexpected error: {err}");
+
+    let empty_paths: Vec<ResidentPath<B64>> = Vec::new();
+    assert!(parsed.target_scope.validate_against_paths(&empty_paths).is_err());
 }

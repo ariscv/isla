@@ -1,5 +1,5 @@
 //! 全量已求解 Sail 语义路径 DAG 主动跳转调度（`75% Near / 25% Far`）与兼容阴影继承。
-use super::corpus::ClassIdentity;
+use super::{corpus::ClassIdentity, options::TargetScope};
 use crate::isarch::{isa::Isa, resident::ResidentPath};
 use isla_lib::{
     bitvector::BV,
@@ -91,12 +91,21 @@ pub struct DagCatalog {
 
 impl DagCatalog {
     pub fn from_paths<B: BV>(paths: &[ResidentPath<B>]) -> Self {
+        Self::from_paths_with_scope(paths, &TargetScope::default())
+    }
+
+    /// 构造带目标范围过滤的 DAG 目录：
+    /// - `paths` / `by_key` 与全量已加载 `ResidentPath` 切片保持严格 1:1 下标映射；
+    /// - `by_clause` 与 `executable_indices` 仅收录 `target_scope` 内的可执行路径，
+    ///   保证 `plan_near_jump` / `plan_far_jump` 绝不会跳转到辅助上下文路径。
+    pub fn from_paths_with_scope<B: BV>(paths: &[ResidentPath<B>], target_scope: &TargetScope) -> Self {
         let mut metas = Vec::with_capacity(paths.len());
         let mut by_key = BTreeMap::new();
         let mut by_clause: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut executable_indices = Vec::new();
         for (idx, p) in paths.iter().enumerate() {
-            let executable = !matches!(p.path.terminal, Terminal::ExecutionError { .. });
+            let in_scope = target_scope.matches_clause(&p.clause_id);
+            let executable = in_scope && !matches!(p.path.terminal, Terminal::ExecutionError { .. });
             let is_normal_terminal = matches!(p.path.terminal, Terminal::Normal);
             let meta = DagPathMeta {
                 path_index: idx,

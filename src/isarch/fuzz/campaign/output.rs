@@ -561,7 +561,7 @@ impl<'a> CampaignOutput<'a> {
             let mut was_new_dynamic_class = false;
             let actual_class = if dynamic_classes_enabled {
                 identity.as_ref().and_then(|id| {
-                    if effective {
+                    if effective && options.target_scope.matches_clause(&id.clause_id) {
                         let (idx, newly_registered) = state.ensure_class(id);
                         was_new_dynamic_class = newly_registered;
                         Some(idx)
@@ -1035,6 +1035,8 @@ impl<'a> CampaignOutput<'a> {
             feedback_summary["path_jump"] = json!({
                 "mode": options.effective_path_jump_mode().as_str(),
                 "shadow_prob": options.shadow_prob,
+                "target_scope": options.target_scope.specs(),
+                "scoped_executable_paths": state.executable_paths.len(),
                 "total_solved_paths": state.total_solved_paths,
                 "initial_seeded_paths": state.seeded_paths_count,
                 "visited_paths_total": visited_paths,

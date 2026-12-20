@@ -137,7 +137,7 @@ use isla_lib::executor::samples::{Sample, SampleChecker};
 pub use mab::MabMode;
 #[cfg(feature = "fuzz-ablation")]
 pub use options::{AblationOptions, ShadowMode};
-pub use options::{KnownBugPolicy, Mode, Options};
+pub use options::{KnownBugPolicy, Mode, Options, TargetScope};
 pub use path_jump::PathJumpMode;
 pub use prior::{PriorTableMode, SemanticPriorClass, SemanticPriorTracker};
 use rand::SeedableRng;
