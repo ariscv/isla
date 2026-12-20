@@ -243,6 +243,7 @@ impl Options {
             }
         }
         let fuzz_control_file = option("fuzz-control-file").map(PathBuf::from);
+        let has_fuzz_control_file = fuzz_control_file.is_some();
         let options = Self {
             mode,
             scenario: required("fuzz-scenario")?,
@@ -367,9 +368,10 @@ impl Options {
                         Some(_) => return Err("--difftest-host 必须为 local 或 scheduler".into()),
                     };
                     host.validate()?;
-                    if fuzz_core_budget.is_some() && !matches!(host, EmuHost::Local) {
+                    if (fuzz_core_budget.is_some() || has_fuzz_control_file) && !matches!(host, EmuHost::Local) {
                         return Err(
-                            "--fuzz-core-budget 仅支持本机差分执行（--difftest-host local），不支持 scheduler".into()
+                            "--fuzz-core-budget 与 --fuzz-control-file 仅支持本机差分执行（--difftest-host local），不支持 scheduler"
+                                .into(),
                         );
                     }
                     let workers = explicit_difftest_workers

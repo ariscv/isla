@@ -371,10 +371,43 @@ impl BalancerCore {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                modified,
+                len: meta.len(),
+                ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self { modified, len: meta.len() })
+        }
+    }
+}
+
 struct ControlWatcher {
     path: PathBuf,
     last_checked: Option<Instant>,
-    last_stamp: Option<(SystemTime, u64)>,
+    last_stamp: Option<FileStamp>,
 }
 
 /// 线程安全的供需自平衡协调器，持有两侧并发门控、消费线程扩容唤醒与热重载监听。
@@ -482,15 +515,20 @@ impl AutoBalancer {
                     return false;
                 }
             };
-            let Ok(modified) = meta.modified() else {
+            let Some(stamp) = FileStamp::from_metadata(&meta) else {
                 return false;
             };
-            let stamp = (modified, meta.len());
             if watcher.last_stamp == Some(stamp) {
                 return false;
             }
-            watcher.last_stamp = Some(stamp);
-            Some((watcher.path.clone(), std::fs::read_to_string(&watcher.path)))
+            let path = watcher.path.clone();
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    watcher.last_stamp = Some(stamp);
+                    Some((path, Ok(text)))
+                }
+                Err(err) => Some((path, Err(err))),
+            }
         };
 
         let Some((path, content)) = read_result else {
@@ -795,5 +833,40 @@ mod tests {
         assert_eq!(balancer.producer_spawn_rx().try_recv().unwrap(), 59);
 
         let _ = std::fs::remove_file(&control_path);
+    }
+
+    #[test]
+    fn control_file_io_error_retries_and_atomic_rename_reloads() {
+        let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("isla-fuzz-hot-reload-io-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let control_path = dir.join("control.toml");
+        let balancer = AutoBalancer::new(10, Some(control_path.clone()));
+
+        // 1) 同名目录触发 read_to_string I/O 错误：不得更新 last_stamp，确保下次轮询重试。
+        std::fs::create_dir(&control_path).unwrap();
+        assert!(!balancer.poll_control_file(true));
+        assert!(balancer.watcher.lock().unwrap().as_ref().unwrap().last_stamp.is_none());
+        std::fs::remove_dir(&control_path).unwrap();
+
+        // 2) 非法 TOML：读取成功，保留更新 last_stamp 以避免刷屏。
+        std::fs::write(&control_path, "core_budget = [bad\n").unwrap();
+        assert!(!balancer.poll_control_file(true));
+        assert!(balancer.watcher.lock().unwrap().as_ref().unwrap().last_stamp.is_some());
+
+        // 3) 写入合法配置后再用等长文件原子 mv（rename）替换，即使 mtime/len 相同也能通过 ino/ctime 检出。
+        std::fs::write(&control_path, "core_budget = 12\n").unwrap();
+        assert!(balancer.poll_control_file(true));
+        assert_eq!((balancer.target_producers(), balancer.target_workers()), (6, 6));
+        assert_eq!(balancer.summary_json()["hot_reloads"], 1);
+
+        let staged = dir.join("control.tmp");
+        std::fs::write(&staged, "core_budget = 16\n").unwrap();
+        std::fs::rename(&staged, &control_path).unwrap();
+        assert!(balancer.poll_control_file(true));
+        assert_eq!((balancer.target_producers(), balancer.target_workers()), (8, 8));
+        assert_eq!(balancer.summary_json()["hot_reloads"], 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

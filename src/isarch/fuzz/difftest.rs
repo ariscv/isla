@@ -168,8 +168,8 @@ type WorkerRunFn = Arc<dyn Fn(usize, &Sample, &AtomicBool) -> ExecutionResult + 
 
 pub struct DifftestExecutor {
     input: Option<crossbeam::channel::Sender<(usize, Sample)>>,
-    input_rx: crossbeam::channel::Receiver<(usize, Sample)>,
-    output_tx: crossbeam::channel::Sender<WorkerCompletion>,
+    input_rx: Option<crossbeam::channel::Receiver<(usize, Sample)>>,
+    output_tx: Option<crossbeam::channel::Sender<WorkerCompletion>>,
     output: crossbeam::channel::Receiver<WorkerCompletion>,
     pending: usize,
     stop: Arc<AtomicBool>,
@@ -231,14 +231,16 @@ impl DifftestExecutor {
         if needed <= self.workers.len() || self.stop.load(Ordering::SeqCst) {
             return;
         }
-        let Some(run) = self.run.as_ref().cloned() else {
+        let (Some(run), Some(input_rx), Some(output_tx)) =
+            (self.run.as_ref().cloned(), self.input_rx.as_ref(), self.output_tx.as_ref())
+        else {
             return;
         };
         let extra = needed - self.workers.len();
         for _ in 0..extra {
             self.workers.push(Self::spawn_worker_thread(
-                self.input_rx.clone(),
-                self.output_tx.clone(),
+                input_rx.clone(),
+                output_tx.clone(),
                 Arc::clone(&self.stop),
                 self.worker_gate.clone(),
                 Arc::clone(&run),
@@ -276,8 +278,8 @@ impl DifftestExecutor {
             .collect();
         Self {
             input: Some(input_tx),
-            input_rx,
-            output_tx,
+            input_rx: Some(input_rx),
+            output_tx: Some(output_tx),
             output,
             pending: 0,
             stop,
@@ -289,10 +291,17 @@ impl DifftestExecutor {
         }
     }
 
+    fn assert_workers_alive(&self) {
+        if !self.workers.is_empty() && self.workers.iter().all(JoinHandle::is_finished) {
+            panic!("硬件 worker 异常退出");
+        }
+    }
+
     pub fn submit_one(&mut self, index: usize, sample: Sample) -> bool {
         if self.stop_reason().is_some() {
             return false;
         }
+        self.assert_workers_alive();
         self.input.as_ref().unwrap().send((index, sample)).expect("硬件 worker 异常退出");
         self.pending += 1;
         true
@@ -321,12 +330,24 @@ impl DifftestExecutor {
         if self.pending == 0 {
             return None;
         }
+        if let Ok(result) = self.output.try_recv() {
+            self.pending -= 1;
+            return Some(result);
+        }
+        self.assert_workers_alive();
         match self.output.recv_timeout(timeout) {
             Ok(result) => {
                 self.pending -= 1;
                 Some(result)
             }
-            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Timeout) => {
+                if let Ok(result) = self.output.try_recv() {
+                    self.pending -= 1;
+                    return Some(result);
+                }
+                self.assert_workers_alive();
+                None
+            }
             Err(RecvTimeoutError::Disconnected) => panic!("硬件 worker 异常退出"),
         }
     }

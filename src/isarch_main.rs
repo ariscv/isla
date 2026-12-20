@@ -566,7 +566,7 @@ fn isla_main() -> i32 {
     opts.optopt(
         "",
         "fuzz-control-file",
-        "运行时调度参数热重载控制文件（TOML，支持 core_budget 或 producers/workers，默认 <fuzz-output>/runtime-control.toml）",
+        "运行时调度参数热重载控制文件（TOML，支持 core_budget 或 producers/workers；仅启用 --fuzz-core-budget 时自动监听默认路径 <fuzz-output>/runtime-control.toml，固定模式需显式传入）",
         "<path>",
     );
     opts.optopt("", "fuzz-class-limit", "初始 corpus 导出的守卫类上限，缺省全量枚举", "<number>");

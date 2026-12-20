@@ -1856,7 +1856,11 @@ pub(super) fn run<B: BV>(
     });
     let _soft_stop_guard = program_control::SoftStopGuard::new();
     let program_checks = program_control::active() || options.time_limit_seconds.is_some();
-    let capacity = prepared_capacity(workers, producer_threads);
+    let capacity = if auto_balancer.is_some() {
+        prepared_capacity(workers, producer_threads).max(16)
+    } else {
+        prepared_capacity(workers, producer_threads)
+    };
     // Start the campaign timer right before the producer/consumer fuzzing loop so every arm
     // receives its full `--fuzz-time-limit` budget regardless of ShadowCatalog/corpus startup.
     let started = Instant::now();
@@ -2041,7 +2045,7 @@ pub(super) fn run<B: BV>(
                                     });
                                 // 单生产者的模型跳转按提交顺序消费反馈，避免同一种子随线程时序改变调度。
                                 let awaiting_feedback = path_jump_active
-                                    && producer_threads == 1
+                                    && auto_balancer.map_or(producer_threads, AutoBalancer::target_producers) == 1
                                     && options.difftest.is_none()
                                     && state.pending != 0;
                                 if awaiting_final_round

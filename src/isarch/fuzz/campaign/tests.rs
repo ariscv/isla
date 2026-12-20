@@ -4337,6 +4337,13 @@ fn fuzz_core_budget_cli_validation_and_mutual_exclusion() {
         "fuzz-control-percent",
         "fuzz-known-bug-policy",
         "difftest-known-bugs",
+        "config",
+        "executor",
+        "difftest-host",
+        "difftest-scheduler",
+        "difftest-scheduler-config",
+        "difftest-node",
+        "difftest-remote-bundle",
     ] {
         opts.optopt("", name, "", "");
     }
@@ -4383,6 +4390,46 @@ fn fuzz_core_budget_cli_validation_and_mutual_exclusion() {
     conflict_workers.extend(["--fuzz-core-budget", "8", "--difftest-workers", "4"]);
     let err = Options::parse(&opts.parse(conflict_workers).unwrap()).unwrap_err();
     assert!(err.contains("--fuzz-core-budget") && err.contains("--difftest-workers"), "预期互斥报错，实际：{err}");
+
+    // scheduler 模式下，--fuzz-core-budget 与仅传 --fuzz-control-file 均须拒绝
+    let config = format!("{}/configs/riscv64_xiangshan.toml", env!("CARGO_MANIFEST_DIR"));
+    let dummy_file = format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"));
+    let scheduler_base = [
+        "--fuzz-mode",
+        "campaign",
+        "--fuzz-scenario",
+        "s",
+        "--fuzz-output",
+        "output/fuzz-unit/core-budget",
+        "--config",
+        config.as_str(),
+        "--executor",
+        "difftest",
+        "--difftest-host",
+        "scheduler",
+        "--difftest-scheduler",
+        dummy_file.as_str(),
+        "--difftest-scheduler-config",
+        dummy_file.as_str(),
+        "--difftest-node",
+        "public-4090server",
+        "--difftest-remote-bundle",
+        "/tmp/bundle",
+    ];
+    let mut sched_control = scheduler_base.to_vec();
+    sched_control.extend(["--fuzz-control-file", "/tmp/custom-fuzz-control.toml"]);
+    let err = Options::parse(&opts.parse(sched_control).unwrap()).unwrap_err();
+    assert!(
+        err.contains("--fuzz-control-file") && err.contains("scheduler"),
+        "预期 scheduler 拒绝 --fuzz-control-file，实际：{err}"
+    );
+    let mut sched_budget = scheduler_base.to_vec();
+    sched_budget.extend(["--fuzz-core-budget", "4"]);
+    let err = Options::parse(&opts.parse(sched_budget).unwrap()).unwrap_err();
+    assert!(
+        err.contains("--fuzz-core-budget") && err.contains("scheduler"),
+        "预期 scheduler 拒绝 --fuzz-core-budget，实际：{err}"
+    );
 }
 
 #[test]
