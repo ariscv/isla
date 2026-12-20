@@ -27,6 +27,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1850,6 +1851,7 @@ impl<B: BV> ShadowCatalog<B> {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn materialize_node(
         &self,
         sig_index: usize,
@@ -1861,6 +1863,7 @@ impl<B: BV> ShadowCatalog<B> {
         rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
         context: &mut ManagedContext,
+        smt_timeout: Duration,
     ) -> NodeOutcome<(Vec<u8>, Option<String>)> {
         let sig = &self.signatures[sig_index];
         let mut bound_by_sym: BTreeMap<u32, (Sym, u32, u64)> = BTreeMap::new();
@@ -1978,9 +1981,9 @@ impl<B: BV> ShadowCatalog<B> {
         let resident = &paths[sig.path_index];
         let point = self.encoding_checkpoints[sig.path_index].as_ref().unwrap_or(&resident.checkpoint);
         let bindings_vec: Vec<(Sym, u32, u64)> = bound_by_sym.into_values().collect();
-        match context
-            .with_solver(point, |solver| materialize_on_solver(&resident.path, solver, &bindings_vec, imm_hint, isa))
-        {
+        match context.with_solver(point, |solver| {
+            materialize_on_solver(&resident.path, solver, &bindings_vec, imm_hint, isa, smt_timeout)
+        }) {
             MaterializeOutcome::Sat(bytes) => {
                 self.encoding_cache.lock().unwrap().insert(cache_key, Some(bytes.clone()));
                 NodeOutcome::Ready((bytes, chosen_dst))
@@ -2027,6 +2030,7 @@ impl<B: BV> ShadowCatalog<B> {
             rng,
             paths,
             context,
+            Duration::from_secs(5),
         )
     }
 
@@ -2046,6 +2050,7 @@ impl<B: BV> ShadowCatalog<B> {
         rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
         context: &mut ManagedContext,
+        smt_timeout: Duration,
     ) -> NodeOutcome<(Vec<u8>, Option<String>)> {
         let mut saw_unknown = false;
         let independent = desired_srcs.is_empty() && desired_dst.is_none();
@@ -2123,6 +2128,7 @@ impl<B: BV> ShadowCatalog<B> {
                                 rng,
                                 paths,
                                 context,
+                                smt_timeout,
                             ) {
                                 NodeOutcome::Ready(done) => done,
                                 NodeOutcome::Unsat => continue,
@@ -2164,6 +2170,7 @@ impl<B: BV> ShadowCatalog<B> {
 
     /// 对早陷入路径（`!can_retire` 且存在继承的语法目的寄存器槽位），若当前 `dst` 为硬连线零寄存器，
     /// 通过父路径的纯编码隔离求解器将其原生重求解为合法非零寄存器并同步 `$instruction` / `$encoding`。
+    #[allow(clippy::too_many_arguments)]
     fn rematerialize_early_trap_dst(
         &self,
         candidate: &mut Sample,
@@ -2172,6 +2179,7 @@ impl<B: BV> ShadowCatalog<B> {
         rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
         context: &mut ManagedContext,
+        smt_timeout: Duration,
     ) -> NodeOutcome<bool> {
         let Some(sig) = self.signature_for(&candidate.clause_id, candidate.path_signature) else {
             return NodeOutcome::Ready(false);
@@ -2244,20 +2252,7 @@ impl<B: BV> ShadowCatalog<B> {
             for e in exprs {
                 solver.assert(e);
             }
-            let new_enc = match solver.check_sat(SourceLoc::unknown()) {
-                SmtResult::Sat => match extract_encoding_bytes(&resident.path, solver, isa) {
-                    Ok(bytes) => MaterializeOutcome::Sat(bytes),
-                    Err(ExtractError::Cancelled) => MaterializeOutcome::Cancelled,
-                    Err(ExtractError::MissingEncoding | ExtractError::InvalidEncoding) => {
-                        MaterializeOutcome::SolverError("早陷入重求解未能提取有效指令编码".into())
-                    }
-                    Err(ExtractError::SolverError(e)) => MaterializeOutcome::SolverError(e),
-                },
-                SmtResult::Unsat => MaterializeOutcome::Unsat,
-                SmtResult::Unproven(_) => MaterializeOutcome::Unknown,
-                SmtResult::Error(isla_lib::error::SmtError::ProgramStopped) => MaterializeOutcome::Cancelled,
-                SmtResult::Error(e) => MaterializeOutcome::SolverError(e.to_string()),
-            };
+            let new_enc = check_sat_and_extract_encoding(&resident.path, solver, isa, smt_timeout, "早陷入重求解");
             solver.rollback_transaction(tx);
             new_enc
         });
@@ -2281,6 +2276,7 @@ impl<B: BV> ShadowCatalog<B> {
     }
 
     /// 返回候选样本、阴影规格、是否重求解了主指令以及本次窗口的统计信息。
+    #[allow(clippy::too_many_arguments)]
     pub fn synthesize_or_grow<R: RngCore + ?Sized>(
         &self,
         parent: &Sample,
@@ -2291,13 +2287,15 @@ impl<B: BV> ShadowCatalog<B> {
         rng: &mut R,
         paths: &[ResidentPath<B>],
         context: &mut ManagedContext,
+        smt_timeout: Duration,
     ) -> ShadowSynthesizeOutcome {
-        self.synthesize_impl(parent, slots, novelty_credit, config, isa, rng, paths, context, false)
+        self.synthesize_impl(parent, slots, novelty_credit, config, isa, rng, paths, context, smt_timeout, false)
     }
 
     /// 消融对照（RandomShadow）：与原生 `synthesize_or_grow` 共享完全相同的四种拓扑、主体长度分布、
     /// 前缀间距、增量生长决策与前导保留逻辑，仅在节点操作数依赖构造方式上退化为无约束随机合法节点。
     #[cfg(feature = "fuzz-ablation")]
+    #[allow(clippy::too_many_arguments)]
     pub fn synthesize_random(
         &self,
         parent: &Sample,
@@ -2308,10 +2306,12 @@ impl<B: BV> ShadowCatalog<B> {
         rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
         context: &mut ManagedContext,
+        smt_timeout: Duration,
     ) -> ShadowSynthesizeOutcome {
-        self.synthesize_impl(parent, slots, novelty_credit, config, isa, rng, paths, context, true)
+        self.synthesize_impl(parent, slots, novelty_credit, config, isa, rng, paths, context, smt_timeout, true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn synthesize_impl<R: RngCore + ?Sized>(
         &self,
         parent: &Sample,
@@ -2322,6 +2322,7 @@ impl<B: BV> ShadowCatalog<B> {
         rng: &mut R,
         paths: &[ResidentPath<B>],
         context: &mut ManagedContext,
+        smt_timeout: Duration,
         random_operands: bool,
     ) -> ShadowSynthesizeOutcome {
         if !(slots.fallthrough || slots.untaken_target) || self.cluster_index.is_empty() {
@@ -2331,7 +2332,7 @@ impl<B: BV> ShadowCatalog<B> {
         let rematerialized = if random_operands {
             false
         } else {
-            match self.rematerialize_early_trap_dst(&mut candidate, slots, isa, rng, paths, context) {
+            match self.rematerialize_early_trap_dst(&mut candidate, slots, isa, rng, paths, context, smt_timeout) {
                 NodeOutcome::Ready(done) => done,
                 NodeOutcome::Unsat => false,
                 NodeOutcome::Cancelled => return ShadowSynthesizeOutcome::Cancelled,
@@ -2365,6 +2366,7 @@ impl<B: BV> ShadowCatalog<B> {
                 rng,
                 paths,
                 context,
+                smt_timeout,
             )
         };
         macro_rules! try_pick {
@@ -2542,7 +2544,17 @@ impl<B: BV> ShadowCatalog<B> {
         paths: &[ResidentPath<B>],
         context: &mut ManagedContext,
     ) -> Option<ShadowSpec> {
-        match self.synthesize_or_grow(parent, slots, 0, ShadowGrowthConfig::default(), isa, rng, paths, context) {
+        match self.synthesize_or_grow(
+            parent,
+            slots,
+            0,
+            ShadowGrowthConfig::default(),
+            isa,
+            rng,
+            paths,
+            context,
+            Duration::from_secs(5),
+        ) {
             ShadowSynthesizeOutcome::Synthesized(_, spec, _, _) => Some(spec),
             _ => None,
         }
@@ -2639,12 +2651,47 @@ fn extract_encoding_bytes<B: BV>(
     }
 }
 
+fn check_sat_and_extract_encoding<B: BV>(
+    path: &SamplePath<B>,
+    solver: &mut Solver<B>,
+    isa: &dyn Isa,
+    smt_timeout: Duration,
+    label: &str,
+) -> MaterializeOutcome {
+    if smt_timeout.is_zero() {
+        return MaterializeOutcome::Unknown;
+    }
+    let query = isla_lib::smt::with_interruptible_query(smt_timeout, || match solver.check_sat(SourceLoc::unknown()) {
+        SmtResult::Sat => match extract_encoding_bytes(path, solver, isa) {
+            Ok(bytes) => Ok(Some(MaterializeOutcome::Sat(bytes))),
+            Err(ExtractError::Cancelled) => Err(isla_lib::error::ExecError::ProgramStopped),
+            Err(ExtractError::MissingEncoding | ExtractError::InvalidEncoding) => {
+                Ok(Some(MaterializeOutcome::SolverError(format!("{label}未能提取有效指令编码"))))
+            }
+            Err(ExtractError::SolverError(e)) => Ok(Some(MaterializeOutcome::SolverError(e))),
+        },
+        SmtResult::Unsat => Ok(Some(MaterializeOutcome::Unsat)),
+        SmtResult::Unproven(err) => Err(isla_lib::error::ExecError::Unproven(err)),
+        SmtResult::Error(err) => Err(isla_lib::error::ExecError::Smt(err)),
+    });
+    match query {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => MaterializeOutcome::Unknown,
+        Err(
+            isla_lib::error::ExecError::ProgramStopped
+            | isla_lib::error::ExecError::Smt(isla_lib::error::SmtError::ProgramStopped),
+        ) => MaterializeOutcome::Cancelled,
+        Err(e) => MaterializeOutcome::SolverError(e.to_string()),
+    }
+}
+
 fn materialize_on_solver<B: BV>(
     path: &SamplePath<B>,
     solver: &mut Solver<B>,
     bindings: &[(Sym, u32, u64)],
     imm_hint: Option<(Sym, u32, u64)>,
     isa: &dyn Isa,
+    smt_timeout: Duration,
 ) -> MaterializeOutcome {
     assert_eq!(solver.transaction_depth(), 0, "阴影指令物化必须在顶层求解器事务外发起");
     let tx = solver.start_transaction();
@@ -2655,20 +2702,7 @@ fn materialize_on_solver<B: BV>(
         if let Some((imm_sym, imm_w, imm_v)) = imm_hint {
             let sub = solver.start_transaction();
             solver.assert(Exp::Eq(Box::new(Exp::Var(imm_sym)), Box::new(Exp::Bits64(B64::new(imm_v, imm_w)))));
-            let hint_outcome = match solver.check_sat(SourceLoc::unknown()) {
-                SmtResult::Sat => match extract_encoding_bytes(path, solver, isa) {
-                    Ok(bytes) => MaterializeOutcome::Sat(bytes),
-                    Err(ExtractError::Cancelled) => MaterializeOutcome::Cancelled,
-                    Err(ExtractError::MissingEncoding | ExtractError::InvalidEncoding) => {
-                        MaterializeOutcome::SolverError("阴影立即数偏好提取编码失败".into())
-                    }
-                    Err(ExtractError::SolverError(e)) => MaterializeOutcome::SolverError(e),
-                },
-                SmtResult::Unsat => MaterializeOutcome::Unsat,
-                SmtResult::Unproven(_) => MaterializeOutcome::Unknown,
-                SmtResult::Error(isla_lib::error::SmtError::ProgramStopped) => MaterializeOutcome::Cancelled,
-                SmtResult::Error(e) => MaterializeOutcome::SolverError(e.to_string()),
-            };
+            let hint_outcome = check_sat_and_extract_encoding(path, solver, isa, smt_timeout, "阴影立即数偏好");
             solver.rollback_transaction(sub);
             match hint_outcome {
                 MaterializeOutcome::Sat(bytes) => return MaterializeOutcome::Sat(bytes),
@@ -2679,20 +2713,7 @@ fn materialize_on_solver<B: BV>(
                 MaterializeOutcome::Unsat => {}
             }
         }
-        match solver.check_sat(SourceLoc::unknown()) {
-            SmtResult::Sat => match extract_encoding_bytes(path, solver, isa) {
-                Ok(bytes) => MaterializeOutcome::Sat(bytes),
-                Err(ExtractError::Cancelled) => MaterializeOutcome::Cancelled,
-                Err(ExtractError::MissingEncoding | ExtractError::InvalidEncoding) => {
-                    MaterializeOutcome::SolverError("阴影基础查询提取编码失败".into())
-                }
-                Err(ExtractError::SolverError(e)) => MaterializeOutcome::SolverError(e),
-            },
-            SmtResult::Unsat => MaterializeOutcome::Unsat,
-            SmtResult::Unproven(_) => MaterializeOutcome::Unknown,
-            SmtResult::Error(isla_lib::error::SmtError::ProgramStopped) => MaterializeOutcome::Cancelled,
-            SmtResult::Error(e) => MaterializeOutcome::SolverError(e.to_string()),
-        }
+        check_sat_and_extract_encoding(path, solver, isa, smt_timeout, "阴影基础查询")
     })();
     solver.rollback_transaction(tx);
     result

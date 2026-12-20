@@ -101,6 +101,7 @@ mod shadow {
             _: &mut impl RngCore,
             _: &[ResidentPath<B>],
             _: &mut ManagedContext,
+            _: std::time::Duration,
         ) -> ShadowSynthesizeOutcome {
             ShadowSynthesizeOutcome::NoCandidate
         }
@@ -116,6 +117,7 @@ mod shadow {
             _: &mut impl RngCore,
             _: &[ResidentPath<B>],
             _: &mut ManagedContext,
+            _: std::time::Duration,
         ) -> ShadowSynthesizeOutcome {
             ShadowSynthesizeOutcome::NoCandidate
         }
