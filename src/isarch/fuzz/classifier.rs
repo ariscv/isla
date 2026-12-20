@@ -8,9 +8,10 @@ use crate::isarch::target::Target;
 use isla_lib::bitvector::BV;
 use isla_lib::error::{ExecError, SmtError};
 use isla_lib::executor::samples::{fast::FastFacts, Sample};
-use isla_lib::ir::SharedState;
+use isla_lib::ir::{BitsSegment, SharedState, Val};
 use isla_lib::smt::{Config, ManagedContext, Solver};
 use isla_lib::source_loc::SourceLoc;
+use isla_lib::zencode;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -375,6 +376,158 @@ pub(super) fn classify_input<B: BV>(
     classify_with(input, mode, paths, Solvers::Scan(context), facts, shared, target, replay)
 }
 
+fn bv_matches_bits<B: BV>(bv: B, bits: &str) -> bool {
+    let len = bv.len() as usize;
+    if bits.len() != len {
+        return false;
+    }
+    let bytes = bits.as_bytes();
+    for i in 0..len {
+        let bit = bv.slice((len - 1 - i) as u32, 1).unwrap().lower_u64() == 1;
+        let expected = match bytes[i] {
+            b'0' => false,
+            b'1' => true,
+            // 非法位串交由 bind/decode 报错，不静默剪枝。
+            _ => return true,
+        };
+        if bit != expected {
+            return false;
+        }
+    }
+    true
+}
+
+fn mixed_bits_may_match<B: BV>(segments: &[BitsSegment<B>], bits: &str) -> bool {
+    let total = bits.len();
+    let mut prefix = 0usize;
+    let mut first_sym = None;
+    for (idx, seg) in segments.iter().enumerate() {
+        match seg {
+            BitsSegment::Concrete(bv) => {
+                let w = bv.len() as usize;
+                if prefix + w > total || !bv_matches_bits(*bv, &bits[prefix..prefix + w]) {
+                    return false;
+                }
+                prefix += w;
+            }
+            BitsSegment::Symbolic(_) => {
+                first_sym = Some(idx);
+                break;
+            }
+        }
+    }
+    let Some(first_sym) = first_sym else {
+        return prefix == total;
+    };
+    let mut suffix_end = total;
+    let mut last_sym = first_sym;
+    for (idx, seg) in segments.iter().enumerate().skip(first_sym).rev() {
+        match seg {
+            BitsSegment::Concrete(bv) => {
+                let w = bv.len() as usize;
+                if suffix_end < prefix + w || !bv_matches_bits(*bv, &bits[suffix_end - w..suffix_end]) {
+                    return false;
+                }
+                suffix_end -= w;
+            }
+            BitsSegment::Symbolic(_) => {
+                last_sym = idx;
+                break;
+            }
+        }
+    }
+    let middle_concrete: usize = segments[first_sym..=last_sym]
+        .iter()
+        .filter_map(|seg| match seg {
+            BitsSegment::Concrete(bv) => Some(bv.len() as usize),
+            BitsSegment::Symbolic(_) => None,
+        })
+        .sum();
+    prefix + middle_concrete <= suffix_end
+}
+
+/// 纯内存静态前态兼容检查：仅在数学上必然 UNSAT 时返回 `false`，任何符号项或无法静态判定的结构一律返回 `true`。
+fn val_may_match<B: BV>(reg_val: &Val<B>, input_val: &Value, shared: &SharedState<B>) -> bool {
+    match reg_val {
+        Val::Poison => false,
+        Val::Guarded(_, values) => {
+            val_may_match(&values.0, input_val, shared) || val_may_match(&values.1, input_val, shared)
+        }
+        Val::Bits(bv) => match input_val.get("bits").and_then(Value::as_str) {
+            Some(bits) => bv_matches_bits(*bv, bits),
+            None => true,
+        },
+        Val::MixedBits(segments) => match input_val.get("bits").and_then(Value::as_str) {
+            Some(bits) => mixed_bits_may_match(segments, bits),
+            None => true,
+        },
+        Val::SymBits { cap, .. } => match input_val.get("bits").and_then(Value::as_str) {
+            Some(bits) => bits.len() <= *cap as usize,
+            None => true,
+        },
+        Val::Bool(b) => match input_val.get("bool").and_then(Value::as_bool) {
+            Some(ib) => *b == ib,
+            None => true,
+        },
+        Val::I64(n) => match input_val.get("i64").and_then(Value::as_str).and_then(|s| s.parse::<i64>().ok()) {
+            Some(m) => *n == m,
+            None => true,
+        },
+        Val::I128(n) => match input_val.get("i128").and_then(Value::as_str).and_then(|s| s.parse::<i128>().ok()) {
+            Some(m) => *n == m,
+            None => true,
+        },
+        Val::String(s) => match input_val.get("string").and_then(Value::as_str) {
+            Some(is) => s == is,
+            None => true,
+        },
+        Val::Enum(e) => match input_val.get("enum").and_then(Value::as_str) {
+            Some(name) => zencode::decode(shared.symtab.to_str(e.to_name(shared))) == name,
+            None => true,
+        },
+        Val::Ctor(id, inner) => match (input_val.get("ctor").and_then(Value::as_str), input_val.get("value")) {
+            (Some(ctor_name), Some(inner_val)) => {
+                zencode::decode(shared.symtab.to_str(*id)) == ctor_name && val_may_match(inner, inner_val, shared)
+            }
+            _ => true,
+        },
+        Val::Struct(fields) => match input_val.get("struct").and_then(Value::as_object) {
+            Some(map) if map.len() == fields.len() => fields.iter().all(|(id, field_val)| {
+                let key = zencode::decode(shared.symtab.to_str(*id));
+                map.get(&key).is_none_or(|iv| val_may_match(field_val, iv, shared))
+            }),
+            _ => true,
+        },
+        Val::Vector(vals) => match input_val.get("vector").and_then(Value::as_array) {
+            Some(arr) => vals.len() == arr.len() && vals.iter().zip(arr).all(|(v, iv)| val_may_match(v, iv, shared)),
+            None => true,
+        },
+        Val::List(vals) => match input_val.get("list").and_then(Value::as_array) {
+            Some(arr) => vals.len() == arr.len() && vals.iter().zip(arr).all(|(v, iv)| val_may_match(v, iv, shared)),
+            None => true,
+        },
+        Val::VectorPrefix { slots, .. } => match input_val.get("vector").and_then(Value::as_array) {
+            Some(arr) => {
+                arr.len() <= slots.len() && slots.iter().zip(arr).all(|(slot, iv)| val_may_match(slot, iv, shared))
+            }
+            None => true,
+        },
+        _ => true,
+    }
+}
+
+fn pre_state_may_match<B: BV>(path: &ResidentPath<B>, input: &Sample, shared: &SharedState<B>) -> bool {
+    for (name, reg_val) in &path.path.pre {
+        let Some(input_val) = input.pre_registers.get(name) else {
+            continue;
+        };
+        if !val_may_match(reg_val, input_val, shared) {
+            return false;
+        }
+    }
+    true
+}
+
 fn classify_with<B: BV>(
     input: &Sample,
     mode: Classification,
@@ -438,6 +591,9 @@ fn classify_with<B: BV>(
     assert_eq!(paths.len(), facts.len());
     for (path, fact) in paths.iter().zip(facts) {
         if !input.clause_id.is_empty() && input.clause_id != path.clause_id {
+            continue;
+        }
+        if !pre_state_may_match(path, input, shared) {
             continue;
         }
         let mut candidate: Option<isla_lib::executor::samples::JudgedSample> = None;
@@ -1417,4 +1573,153 @@ fn multi_worker_certify_corpus_soft_stop_does_not_reject_chained() {
     assert_eq!(err, "初始 corpus 认证因 time-limit 停止，未发布正式文件");
     assert!(rejected.is_empty(), "软停止中止认证不得把链式序列样本写入 rejected 映射：{rejected:?}");
     assert_eq!(corpus.len(), 4);
+}
+
+#[cfg(test)]
+#[test]
+fn classify_input_prunes_incompatible_sibling_paths_without_opening_solver() {
+    use crate::isarch::target::RV64;
+    use isla_lib::{
+        bitvector::b64::B64,
+        executor::samples::SamplePath,
+        ir::Symtab,
+        smt::{checkpoint, Context, EnumId, EnumMember},
+    };
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+
+    let mut symtab = Symtab::new();
+    let enum_ty = symtab.intern("zMode");
+    let mode_a = symtab.intern("zModeA");
+    let mode_b = symtab.intern("zModeB");
+    let ctor_load = symtab.intern("zLOAD");
+    let ctor_store = symtab.intern("zSTORE");
+    let mut shared = SharedState::<B64>::empty(symtab);
+    shared.type_info.enums.insert(enum_ty, vec![mode_a, mode_b]);
+    shared.type_info.enum_members.insert(mode_a, (0, 2, enum_ty));
+    shared.type_info.enum_members.insert(mode_b, (1, 2, enum_ty));
+    let target = RV64::default();
+
+    let ctx = Context::new(Config::for_model());
+    let mut s_match = Solver::<B64>::new(&ctx);
+    let mid_sym = s_match.declare_bitvector(4, SourceLoc::unknown());
+    let cp_match = checkpoint(&mut s_match);
+
+    let mut s_empty = Solver::<B64>::new(&ctx);
+    let cp_empty = checkpoint(&mut s_empty);
+
+    let mk_path = |sig: u64, pre: BTreeMap<String, Val<B64>>, cp| ResidentPath {
+        coverage: Default::default(),
+        clause_id: "zTEST".into(),
+        signature: sig,
+        path: SamplePath {
+            terminal: Default::default(),
+            pre: pre.clone(),
+            post: pre,
+            result: Val::Bool(true),
+            memory: Vec::new(),
+            memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
+        },
+        records: Default::default(),
+        pure_definitions: Default::default(),
+        checkpoint: cp,
+    };
+
+    let enum_a = Val::Enum(EnumMember { enum_id: EnumId::from_name(enum_ty), member: 0 });
+    let enum_b = Val::Enum(EnumMember { enum_id: EnumId::from_name(enum_ty), member: 1 });
+    let matching_enc = Val::MixedBits(vec![
+        BitsSegment::Concrete(B64::new(0b10, 2)),
+        BitsSegment::Symbolic(mid_sym),
+        BitsSegment::Concrete(B64::new(0b11, 2)),
+    ]);
+    let wrong_enc = Val::MixedBits(vec![
+        BitsSegment::Concrete(B64::new(0b10, 2)),
+        BitsSegment::Symbolic(mid_sym),
+        BitsSegment::Concrete(B64::new(0b01, 2)),
+    ]);
+
+    let paths = vec![
+        // 0: 具体 Bits 矛盾 -> 静态剪枝，不打开求解器
+        mk_path(
+            1,
+            BTreeMap::from([
+                ("r_bits".into(), Val::Bits(B64::new(0b1111, 4))),
+                ("r_enum".into(), enum_a.clone()),
+                ("$encoding".into(), matching_enc.clone()),
+                ("$instruction".into(), Val::Ctor(ctor_load, Box::new(Val::Unit))),
+            ]),
+            cp_empty.clone(),
+        ),
+        // 1: Enum 矛盾 -> 静态剪枝，不打开求解器
+        mk_path(
+            2,
+            BTreeMap::from([
+                ("r_bits".into(), Val::Bits(B64::new(0b0101, 4))),
+                ("r_enum".into(), enum_b),
+                ("$encoding".into(), matching_enc.clone()),
+                ("$instruction".into(), Val::Ctor(ctor_load, Box::new(Val::Unit))),
+            ]),
+            cp_empty.clone(),
+        ),
+        // 2: MixedBits 尾部编码段矛盾 -> 静态剪枝，不打开求解器
+        mk_path(
+            3,
+            BTreeMap::from([
+                ("r_bits".into(), Val::Bits(B64::new(0b0101, 4))),
+                ("r_enum".into(), enum_a.clone()),
+                ("$encoding".into(), wrong_enc),
+                ("$instruction".into(), Val::Ctor(ctor_load, Box::new(Val::Unit))),
+            ]),
+            cp_empty.clone(),
+        ),
+        // 3: $instruction 构造器矛盾 -> 静态剪枝，不打开求解器
+        mk_path(
+            4,
+            BTreeMap::from([
+                ("r_bits".into(), Val::Bits(B64::new(0b0101, 4))),
+                ("r_enum".into(), enum_a.clone()),
+                ("$encoding".into(), matching_enc.clone()),
+                ("$instruction".into(), Val::Ctor(ctor_store, Box::new(Val::Unit))),
+            ]),
+            cp_empty,
+        ),
+        // 4: 完全兼容 -> 唯一允许打开求解器的路径
+        mk_path(
+            5,
+            BTreeMap::from([
+                ("r_bits".into(), Val::Bits(B64::new(0b0101, 4))),
+                ("r_enum".into(), enum_a),
+                ("$encoding".into(), matching_enc),
+                ("$instruction".into(), Val::Ctor(ctor_load, Box::new(Val::Unit))),
+            ]),
+            cp_match,
+        ),
+    ];
+    let facts = paths
+        .iter()
+        .map(|p| {
+            let mut s = Solver::<B64>::from_checkpoint(&ctx, p.checkpoint.clone());
+            FastFacts::analyze(&p.path, &mut s, &p.records).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let mut input = super::tests::example_sample();
+    input.clause_id = "zTEST".into();
+    input.pre_registers = BTreeMap::from([
+        ("r_bits".into(), json!({"bits": "0101"})),
+        ("r_enum".into(), json!({"enum": "ModeA"})),
+        ("$encoding".into(), json!({"bits": "10110011"})),
+        ("$instruction".into(), json!({"ctor": "LOAD", "value": {"unit": true}})),
+    ]);
+
+    let mut managed = ManagedContext::new(Config::for_model());
+    TEST_SCAN.set((0, 0, 0));
+    let row = classify_input(&input, Classification::Certified, &paths, &mut managed, &facts, &shared, &target, None)
+        .unwrap()
+        .expect("兼容路径 5 必须接纳输入");
+    let (active, peak, opened) = TEST_SCAN.get();
+    assert_eq!(active, 0);
+    assert_eq!(peak, 1);
+    assert_eq!(opened, 1);
+    assert_eq!(row["path_signature"], json!(5));
+    assert_eq!(row["clause_id"], json!("zTEST"));
 }

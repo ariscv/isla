@@ -50,6 +50,10 @@ pub(super) struct HotMutators<'a, 'ctx, 'ir, B: BV> {
     mutators: BTreeMap<PathKey<'a>, SolverMutator<'a, 'ctx, 'ir, B>>,
     order: VecDeque<PathKey<'a>>,
     capacity: usize,
+    #[cfg(feature = "fuzz-ablation")]
+    structured_bitvec: bool,
+    #[cfg(test)]
+    pub(super) opens: usize,
 }
 
 impl<'a, 'ctx, 'ir, B: BV> HotMutators<'a, 'ctx, 'ir, B> {
@@ -68,7 +72,22 @@ impl<'a, 'ctx, 'ir, B: BV> HotMutators<'a, 'ctx, 'ir, B> {
         capacity: usize,
     ) -> Self {
         assert!(capacity > 0, "热槽容量必须大于 0");
-        Self { histories, schemas, mutators: BTreeMap::new(), order: VecDeque::with_capacity(capacity), capacity }
+        Self {
+            histories,
+            schemas,
+            mutators: BTreeMap::new(),
+            order: VecDeque::with_capacity(capacity),
+            capacity,
+            #[cfg(feature = "fuzz-ablation")]
+            structured_bitvec: true,
+            #[cfg(test)]
+            opens: 0,
+        }
+    }
+
+    #[cfg(feature = "fuzz-ablation")]
+    pub(super) fn set_structured_bitvec(&mut self, enabled: bool) {
+        self.structured_bitvec = enabled;
     }
 
     pub(super) fn get_or_insert_with(
@@ -90,8 +109,35 @@ impl<'a, 'ctx, 'ir, B: BV> HotMutators<'a, 'ctx, 'ir, B> {
             let schema_slot = &self.schemas[&key];
             self.mutators.insert(key, create(history, schema_slot));
             self.order.push_back(key);
+            #[cfg(test)]
+            {
+                self.opens += 1;
+            }
         }
         &self.mutators[&key]
+    }
+
+    /// 复用热槽中该路径已打开的干净 `Solver`（`PathMutator` 的阻断历史仅以 `define_const` 存在，无顶层断言污染）。
+    pub(super) fn with_path_solver<R>(
+        &mut self,
+        path: &'a ResidentPath<B>,
+        facts: Option<&'a FastFacts>,
+        context: &'ctx Context,
+        shared: &'a SharedState<'ir, B>,
+        target: &'a dyn Target<B>,
+        f: impl FnOnce(&mut Solver<'ctx, B>) -> R,
+    ) -> R {
+        let key = (path.clause_id.as_str(), path.signature);
+        #[cfg(feature = "fuzz-ablation")]
+        let structured_bitvec = self.structured_bitvec;
+        let mutator = self.get_or_insert_with(key, |history, schema| {
+            let m = SolverMutator::new(path, facts, context, history, schema, shared, target);
+            #[cfg(feature = "fuzz-ablation")]
+            m.set_structured_bitvec(structured_bitvec);
+            m
+        });
+        let mut solver = mutator.solver.borrow_mut();
+        f(&mut solver)
     }
 }
 
