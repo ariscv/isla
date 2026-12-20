@@ -94,7 +94,7 @@ pub(super) fn certify_rematerialized_on_path<'a, 'ctx, 'ir, B: BV>(
     }
 }
 
-pub(super) struct FeedbackScheduler {
+pub struct FeedbackScheduler {
     initial_len: usize,
     counts: Vec<usize>,
     scores: Vec<f64>,
@@ -103,7 +103,7 @@ pub(super) struct FeedbackScheduler {
     cached_order: Vec<usize>,
 }
 impl FeedbackScheduler {
-    pub(super) fn new(scores: Vec<f64>) -> Self {
+    pub fn new(scores: Vec<f64>) -> Self {
         assert!(scores.iter().all(|s| s.is_finite() && *s > 0.0));
         let len = scores.len();
         let mut sched = Self {
@@ -120,12 +120,12 @@ impl FeedbackScheduler {
 
     /// 锚定初始类数的饥饿保底窗口，防止动态 `grow()` 将类数撑大后稀释初始冷门类与未访问类的保底触发。
     #[inline]
-    pub(super) fn initial_overdue_window(&self) -> usize {
+    pub fn initial_overdue_window(&self) -> usize {
         (2 * self.initial_len).max(64).min(2 * self.counts.len().max(1))
     }
 
     #[inline]
-    fn overdue_threshold(&self, class: usize) -> usize {
+    pub fn overdue_threshold(&self, class: usize) -> usize {
         if class < self.initial_len || self.counts[class] == 0 {
             self.initial_overdue_window()
         } else {
@@ -134,8 +134,23 @@ impl FeedbackScheduler {
     }
 
     #[inline]
-    fn is_overdue(&self, class: usize) -> bool {
+    pub fn is_overdue(&self, class: usize) -> bool {
         self.position.saturating_sub(self.last_served[class]) >= self.overdue_threshold(class)
+    }
+
+    #[inline]
+    pub fn count(&self, class: usize) -> usize {
+        self.counts[class]
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.counts.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.counts.is_empty()
     }
 
     #[inline]
@@ -187,7 +202,7 @@ impl FeedbackScheduler {
         self.reposition(class);
     }
 
-    pub(super) fn order_slice(&self) -> &[usize] {
+    pub fn order_slice(&self) -> &[usize] {
         &self.cached_order
     }
 
@@ -196,7 +211,7 @@ impl FeedbackScheduler {
         self.cached_order.clone()
     }
 
-    pub(super) fn scheduled(&mut self, class: usize) {
+    pub fn scheduled(&mut self, class: usize) {
         self.position += 1;
         self.counts[class] += 1;
         self.last_served[class] = self.position;
@@ -225,7 +240,7 @@ impl FeedbackScheduler {
         self.reposition(class);
     }
 
-    pub(super) fn grow(&mut self, initial_score: f64) {
+    pub fn grow(&mut self, initial_score: f64) {
         assert!(initial_score.is_finite() && initial_score > 0.0);
         let new_idx = self.counts.len();
         self.counts.push(0);
@@ -237,8 +252,38 @@ impl FeedbackScheduler {
     }
 }
 
-const COMBINED_FEEDBACK_MULT_MIN: f64 = 0.25;
-const COMBINED_FEEDBACK_MULT_MAX: f64 = 16.0;
+pub const COMBINED_FEEDBACK_MULT_MIN: f64 = 0.25;
+pub const COMBINED_FEEDBACK_MULT_MAX: f64 = 16.0;
+
+/// 向量反馈模式下的统一类得分与停滞衰减计算（供 `Schedule::compute_class_score` 与外部行为测试共用）。
+/// 返回 `(final_score, decay)`。
+#[allow(clippy::too_many_arguments)]
+pub fn compute_vector_feedback_score(
+    base_score: f64,
+    scheduled_count: usize,
+    completed_rounds: usize,
+    last_gain_round: usize,
+    combined_energy: f64,
+    flush_boost: f64,
+    dag_boost: f64,
+    prior_boost: f64,
+) -> (f64, f64) {
+    let vec_mult = 1.0 + (1.0 + combined_energy).ln();
+    let decay = if scheduled_count == 0 {
+        // 从未被调度过的冷门类绝不施加停滞衰减，避免未跑即被 4x 误罚。
+        1.0
+    } else {
+        let stagnant_rounds = completed_rounds.saturating_sub(last_gain_round);
+        if stagnant_rounds >= 1 {
+            (-0.25 * (stagnant_rounds as f64)).exp().max(0.25)
+        } else {
+            1.0
+        }
+    };
+    let combined_mult = (vec_mult * decay * flush_boost * dag_boost * prior_boost)
+        .clamp(COMBINED_FEEDBACK_MULT_MIN, COMBINED_FEEDBACK_MULT_MAX);
+    (base_score * combined_mult, decay)
+}
 
 const SHADOW_EXHAUST_LIMIT: usize = 16;
 #[allow(dead_code)]
@@ -1031,21 +1076,17 @@ impl Schedule {
                 })
                 .sum();
             let combined_energy = 0.5 * (direct_energy + entry_energy);
-            let vec_mult = 1.0 + (1.0 + combined_energy).ln();
-            let decay = if self.class_scheduled_count(index) == 0 {
-                // 从未被调度过的冷门类绝不施加停滞衰减，避免未跑即被 4x 误罚。
-                1.0
-            } else {
-                let stagnant_rounds = self.rounds.completed.saturating_sub(self.last_vector_gain_round[index]);
-                if stagnant_rounds >= 1 {
-                    (-0.25 * (stagnant_rounds as f64)).exp().max(0.25)
-                } else {
-                    1.0
-                }
-            };
-            let combined_mult = (vec_mult * decay * flush_boost * dag_boost * prior_boost)
-                .clamp(COMBINED_FEEDBACK_MULT_MIN, COMBINED_FEEDBACK_MULT_MAX);
-            score * combined_mult
+            let (final_score, _decay) = compute_vector_feedback_score(
+                score,
+                self.class_scheduled_count(index),
+                self.rounds.completed,
+                self.last_vector_gain_round[index],
+                combined_energy,
+                flush_boost,
+                dag_boost,
+                prior_boost,
+            );
+            final_score
         } else {
             let reward = self.entries[index]
                 .iter()

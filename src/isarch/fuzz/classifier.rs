@@ -128,7 +128,7 @@ pub(super) fn order_lazy_seed_paths<B: BV>(paths: &[ResidentPath<B>], class_limi
 
 /// 在 `target_scope` 范围内按子句轮转、正常终态优先构造按需 `pre_state` 符号路径队列；
 /// 返回的下标严格指向全量 `paths` 切片中的原始位置。
-pub(super) fn order_lazy_seed_paths_in_scope<B: BV>(
+pub fn order_lazy_seed_paths_in_scope<B: BV>(
     paths: &[ResidentPath<B>],
     class_limit: Option<usize>,
     target_scope: &super::options::TargetScope,

@@ -126,6 +126,11 @@ mod shadow {
 pub mod testcase;
 mod traits;
 
+pub use campaign::{
+    compute_vector_feedback_score, FeedbackScheduler, COMBINED_FEEDBACK_MULT_MAX, COMBINED_FEEDBACK_MULT_MIN,
+};
+pub use classifier::order_lazy_seed_paths_in_scope;
+pub use corpus::ClassIdentity;
 pub use data_diversity::{DataDiversityTracker, DataObservation};
 #[cfg(feature = "fuzz-divefuzz")]
 pub use divefuzz::DiveFuzzMode;

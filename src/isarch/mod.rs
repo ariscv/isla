@@ -1505,4 +1505,4 @@ mod tests {
     }
 }
 
-mod resident;
+pub mod resident;
