@@ -1142,12 +1142,22 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.trace.event_guards.clear();
         self.trace.memory_events -= self.trace.unsealed_head_memory_events();
         self.trace.head.clear();
-        // 组迹单独封存，随后新事件仍从空的可写头开始。切组时撤去上一组，保留入口属性改写。
+        // 组迹单独封存，随后新事件仍从空的可写头开始。切组时保留入口属性改写。
+        let mut shared = 0;
         if self.trace.checkpoints != effects.prefix_depth {
             assert_eq!(self.trace.checkpoints, effects.prefix_depth + 1, "汇合组必须共用同一入口");
             let previous = self.trace.tail.as_ref().as_ref().unwrap();
             if let Some(prefix) = &mut self.finite_prefix {
-                prefix.remove_suffix(previous.checkpoints, &previous.head_events().collect::<Vec<_>>(), 0);
+                // 只复用事件身份和位置均相同的连续前缀。位向量标记改写会把投影移入独立头部。
+                assert!(previous.head_prefix.is_none());
+                if let (Some(old), Some(new)) = (&previous.projected, &effects.projected) {
+                    shared = error_snapshot::Segment::common_prefix(old, new);
+                }
+                let suffix: Vec<_> =
+                    previous.projected.iter().flat_map(|s| s.iter_from(shared)).chain(previous.head_slice()).collect();
+                if !suffix.is_empty() {
+                    prefix.remove_events(previous.checkpoints, shared, &suffix);
+                }
             }
             self.trace.set_tail(previous.tail.clone());
             self.trace.checkpoints -= 1;
@@ -1159,8 +1169,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.trace.set_projected(projected.clone());
         if let Some(prefix) = &mut self.finite_prefix {
             let trace = finite_domain::TraceEvents::new(&self.trace);
-            for (offset, event) in self.trace.head_events().enumerate() {
-                prefix.push(self.trace.checkpoints, offset, event, &trace, &[], None);
+            for (offset, event) in projected.iter().flat_map(|s| s.iter_from(shared)).enumerate() {
+                prefix.push(self.trace.checkpoints, shared + offset, event, &trace, &[], None);
             }
         }
         self.trace.checkpoint(self.next_var);

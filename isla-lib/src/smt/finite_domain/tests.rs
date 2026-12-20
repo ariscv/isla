@@ -3500,3 +3500,41 @@ fn loop_domain_projects_symbolic_width_and_trailing_zeros_together() {
     });
     assert_eq!(values, [0, 1, 2, 4, 8, 16, 32, 64, 128].map(|value| bits64(value, 64)));
 }
+
+#[test]
+fn group_switch_indexes_only_the_changed_suffix() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let loc = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, loc);
+    solver.start_transaction();
+    let left = solver.new_logical_arm(None);
+    let right = solver.new_logical_arm(None);
+    solver.assert(equal(x, 5));
+    let mut last = x;
+    for _ in 0..128 {
+        last = solver.define_bitvector(Exp::Var(last), loc);
+    }
+    solver.with_logical_arm(left, |s| s.add_event(Event::Instr(Val::I64(10))));
+    solver.with_logical_arm(right, |s| {
+        s.add_event(Event::Instr(Val::I64(20)));
+        s.add_event(Event::Instr(Val::I64(21)));
+    });
+    let alias = solver.define_bitvector(Exp::Var(last), loc);
+    let groups = solver
+        .commit_region_groups(&[left, right, right], &crate::executor::stats::ExecutionStats::new(false))
+        .unwrap();
+    let mut counts = Vec::new();
+    for group in groups {
+        PREFIX_EVENT_VISITS.set(0);
+        solver.select_region_group(group);
+        counts.push(PREFIX_EVENT_VISITS.get());
+        values(&solver, alias, &[5]);
+        let tx = solver.start_transaction();
+        solver.assert(equal(x, 6));
+        solver.rollback_transaction(tx);
+        values(&solver, alias, &[5]);
+    }
+    assert_eq!(counts, [131, 3, 0]);
+}
