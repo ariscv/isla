@@ -3708,4 +3708,15 @@ fn group_projection_shares_definitions_and_isolates_rebindings() {
         assert_eq!(replay.structural_i128(last), Some(131));
     }
     assert_eq!(addresses[0], addresses[1]);
+
+    let worker = Context::new(Config::new());
+    let mut replay = ArmReplay::new(&worker);
+    let visits = [0, 1, 0, 0].map(|index| {
+        let (restored, visited) = replay.restore(points[index].clone());
+        assert_eq!(restored.structural_i128(input), Some(7));
+        assert_eq!(restored.structural_i128(last), Some(131));
+        replay.finish();
+        visited
+    });
+    assert_eq!(visits, [133, 1, 1, 0]);
 }

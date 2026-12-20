@@ -403,4 +403,12 @@ fn specialize_branch_reuses_shared_values_but_checks_current_bindings() {
     assert_eq!(sibling.regs().get_last_if_initialized(name), Some(&value(right)));
     assert!(matches!(&sibling.lets()[&name], UVal::Init(v) if *v == value(right)));
     assert!(matches!(&sibling.stack_vars[0][&name], UVal::Init(v) if *v == value(right)));
+
+    // 在独占表上先缓存无候选的结果，然后原地写回新的汇合值。
+    region_merge::specialize::branch(&mut sibling, &mut solver, &Term::Var(guard), true);
+    sibling.regs_mut().insert(name, false, UVal::Init(value(join)));
+    sibling.lets_mut().insert(name, UVal::Init(value(join)));
+    region_merge::specialize::branch(&mut sibling, &mut solver, &Term::Var(guard), true);
+    assert_eq!(sibling.regs().get_last_if_initialized(name), Some(&value(left)));
+    assert!(matches!(&sibling.lets()[&name], UVal::Init(v) if *v == value(left)));
 }
