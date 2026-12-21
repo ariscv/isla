@@ -78,6 +78,16 @@ impl<'a, 'ir, B: BV> ChainQuery<'a, 'ir, B> {
         anchor: &Sample,
         budget: Option<usize>,
     ) -> BackwardChainOutcome<ChainProof> {
+        self.search_predecessors(clause, anchor, budget, false)
+    }
+
+    fn search_predecessors(
+        &mut self,
+        clause: &str,
+        anchor: &Sample,
+        budget: Option<usize>,
+        symbolic: bool,
+    ) -> BackwardChainOutcome<ChainProof> {
         if let Some(error) = &self.facts_error {
             return match CertifyOutcome::<()>::from_error(error.clone()) {
                 Err(error) => BackwardChainOutcome::CancelledOrError(error),
@@ -85,18 +95,45 @@ impl<'a, 'ir, B: BV> ChainQuery<'a, 'ir, B> {
                 _ => unreachable!(),
             };
         }
-        self.catalog.prepend(
-            clause,
-            anchor,
-            budget,
-            ResidentView { paths: &self.paths, facts: &self.facts, clauses: &self.clauses },
-            self.shared,
-            self.target,
-            self.isa,
-            self.directory,
-            self.scenario,
-            &mut self.context,
-        )
+        let search = |ctx: &mut ManagedContext, joint: Option<(&ResidentPath<B>, &mut Solver<B>)>| {
+            self.catalog.prepend(
+                clause,
+                anchor,
+                budget,
+                ResidentView { paths: &self.paths, facts: &self.facts, clauses: &self.clauses },
+                self.shared,
+                self.target,
+                self.isa,
+                self.directory,
+                self.scenario,
+                ctx,
+                joint,
+            )
+        };
+        if !symbolic {
+            return search(&mut self.context, None);
+        }
+        if isla_lib::executor::program_control::stopping() {
+            return BackwardChainOutcome::CancelledOrError(CertifyFatal::Stopped);
+        }
+        let Some(sig) = self.catalog.signature_for(&anchor.clause_id, anchor.path_signature) else {
+            return BackwardChainOutcome::Unknown(UnknownReason::IncompleteCoverage);
+        };
+        let q = &self.paths[sig.path_index];
+        // 生成求解器在整个搜索中持有 Q。认证使用原始路径和独立的托管上下文。
+        let generation = ManagedContext::new(isla_lib::smt::Config::for_model());
+        generation.with_isolated_solver(&q.checkpoint, |solver| search(&mut self.context, Some((q, solver))))
+    }
+
+    /// 模式 B 固定锚点路径、编码和入口位置，重新求解寄存器、内存和标签。
+    /// 只有调用本入口才会联合求解，预算仍按前导路径计数。
+    pub fn prepend_symbolic(
+        &mut self,
+        clause: &str,
+        anchor: &Sample,
+        budget: Option<usize>,
+    ) -> BackwardChainOutcome<ChainProof> {
+        self.search_predecessors(clause, anchor, budget, true)
     }
 
     /// 按槽位检查路径重定位和所有编码相容子句的覆盖，包括零路径子句。

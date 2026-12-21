@@ -333,6 +333,42 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.start_transaction_with_guard(None)
     }
 
+    /// 按发布顺序导入独立检查点的全部 SMT 事件。调用方在同一保存点内用返回的映射
+    /// 重命名路径载荷，并在查询结束（包括中断）后回滚。枚举与新符号计数跨回滚保留。
+    pub fn import_checkpoint(&mut self, point: &Checkpoint<B>) -> Result<SymRemap, ExecError> {
+        assert!(!self.savepoints.is_empty(), "导入独立检查点需要活动事务");
+        let mut remap = SymRemap { independent: true, ..Default::default() };
+        let segments: Vec<_> = std::iter::successors(point.trace().as_ref(), |tr| tr.tail.as_ref().as_ref()).collect();
+        for segment in segments.into_iter().rev() {
+            for event in segment.head_events() {
+                if crate::executor::program_control::stopping() {
+                    return Err(ExecError::ProgramStopped);
+                }
+                let Event::Smt(def, attrs, loc) = event else { continue };
+                let mapped = match def {
+                    Def::DefineEnum(name, size) if self.enums.enums.contains_key(name) => {
+                        self.get_enum(*name, *size);
+                        continue;
+                    }
+                    Def::DeclareConst(id, _) | Def::DeclareFun(id, ..) => {
+                        remap.symbols.insert(*id, self.fresh());
+                        remap.def(def)
+                    }
+                    Def::DefineConst(id, rhs) => {
+                        // 右侧读取旧绑定。新编号使延迟翻译的早先断言仍指向发布时的值。
+                        let rhs = remap.exp(rhs);
+                        let target = self.fresh();
+                        remap.symbols.insert(*id, target);
+                        Def::DefineConst(target, rhs)
+                    }
+                    Def::DefineEnum(..) | Def::Assert(_) => remap.def(def),
+                };
+                self.add_event(Event::Smt(mapped, *attrs, *loc));
+            }
+        }
+        Ok(remap)
+    }
+
     pub(crate) fn start_local_first_arm(&mut self, condition: Sym) -> SolverTransaction {
         let proven = self.has_proven_complement(condition);
         let tx = self.start_transaction_with_guard(Some(Exp::Var(condition)));

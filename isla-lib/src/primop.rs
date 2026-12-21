@@ -3574,6 +3574,20 @@ pub fn eq_anything<B: BV>(
             solver.define_const(Exp::Eq(Box::new(Exp::Var(lhs)), Box::new(smt_value(&rhs, info)?)), info).into()
         }
 
+        (Val::Vector(lhs), Val::Vector(rhs)) | (Val::List(lhs), Val::List(rhs)) => {
+            if lhs.len() != rhs.len() {
+                return Ok(Val::Bool(false));
+            }
+            let mut equal = Val::Bool(true);
+            for (left, right) in lhs.into_iter().zip(rhs) {
+                let element = eq_anything(left, right, solver, info)?;
+                if matches!(element, Val::Bool(false)) {
+                    return Ok(Val::Bool(false));
+                }
+                equal = and_bool(equal, element, solver, info)?;
+            }
+            Ok(equal)
+        }
         (Val::Struct(lhs), Val::Struct(rhs)) => {
             let mut vars = vec![];
             for (k, lhs_v) in lhs {
