@@ -468,7 +468,11 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         };
         facts.push(FastFacts::analyze(&path, &mut solver, &[]).unwrap());
         paths.push(ResidentPath {
-            coverage: Default::default(),
+            coverage: crate::isarch::resident::ClauseCoverage::complete(if shared_signature || round_limit {
+                1
+            } else {
+                class_count as usize
+            }),
             clause_id: clause.into(),
             signature,
             checkpoint: checkpoint(&mut solver),
@@ -645,8 +649,27 @@ fn 默认调度拒绝懒生成和原地变异的双路径见证() {
             )
             .unwrap()
         };
-        assert!(matches!(witness, CertifyOutcome::Accepted(_)));
+        let CertifyOutcome::Accepted(witness) = witness else { panic!("单路径应能给出见证") };
+        if lazy {
+            sample.path_signature = 0;
+            sample.post_registers.clear();
+            sample.post_tags.clear();
+            sample.result = Value::Null;
+            sample.ret_val.clear();
+        } else {
+            sample = witness.sample;
+        }
         let mut record = json!({"operator":if lazy {"lazy_prestate"}else{"smt"}});
+        let mut single = clauses.clone();
+        single.get_mut("C").unwrap().coverage.path_count = 1;
+        for filtered in [false, true] {
+            single.get_mut("C").unwrap().coverage.filtered = filtered;
+            let pool =
+                super::super::classifier::ResidentView { paths: &paths[..1], facts: &facts[..1], clauses: &single };
+            let proof = certify_candidate(&sample, &mut record, pool, &mut context, &shared, &target, None).unwrap();
+            assert_eq!(proof.is_some(), !filtered);
+            assert_eq!(record["actual_certified"], !filtered);
+        }
         let certified = certify_candidate(&sample, &mut record, view, &mut context, &shared, &target, None).unwrap();
         assert!(certified.is_none());
         assert_eq!(record["actual_certified"], false);
@@ -2537,7 +2560,7 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
             };
             let fact = FastFacts::analyze(&path, &mut solver, &recs).unwrap();
             let resident = ResidentPath {
-                coverage: Default::default(),
+                coverage: crate::isarch::resident::ClauseCoverage::complete(if clause == "zLOAD" { 2 } else { 1 }),
                 clause_id: clause.to_owned(),
                 signature: sig,
                 checkpoint: checkpoint(&mut solver),
@@ -3584,7 +3607,7 @@ fn campaign_lazy_prestate_zero_startup_smt_concurrent_producers_admit_corpus_and
             solver.assert_eq(bit, expected);
             let point = checkpoint(&mut solver);
             ResidentPath {
-                coverage: Default::default(),
+                coverage: crate::isarch::resident::ClauseCoverage::complete(2),
                 clause_id: clause.into(),
                 signature: sig,
                 checkpoint: point,
@@ -3783,7 +3806,7 @@ fn campaign_lazy_prestate_with_control_percent_terminates_without_deadlock() {
                 solver.assert_eq(bit, expected);
                 let point = checkpoint(&mut solver);
                 ResidentPath {
-                    coverage: Default::default(),
+                    coverage: crate::isarch::resident::ClauseCoverage::complete(1),
                     clause_id: clause.into(),
                     signature: sig,
                     checkpoint: point,
@@ -3943,7 +3966,7 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
                 }
                 let point = checkpoint(&mut solver);
                 ResidentPath {
-                    coverage: Default::default(),
+                    coverage: crate::isarch::resident::ClauseCoverage::complete(1),
                     clause_id: clause.into(),
                     signature: sig,
                     checkpoint: point,
@@ -4066,7 +4089,7 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
                 }
                 let point = checkpoint(&mut solver);
                 ResidentPath {
-                    coverage: Default::default(),
+                    coverage: crate::isarch::resident::ClauseCoverage::complete(1),
                     clause_id: clause.into(),
                     signature: sig,
                     checkpoint: point,
@@ -4290,7 +4313,7 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
         );
         let point = checkpoint(&mut solver);
         vec![ResidentPath {
-            coverage: Default::default(),
+            coverage: crate::isarch::resident::ClauseCoverage::complete(1),
             clause_id: "clause_retry".into(),
             signature: 701,
             checkpoint: point,
@@ -4392,7 +4415,7 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
                 solver.assert_eq(isla_lib::smt::smtlib::Exp::Var(x), isla_lib::smt::smtlib::bits64(1, 8));
                 let point = checkpoint(&mut solver);
                 ResidentPath {
-                    coverage: Default::default(),
+                    coverage: crate::isarch::resident::ClauseCoverage::complete(1),
                     clause_id: clause.into(),
                     signature: sig,
                     checkpoint: point,
@@ -4494,7 +4517,7 @@ fn campaign_lazy_prestate_retries_deferred_once_and_stops_without_loop() {
                 );
                 let point = checkpoint(&mut solver);
                 ResidentPath {
-                    coverage: Default::default(),
+                    coverage: crate::isarch::resident::ClauseCoverage::complete(1),
                     clause_id: format!("clause_deferred_{idx}"),
                     signature: 800 + idx as u64,
                     checkpoint: point,

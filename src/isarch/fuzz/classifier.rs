@@ -359,19 +359,24 @@ pub(super) struct ResidentView<'a, B: BV> {
 }
 
 impl<B: BV> ResidentView<'_, B> {
-    pub(super) fn complete_at(&self, pc: u64, name: &str) -> bool {
+    pub(super) fn complete_at(&self, slot: Option<(u64, &str)>, scope: Option<&str>) -> bool {
         let mut counts = BTreeMap::new();
         for path in self.paths {
             *counts.entry(path.clause_id.as_str()).or_insert(0usize) += 1;
         }
-        self.clauses.iter().all(|(id, clause)| {
-            let c = clause.coverage;
-            c.complete
-                && !c.filtered
-                && c.source_matches
-                && c.path_count == counts.get(id.as_str()).copied().unwrap_or(0)
-                && clause.position_matches(c.position, pc, name)
-        })
+        self.clauses.iter().filter(|(id, _)| scope.is_none_or(|selected| selected == id.as_str())).all(
+            |(id, clause)| {
+                let c = clause.coverage;
+                c.complete
+                    && !c.filtered
+                    && c.source_matches
+                    && c.path_count == counts.get(id.as_str()).copied().unwrap_or(0)
+                    && match slot {
+                        Some((pc, name)) => clause.position_matches(c.position, pc, name),
+                        None => c.position == crate::isarch::resident::PathPositionSemantics::Independent,
+                    }
+            },
+        )
     }
 }
 
@@ -814,7 +819,10 @@ pub(super) fn classify_step<B: BV>(
     let ResidentView { paths, facts, clauses } = view;
     assert_eq!(paths.len(), facts.len());
     let slot = isa.and_then(|isa| Some((isa.chain_start_pc(input)?, isa.chain_entry_registers()?.0)));
-    if slot.is_some_and(|(pc, name)| !view.complete_at(pc, name)) {
+    // 无编码的通用样本只选择自身子句。有无具体位置都必须检查该语义域的覆盖。
+    let scope = (!input.pre_registers.contains_key("$encoding") && !input.clause_id.is_empty())
+        .then_some(input.clause_id.as_str());
+    if !view.complete_at(slot, scope) {
         return Ok(Unknown(UnknownReason::IncompleteCoverage));
     }
     let mut accepted = None;
@@ -824,11 +832,7 @@ pub(super) fn classify_step<B: BV>(
         if isla_lib::executor::program_control::stopping() {
             return Err(ExecError::ProgramStopped);
         }
-        // 没有指令编码的通用输入以子句标识选择语义域。带编码的输入必须扫描跨子句竞争路径。
-        if !input.pre_registers.contains_key("$encoding")
-            && !input.clause_id.is_empty()
-            && input.clause_id != path.clause_id
-        {
+        if scope.is_some_and(|id| id != path.clause_id) {
             continue;
         }
         if !path.path.pre.iter().all(|(name, v)| {
@@ -2039,7 +2043,7 @@ fn classify_input_prunes_incompatible_sibling_paths_without_opening_solver() {
     let cp_empty = checkpoint(&mut s_empty);
 
     let mk_path = |sig: u64, pre: BTreeMap<String, Val<B64>>, cp| ResidentPath {
-        coverage: Default::default(),
+        coverage: crate::isarch::resident::ClauseCoverage::complete(5),
         clause_id: "zTEST".into(),
         signature: sig,
         path: SamplePath {
