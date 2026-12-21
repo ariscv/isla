@@ -525,6 +525,17 @@ impl Options {
                         super::replay_dag_cov::collect_toml_with_includes(Path::new(&p), &mut protected);
                     }
                 }
+                if let Some(ref cfg) = unified {
+                    protected.push(cfg.path.clone());
+                    protected.push(cfg.dut.executable.clone());
+                    protected.push(cfg.reference.executable.clone());
+                    if let Some(p) = &cfg.rules.allowed_mismatches_path {
+                        protected.push(p.clone());
+                    }
+                    if let Some(p) = &cfg.rules.known_bugs_path {
+                        protected.push(p.clone());
+                    }
+                }
                 if matches.opt_defined("path-cache-read") {
                     for raw in matches.opt_strs("path-cache-read") {
                         super::replay_dag_cov::collect_cache_protected_paths(Path::new(&raw), &mut protected);

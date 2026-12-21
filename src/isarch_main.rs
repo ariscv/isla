@@ -587,6 +587,9 @@ fn run_replay_dag_cov_cli(matches: &getopts::Matches, program_started: std::time
             isarch::fuzz::replay_dag_cov::collect_toml_with_includes(std::path::Path::new(&p), &mut protected_paths);
         }
     }
+    for root in cache_opts.read_roots() {
+        isarch::fuzz::replay_dag_cov::collect_cache_protected_paths(&root, &mut protected_paths);
+    }
     for dir in &dirs {
         isarch::fuzz::replay_dag_cov::collect_cache_protected_paths(dir, &mut protected_paths);
     }

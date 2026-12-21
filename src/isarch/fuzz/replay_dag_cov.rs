@@ -26,12 +26,13 @@ use isla_lib::zencode;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+#[cfg(not(unix))]
+use std::io::BufReader;
+use std::io::{BufRead, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// `isarch replay-dag-cov` 运行配置。
@@ -1939,6 +1940,20 @@ impl<B: BV> CompiledResidentPath<B> {
 
         let mut evaluator = ConcreteEvaluator::with_memory(&self.defs, env, step.memory, &self.sym_array_val_bits);
 
+        // 先收集访存读取符号，在派生前态校验、编码校验及访存事件之前运行自由等式传播
+        //（确保依赖断言等式的派生 `$encoding` 位段如 `Bvnot(x)`、守卫缩写及全位固定 CSR 在前态校验前即已绑定）。
+        let mem_read_syms: HashSet<Sym> = self
+            .mem_events
+            .iter()
+            .filter_map(|ev| match ev {
+                CompiledMemEvent::Read { value: CompiledMemReadValue::Symbolic(val_sym), .. } => Some(*val_sym),
+                CompiledMemEvent::Read { value: CompiledMemReadValue::Expected(_), .. }
+                | CompiledMemEvent::Write { .. }
+                | CompiledMemEvent::Unsupported { .. } => None,
+            })
+            .collect();
+        self.propagate_free_equalities(&mut evaluator, &mem_read_syms);
+
         // 校验派生寄存器前态（位向量与枚举）。
         for (sym, expected) in &derived_pre_checks {
             match evaluator.eval_sym(*sym) {
@@ -1969,21 +1984,6 @@ impl<B: BV> CompiledResidentPath<B> {
             Err(err) => return Err(err),
         }
 
-        // 收集访存读取符号，防止等式传播覆写任何访存读取符号；并在访存求值前后各跑一次等式传播：
-        // - 访存前：绑定守卫缩写（smt.rs:4432-4436）及全位固定 CSR 约束（Eq(Bvand(Var, all_ones), val)，如 misa）；
-        // - 访存后：绑定依赖 ReadMem 结果的后续等式。
-        let mem_read_syms: HashSet<Sym> = self
-            .mem_events
-            .iter()
-            .filter_map(|ev| match ev {
-                CompiledMemEvent::Read { value: CompiledMemReadValue::Symbolic(val_sym), .. } => Some(*val_sym),
-                CompiledMemEvent::Read { value: CompiledMemReadValue::Expected(_), .. }
-                | CompiledMemEvent::Write { .. }
-                | CompiledMemEvent::Unsupported { .. } => None,
-            })
-            .collect();
-        self.propagate_free_equalities(&mut evaluator, &mem_read_syms);
-
         // 按顺序执行步内访存事件（支持写后读字节前递，独占写由 commit_guard 控制是否提交）。
         let mut local_writes: BTreeMap<u64, u8> = BTreeMap::new();
         for ev in &self.mem_events {
@@ -2006,9 +2006,14 @@ impl<B: BV> CompiledResidentPath<B> {
                     else {
                         return Err(ConcreteEvalResult::Unsupported("non_bv_mem_write"));
                     };
-                    let base = addr_u128 as u64;
+                    let Ok(base) = u64::try_from(addr_u128) else {
+                        return Err(ConcreteEvalResult::Unsupported("mem_write_addr_out_of_u64_range"));
+                    };
                     for b in 0..*bytes {
-                        local_writes.insert(base.wrapping_add(u64::from(b)), ((data_u128 >> (b * 8)) & 0xff) as u8);
+                        let Some(byte_addr) = base.checked_add(u64::from(b)) else {
+                            return Err(ConcreteEvalResult::Unsupported("mem_write_addr_overflow"));
+                        };
+                        local_writes.insert(byte_addr, ((data_u128 >> (b * 8)) & 0xff) as u8);
                     }
                 }
                 CompiledMemEvent::Unsupported { guard_exp, reason } => match evaluator.eval_bool(guard_exp) {
@@ -2029,11 +2034,15 @@ impl<B: BV> CompiledResidentPath<B> {
                     let Some((addr_u128, _)) = exp_to_u128(&addr_val) else {
                         return Err(ConcreteEvalResult::Unsupported("non_bv_mem_read_addr"));
                     };
-                    let base = addr_u128 as u64;
+                    let Ok(base) = u64::try_from(addr_u128) else {
+                        return Err(ConcreteEvalResult::Unsupported("mem_read_addr_out_of_u64_range"));
+                    };
                     let mut read_val = 0u128;
                     let mut all_present = true;
                     for b in 0..*bytes {
-                        let byte_addr = base.wrapping_add(u64::from(b));
+                        let Some(byte_addr) = base.checked_add(u64::from(b)) else {
+                            return Err(ConcreteEvalResult::Unsupported("mem_read_addr_overflow"));
+                        };
                         match local_writes.get(&byte_addr).or_else(|| step.memory.get(&byte_addr)) {
                             Some(&byte) => read_val |= u128::from(byte) << (b * 8),
                             None => {
@@ -2324,7 +2333,7 @@ fn kill_process_group(child: &mut std::process::Child) {
 }
 
 /// 流式调用 `spike --isa=<isa> --log-commits <elf>`，放入独立进程组，
-/// 逐行消费 stderr 并在超时或达到 `max_steps` 时终止整个进程组（含继承 stderr 的后代进程）。
+/// 在 Unix 下直接用 `libc::poll` + `read` 在主线程逐行消费 stderr（零后台线程、零 FD 泄漏，即使 `setsid` 后代持有 stderr 也不会泄漏资源或阻塞超时）。
 fn stream_spike_and_evaluate<B: BV>(
     config: &ReplayDagCovConfig,
     elf_path: &Path,
@@ -2342,67 +2351,120 @@ fn stream_spike_and_evaluate<B: BV>(
     cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|e| format!("启动 Spike ({}) 失败：{e}", config.spike_bin.display()))?;
 
-    let stderr = child.stderr.take().ok_or_else(|| "无法接管 Spike stderr 管道".to_owned())?;
-    let (tx, rx) = mpsc::sync_channel::<Result<String, String>>(256);
-    let reader_thread = std::thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines() {
-            let item = line.map_err(|e| format!("读取 Spike stderr 失败：{e}"));
-            if tx.send(item).is_err() {
-                break;
-            }
-        }
-    });
-
+    let mut stderr = child.stderr.take().ok_or_else(|| "无法接管 Spike stderr 管道".to_owned())?;
     let started = Instant::now();
     let mut observations = Vec::new();
     let mut step_count = 0usize;
     let mut stopped_by_limit = false;
     let mut read_error: Option<String> = None;
 
-    loop {
-        if step_count >= config.max_steps_per_elf {
-            stopped_by_limit = true;
-            kill_process_group(&mut child);
-            break;
-        }
-        let remaining = config.spike_timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            kill_process_group(&mut child);
-            let _ = child.wait();
-            // 主动释放接收端，不无限期阻塞在 reader_thread.join()（防止 setsid 脱离进程组的子进程持有 stderr 导致超时挂死）。
-            drop(rx);
-            drop(reader_thread);
-            return Err(format!("Spike 执行 {} 超时（{:?}）", elf_path.display(), config.spike_timeout));
-        }
-        match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
-            Ok(Ok(line)) => {
-                if let Some(parsed) = parse_spike_commit_line(&line) {
-                    diag.unparsed_spike_commits += parsed.unparsed_commits;
-                    let prestate = rolling.prestate_for_line(&parsed);
-                    if let Some(obs) = evaluator.evaluate_single_step(&prestate, diag) {
-                        observations.push(obs);
-                    }
-                    rolling.apply_commits(&parsed.commits);
-                    step_count += 1;
-                }
+    let mut process_line = |line: &str, step_count: &mut usize| {
+        if let Some(parsed) = parse_spike_commit_line(line) {
+            diag.unparsed_spike_commits += parsed.unparsed_commits;
+            let prestate = rolling.prestate_for_line(&parsed);
+            if let Some(obs) = evaluator.evaluate_single_step(&prestate, diag) {
+                observations.push(obs);
             }
-            Ok(Err(err)) => {
-                read_error = Some(err);
+            rolling.apply_commits(&parsed.commits);
+            *step_count += 1;
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::io::AsRawFd;
+        let fd = stderr.as_raw_fd();
+        let mut pending = Vec::<u8>::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            if step_count >= config.max_steps_per_elf {
+                stopped_by_limit = true;
                 kill_process_group(&mut child);
                 break;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            let remaining = config.spike_timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                kill_process_group(&mut child);
+                drop(stderr);
+                let _ = child.wait();
+                return Err(format!("Spike 执行 {} 超时（{:?}）", elf_path.display(), config.spike_timeout));
+            }
+            let wait_ms = remaining.min(Duration::from_millis(50)).as_millis().min(i32::MAX as u128) as i32;
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN | libc::POLLHUP, revents: 0 };
+            let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                read_error = Some(format!("poll Spike stderr 失败：{err}"));
+                kill_process_group(&mut child);
+                break;
+            }
+            if rc == 0 {
+                continue;
+            }
+            match stderr.read(&mut chunk) {
+                Ok(0) => {
+                    if !pending.is_empty() && step_count < config.max_steps_per_elf {
+                        let line = String::from_utf8_lossy(&pending);
+                        process_line(line.trim_end_matches('\r'), &mut step_count);
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    pending.extend_from_slice(&chunk[..n]);
+                    while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                        let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+                        let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
+                        process_line(line.trim_end_matches('\r'), &mut step_count);
+                        if step_count >= config.max_steps_per_elf {
+                            stopped_by_limit = true;
+                            kill_process_group(&mut child);
+                            break;
+                        }
+                    }
+                    if stopped_by_limit {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    read_error = Some(format!("读取 Spike stderr 失败：{e}"));
+                    kill_process_group(&mut child);
+                    break;
+                }
+            }
+        }
+        drop(stderr);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines() {
+            if step_count >= config.max_steps_per_elf {
+                stopped_by_limit = true;
+                kill_process_group(&mut child);
+                break;
+            }
+            if started.elapsed() >= config.spike_timeout {
+                kill_process_group(&mut child);
+                let _ = child.wait();
+                return Err(format!("Spike 执行 {} 超时（{:?}）", elf_path.display(), config.spike_timeout));
+            }
+            match line {
+                Ok(l) => process_line(&l, &mut step_count),
+                Err(e) => {
+                    read_error = Some(format!("读取 Spike stderr 失败：{e}"));
+                    kill_process_group(&mut child);
+                    break;
+                }
+            }
         }
     }
 
-    drop(rx);
-    if !stopped_by_limit && read_error.is_none() {
-        let _ = reader_thread.join();
-    } else {
-        drop(reader_thread);
-    }
     let status = if stopped_by_limit || read_error.is_some() {
         child.wait().map_err(|e| format!("等待 Spike 进程退出失败：{e}"))?
     } else {
@@ -2583,34 +2645,36 @@ pub fn collect_cache_protected_paths(root: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// 保护 TOML 配置文件及其通过 `includes = [...]` 递归引用的所有基础配置文件。
+/// 保护 TOML 配置文件及其通过 `includes = [...]` 递归引用的所有基础配置文件（沿用配置加载器的每链判环语义，按声明文件目录解析相对路径）。
 pub fn collect_toml_with_includes(path: &Path, out: &mut Vec<PathBuf>) {
-    let mut stack = vec![path.to_path_buf()];
-    let mut visited = HashSet::new();
-    while let Some(cur) = stack.pop() {
-        let canon = cur.canonicalize().unwrap_or_else(|_| cur.clone());
-        if !visited.insert(canon) {
-            continue;
+    fn rec(cur: &Path, active_chain: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>, depth: usize) {
+        if depth > 64 {
+            return;
         }
-        out.push(cur.clone());
-        let Ok(text) = fs::read_to_string(&cur) else {
-            continue;
-        };
-        let Ok(val) = text.parse::<toml::Value>() else {
-            continue;
-        };
-        if let Some(includes) = val.get("includes").and_then(|v| v.as_array()) {
-            let base_dir = cur.parent().unwrap_or_else(|| Path::new("."));
-            for inc in includes {
-                if let Some(rel) = inc.as_str() {
-                    let inc_path = Path::new(rel);
-                    let resolved =
-                        if inc_path.is_absolute() { inc_path.to_path_buf() } else { base_dir.join(inc_path) };
-                    stack.push(resolved);
+        let canon = cur.canonicalize().unwrap_or_else(|_| cur.to_path_buf());
+        if !active_chain.insert(canon.clone()) {
+            return;
+        }
+        out.push(cur.to_path_buf());
+        if let Ok(text) = fs::read_to_string(cur) {
+            if let Ok(val) = text.parse::<toml::Value>() {
+                if let Some(includes) = val.get("includes").and_then(|v| v.as_array()) {
+                    let base_dir = cur.parent().unwrap_or_else(|| Path::new("."));
+                    for inc in includes {
+                        if let Some(rel) = inc.as_str() {
+                            let inc_path = Path::new(rel);
+                            let resolved =
+                                if inc_path.is_absolute() { inc_path.to_path_buf() } else { base_dir.join(inc_path) };
+                            rec(&resolved, active_chain, out, depth + 1);
+                        }
+                    }
                 }
             }
         }
+        active_chain.remove(&canon);
     }
+    let mut active_chain = HashSet::new();
+    rec(path, &mut active_chain, out, 0);
 }
 
 fn resolve_all_executables_in_path(bin: &Path) -> Vec<PathBuf> {
