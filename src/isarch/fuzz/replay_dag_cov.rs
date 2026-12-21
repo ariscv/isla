@@ -9,8 +9,8 @@
 //! - 对不支持的极端表达式、未绑定符号、歧义步骤及未解析 Spike 写入做显式统计记录，绝不静默误判。
 
 use super::dag_coverage::{
-    aggregate_replay_timeseries, parse_replay_manifest, DagClassKey, DagCoverageReport, DagCoverageTracker, GuardArm,
-    OfflineDagCovTagger, OfflineElfTagRecord, ReplayManifestEntry,
+    aggregate_replay_timeseries, parse_replay_manifest, validate_replay_timeseries_bounds, DagClassKey,
+    DagCoverageReport, DagCoverageTracker, GuardArm, OfflineDagCovTagger, OfflineElfTagRecord, ReplayManifestEntry,
 };
 use crate::isarch::resident::ResidentPath;
 use goblin::elf::{program_header as ph, Elf};
@@ -323,12 +323,32 @@ impl SpikeRollingState {
             registers.insert(format!("x{i}"), ConcreteInputVal::Bits { value: self.xregs[i], width: self.xlen });
             registers.insert(format!("f{i}"), ConcreteInputVal::Bits { value: self.fregs[i], width: 64 });
         }
+        fn csr_bit_width(name: &str, xlen: u32) -> u32 {
+            match name {
+                "fcsr" => 32,
+                "fflags" => 5,
+                "frm" => 3,
+                "vcsr" => 3,
+                "vxsat" => 1,
+                "vxrm" => 2,
+                _ => xlen,
+            }
+        }
         for (name, &val) in &self.csrs {
-            registers.insert(name.clone(), ConcreteInputVal::Bits { value: val, width: self.xlen });
+            let w = csr_bit_width(name, self.xlen);
+            registers.insert(name.clone(), ConcreteInputVal::Bits { value: val & mask_u64(w), width: w });
         }
         for (name, &(known_mask, value)) in &self.partial_csrs {
             if !self.csrs.contains_key(name) && known_mask != 0 {
-                registers.insert(name.clone(), ConcreteInputVal::PartialBits { known_mask, value, width: self.xlen });
+                let w = csr_bit_width(name, self.xlen);
+                registers.insert(
+                    name.clone(),
+                    ConcreteInputVal::PartialBits {
+                        known_mask: known_mask & mask_u64(w),
+                        value: value & mask_u64(w),
+                        width: w,
+                    },
+                );
             }
         }
         let relocatable_regs = BTreeSet::from(["PC".into(), "pc".into(), "nextPC".into()]);
@@ -395,6 +415,12 @@ impl SpikeRollingState {
                                 let entry = self.partial_csrs.entry("vcsr".into()).or_insert((0, 0));
                                 entry.0 |= 0x1;
                                 entry.1 = (entry.1 & !0x1) | (*val & 0x1);
+                                // 当 vxsat 与 vxrm 均已观测（全部 3 位已知）时，提升为完整 vcsr。
+                                if entry.0 == 0x7 {
+                                    let full = entry.1;
+                                    self.partial_csrs.remove("vcsr");
+                                    self.csrs.insert("vcsr".into(), full);
+                                }
                             }
                         }
                         "vxrm" => {
@@ -404,6 +430,11 @@ impl SpikeRollingState {
                                 let entry = self.partial_csrs.entry("vcsr".into()).or_insert((0, 0));
                                 entry.0 |= 0x6;
                                 entry.1 = (entry.1 & !0x6) | ((*val & 0x3) << 1);
+                                if entry.0 == 0x7 {
+                                    let full = entry.1;
+                                    self.partial_csrs.remove("vcsr");
+                                    self.csrs.insert("vcsr".into(), full);
+                                }
                             }
                         }
                         _ => {}
@@ -1901,7 +1932,41 @@ impl<B: BV> CompiledResidentPath<B> {
         // 绑定并校验全部顶层前态寄存器（支持 Sail 单字段 bitfield 结构体、已证明 PC 无关重定位、共享符号冲突、派生定义与部分已知位域校验）。
         let mut derived_pre_checks: Vec<(Sym, Exp<Sym>)> = Vec::new();
         let mut derived_enum_checks: Vec<(Sym, String)> = Vec::new();
-        let mut partial_sym_checks: Vec<(Sym, u64, u64)> = Vec::new();
+        // 每个符号累计的部分已知位约束 `(known_mask, known_val)`：同符号重叠位冲突立即拒绝，全位已知时直接绑定自由符号。
+        let mut partial_sym_known: HashMap<Sym, (u64, u64)> = HashMap::new();
+        let record_partial_sym = |sym: Sym,
+                                  seg_mask: u64,
+                                  seg_val: u64,
+                                  partial_sym_known: &mut HashMap<Sym, (u64, u64)>,
+                                  env: &mut HashMap<Sym, Exp<Sym>>,
+                                  defs: &HashMap<Sym, Exp<Sym>>,
+                                  sym_lengths: &HashMap<Sym, u32>|
+         -> bool {
+            if seg_mask == 0 {
+                return true;
+            }
+            let entry = partial_sym_known.entry(sym).or_insert((0, 0));
+            let overlap = entry.0 & seg_mask;
+            if (entry.1 & overlap) != (seg_val & overlap) {
+                return false;
+            }
+            entry.0 |= seg_mask;
+            entry.1 = (entry.1 & !seg_mask) | (seg_val & seg_mask);
+            if let Some(&w) = sym_lengths.get(&sym) {
+                let full_mask = mask_u64(w);
+                if w > 0 && w <= 64 && (entry.0 & full_mask) == full_mask && !defs.contains_key(&sym) {
+                    let bound = bits64(entry.1 & full_mask, w);
+                    if let Some(existing) = env.get(&sym) {
+                        if concrete_eq(existing, &bound) != Some(true) {
+                            return false;
+                        }
+                    } else {
+                        env.insert(sym, bound);
+                    }
+                }
+            }
+            true
+        };
         for (name, val) in &self.pre {
             if name == "$encoding" || name == "$instruction" {
                 continue;
@@ -1930,8 +1995,16 @@ impl<B: BV> CompiledResidentPath<B> {
                     }
                 }
                 (Val::Symbolic(sym), ConcreteInputVal::PartialBits { known_mask, value, .. }) => {
-                    if *known_mask != 0 {
-                        partial_sym_checks.push((*sym, *known_mask, *value));
+                    if !record_partial_sym(
+                        *sym,
+                        *known_mask,
+                        *value,
+                        &mut partial_sym_known,
+                        &mut env,
+                        &self.defs,
+                        &self.sym_lengths,
+                    ) {
+                        return Ok(None);
                     }
                 }
                 (Val::MixedBits(segments), ConcreteInputVal::PartialBits { known_mask, value, width }) => {
@@ -1952,7 +2025,7 @@ impl<B: BV> CompiledResidentPath<B> {
                         seg_widths.push(seg_w);
                         total_w = total_w.saturating_add(seg_w);
                     }
-                    if total_w != *width {
+                    if total_w == 0 || total_w > *width {
                         return Ok(None);
                     }
                     let mut shift = total_w;
@@ -1973,7 +2046,17 @@ impl<B: BV> CompiledResidentPath<B> {
                                 }
                             }
                             BitsSegment::Symbolic(sym) => {
-                                partial_sym_checks.push((*sym, seg_mask, seg_val));
+                                if !record_partial_sym(
+                                    *sym,
+                                    seg_mask,
+                                    seg_val,
+                                    &mut partial_sym_known,
+                                    &mut env,
+                                    &self.defs,
+                                    &self.sym_lengths,
+                                ) {
+                                    return Ok(None);
+                                }
                             }
                         }
                     }
@@ -2034,7 +2117,7 @@ impl<B: BV> CompiledResidentPath<B> {
                         seg_widths.push(seg_w);
                         total_w = total_w.saturating_add(seg_w);
                     }
-                    if total_w != *width {
+                    if total_w == 0 || total_w > *width {
                         return Ok(None);
                     }
                     let mut shift = total_w;
@@ -2225,7 +2308,7 @@ impl<B: BV> CompiledResidentPath<B> {
         self.propagate_free_equalities(&mut evaluator, &mem_read_syms);
 
         // 核对部分已知位域（PartialBits）与已求值符号寄存器前态的已知位一致性（冲突即拒绝，不猜测未知位）。
-        for &(sym, known_mask, known_val) in &partial_sym_checks {
+        for (&sym, &(known_mask, known_val)) in &partial_sym_known {
             if let ConcreteEvalResult::Value(actual) = evaluator.eval_sym(sym) {
                 if let Some((v, w)) = exp_to_u128(&actual) {
                     let mask = known_mask & mask_u64(w);
@@ -2956,10 +3039,11 @@ pub fn run_replay_dag_cov<B: BV>(
     let manifest_text = fs::read_to_string(&config.manifest_path)
         .map_err(|e| format!("读取重放清单 {} 失败：{e}", config.manifest_path.display()))?;
     let entries = parse_replay_manifest(&manifest_text)?;
-    if config.interval_secs.is_some() {
+    if let Some(interval_secs) = config.interval_secs {
+        let mut timestamps = Vec::with_capacity(entries.len());
         for entry in &entries {
             match entry.ts {
-                Some(ts) if ts.is_finite() && ts >= 0.0 => {}
+                Some(ts) if ts.is_finite() && ts >= 0.0 => timestamps.push(ts),
                 Some(ts) => {
                     return Err(format!("启用 --interval 时清单条目 {} 的时间戳无效（{ts}）", entry.id));
                 }
@@ -2971,6 +3055,7 @@ pub fn run_replay_dag_cov<B: BV>(
                 }
             }
         }
+        validate_replay_timeseries_bounds(&timestamps, interval_secs)?;
     }
     validate_output_not_colliding(
         &config.output_path,
