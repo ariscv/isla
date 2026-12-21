@@ -128,7 +128,12 @@ pub mod testcase;
 mod traits;
 
 pub use corpus::ClassIdentity;
-pub use dag_coverage::{DagClassKey, DagCoverageReport, DagCoverageTracker, DagGuardNode, DagPathSpec, GuardArm};
+pub use dag_coverage::{
+    aggregate_replay_timeseries, compute_guard_class_hash, parse_replay_manifest, DagClassKey, DagCovLiveSnapshot,
+    DagCovTimeseriesPoint, DagCovTimeseriesSampler, DagCoverageReport, DagCoverageTracker, DagGuardArmKey,
+    DagGuardNode, DagPathSpec, GuardArm, OfflineDagCovTagger, OfflineElfTagRecord, ReplayManifestEntry,
+    ReplayTimeseriesPoint,
+};
 pub use difftest::Selection;
 #[cfg(feature = "fuzz-divefuzz")]
 pub use divefuzz::DiveFuzzMode;

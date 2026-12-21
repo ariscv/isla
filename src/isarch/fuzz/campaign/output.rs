@@ -1331,13 +1331,13 @@ fn dag_coverage_resume_and_import_never_lights_incomplete_difftest_and_restores_
             &BTreeMap::new(),
         );
         let report = resumed.dag_coverage.report();
-        assert_eq!(report.covered(), 3);
-        assert_eq!(report.total(), 4);
+        assert_eq!(report.covered_guards(), 3);
+        assert_eq!(report.total_guards(), 4);
         assert_eq!(report.fraction(), "3/4");
         assert_eq!(report.percentage(), 75.0);
-        // 确认 id_incomplete 确实未被点亮（手动点亮应返回 true）
+        // 确认 id_incomplete 确实未被点亮（手动点亮应返回 Some(1)）
         let mut check = resumed.dag_coverage;
-        assert!(check.record_class(&DagClassKey::from_class_identity(&id_incomplete)));
+        assert_eq!(check.record_class(&DagClassKey::from_class_identity(&id_incomplete)), Some(1));
     }
 
     // 3. 跨目录导入（resume = false）：同样精确恢复 3/4！
@@ -1359,8 +1359,8 @@ fn dag_coverage_resume_and_import_never_lights_incomplete_difftest_and_restores_
             &BTreeMap::new(),
         );
         let report = imported.dag_coverage.report();
-        assert_eq!(report.covered(), 3);
-        assert_eq!(report.total(), 4);
+        assert_eq!(report.covered_guards(), 3);
+        assert_eq!(report.total_guards(), 4);
         assert_eq!(report.fraction(), "3/4");
         assert_eq!(report.percentage(), 75.0);
     }
