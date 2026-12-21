@@ -198,7 +198,8 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         let mut solver = Solver::from_checkpoint(context, path.checkpoint.clone());
         crate::isarch::samples::bind_payload(&path.path, target, &mut solver);
         let schema = schema_slot.get_or_init(|| Arc::new(PathMutationSchema::new(&path.path, &solver, &path.records)));
-        let mutator = PathMutator::from_schema(Arc::clone(schema), &solver, history);
+        let mut mutator = PathMutator::from_schema(Arc::clone(schema), &solver, history);
+        mutator.witness_preference = crate::isarch::samples::idle_preference(&path.path, target, shared, &solver);
         Self {
             path,
             isa: target.sample_isa(),
@@ -366,6 +367,27 @@ impl<B: BV> Mutator for SolverMutator<'_, '_, '_, B> {
     fn try_mutate(&self, parent: &Sample, record: &Value, rng: &mut ChaCha8Rng) -> Option<Sample> {
         self.generate(parent, record, rng).expect("求解器变异失败")
     }
+}
+
+#[cfg(test)]
+#[test]
+#[should_panic(expected = "求解器变异失败：SmtError::DeferredQuery: model_or_general")]
+fn idle_mutation_does_not_defer_unproven_preference() {
+    use isla_lib::{
+        bitvector::b64::B64,
+        smt::{
+            smtlib::{Exp, Ty},
+            Config,
+        },
+        source_loc::SourceLoc,
+    };
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::for_model());
+    let mut solver = Solver::<B64>::new(&context);
+    let flag = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+    let _: Attempt<bool, ()> = solve_mutation(Duration::from_secs(60), || {
+        solver.with_deferred_region_queries(|solver| solver.check_sat_for_witness(Some(Exp::Var(flag))).map(Ok))
+    });
 }
 
 #[cfg(test)]

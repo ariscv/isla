@@ -1310,6 +1310,8 @@ mod tests {
                     name: "wrapped_reg".into(),
                     pin_mask: u64::MAX.into(),
                     pin_value: full_val.into(),
+                    idle_mask: Default::default(),
+                    idle_value: Default::default(),
                     nonzero_groups: Vec::new(),
                     derive_bit: None,
                     allowed: None,
@@ -1318,6 +1320,8 @@ mod tests {
                     name: "plain_reg".into(),
                     pin_mask: partial_mask.into(),
                     pin_value: partial_val.into(),
+                    idle_mask: Default::default(),
+                    idle_value: Default::default(),
                     nonzero_groups: Vec::new(),
                     derive_bit: None,
                     allowed: None,
@@ -2913,35 +2917,12 @@ pub fn adapt_paths_to_target<B: BV>(
 
         let mut pinned_targets: Vec<(&isla_lib::config::SymbolicRegisterConfig, Sym)> = Vec::new();
         for &csr in &pinned_csrs {
-            let Some(mut current) = resident.path.pre.get(csr.register_name()) else {
-                continue;
-            };
-            if csr.name.contains('.') {
-                let mut resolved = true;
-                for field_text in csr.name.split('.').skip(1) {
-                    let Some(field) = shared.symtab.get(&isla_lib::zencode::encode(field_text)) else {
-                        resolved = false;
-                        break;
-                    };
-                    let Val::Struct(fields) = current else {
-                        resolved = false;
-                        break;
-                    };
-                    let Some(next) = fields.get(&field) else {
-                        resolved = false;
-                        break;
-                    };
-                    current = next;
-                }
-                if !resolved {
-                    continue;
-                }
-            } else if let Val::Struct(fields) = current {
-                if fields.len() == 1 {
-                    current = fields.values().next().unwrap();
-                }
-            }
-            if let Val::Symbolic(sym) = current {
+            if let Some(Val::Symbolic(sym)) = resident
+                .path
+                .pre
+                .get(csr.register_name())
+                .and_then(|value| super::target::register_value(csr, &shared.symtab, value))
+            {
                 pinned_targets.push((csr, *sym));
             }
         }

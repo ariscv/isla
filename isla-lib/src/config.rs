@@ -184,6 +184,8 @@ pub struct DerivedBitConfig {
 ///
 /// - `pin_mask`/`pin_value`：位级钉死。注入后附加 `(sym & mask) == value` 断言，
 ///   钉死位不产生探索分支（如 mstatus 的 MBE/SBE 必须小端、UXL/SXL 固定 64 位）。
+/// - `idle_mask`/`idle_value` 各自默认为零。仅在选择见证时尝试匹配掩码内的位，
+///   与路径冲突时撤销，不限制探索。
 /// - `nonzero_groups`：位组非全零域约束。每组断言"组内位按位或 != 0"——用于
 ///   表达"该位组有探索意义的取值域"（如 mstatus[FS]≠Off：solve-state 绕过
 ///   decode，执行本体不读 FS，纯符号时模型任意值取 0 会令 encdec 守卫
@@ -198,6 +200,8 @@ pub struct SymbolicRegisterConfig {
     pub name: String,
     pub pin_mask: BigUint,
     pub pin_value: BigUint,
+    pub idle_mask: BigUint,
+    pub idle_value: BigUint,
     pub nonzero_groups: Vec<Vec<u32>>,
     pub derive_bit: Option<DerivedBitConfig>,
     /// 枚举允许成员；与所有位约束互斥，保持配置顺序供固定编码译码使用。
@@ -210,6 +214,25 @@ impl SymbolicRegisterConfig {
     }
 
     pub fn pin_expressions<V>(&self, width: u32) -> (Exp<V>, Exp<V>) {
+        Self::mask_expressions(width, &self.pin_mask, &self.pin_value)
+    }
+
+    pub fn check_idle_width(&self, width: u32) {
+        assert!(
+            self.idle_mask.bits() <= u64::from(width),
+            "符号化寄存器 {} 的 idle_mask 0x{:x} 含超出 {} 位宽的偏好位",
+            self.name,
+            self.idle_mask,
+            width
+        );
+    }
+
+    pub fn idle_expressions<V>(&self, width: u32) -> (Exp<V>, Exp<V>) {
+        self.check_idle_width(width);
+        Self::mask_expressions(width, &self.idle_mask, &(&self.idle_value & &self.idle_mask))
+    }
+
+    fn mask_expressions<V>(width: u32, mask: &BigUint, value: &BigUint) -> (Exp<V>, Exp<V>) {
         let exp = |value: &BigUint| {
             assert!(value.bits() <= u64::from(width), "掩码或具体值超出 IR 位宽");
             if value.bits() <= 64 {
@@ -218,7 +241,7 @@ impl SymbolicRegisterConfig {
                 Exp::Bits((0..u64::from(width)).map(|bit| value.bit(bit)).collect())
             }
         };
-        (exp(&self.pin_mask), exp(&self.pin_value))
+        (exp(mask), exp(value))
     }
 }
 
@@ -638,6 +661,8 @@ fn get_symbolic_registers<B: BV>(
 
         let mut pin_mask = BigUint::default();
         let mut pin_value = BigUint::default();
+        let mut idle_mask = BigUint::default();
+        let mut idle_value = BigUint::default();
         let mut nonzero_groups = Vec::new();
         let mut derive_bit = None;
         let mut allowed = None;
@@ -653,7 +678,7 @@ fn get_symbolic_registers<B: BV>(
                 allowed_table_keys(
                     sub,
                     &format!("symbolic_registers.{}", name),
-                    &["pin_mask", "pin_value", "nonzero_groups", "derive_bit", "allowed"],
+                    &["pin_mask", "pin_value", "idle_mask", "idle_value", "nonzero_groups", "derive_bit", "allowed"],
                 )?;
                 if let Some(value) = sub.get("allowed") {
                     if name.contains('.') {
@@ -680,6 +705,13 @@ fn get_symbolic_registers<B: BV>(
                         names.push(member.to_string());
                     }
                     allowed = Some(names);
+                }
+                if let Some(value) = sub.get("idle_mask") {
+                    idle_mask = parse_symbolic_register_mask(value, &format!("symbolic_registers.{}.idle_mask", name))?;
+                }
+                if let Some(value) = sub.get("idle_value") {
+                    idle_value =
+                        parse_symbolic_register_mask(value, &format!("symbolic_registers.{}.idle_value", name))?;
                 }
                 if let Some(value) = sub.get("pin_mask") {
                     pin_mask = parse_symbolic_register_mask(value, &format!("symbolic_registers.{}.pin_mask", name))?;
@@ -742,6 +774,8 @@ fn get_symbolic_registers<B: BV>(
             name: name.to_string(),
             pin_mask,
             pin_value,
+            idle_mask,
+            idle_value,
             nonzero_groups,
             derive_bit,
             allowed,
@@ -3470,6 +3504,22 @@ kind = "fork_limit"
     }
 
     #[test]
+    fn symbolic_registers_idle_fields_default_independently() {
+        let (symtab, defaults) = symbolic_registers_fixture(&["r"]);
+        for (entry, mask, value) in [
+            (r#""symbolic""#, 0, 0),
+            (r#"{ idle_mask = "0x10000000000000001" }"#, (1u128 << 64) | 1, 0),
+            ("{ idle_value = 7 }", 0, 7),
+            (r#"{ idle_mask = 15, idle_value = "0xf5" }"#, 15, 245),
+        ] {
+            let config = format!("[symbolic_registers]\nr = {entry}").parse().unwrap();
+            let regs = get_symbolic_registers(&config, &symtab, &defaults).unwrap();
+            assert_eq!(regs[0].idle_mask, BigUint::from(mask));
+            assert_eq!(regs[0].idle_value, BigUint::from(value as u64));
+        }
+    }
+
+    #[test]
     fn symbolic_registers_parse_wide_mask_and_bit_groups() {
         let (symtab, defaults) = symbolic_registers_fixture(&["vec_reg0"]);
         let config = r#"
@@ -3566,6 +3616,8 @@ cur_privilege = { allowed = ["User", "Supervisor"] }
                     name: "mstatus".to_string(),
                     pin_mask: 0x8000_0030_0000_0000u64.into(),
                     pin_value: 0u64.into(),
+                    idle_mask: Default::default(),
+                    idle_value: Default::default(),
                     nonzero_groups: vec![vec![13, 14]],
                     derive_bit: None,
                     allowed: None,
@@ -3574,6 +3626,8 @@ cur_privilege = { allowed = ["User", "Supervisor"] }
                     name: "satp".to_string(),
                     pin_mask: 0u64.into(),
                     pin_value: 0u64.into(),
+                    idle_mask: Default::default(),
+                    idle_value: Default::default(),
                     nonzero_groups: vec![],
                     derive_bit: None,
                     allowed: None,
@@ -3602,6 +3656,8 @@ cur_privilege = { allowed = ["User", "Supervisor"] }
                 name: "mstatus".to_string(),
                 pin_mask: 0x0000_183C_0000_0000u64.into(),
                 pin_value: 0x0000_1008_0000_0000u64.into(),
+                idle_mask: Default::default(),
+                idle_value: Default::default(),
                 nonzero_groups: vec![vec![13, 14]],
                 derive_bit: Some(DerivedBitConfig { bit: 63, groups: vec![vec![14, 13], vec![10, 9], vec![16, 15]] }),
                 allowed: None,

@@ -82,7 +82,7 @@ pub(super) fn generate<B: BV>(
     solver: &mut Solver<B>,
 ) -> Result<CertifyOutcome<Witness>, ExecError> {
     use CertifyOutcome::*;
-    let Candidate { path: p, anchor, suffix, pc, next, width, shared, isa } = candidate;
+    let Candidate { path: p, anchor, suffix, pc, next, width, shared, target, isa } = candidate;
     let (pc_name, next_name) = isa.chain_entry_registers().unwrap();
     let (first, records) = p.path.import_step(solver, &p.checkpoint, &p.records)?;
     bind_position(&first, pc, next, width, true, shared, isa, solver)?;
@@ -127,7 +127,8 @@ pub(super) fn generate<B: BV>(
         slot = end;
     }
     SamplePath::bind_chain_memory(&paths, solver, &BTreeMap::new(), &BTreeMap::new(), None)?;
-    if !solver.check_sat(SourceLoc::unknown()).is_sat()? {
+    let idle = crate::isarch::samples::idle_preference(paths[0], target, shared, solver);
+    if !solver.check_sat_for_witness(idle)? {
         return Ok(Rejected(JudgeReject::NoMatch));
     }
 

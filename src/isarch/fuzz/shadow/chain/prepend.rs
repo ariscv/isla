@@ -101,6 +101,7 @@ struct Candidate<'a, 'ir, B: BV> {
     next: u64,
     width: u32,
     shared: &'a SharedState<'ir, B>,
+    target: &'a dyn Target<B>,
     isa: &'a dyn Isa,
 }
 
@@ -114,7 +115,7 @@ fn concrete<B: BV>(
     candidate: Candidate<'_, '_, B>,
     solver: &mut Solver<B>,
 ) -> Result<CertifyOutcome<Witness>, ExecError> {
-    let Candidate { path, anchor, suffix, pc, next, width, shared, isa } = candidate;
+    let Candidate { path, anchor, suffix, pc, next, width, shared, target, isa } = candidate;
     let p = &path.path;
     bind_position(p, pc, next, width, true, shared, isa, solver)?;
     let anchor_inputs = anchor.pre_registers.iter().filter_map(|(name, value)| {
@@ -138,7 +139,8 @@ fn concrete<B: BV>(
         solver.assert(condition);
     }
     p.bind_step_memory(solver, &BTreeMap::new(), &BTreeMap::new(), Some(anchor))?;
-    if !solver.check_sat(SourceLoc::unknown()).is_sat()? {
+    let idle = crate::isarch::samples::idle_preference(p, target, shared, solver);
+    if !solver.check_sat_for_witness(idle)? {
         return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch));
     }
     let mode = if path.records.is_empty() { "fork" } else { "merge" };
@@ -304,7 +306,7 @@ impl<B: BV> ShadowCatalog<B> {
                 unknown = Some(UnknownReason::StateConflict);
                 continue;
             }
-            let candidate = Candidate { path, anchor, suffix: &suffix, pc, next, width, shared, isa };
+            let candidate = Candidate { path, anchor, suffix: &suffix, pc, next, width, shared, target, isa };
             for tail in symbolic::combinations(&choices, program_control::stopping) {
                 let tail = match tail {
                     Ok(tail) => tail,

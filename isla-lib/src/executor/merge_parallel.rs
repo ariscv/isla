@@ -52,6 +52,7 @@ pub(super) fn enumerate<B: BV>(
     complete: Option<&ClassConsumer<'_>>,
     retain_solutions: bool,
     witness_seed: Option<u64>,
+    preference: Option<&Formula<Sym>>,
     guard_catalog: bool,
 ) -> Result<Value, ExecError> {
     use Formula::*;
@@ -204,6 +205,7 @@ pub(super) fn enumerate<B: BV>(
                         None,
                         true,
                         None,
+                        None,
                         Some(&partitions[index]),
                         None,
                         streaming || guard_catalog,
@@ -245,6 +247,7 @@ pub(super) fn enumerate<B: BV>(
                             complete,
                             retain_solutions,
                             witness_seed,
+                            preference,
                             Some(&partitions[index]),
                             Some(&selected),
                             false,

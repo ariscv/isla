@@ -187,11 +187,7 @@ pub fn mixed_bits_to_smt<B: BV>(value: Val<B>, solver: &mut Solver<B>, info: Sou
     }
 }
 
-pub fn segment_length<B: BV>(
-    segment: &BitsSegment<B>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<u32, ExecError> {
+pub fn segment_length<B: BV>(segment: &BitsSegment<B>, solver: &Solver<B>, info: SourceLoc) -> Result<u32, ExecError> {
     match segment {
         BitsSegment::Symbolic(v) => match solver.length(*v) {
             Some(len) => Ok(len),
@@ -203,7 +199,7 @@ pub fn segment_length<B: BV>(
 
 pub fn segments_length<B: BV>(
     segments: &[BitsSegment<B>],
-    solver: &mut Solver<B>,
+    solver: &Solver<B>,
     info: SourceLoc,
 ) -> Result<u32, ExecError> {
     segments.iter().try_fold(0, |n, segment| Ok(n + segment_length(segment, solver, info)?))

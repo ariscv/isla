@@ -219,6 +219,15 @@ pub(super) fn bind_export<B: BV>(
     solver.check_sat(SourceLoc::unknown()).is_sat()
 }
 
+pub(super) fn idle_preference<B: BV>(
+    path: &SamplePath<B>,
+    target: &dyn Target<B>,
+    shared: &SharedState<B>,
+    solver: &Solver<B>,
+) -> Option<Exp<isla_lib::smt::Sym>> {
+    super::target::idle_register_preference(target.symbolic_csrs(), &shared.symtab, solver, |name| path.pre.get(name))
+}
+
 pub enum CachedExport {
     NotEnumerated,
     SlotUnsat,
@@ -252,12 +261,13 @@ pub fn export_cached_path<B: BV>(
         Ok(())
     };
     let state = TaskState::new().with_execution_options(limits.clone());
+    let preference = idle_preference(&path.path, target, shared, solver);
     let enumeration = MergeEnumeration {
         records: &path.records,
         pure_definitions: &path.pure_definitions,
         signature: path.signature,
     }
-    .enumerate_merges_output_with(
+    .enumerate_merges_with_preference(
         solver,
         &state,
         shared,
@@ -278,6 +288,7 @@ pub fn export_cached_path<B: BV>(
         if writer.grouped() { Some(&complete) } else { None },
         false,
         witness_seed,
+        preference.as_ref(),
     )?;
     // 关闭枚举时只输出每条缓存路径的一个模型。judge 已使用上方的原路径约束。
     if enumeration.is_none() && writer.stop_reason().is_none() {
@@ -312,8 +323,10 @@ pub(super) fn concretize_path_sample<B: BV>(
     signature: u64,
     witness_seed: Option<u64>,
 ) -> Result<Option<Sample>, ExecError> {
+    let preference = idle_preference(path, target, shared, solver);
+    let isolate = preference.is_some();
     let concretize = |solver: &mut Solver<B>, seed| {
-        if !solver.check_sat(SourceLoc::unknown()).is_sat()? {
+        if !solver.check_sat_for_witness(preference)? {
             return Ok(None);
         }
         if let Some(seed) = seed {
@@ -334,7 +347,13 @@ pub(super) fn concretize_path_sample<B: BV>(
         }
         return concretize(&mut representative_solver, Some(seed));
     }
-    concretize(solver, None)
+    // 现场求解器还会用于后续编码，成功的偏好也只保留到本次具体化结束。
+    let tx = isolate.then(|| solver.start_transaction());
+    let result = concretize(solver, None);
+    if let Some(tx) = tx {
+        solver.rollback_transaction(tx);
+    }
+    result
 }
 
 pub fn path<B: BV>(

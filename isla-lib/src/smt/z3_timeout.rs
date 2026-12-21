@@ -521,40 +521,42 @@ pub fn with_interruptible_timeout<T>(limit: Duration, f: impl FnOnce() -> T) -> 
     f()
 }
 
-/// Same as `with_interruptible_timeout`, but converts soft-timeout interruptions
-/// (including `ProgramStopped` emitted by internal `program_call` helpers when
-/// `!program_control::stopping()`, `DeferredQuery`, `Unproven`, and `Z3Timeout`)
-/// into `Ok(None)` so callers never mistake a per-query soft timeout for a
-/// global campaign stop.
+/// 外层软时限到期才把未决或求解失败转成空结果。预算内的错误保留原始原因，
+/// 包括见证偏好事务回滚后返回的未决。内部 program_call 的局部停止仍按软中断处理。
 pub fn with_interruptible_query<T>(
     limit: Duration,
     f: impl FnOnce() -> Result<Option<T>, crate::error::ExecError>,
 ) -> Result<Option<T>, crate::error::ExecError> {
+    use crate::error::{ExecError, Z3Timeout};
+    use crate::executor::program_control;
     with_interruptible_timeout(limit, || match f() {
-        Ok(_) if crate::executor::program_control::stopping() => Err(crate::error::ExecError::ProgramStopped),
+        Ok(_) if program_control::stopping() => Err(ExecError::ProgramStopped),
         Ok(v) => Ok(v),
-        Err(crate::error::ExecError::ProgramStopped | crate::error::ExecError::Smt(SmtError::ProgramStopped)) => {
-            if crate::executor::program_control::stopping() {
-                Err(crate::error::ExecError::ProgramStopped)
+        Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
+            if program_control::stopping() {
+                Err(ExecError::ProgramStopped)
             } else {
                 Ok(None)
             }
         }
         Err(
-            crate::error::ExecError::Unproven(_)
-            | crate::error::ExecError::Smt(
+            ExecError::Unproven(_)
+            | ExecError::Smt(
                 SmtError::Z3Timeout(_)
                 | SmtError::DeferredQuery { .. }
                 | SmtError::Z3ResourceExhausted(_)
                 | SmtError::Z3Unknown(_),
             ),
-        ) => {
-            if crate::executor::program_control::stopping() {
-                Err(crate::error::ExecError::ProgramStopped)
-            } else {
-                Ok(None)
-            }
-        }
+        ) if program_control::stopping() => Err(ExecError::ProgramStopped),
+        // 外层中断可令原生求解返回 UNDEF。独立的未决原因不能仅因返回时已到期就被覆盖。
+        Err(
+            ExecError::Unproven(SmtError::DeferredQuery { purpose: "interruptible_timeout", .. })
+            | ExecError::Smt(
+                SmtError::DeferredQuery { purpose: "interruptible_timeout", .. }
+                | SmtError::Z3Timeout(Z3Timeout::Native(_))
+                | SmtError::Z3Unknown(_),
+            ),
+        ) if soft_deadline_expired() => Ok(None),
         Err(e) => Err(e),
     })
 }

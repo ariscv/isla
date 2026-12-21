@@ -416,6 +416,7 @@ impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
             &parent.sample,
             0,
             Default::default(),
+            self.target.symbolic_csrs(),
             self.shared,
             self.isa,
             rng,
@@ -3290,6 +3291,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 &job.parent,
                                                 novelty_credit,
                                                 shadow_growth,
+                                                target.symbolic_csrs(),
                                                 shared,
                                                 isa.unwrap(),
                                                 &mut job.rng,
@@ -3930,7 +3932,13 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 witness_seed,
                                             );
                                             crate::isarch::samples::bind_payload(&resident.path, target, &mut solver);
-                                            if !solver.check_sat(isla_lib::source_loc::SourceLoc::unknown()).is_sat()? {
+                                            let idle = crate::isarch::samples::idle_preference(
+                                                &resident.path,
+                                                target,
+                                                shared,
+                                                &solver,
+                                            );
+                                            if !solver.check_sat_for_witness(idle)? {
                                                 return Ok(Err(MutationMiss::Exhausted(())));
                                             }
                                             let sample = {

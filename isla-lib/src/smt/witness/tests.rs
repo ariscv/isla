@@ -60,3 +60,66 @@ fn randomized_sample_preserves_constraints_and_fills_wide_inputs() {
     assert_eq!(run(42), run(42));
     assert_ne!(run(42), run(43));
 }
+
+#[test]
+fn witness_preference_rolls_back_unproven_and_error() {
+    configure_tastic(Tactic::Qfaufbv);
+    for no_smt in [false, true] {
+        let mut config = Config::new();
+        config.solver_options.no_smt = no_smt;
+        let context = Context::new(config);
+        let mut solver = Solver::<B64>::new(&context);
+        let loc = SourceLoc::unknown();
+        let flag = solver.declare_const(Ty::Bool, loc);
+        let original = solver.trace().to_vec().len();
+        let result = solver.with_deferred_region_queries(|solver| solver.check_sat_for_witness(Some(Exp::Var(flag))));
+        if no_smt {
+            assert!(matches!(result, Err(ExecError::Smt(SmtError::NoSmt { .. }))));
+        } else {
+            assert!(matches!(
+                result,
+                Err(ExecError::Unproven(SmtError::DeferredQuery { purpose: "model_or_general", .. }))
+            ));
+            assert_eq!(solver.check_sat_with(&Exp::Not(Box::new(Exp::Var(flag))), loc), SmtResult::Sat);
+        }
+        assert_eq!(solver.transaction_depth(), 0);
+        assert_eq!(solver.trace().to_vec().len(), original);
+    }
+}
+
+#[test]
+fn idle_preference_preserves_unproven_in_interruptible_query() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::for_model());
+    let mut solver = Solver::<B64>::new(&context);
+    let loc = SourceLoc::unknown();
+    let flag = solver.declare_const(Ty::Bool, loc);
+    for limit in [Duration::from_secs(60), Duration::ZERO] {
+        let result = with_interruptible_query(limit, || {
+            solver.with_deferred_region_queries(|solver| solver.check_sat_for_witness(Some(Exp::Var(flag))).map(Some))
+        });
+        assert_eq!(solver.transaction_depth(), 0);
+        assert_eq!(solver.check_sat_with(&Exp::Not(Box::new(Exp::Var(flag))), loc), SmtResult::Sat);
+        assert!(
+            matches!(
+                result,
+                Err(ExecError::Unproven(SmtError::DeferredQuery { source_loc, purpose: "model_or_general" })) if source_loc == loc
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn witness_preference_rolls_back_cancellation() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let loc = SourceLoc::unknown();
+    let flag = solver.declare_const(Ty::Bool, loc);
+    let result =
+        crate::executor::program_control::stop_after_checks(0, || solver.check_sat_for_witness(Some(Exp::Var(flag))));
+    assert!(matches!(result, Err(ExecError::Smt(SmtError::ProgramStopped))));
+    assert_eq!(solver.transaction_depth(), 0);
+    assert_eq!(solver.check_sat_with(&Exp::Not(Box::new(Exp::Var(flag))), loc), SmtResult::Sat);
+}

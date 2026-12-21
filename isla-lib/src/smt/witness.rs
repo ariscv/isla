@@ -169,6 +169,49 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 }
 
 impl<B: BV> Solver<'_, B> {
+    /// 成功时由调用方决定保存点的生存期。冲突、未决和错误均不留下断言。
+    pub(crate) fn start_witness_preference(
+        &mut self,
+        preference: Exp<Sym>,
+        check: impl FnOnce(&mut Self) -> Result<bool, ExecError>,
+    ) -> Result<Option<SolverTransaction>, ExecError> {
+        let tx = self.start_transaction();
+        self.assert(preference);
+        let result = check(self);
+        let stopped = crate::executor::program_control::stopping();
+        if matches!(result, Ok(true)) && !stopped {
+            return Ok(Some(tx));
+        }
+        self.rollback_transaction(tx);
+        result?;
+        if stopped {
+            return Err(ExecError::ProgramStopped);
+        }
+        Ok(None)
+    }
+
+    /// 仅用于单个见证的独立求解器或外层事务。返回 false 时仍须按原约束求解。
+    pub fn try_witness_preference(&mut self, preference: Option<Exp<Sym>>) -> Result<bool, ExecError> {
+        self.try_witness_preference_with(preference, |solver| solver.check_sat(SourceLoc::unknown()).is_sat())
+    }
+
+    /// 在断言偏好后由调用方按当前剩余时限检查，超时与其他错误共用回滚路径。
+    pub fn try_witness_preference_with(
+        &mut self,
+        preference: Option<Exp<Sym>>,
+        check: impl FnOnce(&mut Self) -> Result<bool, ExecError>,
+    ) -> Result<bool, ExecError> {
+        let Some(preference) = preference else { return Ok(false) };
+        let Some(_) = self.start_witness_preference(preference, check)? else { return Ok(false) };
+        self.commit_transaction();
+        Ok(true)
+    }
+
+    /// 偏好冲突只能撤销偏好，只有原约束不可满足时才返回 false。
+    pub fn check_sat_for_witness(&mut self, preference: Option<Exp<Sym>>) -> Result<bool, ExecError> {
+        Ok(self.try_witness_preference(preference)? || self.check_sat(SourceLoc::unknown()).is_sat()?)
+    }
+
     /// 尝试用满足偏好的完整模型替换已缓存见证。偏好不满足或未证实时保留已认证模型。
     pub fn randomize_witness(&mut self, symbols: &[Sym], seed: u64, path: u64) -> WitnessRandomization {
         assert!(self.has_stashed_model(), "随机化前必须持有已认证的模型");
