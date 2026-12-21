@@ -509,26 +509,6 @@ impl DagCoverageTracker {
     }
 }
 
-/// 将父本已继承的链式后缀类列表与本次增量合成的 `window["steps"]` 拼接为完整后缀类列表，
-/// 并严格校验长度与 `expected_suffix_len` 一致。
-pub(crate) fn assemble_chained_payload_classes(
-    inherited: &[DagClassKey],
-    window: &Value,
-    expected_suffix_len: usize,
-) -> Vec<DagClassKey> {
-    let steps = window.get("steps").and_then(Value::as_array).expect("链式合成结果必须包含 steps 列表");
-    let mut classes = Vec::with_capacity(inherited.len() + steps.len());
-    classes.extend(inherited.iter().cloned());
-    for step in steps {
-        let clause_id = step.get("clause_id").and_then(Value::as_str).expect("链式步骤缺少 clause_id");
-        let path_signature = step.get("path_signature").and_then(Value::as_u64).expect("链式步骤缺少 path_signature");
-        let guard_vector = step.get("guard_vector").and_then(Value::as_str).expect("链式步骤缺少 guard_vector");
-        classes.push(DagClassKey::new(clause_id, path_signature, guard_vector));
-    }
-    assert_eq!(classes.len(), expected_suffix_len, "链式序列 payload_chain_classes 长度必须与 chained_suffix 一致");
-    classes
-}
-
 /// 从 `judged` JSON 行严格解析多指令链式后缀的 `DagClassKey` 列表。
 /// 若样本携带非空 `chained_suffix`，则要求 `chain_step_classes` 存在、格式合法且长度与后缀一致。
 pub(crate) fn parse_chain_step_classes(row: &Value) -> Vec<DagClassKey> {

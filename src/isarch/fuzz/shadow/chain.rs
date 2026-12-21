@@ -11,7 +11,7 @@ use isla_lib::{
     error::{ExecError, SmtError},
     executor::samples::{equal, MemoryCell},
     log,
-    smt::smtlib::{Def, Exp, Ty},
+    smt::smtlib::Exp,
 };
 use serde_json::json;
 
@@ -167,205 +167,6 @@ impl ChainMetrics {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct EncodingMask {
-    width: usize,
-    fixed_mask: u128,
-    fixed_value: u128,
-}
-
-impl EncodingMask {
-    fn from_bits(val: u128, width: usize) -> Option<Self> {
-        if width == 0 || width > 128 {
-            return None;
-        }
-        let mask = if width == 128 { u128::MAX } else { (1u128 << width) - 1 };
-        Some(Self { width, fixed_mask: mask, fixed_value: val & mask })
-    }
-
-    pub(super) fn matches(&self, bitstr: &str) -> bool {
-        if bitstr.len() != self.width {
-            return false;
-        }
-        let mut val = 0u128;
-        for b in bitstr.bytes() {
-            val = (val << 1) | u128::from(b == b'1');
-        }
-        (val & self.fixed_mask) == self.fixed_value
-    }
-}
-
-fn exp_const_bits(exp: &Exp<Sym>) -> Option<(u128, usize)> {
-    match exp {
-        Exp::Bits64(bv) => Some((bv.lower_u64() as u128, bv.len() as usize)),
-        Exp::Bits(bits) if bits.len() <= 128 => {
-            let mut val = 0u128;
-            for (i, &bit) in bits.iter().enumerate() {
-                if bit {
-                    val |= 1u128 << i;
-                }
-            }
-            Some((val, bits.len()))
-        }
-        _ => None,
-    }
-}
-
-fn apply_sym_bit_constraints(
-    exp: &Exp<Sym>,
-    target: Sym,
-    defs: &HashMap<Sym, &Exp<Sym>>,
-    fixed_mask: &mut u128,
-    fixed_value: &mut u128,
-) {
-    match exp {
-        Exp::And(a, b) => {
-            apply_sym_bit_constraints(a, target, defs, fixed_mask, fixed_value);
-            apply_sym_bit_constraints(b, target, defs, fixed_mask, fixed_value);
-        }
-        Exp::Var(sym) => {
-            if let Some(def) = defs.get(sym) {
-                apply_sym_bit_constraints(def, target, defs, fixed_mask, fixed_value);
-            }
-        }
-        Exp::Eq(lhs, rhs) => {
-            let pair = if let Some(c) = exp_const_bits(rhs) {
-                Some((lhs.as_ref(), c))
-            } else {
-                exp_const_bits(lhs).map(|c| (rhs.as_ref(), c))
-            };
-            let Some((sym_exp, (cval, cwidth))) = pair else { return };
-            let resolved = match sym_exp {
-                Exp::Var(s) if *s != target => defs.get(s).copied().unwrap_or(sym_exp),
-                _ => sym_exp,
-            };
-            match resolved {
-                Exp::Var(s) if *s == target && cwidth <= 128 => {
-                    let mask = if cwidth == 128 { u128::MAX } else { (1u128 << cwidth) - 1 };
-                    *fixed_mask |= mask;
-                    *fixed_value = (*fixed_value & !mask) | (cval & mask);
-                }
-                Exp::Extract(hi, lo, inner) => {
-                    let inner_resolved = match inner.as_ref() {
-                        Exp::Var(s) if *s != target => defs.get(s).copied().unwrap_or(inner.as_ref()),
-                        other => other,
-                    };
-                    if matches!(inner_resolved, Exp::Var(s) if *s == target)
-                        && *hi >= *lo
-                        && (*hi as usize) < 128
-                        && (*hi - *lo + 1) as usize == cwidth
-                    {
-                        let raw_mask = if cwidth == 128 { u128::MAX } else { (1u128 << cwidth) - 1 };
-                        let shifted_mask = raw_mask << (*lo as usize);
-                        *fixed_mask |= shifted_mask;
-                        *fixed_value = (*fixed_value & !shifted_mask) | ((cval & raw_mask) << (*lo as usize));
-                    }
-                }
-                _ => (),
-            }
-        }
-        _ => (),
-    }
-}
-
-/// 从路径 `$encoding` 前态及检查点 SMT 约束中提取模型无关的静态固定位掩码。
-pub(super) fn extract_encoding_mask<B: BV>(resident: &ResidentPath<B>) -> Option<EncodingMask> {
-    let enc = resident.path.pre.get("$encoding")?;
-    match enc {
-        Val::Bits(bv) => {
-            let width = bv.len() as usize;
-            if width <= 64 {
-                EncodingMask::from_bits(bv.lower_u64() as u128, width)
-            } else {
-                None
-            }
-        }
-        Val::MixedBits(segments) => {
-            let trace = resident.checkpoint.trace().as_ref()?;
-            let mut widths = HashMap::<Sym, usize>::new();
-            let mut defs = HashMap::<Sym, &Exp<Sym>>::new();
-            let mut asserts = Vec::new();
-            for (event, _) in trace.events_with_guards_rev() {
-                if let Event::Smt(def, ..) = event {
-                    match def {
-                        Def::DeclareConst(s, Ty::BitVec(w)) => {
-                            widths.insert(*s, *w as usize);
-                        }
-                        Def::DefineConst(s, e) => {
-                            defs.insert(*s, e);
-                        }
-                        Def::Assert(e) => asserts.push(e),
-                        _ => (),
-                    }
-                }
-            }
-            let mut total_width = 0usize;
-            let mut fixed_mask = 0u128;
-            let mut fixed_value = 0u128;
-            for seg in segments {
-                match seg {
-                    BitsSegment::Concrete(bv) => {
-                        let w = bv.len() as usize;
-                        if total_width + w > 128 || w > 64 {
-                            return None;
-                        }
-                        let mask = if w == 128 { u128::MAX } else { (1u128 << w) - 1 };
-                        fixed_mask = (fixed_mask << w) | mask;
-                        fixed_value = (fixed_value << w) | ((bv.lower_u64() as u128) & mask);
-                        total_width += w;
-                    }
-                    BitsSegment::Symbolic(sym) => {
-                        let w = *widths.get(sym)?;
-                        if total_width + w > 128 {
-                            return None;
-                        }
-                        let mut sym_mask = 0u128;
-                        let mut sym_val = 0u128;
-                        for a in &asserts {
-                            apply_sym_bit_constraints(a, *sym, &defs, &mut sym_mask, &mut sym_val);
-                        }
-                        let w_mask = if w == 128 { u128::MAX } else { (1u128 << w) - 1 };
-                        let shifted_mask = if w == 128 { 0 } else { fixed_mask << w };
-                        let shifted_value = if w == 128 { 0 } else { fixed_value << w };
-                        fixed_mask = shifted_mask | (sym_mask & w_mask);
-                        fixed_value = shifted_value | (sym_val & w_mask);
-                        total_width += w;
-                    }
-                }
-            }
-            (total_width > 0).then_some(EncodingMask { width: total_width, fixed_mask, fixed_value })
-        }
-        Val::Symbolic(sym) => {
-            let trace = resident.checkpoint.trace().as_ref()?;
-            let mut width = None;
-            let mut defs = HashMap::<Sym, &Exp<Sym>>::new();
-            let mut asserts = Vec::new();
-            for (event, _) in trace.events_with_guards_rev() {
-                if let Event::Smt(def, ..) = event {
-                    match def {
-                        Def::DeclareConst(s, Ty::BitVec(w)) if s == sym => {
-                            width = Some(*w as usize);
-                        }
-                        Def::DefineConst(s, e) => {
-                            defs.insert(*s, e);
-                        }
-                        Def::Assert(e) => asserts.push(e),
-                        _ => (),
-                    }
-                }
-            }
-            let width = width.filter(|&w| w > 0 && w <= 128)?;
-            let mut fixed_mask = 0u128;
-            let mut fixed_value = 0u128;
-            for a in &asserts {
-                apply_sym_bit_constraints(a, *sym, &defs, &mut fixed_mask, &mut fixed_value);
-            }
-            Some(EncodingMask { width, fixed_mask, fixed_value })
-        }
-        _ => None,
-    }
-}
-
 /// 路径参与前向链式推进的静态摘要（完全模型无关）。
 #[derive(Clone, Debug)]
 pub(super) struct ChainStepProfile {
@@ -455,7 +256,7 @@ fn encoding_bytes_from_sample(sample: &Sample, isa: &dyn Isa) -> Option<Vec<u8>>
 #[derive(Clone, Copy, Debug)]
 enum PcMode {
     Exact,
-    Translate { width: u32, old_pc: u64, old_next: u64, step_pc: u64, step_next: u64 },
+    Translate { width: u32, step_pc: u64, step_next: u64 },
     Incompatible,
 }
 
@@ -485,7 +286,7 @@ fn resolve_pc_mode<B: BV>(
             if old_pc_u64 == step_pc {
                 PcMode::Exact
             } else if pc_independent {
-                PcMode::Translate { width: pc_width, old_pc: old_pc_u64, old_next: old_next_u64, step_pc, step_next }
+                PcMode::Translate { width: pc_width, step_pc, step_next }
             } else {
                 PcMode::Incompatible
             }
@@ -496,7 +297,7 @@ fn resolve_pc_mode<B: BV>(
 }
 
 fn apply_pc_translation(sample: &mut Sample, pc_name: &str, next_name: &str, mode: PcMode) {
-    if let PcMode::Translate { width, step_pc, step_next, .. } = mode {
+    if let PcMode::Translate { width, step_pc, step_next } = mode {
         let pc_val = u64_to_json_bits(step_pc, width);
         let next_val = u64_to_json_bits(step_next, width);
         sample.pre_registers.insert(pc_name.to_owned(), pc_val.clone());
@@ -832,10 +633,14 @@ impl ChainState {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_STEP_BUDGETS: std::cell::RefCell<Vec<Duration>>=const {std::cell::RefCell::new(Vec::new())};
+}
+
 enum StepSolveOutcome {
-    Solved { sample: Sample, bytes: Vec<u8>, guard_vector: String, raw_hit: bool, stl_hit: bool, sts_hit: bool },
+    Solved { sample: Sample, bytes: Vec<u8>, raw_hit: bool, stl_hit: bool, sts_hit: bool },
     Unsat,
-    Unknown,
     Timeout,
     Cancelled,
     SolverError(String),
@@ -847,7 +652,6 @@ fn solve_next_step<B: BV>(
     path_index: usize,
     sig: &ClauseIoSignature,
     profiles: &[ChainStepProfile],
-    encoding_masks: &[Option<EncodingMask>],
     state: &ChainState,
     base_sample: &Sample,
     pc_name: &str,
@@ -883,7 +687,9 @@ fn solve_next_step<B: BV>(
     }
 
     let info = SourceLoc::unknown();
-    let solved = context.with_solver(&resident.checkpoint, |solver| {
+    #[cfg(test)]
+    let step_timeout = TEST_STEP_BUDGETS.with_borrow_mut(Vec::pop).unwrap_or(step_timeout);
+    context.with_solver(&resident.checkpoint, |solver| {
         assert_eq!(solver.transaction_depth(), 0, "链式步骤求解必须在顶层事务外发起");
         let tx = solver.start_transaction();
         let outcome = (|| -> StepSolveOutcome {
@@ -1041,14 +847,15 @@ fn solve_next_step<B: BV>(
                         if bytes.len() as u64 != insn_len || !isa.chain_encoding_allowed(base_sample, &bytes) {
                             continue;
                         }
-                        return StepSolveOutcome::Solved {
-                            sample,
-                            bytes,
-                            guard_vector: String::new(),
-                            raw_hit,
-                            stl_hit: false,
-                            sts_hit: false,
-                        };
+                        let mut sample = sample;
+                        apply_pc_translation(&mut sample, pc_name, next_name, pc_mode);
+                        let stl_hit = sample
+                            .pre_memory
+                            .iter()
+                            .any(|cell| cell.value.is_some() && state.written_addrs.contains(&cell.address));
+                        let sts_hit =
+                            sample.checks.written_memory.iter().any(|addr| state.written_addrs.contains(addr));
+                        return StepSolveOutcome::Solved { sample, bytes, raw_hit, stl_hit, sts_hit };
                     }
                     Ok(None) => continue,
                     // 前一组 hint 一旦超时/未决或取消，立即跳出当前重路径，不再硬试剩余 hint。
@@ -1058,179 +865,9 @@ fn solve_next_step<B: BV>(
             StepSolveOutcome::Unsat
         })();
         solver.rollback_transaction(tx);
-        // 6. 原地步级认证：复用当前已打开的 solver 校验本步守卫唯一与后态唯一（与重放一致去掉 $instruction）。
-        match outcome {
-            StepSolveOutcome::Solved { mut sample, bytes, raw_hit, .. } => {
-                let remaining = chain_deadline.saturating_duration_since(Instant::now()).min(step_timeout);
-                if remaining.is_zero() {
-                    return StepSolveOutcome::Timeout;
-                }
-                sample.pre_registers.remove("$instruction");
-                let mut probe = installed_input(&sample, Some(isa));
-                let mut memory: BTreeMap<_, _> = installed_input(base_sample, Some(isa))
-                    .pre_memory
-                    .into_iter()
-                    .chain(probe.pre_memory)
-                    .map(|c| (c.address, c))
-                    .collect();
-                memory.extend(
-                    state
-                        .current_mem
-                        .iter()
-                        .map(|(&address, &b)| (address, MemoryCell { address, bytes: 1, value: Some(b) })),
-                );
-                probe.pre_memory = memory.into_values().collect();
-                probe.pre_tags.extend(&state.current_tags);
-                match isla_lib::smt::with_interruptible_query(remaining, || {
-                    resident
-                        .path
-                        .judge_typed(solver, shared, &probe, &resident.records, resident.signature, None, |_, _| Ok(()))
-                        .map(Some)
-                }) {
-                    Ok(Some(CertifyOutcome::Accepted(mut row))) => {
-                        apply_pc_translation(&mut row.sample, pc_name, next_name, pc_mode);
-                        let stl_hit = row
-                            .sample
-                            .pre_memory
-                            .iter()
-                            .any(|cell| cell.value.is_some() && state.written_addrs.contains(&cell.address));
-                        let sts_hit =
-                            row.sample.checks.written_memory.iter().any(|addr| state.written_addrs.contains(addr));
-                        StepSolveOutcome::Solved {
-                            sample: row.sample,
-                            bytes,
-                            guard_vector: row.guard_vector,
-                            raw_hit,
-                            stl_hit,
-                            sts_hit,
-                        }
-                    }
-                    Ok(Some(CertifyOutcome::Rejected(_))) => StepSolveOutcome::Unsat,
-                    Ok(Some(CertifyOutcome::Unknown(_))) => StepSolveOutcome::Unknown,
-                    Ok(None) => StepSolveOutcome::Timeout,
-                    Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
-                        StepSolveOutcome::Cancelled
-                    }
-                    Err(e) => StepSolveOutcome::SolverError(e.to_string()),
-                }
-            }
-            other => other,
-        }
-    });
-
-    // 7. 跨路径唯一性认证：仅对 encoding_mask 命中的其他候选路径验证无第二条接纳路径，
-    // 确保在线合成与离线 prove_chain_with_context 100% 等价。
-    let StepSolveOutcome::Solved { sample, bytes, guard_vector, raw_hit, stl_hit, sts_hit } = solved else {
-        return solved;
-    };
-    let Some(step_bits) = isa.encoding_le_bytes_to_bitstring(&bytes) else {
-        return StepSolveOutcome::Unsat;
-    };
-    let mut probe_pre_regs = state.current_regs.clone();
-    for (name, val) in &sample.pre_registers {
-        if matches!(name.as_str(), "$instruction" | "$encoding") || name == pc_name || name == next_name {
-            continue;
-        }
-        probe_pre_regs.entry(name.clone()).or_insert_with(|| val.clone());
-    }
-    probe_pre_regs.remove("$instruction");
-    probe_pre_regs.insert("$encoding".into(), json!({"bits": step_bits}));
-
-    let mut probe_mem_map: BTreeMap<_, _> = installed_input(base_sample, Some(isa))
-        .pre_memory
-        .into_iter()
-        .chain(installed_input(&sample, Some(isa)).pre_memory)
-        .map(|c| (c.address, c))
-        .collect();
-    probe_mem_map.extend(
-        state.current_mem.iter().map(|(&address, &b)| (address, MemoryCell { address, bytes: 1, value: Some(b) })),
-    );
-    let probe_pre_mem: Vec<_> = probe_mem_map.into_values().collect();
-    let mut probe_tags = sample.pre_tags.clone();
-    probe_tags.extend(&state.current_tags);
-
-    for (other_idx, ((other, mask), other_profile)) in paths.iter().zip(encoding_masks).zip(profiles).enumerate() {
-        if other_idx == path_index {
-            continue;
-        }
-        if isla_lib::executor::program_control::stopping() {
-            return StepSolveOutcome::Cancelled;
-        }
-        if let Some(m) = mask {
-            if !m.matches(&step_bits) {
-                continue;
-            }
-        }
-        if other.path.pre.keys().any(|name| state.nondeterministic_registers.contains(name)) {
-            return StepSolveOutcome::Unknown;
-        }
-        let other_pc_mode = resolve_pc_mode(
-            &other.path,
-            pc_name,
-            next_name,
-            state.current_pc,
-            insn_len,
-            state.pc_width,
-            other_profile.pc_independent,
-        );
-        let mut local_pre = probe_pre_regs.clone();
-        match other_pc_mode {
-            PcMode::Exact => {
-                local_pre.insert(pc_name.into(), u64_to_json_bits(state.current_pc, state.pc_width));
-                local_pre.insert(next_name.into(), u64_to_json_bits(state.current_pc + insn_len, state.pc_width));
-            }
-            PcMode::Translate { width, old_pc, old_next, .. } => {
-                local_pre.insert(pc_name.into(), u64_to_json_bits(old_pc, width));
-                local_pre.insert(next_name.into(), u64_to_json_bits(old_next, width));
-            }
-            PcMode::Incompatible => return StepSolveOutcome::Unknown,
-        }
-        let step_input = Sample {
-            terminal: Terminal::Normal,
-            schema_version: 1,
-            sample_id: base_sample.sample_id,
-            mode: base_sample.mode.clone(),
-            path_signature: other.signature,
-            clause_id: other.clause_id.clone(),
-            class_id: None,
-            truncated: false,
-            pre_registers: local_pre,
-            post_registers: BTreeMap::new(),
-            checks: Default::default(),
-            isa_state: BTreeMap::new(),
-            pre_tags: probe_tags.clone(),
-            post_tags: Default::default(),
-            pre_memory: probe_pre_mem.clone(),
-            post_memory: Vec::new(),
-            result: Value::Null,
-            ret_val: String::new(),
-            shadow: None,
-        };
-        let remaining = chain_deadline.saturating_duration_since(Instant::now()).min(step_timeout);
-        if remaining.is_zero() {
-            return StepSolveOutcome::Timeout;
-        }
-        let other_judged = context.with_solver(&other.checkpoint, |solver| {
-            isla_lib::smt::with_interruptible_query(remaining, || {
-                other
-                    .path
-                    .judge_typed(solver, shared, &step_input, &other.records, other.signature, None, |_, _| Ok(()))
-                    .map(Some)
-            })
-        });
-        match other_judged {
-            Ok(Some(CertifyOutcome::Rejected(JudgeReject::NoMatch))) => continue,
-            Ok(Some(CertifyOutcome::Accepted(_))) => return StepSolveOutcome::Unsat,
-            Ok(Some(CertifyOutcome::Unknown(_) | CertifyOutcome::Rejected(_))) => return StepSolveOutcome::Unknown,
-            Ok(None) => return StepSolveOutcome::Timeout,
-            Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
-                return StepSolveOutcome::Cancelled
-            }
-            Err(e) => return StepSolveOutcome::SolverError(e.to_string()),
-        }
-    }
-
-    StepSolveOutcome::Solved { sample, bytes, guard_vector, raw_hit, stl_hit, sts_hit }
+        // 此处只生成见证。完整路径池使用整链最终安装入口统一认证。
+        outcome
+    })
 }
 
 /// 独立重放认证整条前向链式序列 $S_0 \xrightarrow{I_1} S_1 \xrightarrow{I_2} \dots \xrightarrow{I_k} S_k$，
@@ -1602,9 +1239,10 @@ impl<B: BV> ShadowCatalog<B> {
 
             let mut step_done = false;
             let mut step_unknown = false;
-            // 连续软超时才收口。求解器正常作答时可遍历完整候选集。
-            let mut consecutive_timeouts = 0;
             for &idx in &order {
+                if isla_lib::executor::program_control::stopping() {
+                    return ShadowSynthesizeOutcome::Cancelled;
+                }
                 let sig = &self.signatures[idx];
                 if !self.node_allowed(sig, &io, isa) {
                     continue;
@@ -1621,7 +1259,6 @@ impl<B: BV> ShadowCatalog<B> {
                     sig.path_index,
                     sig,
                     &self.chain_profiles,
-                    &self.encoding_masks,
                     &state,
                     parent,
                     pc_name,
@@ -1636,14 +1273,7 @@ impl<B: BV> ShadowCatalog<B> {
                     chain_deadline,
                 );
                 match solved {
-                    StepSolveOutcome::Solved {
-                        sample: step_sample,
-                        bytes,
-                        guard_vector,
-                        raw_hit,
-                        stl_hit,
-                        sts_hit,
-                    } => {
+                    StepSolveOutcome::Solved { sample: step_sample, bytes, raw_hit, stl_hit, sts_hit } => {
                         let step_pc = state.current_pc;
                         let step_len = bytes.len() as u64;
                         match state.try_merge_step(parent, &step_sample, bytes, pc_name, next_name, shared, isa) {
@@ -1671,7 +1301,6 @@ impl<B: BV> ShadowCatalog<B> {
                         step_records.push(json!({
                             "clause_id": sig.clause_id,
                             "path_signature": sig.path_signature,
-                            "guard_vector": guard_vector,
                             "pc": format!("{step_pc:#x}"),
                             "raw_hit": raw_hit,
                             "stl_hit": stl_hit,
@@ -1702,21 +1331,12 @@ impl<B: BV> ShadowCatalog<B> {
                         }
                         break;
                     }
-                    StepSolveOutcome::Unsat => {
-                        consecutive_timeouts = 0;
-                        continue;
-                    }
-                    StepSolveOutcome::Unknown => {
-                        consecutive_timeouts = 0;
-                        step_unknown = true;
-                        saw_unknown = true;
-                    }
+                    StepSolveOutcome::Unsat => continue,
                     StepSolveOutcome::Timeout => {
                         metrics.step_timeout_skips += 1;
                         step_unknown = true;
                         saw_unknown = true;
-                        consecutive_timeouts += 1;
-                        if consecutive_timeouts >= 6 || Instant::now() >= chain_deadline {
+                        if Instant::now() >= chain_deadline {
                             break;
                         }
                         continue;
@@ -1787,64 +1407,5 @@ impl<B: BV> ShadowCatalog<B> {
             )
         );
         ShadowSynthesizeOutcome::Synthesized(child, spec, false, stats)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use isla_lib::{
-        bitvector::{b64::B64, BV},
-        executor::samples::{SamplePath, Terminal},
-        ir::{BitsSegment, Val},
-        smt::{checkpoint, smtlib::Exp, Config, Context, Solver},
-        source_loc::SourceLoc,
-    };
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn extract_encoding_mask_handles_128_bit_symbolic_segment() {
-        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-        let ctx = Context::new(Config::new());
-        let mut solver = Solver::<B64>::new(&ctx);
-        let sym = solver.declare_const(Ty::BitVec(128), SourceLoc::unknown());
-        solver.assert(Exp::Eq(
-            Box::new(Exp::Extract(7, 0, Box::new(Exp::Var(sym)))),
-            Box::new(Exp::Bits64(B64::new(0x5a, 8))),
-        ));
-        solver.assert(Exp::Eq(
-            Box::new(Exp::Extract(127, 120, Box::new(Exp::Var(sym)))),
-            Box::new(Exp::Bits64(B64::new(0xa5, 8))),
-        ));
-
-        let mut pre = BTreeMap::new();
-        pre.insert("$encoding".to_string(), Val::MixedBits(vec![BitsSegment::Symbolic(sym)]));
-        let resident = ResidentPath {
-            coverage: Default::default(),
-            clause_id: "test_128bit".into(),
-            checkpoint: checkpoint(&mut solver),
-            path: SamplePath {
-                terminal: Terminal::Normal,
-                pre,
-                post: BTreeMap::new(),
-                result: Val::Unit,
-                memory: Vec::new(),
-                memory_guards: BTreeMap::new(),
-                register_write_guards: BTreeMap::new(),
-            },
-            records: Vec::new().into(),
-            signature: 42,
-            pure_definitions: Vec::new(),
-        };
-
-        let expected_mask = (0xffu128 << 120) | 0xffu128;
-        let expected_value = (0xa5u128 << 120) | 0x5au128;
-        let mask = extract_encoding_mask(&resident).expect("应能提取 128 位符号段掩码");
-        assert_eq!(mask, EncodingMask { width: 128, fixed_mask: expected_mask, fixed_value: expected_value });
-
-        let matching = format!("{:08b}{}{:08b}", 0xa5u8, "0".repeat(112), 0x5au8);
-        let mismatching = format!("{:08b}{}{:08b}", 0xa5u8, "0".repeat(112), 0x5bu8);
-        assert!(mask.matches(&matching));
-        assert!(!mask.matches(&mismatching));
     }
 }

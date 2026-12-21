@@ -394,7 +394,7 @@ pub(super) fn is_hardware_only_sample(sample: &Sample) -> bool {
 
 #[cfg(feature = "fuzz-shadow")]
 impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
-    /// 从已认证的单指令父样本前向追加，保留主指令判定，直接提交合成后态。
+    /// 从已认证的单指令父样本前向追加，在完整路径池中认证整链。
     pub fn synthesize_chained_sequence(
         &mut self,
         parent: isla_lib::executor::samples::JudgedSample,
@@ -3380,6 +3380,18 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         ) else {
                                             continue;
                                         };
+                                        let mut window = window;
+                                        for (step, class) in window["steps"]
+                                            .as_array_mut()
+                                            .unwrap()
+                                            .iter_mut()
+                                            .rev()
+                                            .zip(chain.chain_step_classes.iter().rev())
+                                        {
+                                            step["guard_vector"] = json!(class.guard_vector());
+                                            step["clause_id"] = json!(class.clause_id());
+                                            step["path_signature"] = json!(class.path_signature());
+                                        }
                                         claimed = Some((submission, spec, rematerialized, window));
                                         break;
                                     }

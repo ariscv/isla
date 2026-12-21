@@ -1453,26 +1453,23 @@ fn dag_coverage_incremental_chain_preserves_full_payload_classes_in_journal_and_
         installed: true,
         ..Default::default()
     });
-    let row = json!({
-        "sample_id": 2,
-        "sample": &grown,
-        "clause_id": "C0",
-        "path_signature": 10,
-        "guard_vector": "0",
-    });
-    // 通过生产继承拼接函数从父本 [B] + 新增步骤 [C] 构造完整后缀 [B, C]
-    let grown_window = json!({
-        "steps": [{
-            "clause_id": "C1",
-            "path_signature": 20,
-            "guard_vector": "1",
-        }]
-    });
-    let payload_chain_classes = crate::isarch::fuzz::dag_coverage::assemble_chained_payload_classes(
-        &state.entries[0][0].chain_step_classes,
-        &grown_window,
-        grown.shadow.as_ref().unwrap().chained_suffix.len(),
-    );
+    let judged = isla_lib::executor::samples::JudgedSample {
+        schema_version: 1,
+        sample_id: 2,
+        path_signature: 10,
+        guard_order: vec![0],
+        guard_vector: "0".into(),
+        guard_assignment: BTreeMap::from([("0".into(), false)]),
+        guard_unique: true,
+        post_unique: true,
+        sample: grown.clone(),
+    };
+    let submission =
+        super::prepare_chain_submission(&directory, "S", &judged, &[key_b.clone(), key_c.clone()], |_, sig| sig == 10)
+            .unwrap();
+    let row = submission.certificate;
+    let payload_chain_classes = crate::isarch::fuzz::dag_coverage::parse_chain_step_classes(&row);
+    assert_eq!(payload_chain_classes, submission.payload_chain_classes);
     assert_eq!(payload_chain_classes, vec![key_b.clone(), key_c.clone()]);
     let schedule = std::sync::Arc::new(CampaignSchedule {
         state: std::sync::Mutex::new(state),

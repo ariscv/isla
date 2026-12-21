@@ -1882,7 +1882,7 @@ fn 链式序列拦截跨步读取非确定寄存器并校验确定性覆写与�
 
     // (a) 仅提供读取 x5 的后续路径：在线合成必须拦截
     let read_paths = vec![nondet_path.clone(), read_x5_path.clone()];
-    let read_catalog = ShadowCatalog::from_paths(&read_paths, &shared, 1, &isa);
+    let read_catalog = ShadowCatalog::from_paths(&read_paths[1..], &shared, 1, &isa);
     assert!(matches!(
         read_catalog.synthesize_chained_sequence(
             &parent,
@@ -1891,7 +1891,7 @@ fn 链式序列拦截跨步读取非确定寄存器并校验确定性覆写与�
             &shared,
             &isa,
             &mut rng,
-            &read_paths,
+            &read_paths[1..],
             &mut mctx,
             &mut metrics,
             Duration::from_secs(5),
@@ -1980,7 +1980,7 @@ fn 链式序列拦截跨步读取非确定寄存器并校验确定性覆写与�
 }
 
 #[test]
-fn 在线合成拒绝同编码多路径接纳() {
+fn 在线合成仅生成见证并由整链认证拒绝同编码多路径接纳() {
     let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
     let target = crate::isarch::target::riscv::RV64::<B64>::default();
     let (shared, mut paths) = build_chain_raw_paths();
@@ -2040,30 +2040,24 @@ fn 在线合成拒绝同编码多路径接纳() {
     let mut ctx = ManagedContext::new(Config::for_model());
     let mut rng = ChaCha8Rng::seed_from_u64(7);
     let mut metrics = ChainMetrics::default();
-    assert!(matches!(
-        catalog.synthesize_chained_sequence(
-            &parent,
-            0,
-            cfg,
-            &shared,
-            &isa,
-            &mut rng,
-            &synth_paths,
-            &mut ctx,
-            &mut metrics,
-            Duration::from_secs(5),
-        ),
-        ShadowSynthesizeOutcome::NoCandidate
-    ));
-
-    // 与离线 prove_chain 报错口径保持一致
+    let ShadowSynthesizeOutcome::Synthesized(mut manual, spec, false, _) = catalog.synthesize_chained_sequence(
+        &parent,
+        0,
+        cfg,
+        &shared,
+        &isa,
+        &mut rng,
+        &synth_paths,
+        &mut ctx,
+        &mut metrics,
+        Duration::from_secs(5),
+    ) else {
+        panic!("局部求解应返回未认证候选")
+    };
+    assert!(!spec.actual_certified);
+    assert_eq!(spec.chained_suffix, vec![0x0202_8313u32.to_le_bytes().to_vec()]);
+    manual.shadow = Some(spec);
     let ambiguous_paths = vec![path0, path1, dup];
-    let mut manual = parent;
-    manual.shadow = Some(ShadowSpec {
-        topology: "chained_sequence".into(),
-        chained_suffix: vec![0x0202_8313u32.to_le_bytes().to_vec()],
-        ..Default::default()
-    });
     assert!(prove_chain(&manual, &ambiguous_paths, &shared, &target, &isa, None).is_err());
 }
 
@@ -2317,7 +2311,7 @@ fn chained_sequence_timeout_and_ineligible_parent_record_exact_metrics() {
     assert_eq!(rlimit_metrics.step_unknown_truncations, 1);
     assert_eq!(rlimit_metrics.step_unsat_truncations, 0);
 
-    // 3. 候选路径超过单步上限（8 > 6）时，rlimit=1 下每步最多探测 6 条即收口。
+    // 3. 总预算充足时，八条候选都需要探测。
     let mut wide_paths = Vec::with_capacity(8);
     for i in 0..8 {
         let mut p = paths[i % paths.len()].clone();
@@ -2342,9 +2336,29 @@ fn chained_sequence_timeout_and_ineligible_parent_record_exact_metrics() {
     assert_eq!(wide_metrics.attempts, 1);
     assert_eq!(wide_metrics.synthesized, 0);
     assert_eq!(wide_metrics.parent_ineligible_skips, 0);
-    assert_eq!(wide_metrics.step_timeout_skips, 6);
+    assert_eq!(wide_metrics.step_timeout_skips, 8);
     assert_eq!(wide_metrics.step_unknown_truncations, 1);
     assert_eq!(wide_metrics.step_unsat_truncations, 0);
+
+    // 前六条的单次查询预算耗尽，第七条用正常预算实际求解。
+    chain::TEST_STEP_BUDGETS.replace(vec![Duration::ZERO; 6]);
+    let mut seventh = ChainMetrics::default();
+    let result = wide_catalog.synthesize_chained_sequence(
+        &parent,
+        0,
+        cfg,
+        &shared,
+        &isa,
+        &mut rng,
+        &wide_paths,
+        &mut ctx,
+        &mut seventh,
+        Duration::from_secs(5),
+    );
+    assert!(matches!(result, ShadowSynthesizeOutcome::Synthesized(..)));
+    assert_eq!(seventh.step_timeout_skips, 6);
+    assert_eq!(seventh.synthesized, 1);
+    assert_eq!(seventh.step_unknown_truncations, 0);
 
     // 4. 早陷入父本（非顺序退休）必须记录 parent_ineligible_skips 且不进入求解。
     parent.result = json!({"ctor": "Retire_Fail", "value": {"unit": true}});
