@@ -219,6 +219,12 @@ pub(super) fn bind_export<B: BV>(
     solver.check_sat(SourceLoc::unknown()).is_sat()
 }
 
+pub enum CachedExport {
+    NotEnumerated,
+    SlotUnsat,
+    Enumerated(serde_json::Value),
+}
+
 pub fn export_cached_path<B: BV>(
     path: &super::resident::ResidentPath<B>,
     solver: &mut Solver<B>,
@@ -228,7 +234,7 @@ pub fn export_cached_path<B: BV>(
     writer: Option<&SampleOutputs>,
     checker: Option<&SampleChecker>,
     witness_seed: Option<u64>,
-) -> Result<Option<serde_json::Value>, ExecError> {
+) -> Result<CachedExport, ExecError> {
     use isla_lib::executor::{MergeEnumeration, TaskState};
     if let Some(checker) = checker {
         checker.check_path_with_judge(&path.path, solver, shared, path.signature, &path.records, |sample, model| {
@@ -236,9 +242,9 @@ pub fn export_cached_path<B: BV>(
             Ok(())
         })?;
     }
-    let Some(writer) = writer else { return Ok(None) };
+    let Some(writer) = writer else { return Ok(CachedExport::NotEnumerated) };
     if !bind_export(&path.path, target, solver)? {
-        return Ok(None);
+        return Ok(CachedExport::SlotUnsat);
     }
     let output_path = writer.start_path(path.signature);
     let complete = |class, metadata: &serde_json::Value| {
@@ -279,7 +285,7 @@ pub fn export_cached_path<B: BV>(
             concretize_path_sample(&path.path, solver, shared, target, "merge", path.signature, witness_seed)?
         else {
             writer.finish_path(output_path, false);
-            return Ok(None);
+            return Ok(CachedExport::SlotUnsat);
         };
         sample.clause_id.clone_from(&path.clause_id);
         let accepted = writer.append(output_path, 0, &[], sample);
@@ -293,7 +299,7 @@ pub fn export_cached_path<B: BV>(
     }
     writer
         .finish_path(output_path, enumeration.as_ref().is_some_and(|value| value["path_truncated"].as_bool().unwrap()));
-    Ok(enumeration)
+    Ok(enumeration.map_or(CachedExport::NotEnumerated, CachedExport::Enumerated))
 }
 
 /// 未枚举时，现场终态和缓存路径都只具体化一个代表。

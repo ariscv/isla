@@ -5591,3 +5591,91 @@ fn inflight_uncompleted_class_preserves_unit_decay_across_advanced_rounds_until_
         "首次零增益完成并推进 1 轮后应精确衰减至 exp(-0.25)，实际={decayed}"
     );
 }
+
+#[test]
+fn 初始语料跳过仅后缀可达的路径并保留下一条路径() {
+    use crate::isarch::{
+        fuzz, path_cache,
+        resident::{ClauseCoverage, PathPositionSemantics},
+        target::{riscv::RiscvPlatformConfig, RV64},
+    };
+    use isla_lib::smt::smtlib::{bits64, Exp};
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let root = std::env::temp_dir().join(format!("isla-initial-slot-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let mut target = RV64::default();
+    target.platform =
+        RiscvPlatformConfig::from_merged_toml(&"[platform.harness]\npayload_addr = 4096".parse().unwrap()).unwrap();
+    let context = Context::new(Config::for_model());
+    let mut coverage = ClauseCoverage::complete(2);
+    coverage.position = PathPositionSemantics::Independent;
+    let paths = [(1, 0x1004), (2, 0x1000)].map(|(signature, address)| {
+        let mut solver = Solver::new(&context);
+        let pc = solver.declare_bitvector(64, SourceLoc::unknown());
+        solver.assert_eq(Exp::Var(pc), bits64(address, 64));
+        ResidentPath {
+            coverage,
+            clause_id: "zTEST".into(),
+            signature,
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("PC".into(), Val::Symbolic(pc))].into(),
+                post: Default::default(),
+                result: Val::Bool(true),
+                memory: vec![],
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Default::default(),
+            pure_definitions: vec![],
+        }
+    });
+    let dir = root.join("cache");
+    let mut timing = path_cache::Timing::default();
+    let facts = path_cache::analyze(&paths, &mut timing).unwrap();
+    path_cache::save(
+        &path_cache::Options {
+            write: Some(dir.clone()),
+            format: vec![path_cache::Encoding::Bin],
+            ..Default::default()
+        },
+        "zTEST",
+        coverage,
+        &paths,
+        &facts,
+        &shared,
+        &target,
+        None,
+        &crate::isarch::solve_summary::SolveSummary::default().json(),
+        &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
+        &mut timing,
+        &path_cache::Stages::new(None, Instant::now()),
+    );
+    std::fs::write(root.join("inputs.jsonl"), "").unwrap();
+    std::fs::write(root.join("mutations.json"), "[]").unwrap();
+    for mode in [Mode::JudgeOnly, Mode::ReplayLog] {
+        let output = root.join(format!("{mode:?}"));
+        let mut options = test_options(&output);
+        options.mode = mode;
+        options.inputs = Some(root.join("inputs.jsonl"));
+        options.mutations = Some(root.join("mutations.json"));
+        options.class_limit = Some(1);
+        let session = fuzz::Session::new(&options).unwrap();
+        let mut cache = path_cache::Run::new(&Default::default(), "zTEST", &output);
+        let mut loaded = path_cache::load(&dir, path_cache::Encoding::Bin, false, &shared, "zTEST", &cache.stages);
+        // 合成检查点没有外部模型和配置文件，使用本次生成的覆盖记录。
+        loaded.clauses.get_mut("zTEST").unwrap().coverage = coverage;
+        for path in &mut loaded.paths {
+            path.coverage = coverage;
+        }
+        let paths = std::mem::take(&mut loaded.paths);
+        cache.loaded = Some(loaded);
+        fuzz::run(&session, paths, &shared, &target, 1, 0.0, cache, &Default::default(), None).unwrap();
+        let rows = lines(&output.join("initial-corpus.jsonl"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["path_signature"], 2);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

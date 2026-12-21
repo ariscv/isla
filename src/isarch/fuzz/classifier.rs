@@ -1286,6 +1286,7 @@ pub fn run<B: BV>(
                     limits.path_merge.merge_enumeration.path_cap =
                         Some(per_path_class_limit(remaining, remaining_paths));
                 }
+                use crate::isarch::samples::CachedExport;
                 let enumeration = match context.with_solver(&resident.checkpoint, |solver| {
                     crate::isarch::samples::export_cached_path(
                         resident,
@@ -1298,8 +1299,9 @@ pub fn run<B: BV>(
                         witness_seed,
                     )
                 }) {
-                    Ok(Some(enumeration)) => enumeration,
-                    Ok(None) => panic!("初始 corpus 必须开启枚举"),
+                    Ok(CachedExport::Enumerated(enumeration)) => enumeration,
+                    Ok(CachedExport::SlotUnsat) => continue,
+                    Ok(CachedExport::NotEnumerated) => panic!("初始 corpus 必须开启枚举"),
                     Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
                         drop(writer);
                         std::fs::remove_file(&temporary_path).expect("删除已取消的初始 corpus 临时文件失败");
