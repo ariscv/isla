@@ -358,28 +358,8 @@ pub(super) struct ResidentView<'a, B: BV> {
     pub clauses: &'a BTreeMap<String, ClausePositionCoverage<B>>,
 }
 
-impl<B: BV> ClausePositionCoverage<B> {
-    pub(super) fn position_matches(
-        &self,
-        position: crate::isarch::resident::PathPositionSemantics,
-        pc: u64,
-        name: &str,
-        entry: Option<u64>,
-    ) -> bool {
-        use crate::isarch::resident::PathPositionSemantics::*;
-        match position {
-            Independent => true,
-            Fixed { pc: original } => original == pc,
-            EntryOnly => match self.entry.get(name) {
-                Some(Val::Bits(value)) => value.lower_u64() == pc,
-                _ => entry == Some(pc),
-            },
-        }
-    }
-}
-
 impl<B: BV> ResidentView<'_, B> {
-    pub(super) fn complete_at(&self, pc: u64, name: &str, entry: Option<u64>) -> bool {
+    pub(super) fn complete_at(&self, pc: u64, name: &str) -> bool {
         let mut counts = BTreeMap::new();
         for path in self.paths {
             *counts.entry(path.clause_id.as_str()).or_insert(0usize) += 1;
@@ -390,7 +370,7 @@ impl<B: BV> ResidentView<'_, B> {
                 && !c.filtered
                 && c.source_matches
                 && c.path_count == counts.get(id.as_str()).copied().unwrap_or(0)
-                && clause.position_matches(c.position, pc, name, entry)
+                && clause.position_matches(c.position, pc, name)
         })
     }
 }
@@ -789,9 +769,8 @@ fn classify_paths<B: BV>(
         super::corpus::validate_sample_prelude(input, isa, true)
             .map_err(|error| ExecError::Type(error, SourceLoc::unknown()))?;
     }
-    let entry = isa.and_then(|isa| isa.chain_start_pc(input));
     let expanded = installed_input(input, isa);
-    Ok(match classify_step(&expanded, mode, view, solvers, shared, target, isa, entry, None)? {
+    Ok(match classify_step(&expanded, mode, view, solvers, shared, target, isa, None)? {
         CertifyOutcome::Accepted((_, row)) => {
             if isa.is_some_and(|isa| !isa.layout_allowed(&row.sample)) {
                 return Ok(CertifyOutcome::Rejected(JudgeReject::UninstallableLayout));
@@ -825,7 +804,6 @@ pub(super) fn classify_step<B: BV>(
     shared: &SharedState<B>,
     target: &dyn Target<B>,
     isa: Option<&dyn Isa>,
-    entry: Option<u64>,
     forbidden: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<CertifyOutcome<(usize, JudgedSample)>, ExecError> {
     use crate::isarch::resident::PathPositionSemantics as Position;
@@ -833,7 +811,7 @@ pub(super) fn classify_step<B: BV>(
     let ResidentView { paths, facts, clauses } = view;
     assert_eq!(paths.len(), facts.len());
     let slot = isa.and_then(|isa| Some((isa.chain_start_pc(input)?, isa.chain_entry_registers()?.0)));
-    if slot.is_some_and(|(pc, name)| !view.complete_at(pc, name, entry)) {
+    if slot.is_some_and(|(pc, name)| !view.complete_at(pc, name)) {
         return Ok(Unknown(UnknownReason::IncompleteCoverage));
     }
     let mut accepted = None;
@@ -859,7 +837,7 @@ pub(super) fn classify_step<B: BV>(
         let clause = &clauses[&path.clause_id];
         let mut local = std::borrow::Cow::Borrowed(input);
         let mut translated = None;
-        if slot.is_some_and(|(pc, name)| !clause.position_matches(path.coverage.position, pc, name, entry)) {
+        if slot.is_some_and(|(pc, name)| !clause.position_matches(path.coverage.position, pc, name)) {
             if let (Some((_, name)), Some(isa)) = (slot, isa) {
                 let (_, next) = isa.chain_entry_registers().unwrap();
                 if path.coverage.position == Position::EntryOnly
@@ -1148,6 +1126,22 @@ pub fn run<B: BV>(
     paths.sort_by(|a, b| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
     options.target_scope.validate_against_paths(&paths)?;
     if paths.is_empty() {
+        if cache.options.write.is_some() {
+            crate::isarch::path_cache::save(
+                &cache.options,
+                &cache.clause,
+                cache.coverage.expect("现场探索缺少子句覆盖"),
+                &paths,
+                &[],
+                shared,
+                target,
+                cache.memory_layout.clone(),
+                &cache.summary.json(),
+                &crate::isarch::path_cache::current_source(),
+                &mut Default::default(),
+                &cache.stages,
+            );
+        }
         return super::campaign::finish_empty(options, &cache.summary, &paths, "no-paths", std::time::Duration::ZERO);
     }
     let startup_watchdog =
@@ -1377,6 +1371,7 @@ pub fn run<B: BV>(
             crate::isarch::path_cache::save(
                 &cache.options,
                 &cache.clause,
+                cache.coverage.expect("现场探索缺少子句覆盖"),
                 &paths,
                 &facts,
                 shared,

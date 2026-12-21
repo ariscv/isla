@@ -91,7 +91,7 @@ impl<'a, 'ir, B: BV> ChainQuery<'a, 'ir, B> {
         let Some((name, next)) = self.isa.chain_entry_registers() else {
             return Ok(SlotOutcome::Unknown(UnknownReason::Relocation));
         };
-        let Some(entry) = self.isa.chain_start_pc(input) else {
+        if self.isa.chain_start_pc(input).is_none() {
             return Ok(SlotOutcome::Unsat);
         };
         let (_, width) = json_bits_u64(&input.pre_registers[name]).unwrap();
@@ -114,7 +114,6 @@ impl<'a, 'ir, B: BV> ChainQuery<'a, 'ir, B> {
             self.shared,
             self.target,
             Some(self.isa),
-            Some(entry),
             None,
         ) {
             Ok(r) => r,
@@ -895,7 +894,7 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
     let Some((pc_name, next_name)) = isa.chain_entry_registers() else {
         return Ok(Rejected(JudgeReject::NoMatch));
     };
-    let Some(start) = isa.chain_start_pc(input) else {
+    if isa.chain_start_pc(input).is_none() {
         return Ok(Rejected(JudgeReject::NoMatch));
     };
     if !spec.chained_suffix.iter().all(|b| isa.chain_encoding_allowed(input, b)) {
@@ -911,7 +910,6 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
         shared,
         target,
         Some(isa),
-        Some(start),
         None,
     )? {
         Accepted(row) => row,
@@ -965,7 +963,6 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
             shared,
             target,
             Some(isa),
-            Some(start),
             Some(&state.nondeterministic_registers),
         )? {
             Accepted(row) => row,

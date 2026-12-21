@@ -25,8 +25,6 @@ use isla_lib::zencode;
 
 #[derive(Debug, Clone)]
 pub struct PreStateCtx<B: BV> {
-    /// 在编码探索前确定，空编码域也要保留这项信息。
-    pub(super) position: super::resident::PathPositionSemantics,
     map: HashMap<Name, Val<B>>,
 }
 
@@ -38,7 +36,7 @@ impl<B: BV> Default for PreStateCtx<B> {
 
 impl<B: BV> PreStateCtx<B> {
     pub fn new() -> Self {
-        PreStateCtx { map: HashMap::new(), position: Default::default() }
+        PreStateCtx { map: HashMap::new() }
     }
 
     pub fn get(&self, name: &Name) -> Option<&Val<B>> {

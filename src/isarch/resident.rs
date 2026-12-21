@@ -35,6 +35,18 @@ pub struct ClausePositionCoverage<B: BV> {
     pub entry: BTreeMap<String, isla_lib::ir::Val<B>>,
 }
 
+impl<B: BV> ClausePositionCoverage<B> {
+    pub(super) fn position_matches(&self, position: PathPositionSemantics, pc: u64, name: &str) -> bool {
+        match position {
+            PathPositionSemantics::Independent => true,
+            PathPositionSemantics::Fixed { pc: original } => original == pc,
+            PathPositionSemantics::EntryOnly => {
+                matches!(self.entry.get(name),Some(isla_lib::ir::Val::Bits(value)) if value.lower_u64()==pc)
+            }
+        }
+    }
+}
+
 /// 与每条路径一起搬移，合并多个缓存时不能借用首个子句的完整性。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClauseCoverage {

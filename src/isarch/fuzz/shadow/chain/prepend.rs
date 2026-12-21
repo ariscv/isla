@@ -64,7 +64,7 @@ impl<B: BV> ShadowCatalog<B> {
             return Unknown(UnknownReason::IncompleteCoverage);
         }
         let indices = self.by_clause.get(clause).map(Vec::as_slice).unwrap_or_default();
-        let mut unknown = (!view.complete_at(pc, pc_name, Some(pc))).then_some(UnknownReason::IncompleteCoverage);
+        let mut unknown = (!view.complete_at(pc, pc_name)).then_some(UnknownReason::IncompleteCoverage);
         let mut checked_lengths = BTreeSet::new();
         for (attempt, &index) in indices.iter().filter(|&&i| self.signatures[i].can_retire).enumerate() {
             if program_control::stopping() {
@@ -96,7 +96,7 @@ impl<B: BV> ShadowCatalog<B> {
             if checked_lengths.insert(bits) {
                 let mut slot = next;
                 for bytes in &suffix {
-                    if !view.complete_at(slot, pc_name, Some(pc)) {
+                    if !view.complete_at(slot, pc_name) {
                         unknown = Some(UnknownReason::IncompleteCoverage);
                     }
                     let Some(end) = slot.checked_add(bytes.len() as u64) else {

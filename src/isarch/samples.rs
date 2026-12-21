@@ -210,6 +210,15 @@ pub(super) fn bind_payload<B: BV>(path: &SamplePath<B>, target: &dyn Target<B>, 
     }
 }
 
+pub(super) fn bind_export<B: BV>(
+    path: &SamplePath<B>,
+    target: &dyn Target<B>,
+    solver: &mut Solver<B>,
+) -> Result<bool, ExecError> {
+    bind_payload(path, target, solver);
+    solver.check_sat(SourceLoc::unknown()).is_sat()
+}
+
 pub fn export_cached_path<B: BV>(
     path: &super::resident::ResidentPath<B>,
     solver: &mut Solver<B>,
@@ -228,7 +237,9 @@ pub fn export_cached_path<B: BV>(
         })?;
     }
     let Some(writer) = writer else { return Ok(None) };
-    bind_payload(&path.path, target, solver);
+    if !bind_export(&path.path, target, solver)? {
+        return Ok(None);
+    }
     let output_path = writer.start_path(path.signature);
     let complete = |class, metadata: &serde_json::Value| {
         writer.finish_class(output_path, Some(class), metadata);
@@ -264,8 +275,12 @@ pub fn export_cached_path<B: BV>(
     )?;
     // 关闭枚举时只输出每条缓存路径的一个模型。judge 已使用上方的原路径约束。
     if enumeration.is_none() && writer.stop_reason().is_none() {
-        let mut sample =
-            concretize_path_sample(&path.path, solver, shared, target, "merge", path.signature, witness_seed)?;
+        let Some(mut sample) =
+            concretize_path_sample(&path.path, solver, shared, target, "merge", path.signature, witness_seed)?
+        else {
+            writer.finish_path(output_path, false);
+            return Ok(None);
+        };
         sample.clause_id.clone_from(&path.clause_id);
         let accepted = writer.append(output_path, 0, &[], sample);
         if writer.grouped() && accepted {
@@ -290,16 +305,18 @@ pub(super) fn concretize_path_sample<B: BV>(
     mode: &str,
     signature: u64,
     witness_seed: Option<u64>,
-) -> Result<Sample, ExecError> {
+) -> Result<Option<Sample>, ExecError> {
     let concretize = |solver: &mut Solver<B>, seed| {
-        assert!(solver.check_sat(SourceLoc::unknown()).is_sat()?, "完成路径必须可满足");
+        if !solver.check_sat(SourceLoc::unknown()).is_sat()? {
+            return Ok(None);
+        }
         if let Some(seed) = seed {
             solver.fill_unassigned_witness(seed)?;
         }
         let mut model = Model::new(solver);
         let mut sample = path.materialize(&mut model, shared, mode, signature, None)?;
         sample.isa_state = isa_state(target, &sample, &mut model, shared)?;
-        Ok(sample)
+        Ok(Some(sample))
     };
     if let Some(seed) = witness_seed {
         let seed = sample_witness_seed(seed, signature, 0, 0);

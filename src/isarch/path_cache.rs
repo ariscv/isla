@@ -154,6 +154,7 @@ mod tests {
         save(
             &options,
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(paths.len()),
             &paths,
             &[Facts { proof_version: Some(2), guard_unique: false, post_unique: false, simple_pre: false }.into()],
             &shared,
@@ -230,6 +231,7 @@ mod tests {
         save(
             &options,
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(paths.len()),
             &paths,
             &[Facts { proof_version: Some(2), guard_unique: false, post_unique: false, simple_pre: false }.into()],
             &shared,
@@ -272,6 +274,7 @@ mod tests {
         save(
             &candidate_options,
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(paths.len()),
             &paths,
             &[Facts { proof_version: Some(2), guard_unique: false, post_unique: false, simple_pre: false }.into()],
             &shared,
@@ -379,6 +382,7 @@ mod tests {
                 ..Default::default()
             },
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(paths.len()),
             &paths,
             &facts.iter().cloned().map(Into::into).collect::<Vec<FastFacts>>(),
             &shared,
@@ -410,6 +414,7 @@ mod tests {
                     ..Default::default()
                 },
                 "generic",
+                loaded.clauses["generic"].coverage,
                 &loaded.paths,
                 &loaded.facts.iter().cloned().map(Into::into).collect::<Vec<FastFacts>>(),
                 &shared,
@@ -488,6 +493,7 @@ mod tests {
         save(
             &options,
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(paths.len()),
             &paths,
             &facts,
             &shared,
@@ -698,6 +704,7 @@ mod tests {
                 ..Default::default()
             },
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(0),
             &[],
             &[],
             &shared,
@@ -997,6 +1004,114 @@ mod tests {
     }
 
     #[test]
+    fn 原入口不可达时具体化跳过并保留驻留路径() {
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        use isla_lib::{
+            bitvector::BV,
+            executor::samples::{SamplePath, Terminal},
+            ir::Val,
+            smt::{
+                checkpoint,
+                smtlib::{bits64, Exp},
+                SmtResult,
+            },
+            source_loc::SourceLoc,
+        };
+        let shared = SharedState::<B64>::empty(Symtab::new());
+        let context = Context::new(Config::for_model());
+        let mut solver = Solver::<B64>::new(&context);
+        let pc = solver.declare_bitvector(64, SourceLoc::unknown());
+        solver.assert_eq(Exp::Var(pc), bits64(0x1004, 64));
+        let point = checkpoint(&mut solver);
+        let path = SamplePath {
+            pre: std::collections::BTreeMap::from([("PC".into(), Val::Symbolic(pc))]),
+            post: Default::default(),
+            memory: vec![],
+            memory_guards: Default::default(),
+            register_write_guards: Default::default(),
+            result: Val::Bits(B64::new(1, 1)),
+            terminal: Terminal::Normal,
+        };
+        let target = AdaptTestTarget { payload_addr: Some(0x1000), csrs: vec![], pre: Default::default() };
+        assert!(!crate::isarch::samples::bind_export(&path, &target, &mut solver).unwrap());
+        for seed in [None, Some(17)] {
+            assert!(crate::isarch::samples::concretize_path_sample(
+                &path,
+                &mut solver,
+                &shared,
+                &target,
+                "fork",
+                1,
+                seed
+            )
+            .unwrap()
+            .is_none());
+        }
+        let mut restored = Solver::from_checkpoint(&context, point);
+        assert_eq!(restored.check_sat(SourceLoc::unknown()), SmtResult::Sat);
+    }
+
+    #[test]
+    fn 旧空子句只接受缓存保存的具体入口且合并顺序无关() {
+        use crate::isarch::{resident::PathPositionSemantics, target::RV64};
+        use isla_lib::{bitvector::BV, ir::Val};
+        let temp = TempDiscoveryDir::new("原入口");
+        let mut symtab = Symtab::new();
+        let pc = symtab.intern("zPC");
+        let shared = SharedState::<B64>::empty(symtab);
+        let stages = Stages::new(None, Instant::now());
+        let build = |name: &str, saved: bool, legacy: bool| {
+            let dir = temp.join(name);
+            let mut target = RV64::<B64>::default();
+            if saved {
+                target.pre_state_mut().insert(pc, Val::Bits(B64::new(0x1000, 64)));
+            }
+            let mut coverage = ClauseCoverage::complete(0);
+            coverage.position = PathPositionSemantics::Independent;
+            save(
+                &Options {
+                    write: Some(dir.clone()),
+                    format: vec![Encoding::Bin, Encoding::Json],
+                    ..Default::default()
+                },
+                name,
+                coverage,
+                &[],
+                &[],
+                &shared,
+                &target,
+                None,
+                &crate::isarch::solve_summary::SolveSummary::default().json(),
+                &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
+                &mut Timing::default(),
+                &stages,
+            );
+            if legacy {
+                let file = dir.join("manifest.json");
+                let mut json: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                json.as_object_mut().unwrap().remove("position_coverage").unwrap();
+                fs::write(file, serde_json::to_vec(&json).unwrap()).unwrap();
+            }
+            let loaded = load(&dir, Encoding::Bin, true, &shared, name, &stages);
+            ResidentCache { paths: loaded.paths, facts: loaded.facts, clauses: loaded.clauses }
+        };
+        let new = build("new", true, false);
+        let old = build("old", true, true);
+        let missing = build("missing", false, true);
+        for order in [[new.clone(), old.clone(), missing.clone()], [missing, old, new]] {
+            let merged = ResidentCache::merge(order, &RV64::default());
+            let at = |id: &str, pc| {
+                let c = &merged.clauses[id];
+                c.position_matches(c.coverage.position, pc, "PC")
+            };
+            assert_eq!(
+                (at("new", 0x1004), at("old", 0x1000), at("old", 0x1004), at("missing", 0x1000)),
+                (true, true, false, false)
+            );
+        }
+    }
+
+    #[test]
     fn adapt_paths_relocates_independent_concrete_pc_and_keeps_pc_dependent_paths() {
         use isla_lib::{
             executor::samples::{SamplePath, Terminal},
@@ -1046,7 +1161,7 @@ mod tests {
                 filtered: false,
                 source_matches: true,
                 path_count: 2,
-                position: Default::default(),
+                position: super::super::resident::PathPositionSemantics::Independent,
                 entry_events: 1,
             },
         };
@@ -1062,9 +1177,12 @@ mod tests {
         path1.checkpoint = ckpt1;
 
         let target = AdaptTestTarget { payload_addr: Some(0x8000_1000), csrs: Vec::new(), pre: Default::default() };
-        let mut paths = vec![path0, path1];
+        let mut legacy = path0.clone();
+        legacy.coverage.position = super::super::resident::PathPositionSemantics::EntryOnly;
+        let mut paths = vec![path0, path1, legacy];
         adapt_paths_to_target(&mut paths, &shared, &target, None);
 
+        assert_eq!(paths[2].path.pre["PC"], Val::Bits(B64::new(0x1000_0000, 64)));
         assert_eq!(paths[0].path.pre["PC"], Val::Bits(B64::new(0x8000_1000, 64)));
         assert_eq!(paths[0].path.pre["nextPC"], Val::Bits(B64::new(0x8000_1004, 64)));
         assert_eq!(paths[0].path.post["PC"], Val::Bits(B64::new(0x8000_1000, 64)));
@@ -2020,12 +2138,10 @@ impl<B: BV> ResidentCache<B> {
         if let Some((first, reference)) = entries.next() {
             for (name, clause) in entries {
                 assert!(
-                    clause.entry.len() == reference.entry.len()
-                        && reference.entry.iter().all(|(reg, value)| {
-                            clause.entry.get(reg).is_some_and(|other| {
-                                value == other || isa.is_some_and(|isa| isa.is_program_counter_register(reg))
-                            })
-                        }),
+                    clause.entry.keys().chain(reference.entry.keys()).all(|reg| {
+                        isa.is_some_and(|isa| isa.is_program_counter_register(reg))
+                            || clause.entry.get(reg) == reference.entry.get(reg)
+                    }),
                     "多子句缓存 {name} 与 {first} 的前态环境不一致"
                 );
             }
@@ -2756,10 +2872,7 @@ pub fn adapt_paths_to_target<B: BV>(
             match resident.path.pre.get(entry.pc) {
                 Some(Val::Bits(old_pc))
                     if old_pc.lower_u64() != target_pc
-                        && !matches!(
-                            resident.coverage.position,
-                            super::resident::PathPositionSemantics::Fixed { .. }
-                        ) =>
+                        && resident.coverage.position == super::resident::PathPositionSemantics::Independent =>
                 {
                     if let Some(Val::Bits(old_next)) = resident.path.pre.get(entry.next_pc) {
                         let width = old_pc.len();
@@ -3023,6 +3136,7 @@ pub struct Run<B: BV> {
     pub clause: String,
     pub(super) summary: super::solve_summary::SolveSummary,
     pub loaded: Option<Loaded<B>>,
+    pub(super) coverage: Option<ClauseCoverage>,
     pub memory_layout: Option<ManifestMemoryLayout>,
     pub started: Instant,
     pub stages: Stages,
@@ -3035,6 +3149,7 @@ impl<B: BV> Run<B> {
             clause: clause.into(),
             summary: Default::default(),
             loaded: None,
+            coverage: None,
             memory_layout: None,
             started,
             stages: Stages::new(Some(output), started),

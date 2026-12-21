@@ -163,6 +163,7 @@ impl DataWriter<'_, '_> {
 pub fn save<B: BV>(
     options: &Options,
     clause: &str,
+    coverage: ClauseCoverage,
     paths: &[ResidentPath<B>],
     facts: &[FastFacts],
     shared: &SharedState<B>,
@@ -260,12 +261,7 @@ pub fn save<B: BV>(
     assert_eq!(summary["model-exception-paths"].as_u64(), Some(model_exception_paths), "缓存摘要异常终态计数不一致");
     let errors: ExplorationSummary = serde_json::from_value(summary.clone()).expect("缓存执行摘要字段无效");
     let manifest = Manifest {
-        position_coverage: Some(ClauseCoverage {
-            position: initial.position,
-            complete: errors.completeness() == "complete" && paths.iter().all(|p| p.coverage.complete),
-            filtered: paths.iter().any(|p| p.coverage.filtered),
-            ..ClauseCoverage::complete(paths.len())
-        }),
+        position_coverage: Some(coverage),
         clause_coverage: paths.iter().map(|path| path.coverage).collect(),
         schema_version: CACHE_SCHEMA_VERSION,
         encoding_schema_version: ENCODING_SCHEMA_VERSION,
