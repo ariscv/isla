@@ -468,7 +468,11 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         };
         facts.push(FastFacts::analyze(&path, &mut solver, &[]).unwrap());
         paths.push(ResidentPath {
-            coverage: Default::default(),
+            coverage: crate::isarch::resident::ClauseCoverage::complete(if shared_signature || round_limit {
+                1
+            } else {
+                class_count as usize
+            }),
             clause_id: clause.into(),
             signature,
             checkpoint: checkpoint(&mut solver),
@@ -588,6 +592,207 @@ fn campaign_mutators_and_classifiers_keep_three_clauses_with_one_signature() {
         let timing = check_candidate_history("shared-signature", 3, Some(3), false);
         assert_eq!(timing["stop_reason"], "budget-exhausted");
         assert_eq!(timing["rounds"], 1);
+    }
+}
+
+#[test]
+fn 默认调度拒绝懒生成和原地变异的双路径见证() {
+    use isla_lib::{bitvector::BV, executor::samples::CertifyOutcome, smt::Model};
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let options = test_options(&std::env::temp_dir());
+    assert!(!options.certify_all);
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let ctx = Context::new(Config::for_model());
+    let mut solver = Solver::new(&ctx);
+    let x = solver.declare_bitvector(8, SourceLoc::unknown());
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([("$encoding".into(), Val::Bits(B64::new(0x13, 32))), ("x".into(), Val::Symbolic(x))]),
+        post: Default::default(),
+        result: Val::Symbolic(x),
+        memory: vec![],
+        memory_guards: Default::default(),
+        register_write_guards: Default::default(),
+    };
+    let fact = FastFacts::analyze(&path, &mut solver, &[]).unwrap();
+    let point = checkpoint(&mut solver);
+    let paths = [1, 2].map(|signature| ResidentPath {
+        coverage: crate::isarch::resident::ClauseCoverage::complete(2),
+        clause_id: "C".into(),
+        signature,
+        checkpoint: point.clone(),
+        path: path.clone(),
+        records: Default::default(),
+        pure_definitions: vec![],
+    });
+    let facts = [fact.clone(), fact.clone()];
+    let clauses = super::super::classifier::live_clauses(&paths, &shared, &target);
+    let view = super::super::classifier::ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let mut context = ManagedContext::new(Config::for_model());
+    for lazy in [true, false] {
+        assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat);
+        let mut sample = path.materialize(&mut Model::new(&solver), &shared, "fork", 1, None).unwrap();
+        sample.clause_id = "C".into();
+        let witness = if lazy {
+            path.judge_typed(&mut solver, &shared, &sample, &[], 1, None, |_, _| Ok(())).unwrap()
+        } else {
+            path.certify_materialized_typed(
+                &mut solver,
+                &shared,
+                sample.clone(),
+                String::new(),
+                &[],
+                1,
+                Some(&fact),
+                |_, _| Ok(()),
+            )
+            .unwrap()
+        };
+        let CertifyOutcome::Accepted(witness) = witness else { panic!("单路径应能给出见证") };
+        if lazy {
+            sample.path_signature = 0;
+            sample.post_registers.clear();
+            sample.post_tags.clear();
+            sample.result = Value::Null;
+            sample.ret_val.clear();
+        } else {
+            sample = witness.sample;
+        }
+        let mut record = json!({"operator":if lazy {"lazy_prestate"}else{"smt"}});
+        let mut single = clauses.clone();
+        single.get_mut("C").unwrap().coverage.path_count = 1;
+        for filtered in [false, true] {
+            single.get_mut("C").unwrap().coverage.filtered = filtered;
+            let pool =
+                super::super::classifier::ResidentView { paths: &paths[..1], facts: &facts[..1], clauses: &single };
+            let proof = certify_candidate(&sample, &mut record, pool, &mut context, &shared, &target, None).unwrap();
+            if filtered {
+                assert!(matches!(
+                    proof,
+                    CertifyOutcome::Unknown(isla_lib::executor::samples::UnknownReason::IncompleteCoverage)
+                ));
+            } else {
+                assert!(matches!(proof, CertifyOutcome::Accepted(_)));
+            }
+            assert_eq!(record["actual_certified"], !filtered);
+        }
+        let certified = certify_candidate(&sample, &mut record, view, &mut context, &shared, &target, None).unwrap();
+        assert!(matches!(
+            certified,
+            CertifyOutcome::Rejected(isla_lib::executor::samples::JudgeReject::AmbiguousCrossPath)
+        ));
+        assert_eq!(record["actual_certified"], false);
+        sample.shadow = Some(isla_lib::executor::samples::ShadowSpec {
+            topology: "independent".into(),
+            fallthrough: vec![vec![0x13, 0, 0, 0]],
+            ..Default::default()
+        });
+        let inherited = certify_candidate(&sample, &mut record, view, &mut context, &shared, &target, None).unwrap();
+        assert!(matches!(
+            inherited,
+            CertifyOutcome::Rejected(isla_lib::executor::samples::JudgeReject::AmbiguousCrossPath)
+        ));
+        assert_eq!(record["actual_certified"], false);
+    }
+}
+
+#[test]
+fn 默认生产者不提交懒生成或原地变异的竞争候选() {
+    use isla_lib::smt::smtlib::{Exp, Ty};
+    if !run_in_program_control_process(concat!(module_path!(), "::默认生产者不提交懒生成或原地变异的竞争候选"))
+    {
+        return;
+    }
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let ctx = Context::new(Config::for_model());
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    for lazy in [true, false] {
+        let root = std::env::temp_dir().join(format!("isla-competition-{nonce}-{lazy}"));
+        std::fs::create_dir(&root).unwrap();
+        let mut options = test_options(&root);
+        options.fuzz_producers = Some(1);
+        options.budget = Some(1);
+        assert!(!options.certify_all);
+        let mut solver = Solver::new(&ctx);
+        let x = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        let path = SamplePath {
+            terminal: Default::default(),
+            pre: BTreeMap::from([("value".into(), Val::Symbolic(x))]),
+            post: Default::default(),
+            result: Val::Symbolic(x),
+            memory: vec![],
+            memory_guards: Default::default(),
+            register_write_guards: Default::default(),
+        };
+        // 原地变异的父本为假，唯一替代值为真，两条路径均接纳。懒生成时两条路径完全相同。
+        let paths = [1, 2].map(|signature| {
+            if !lazy && signature == 2 {
+                solver.assert(Exp::Var(x));
+            }
+            ResidentPath {
+                coverage: crate::isarch::resident::ClauseCoverage::complete(2),
+                clause_id: "C".into(),
+                signature,
+                checkpoint: checkpoint(&mut solver),
+                path: path.clone(),
+                records: Default::default(),
+                pure_definitions: vec![],
+            }
+        });
+        let facts = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
+        let mut corpus = Vec::new();
+        let mut directory = Directory { classes: BTreeMap::new(), entries: BTreeMap::new() };
+        let mut seeds = vec![];
+        if lazy {
+            seeds = super::super::classifier::order_lazy_seed_paths(&paths, None);
+            assert_eq!(seeds, [0, 1]);
+        } else {
+            let mut sample = super::super::tests::example_sample();
+            sample.sample_id = 0;
+            sample.path_signature = 1;
+            sample.clause_id = "C".into();
+            sample.pre_memory.clear();
+            sample.pre_registers = BTreeMap::from([("value".into(), json!({"bool":false}))]);
+            let id = ClassIdentity {
+                scenario_config_id: options.scenario.clone(),
+                clause_id: "C".into(),
+                path_signature: 1,
+                guard_vector: String::new(),
+            };
+            directory.entries.insert(0, id.clone());
+            directory.classes.insert(id, (0, 0));
+            corpus.push(sample);
+        }
+        let timing = run(
+            &options,
+            (None, false),
+            &corpus,
+            &corpus,
+            &directory,
+            &paths,
+            &facts,
+            &shared,
+            &target,
+            &seeds,
+            &mut NoModel,
+            1,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(timing["stop_reason"], "candidates-exhausted");
+        assert_eq!(timing["completed_samples"], 0);
+        assert_eq!(timing["corpus_added"], 0);
+        if lazy {
+            assert_eq!(timing["lazy_prestate"]["attempts"], 2);
+            assert_eq!(timing["lazy_prestate"]["succeeded"], 0);
+        } else {
+            assert_eq!(timing["solver_attempts"], 2);
+        }
+        assert_eq!(lines(&root.join("mutations.jsonl")), Vec::<Value>::new());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -2475,7 +2680,7 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
             };
             let fact = FastFacts::analyze(&path, &mut solver, &recs).unwrap();
             let resident = ResidentPath {
-                coverage: Default::default(),
+                coverage: crate::isarch::resident::ClauseCoverage::complete(if clause == "zLOAD" { 2 } else { 1 }),
                 clause_id: clause.to_owned(),
                 signature: sig,
                 checkpoint: checkpoint(&mut solver),
@@ -3522,7 +3727,7 @@ fn campaign_lazy_prestate_zero_startup_smt_concurrent_producers_admit_corpus_and
             solver.assert_eq(bit, expected);
             let point = checkpoint(&mut solver);
             ResidentPath {
-                coverage: Default::default(),
+                coverage: crate::isarch::resident::ClauseCoverage::complete(2),
                 clause_id: clause.into(),
                 signature: sig,
                 checkpoint: point,
@@ -3541,7 +3746,7 @@ fn campaign_lazy_prestate_zero_startup_smt_concurrent_producers_admit_corpus_and
         })
         .collect()
     });
-    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
+    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
 
     // 1. 启动阶段空 corpus + 空 directory 零 SMT 认证。
     super::super::classifier::TEST_SCAN.set((0, 0, 0));
@@ -3721,7 +3926,7 @@ fn campaign_lazy_prestate_with_control_percent_terminates_without_deadlock() {
                 solver.assert_eq(bit, expected);
                 let point = checkpoint(&mut solver);
                 ResidentPath {
-                    coverage: Default::default(),
+                    coverage: crate::isarch::resident::ClauseCoverage::complete(1),
                     clause_id: clause.into(),
                     signature: sig,
                     checkpoint: point,
@@ -3740,7 +3945,7 @@ fn campaign_lazy_prestate_with_control_percent_terminates_without_deadlock() {
             })
             .collect()
     });
-    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
+    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
     let lazy_seed_paths = super::super::classifier::order_lazy_seed_paths(&paths, None);
     assert_eq!(lazy_seed_paths, vec![0, 1]);
 
@@ -3881,7 +4086,7 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
                 }
                 let point = checkpoint(&mut solver);
                 ResidentPath {
-                    coverage: Default::default(),
+                    coverage: crate::isarch::resident::ClauseCoverage::complete(1),
                     clause_id: clause.into(),
                     signature: sig,
                     checkpoint: point,
@@ -3900,7 +4105,7 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
             })
             .collect()
     });
-    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
+    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
     let lazy_seed_paths = super::super::classifier::order_lazy_seed_paths(&paths, None);
     assert_eq!(lazy_seed_paths, vec![0, 1, 2]);
 
@@ -4004,7 +4209,7 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
                 }
                 let point = checkpoint(&mut solver);
                 ResidentPath {
-                    coverage: Default::default(),
+                    coverage: crate::isarch::resident::ClauseCoverage::complete(1),
                     clause_id: clause.into(),
                     signature: sig,
                     checkpoint: point,
@@ -4023,7 +4228,7 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
             })
             .collect()
     });
-    let jump_facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&jump_paths, &mut Default::default());
+    let jump_facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&jump_paths, &mut Default::default()).unwrap();
     let jump_seeds = super::super::classifier::order_lazy_seed_paths(&jump_paths, None);
     assert_eq!(jump_seeds, vec![0, 1]);
     let jump_directory = Directory::reconfirm("lazy-unsat-jump", &[], &[], &jump_dir, None).unwrap();
@@ -4228,7 +4433,7 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
         );
         let point = checkpoint(&mut solver);
         vec![ResidentPath {
-            coverage: Default::default(),
+            coverage: crate::isarch::resident::ClauseCoverage::complete(1),
             clause_id: "clause_retry".into(),
             signature: 701,
             checkpoint: point,
@@ -4245,7 +4450,7 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
             pure_definitions: Vec::new(),
         }]
     });
-    let sat_facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&sat_paths, &mut Default::default());
+    let sat_facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&sat_paths, &mut Default::default()).unwrap();
     let sat_seeds = super::super::classifier::order_lazy_seed_paths(&sat_paths, None);
     assert_eq!(sat_seeds, vec![0]);
 
@@ -4330,7 +4535,7 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
                 solver.assert_eq(isla_lib::smt::smtlib::Exp::Var(x), isla_lib::smt::smtlib::bits64(1, 8));
                 let point = checkpoint(&mut solver);
                 ResidentPath {
-                    coverage: Default::default(),
+                    coverage: crate::isarch::resident::ClauseCoverage::complete(1),
                     clause_id: clause.into(),
                     signature: sig,
                     checkpoint: point,
@@ -4349,7 +4554,8 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
             })
             .collect()
     });
-    let unsat_facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&unsat_paths, &mut Default::default());
+    let unsat_facts: Vec<FastFacts> =
+        crate::isarch::path_cache::analyze(&unsat_paths, &mut Default::default()).unwrap();
     let unsat_seeds = super::super::classifier::order_lazy_seed_paths(&unsat_paths, None);
     assert_eq!(unsat_seeds, vec![0, 1]);
 
@@ -4431,7 +4637,7 @@ fn campaign_lazy_prestate_retries_deferred_once_and_stops_without_loop() {
                 );
                 let point = checkpoint(&mut solver);
                 ResidentPath {
-                    coverage: Default::default(),
+                    coverage: crate::isarch::resident::ClauseCoverage::complete(1),
                     clause_id: format!("clause_deferred_{idx}"),
                     signature: 800 + idx as u64,
                     checkpoint: point,
@@ -4450,7 +4656,7 @@ fn campaign_lazy_prestate_retries_deferred_once_and_stops_without_loop() {
             })
             .collect()
     });
-    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
+    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
     let lazy_seed_paths = super::super::classifier::order_lazy_seed_paths(&paths, None);
     assert_eq!(lazy_seed_paths, vec![0, 1]);
 
@@ -5350,20 +5556,12 @@ fn inflight_uncompleted_class_preserves_unit_decay_across_advanced_rounds_until_
         guard_vector: "0".into(),
     };
     let mk_entry = |id: &str| {
-        CorpusEntry::new(
-            super::super::tests::example_sample(),
-            id.into(),
-            "initial",
-            ShadowSlots::Unreplayable,
-            true,
-        )
+        CorpusEntry::new(super::super::tests::example_sample(), id.into(), "initial", ShadowSlots::Unreplayable, true)
     };
     let fb = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
     let mut state = Schedule::new(vec![vec![mk_entry("seed:0")], vec![mk_entry("seed:1")]], fb, true, Instant::now());
-    let directory = Directory {
-        classes: BTreeMap::from([(c0.clone(), (0, 0)), (c1.clone(), (1, 1))]),
-        entries: BTreeMap::new(),
-    };
+    let directory =
+        Directory { classes: BTreeMap::from([(c0.clone(), (0, 0)), (c1.clone(), (1, 1))]), entries: BTreeMap::new() };
     state.init_classes(&[c0.clone(), c1.clone()], &directory);
 
     // 锁定 ffcc23e8 核心不变量：
@@ -5388,5 +5586,96 @@ fn inflight_uncompleted_class_preserves_unit_decay_across_advanced_rounds_until_
 
     state.rounds.completed = 13;
     let decayed = state.compute_class_score(0, &c0);
-    assert!((decayed - (-0.25_f64).exp()).abs() < 1e-12, "首次零增益完成并推进 1 轮后应精确衰减至 exp(-0.25)，实际={decayed}");
+    assert!(
+        (decayed - (-0.25_f64).exp()).abs() < 1e-12,
+        "首次零增益完成并推进 1 轮后应精确衰减至 exp(-0.25)，实际={decayed}"
+    );
+}
+
+#[test]
+fn 初始语料跳过仅后缀可达的路径并保留下一条路径() {
+    use crate::isarch::{
+        fuzz, path_cache,
+        resident::{ClauseCoverage, PathPositionSemantics},
+        target::{riscv::RiscvPlatformConfig, RV64},
+    };
+    use isla_lib::smt::smtlib::{bits64, Exp};
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let root = std::env::temp_dir().join(format!("isla-initial-slot-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let mut target = RV64::default();
+    target.platform =
+        RiscvPlatformConfig::from_merged_toml(&"[platform.harness]\npayload_addr = 4096".parse().unwrap()).unwrap();
+    let context = Context::new(Config::for_model());
+    let mut coverage = ClauseCoverage::complete(2);
+    coverage.position = PathPositionSemantics::Independent;
+    let paths = [(1, 0x1004), (2, 0x1000)].map(|(signature, address)| {
+        let mut solver = Solver::new(&context);
+        let pc = solver.declare_bitvector(64, SourceLoc::unknown());
+        solver.assert_eq(Exp::Var(pc), bits64(address, 64));
+        ResidentPath {
+            coverage,
+            clause_id: "zTEST".into(),
+            signature,
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("PC".into(), Val::Symbolic(pc))].into(),
+                post: Default::default(),
+                result: Val::Bool(true),
+                memory: vec![],
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Default::default(),
+            pure_definitions: vec![],
+        }
+    });
+    let dir = root.join("cache");
+    let mut timing = path_cache::Timing::default();
+    let facts = path_cache::analyze(&paths, &mut timing).unwrap();
+    path_cache::save(
+        &path_cache::Options {
+            write: Some(dir.clone()),
+            format: vec![path_cache::Encoding::Bin],
+            ..Default::default()
+        },
+        "zTEST",
+        coverage,
+        &paths,
+        &facts,
+        &shared,
+        &target,
+        None,
+        &crate::isarch::solve_summary::SolveSummary::default().json(),
+        &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
+        &mut timing,
+        &path_cache::Stages::new(None, Instant::now()),
+    );
+    std::fs::write(root.join("inputs.jsonl"), "").unwrap();
+    std::fs::write(root.join("mutations.json"), "[]").unwrap();
+    for mode in [Mode::JudgeOnly, Mode::ReplayLog] {
+        let output = root.join(format!("{mode:?}"));
+        let mut options = test_options(&output);
+        options.mode = mode;
+        options.inputs = Some(root.join("inputs.jsonl"));
+        options.mutations = Some(root.join("mutations.json"));
+        options.class_limit = Some(1);
+        let session = fuzz::Session::new(&options).unwrap();
+        let mut cache = path_cache::Run::new(&Default::default(), "zTEST", &output);
+        let mut loaded = path_cache::load(&dir, path_cache::Encoding::Bin, false, &shared, "zTEST", &cache.stages);
+        // 合成检查点没有外部模型和配置文件，使用本次生成的覆盖记录。
+        loaded.clauses.get_mut("zTEST").unwrap().coverage = coverage;
+        for path in &mut loaded.paths {
+            path.coverage = coverage;
+        }
+        let paths = std::mem::take(&mut loaded.paths);
+        cache.loaded = Some(loaded);
+        fuzz::run(&session, paths, &shared, &target, 1, 0.0, cache, &Default::default(), None).unwrap();
+        let rows = lines(&output.join("initial-corpus.jsonl"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["path_signature"], 2);
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }

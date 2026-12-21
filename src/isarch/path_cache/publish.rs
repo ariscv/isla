@@ -163,6 +163,7 @@ impl DataWriter<'_, '_> {
 pub fn save<B: BV>(
     options: &Options,
     clause: &str,
+    coverage: ClauseCoverage,
     paths: &[ResidentPath<B>],
     facts: &[FastFacts],
     shared: &SharedState<B>,
@@ -176,12 +177,13 @@ pub fn save<B: BV>(
     let mut conversion = Phase::new(stages, "convert");
     let mut validation = Phase::new(stages, "validate");
     let mut writing = Phase::new(stages, "write");
+    let initial = target.pre_state();
     let (plan, checkpoints, names, pre_state, model_bindings) = conversion.measure(|| {
         assert_eq!(paths.len(), facts.len(), "缓存事实与路径数不同");
         let mut plan = TracePlan::default();
         let checkpoints = paths.iter().map(|path| plan.capture(&path.checkpoint)).collect::<Vec<_>>();
         let names = NameEnvironment::capture(&shared.symtab, &shared.type_info);
-        let mut pre_state = target.pre_state().iter().map(|(n, v)| (*n, v.clone().into())).collect::<Vec<_>>();
+        let mut pre_state = initial.iter().map(|(n, v)| (*n, v.clone().into())).collect::<Vec<_>>();
         pre_state.sort_by_key(|(n, _)| *n);
         // 零路径没有检查点声明可供恢复。
         let model_bindings = if paths.is_empty() {
@@ -259,6 +261,7 @@ pub fn save<B: BV>(
     assert_eq!(summary["model-exception-paths"].as_u64(), Some(model_exception_paths), "缓存摘要异常终态计数不一致");
     let errors: ExplorationSummary = serde_json::from_value(summary.clone()).expect("缓存执行摘要字段无效");
     let manifest = Manifest {
+        position_coverage: Some(coverage),
         clause_coverage: paths.iter().map(|path| path.coverage).collect(),
         schema_version: CACHE_SCHEMA_VERSION,
         encoding_schema_version: ENCODING_SCHEMA_VERSION,

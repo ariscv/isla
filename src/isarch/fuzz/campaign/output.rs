@@ -330,8 +330,7 @@ impl<'a> CampaignOutput<'a> {
             if let Some(chain_steps) = initial_chain_classes.get(&sample.sample_id) {
                 entry.chain_step_classes = chain_steps.clone();
             }
-            let payload_classes =
-                crate::isarch::fuzz::dag_coverage::collect_payload_classes(Some(identity), &entry.chain_step_classes);
+            let payload_classes = entry.payload_classes(identity);
             dag_coverage.record_testcase(&payload_classes);
             if sample.shadow.as_ref().is_some_and(|spec| spec.chain_is_certified()) {
                 entry.chain_credit = credit;
@@ -837,17 +836,14 @@ impl<'a> CampaignOutput<'a> {
                             && (input.record["actual_certified"] == true
                                 || (input.record["operator"] == "S" && parent_smt_eligible))
                             && !super::is_hardware_only_sample(sample);
-                        let mut new_entry = CorpusEntry::new(
+                        let mut new_entry = CorpusEntry::admitted(
                             sample.clone(),
                             id.clone(),
                             origin,
-                            ShadowSlots::Unreplayable,
                             smt_parent_eligible,
+                            new_coverage,
+                            &input.payload_chain_classes,
                         );
-                        if sample.shadow.as_ref().is_some_and(|spec| spec.chain_is_certified()) {
-                            new_entry.chain_credit = new_coverage;
-                            new_entry.chain_step_classes = input.payload_chain_classes.clone();
-                        }
                         new_entry.configure_shadow(state.dead_enabled, state.chain_limit, self.replay_isa);
                         new_entry.born_from_near = input.record["operator"] == "near_jump";
                         let entry_idx = state.entries[class].len();
@@ -1457,26 +1453,23 @@ fn dag_coverage_incremental_chain_preserves_full_payload_classes_in_journal_and_
         installed: true,
         ..Default::default()
     });
-    let row = json!({
-        "sample_id": 2,
-        "sample": &grown,
-        "clause_id": "C0",
-        "path_signature": 10,
-        "guard_vector": "0",
-    });
-    // 通过生产继承拼接函数从父本 [B] + 新增步骤 [C] 构造完整后缀 [B, C]
-    let grown_window = json!({
-        "steps": [{
-            "clause_id": "C1",
-            "path_signature": 20,
-            "guard_vector": "1",
-        }]
-    });
-    let payload_chain_classes = crate::isarch::fuzz::dag_coverage::assemble_chained_payload_classes(
-        &state.entries[0][0].chain_step_classes,
-        &grown_window,
-        grown.shadow.as_ref().unwrap().chained_suffix.len(),
-    );
+    let judged = isla_lib::executor::samples::JudgedSample {
+        schema_version: 1,
+        sample_id: 2,
+        path_signature: 10,
+        guard_order: vec![0],
+        guard_vector: "0".into(),
+        guard_assignment: BTreeMap::from([("0".into(), false)]),
+        guard_unique: true,
+        post_unique: true,
+        sample: grown.clone(),
+    };
+    let submission =
+        super::prepare_chain_submission(&directory, "S", &judged, &[key_b.clone(), key_c.clone()], |_, sig| sig == 10)
+            .unwrap();
+    let row = submission.certificate;
+    let payload_chain_classes = crate::isarch::fuzz::dag_coverage::parse_chain_step_classes(&row);
+    assert_eq!(payload_chain_classes, submission.payload_chain_classes);
     assert_eq!(payload_chain_classes, vec![key_b.clone(), key_c.clone()]);
     let schedule = std::sync::Arc::new(CampaignSchedule {
         state: std::sync::Mutex::new(state),

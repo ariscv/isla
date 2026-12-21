@@ -1,4 +1,5 @@
 //! 常驻 fuzz 骨架：一次探索、corpus 认证、确定性批次与 v1 输出。
+pub mod backward;
 mod balance;
 mod campaign;
 mod classifier;
@@ -127,7 +128,10 @@ mod shadow {
 pub mod testcase;
 mod traits;
 
-pub use corpus::ClassIdentity;
+#[cfg(feature = "fuzz-shadow")]
+pub use campaign::{prepare_chain_submission, ChainSubmission, CorpusEntry};
+pub use classifier::{certify_corpus_parallel, Classification};
+pub use corpus::{input_key, ClassIdentity, Directory};
 pub use dag_coverage::{DagClassKey, DagCoverageReport, DagCoverageTracker, DagGuardNode, DagPathSpec, GuardArm};
 pub use difftest::Selection;
 #[cfg(feature = "fuzz-divefuzz")]

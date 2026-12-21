@@ -1427,8 +1427,9 @@ pub fn solve_state_main<'ir, B: BV>(
         let mut cache = super::path_cache::Run::new(&samples.path_cache, "multi", session.output());
         let encoding = samples.path_cache.encoding.unwrap();
         let mut seen_clauses = std::collections::BTreeSet::new();
-        let mut combined_pairs = Vec::new();
+        let mut caches = Vec::new();
         let mut first_loaded: Option<super::path_cache::Loaded<B>> = None;
+        let mut have_binding_scope = false;
         let mut total_summary = super::solve_summary::SolveSummary::default();
         let current_memory_layout = super::path_cache::build_manifest_memory_layout(target, initial_memory.as_ref());
         cache.memory_layout = current_memory_layout.clone();
@@ -1452,11 +1453,6 @@ pub fn solve_state_main<'ir, B: BV>(
             )
             .unwrap_or_else(|e| panic!("{e}"));
             if let Some(first) = &first_loaded {
-                assert_eq!(
-                    loaded.manifest.pre_state, first.manifest.pre_state,
-                    "多子句缓存 {} 与 {} 的前态环境不一致",
-                    loaded.manifest.clause, first.manifest.clause
-                );
                 super::path_cache::validate_multi_cache_memory_layouts(
                     &first.manifest.clause,
                     first.manifest.memory_layout.as_ref(),
@@ -1465,7 +1461,7 @@ pub fn solve_state_main<'ir, B: BV>(
                 )
                 .unwrap_or_else(|e| panic!("{e}"));
                 if !loaded.manifest.path_signatures.is_empty() {
-                    if target.model_bindings().is_empty() && first.manifest.path_signatures.is_empty() {
+                    if !have_binding_scope {
                         let bindings = loaded
                             .manifest
                             .model_bindings
@@ -1489,15 +1485,19 @@ pub fn solve_state_main<'ir, B: BV>(
             } else {
                 super::path_cache::restore_target(&loaded.manifest, target);
             }
+            // 无路径时没有符号声明域。非空缓存的空绑定表也必须参与后续一致性检查。
+            have_binding_scope |= !loaded.manifest.path_signatures.is_empty();
             let summary = loaded.filter_model_exceptions(&samples.filter_model_exceptions, shared_state);
             for path in &loaded.paths {
                 total_summary.path_count.add_path(path.records.iter());
             }
             total_summary.model_exception_paths += summary.model_exception_paths;
-            combined_pairs.extend(loaded.paths.into_iter().zip(loaded.facts));
+            caches.push(super::path_cache::ResidentCache {
+                paths: std::mem::take(&mut loaded.paths),
+                facts: std::mem::take(&mut loaded.facts),
+                clauses: std::mem::take(&mut loaded.clauses),
+            });
             if first_loaded.is_none() {
-                loaded.paths = Vec::new();
-                loaded.facts = Vec::new();
                 first_loaded = Some(loaded);
             }
         }
@@ -1509,13 +1509,14 @@ pub fn solve_state_main<'ir, B: BV>(
                 seen_clauses
             );
         }
-        combined_pairs.sort_by(|(a, _), (b, _)| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
-        let (mut paths, facts): (Vec<_>, Vec<_>) = combined_pairs.into_iter().unzip();
+        let super::path_cache::ResidentCache { mut paths, facts, clauses } =
+            super::path_cache::ResidentCache::merge(caches, target);
         let memory_layout = session.difftest_memory_layout();
         super::path_cache::adapt_paths_to_target(&mut paths, shared_state, target, memory_layout.as_ref());
         let mut master = first_loaded.expect("多子句缓存至少包含两项");
         master.path_signatures = paths.iter().map(|p| p.signature).collect();
         master.facts = facts;
+        master.clauses = clauses;
         eprintln!("[PATH_COUNT] {}", total_summary.path_count.json(false));
         cache.summary = total_summary;
         cache.loaded = Some(master);
@@ -1918,7 +1919,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             && isla_lib::executor::program_control::reason().is_none()
         {
             let started = std::time::Instant::now();
-            super::path_cache::recompute_facts(&loaded.paths, &loaded.facts, &mut loaded.timing);
+            super::path_cache::recompute_facts(&loaded.paths, &loaded.facts, &mut loaded.timing)?;
             cache.stages.record(
                 "fast_facts",
                 started.elapsed().as_secs_f64(),
@@ -2002,6 +2003,11 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             _ => panic!("单指令入口的 PC 与 nextPC 必须同时存在"),
         }
     });
+    let independent = (samples.path_cache.write.is_some() || samples.fuzz.is_some())
+        && target.sample_isa().and_then(|isa| isa.chain_entry_registers()).is_some()
+        && fixed_inputs.instruction.is_none()
+        && fixed_inputs.prestate.is_empty();
+    let mut original_pc = None;
     if let Some((entry, pc, _)) = &entry_registers {
         // Sail 的 reset 将 pc_reset_address 装入 PC。无寄存器缺省配置的 IR 通过该寄存器提供默认入口。
         let value = match fixed_inputs.prestate.get(pc).or_else(|| regs.get_last_if_initialized(*pc)) {
@@ -2012,7 +2018,8 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             }
         };
         let Val::Bits(address) = value else { panic!("模型入口 PC 必须是具体位向量") };
-        if let Some(payload_addr) = entry.payload_addr {
+        original_pc = Some(*address);
+        if let Some(payload_addr) = entry.payload_addr.filter(|_| !independent) {
             if address.lower_u64() != payload_addr {
                 return Err(ExecError::Type(
                     format!(
@@ -2023,7 +2030,13 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                 ));
             }
         }
-        symbolic_regs.assign(*pc, value.clone(), shared_state);
+        // 显式位置初态约束必须施加在符号入口上。其余目标先按原顺序分配非位置寄存器和平台符号。
+        let initial = if independent && target.initial_state().iter().any(|reg| reg.name == entry.pc) {
+            Val::Symbolic(solver.declare_bitvector(address.len(), SourceLoc::unknown()))
+        } else {
+            value.clone()
+        };
+        symbolic_regs.assign(*pc, initial, shared_state);
     }
 
     // pre-state 主动符号化：遍历 target 提供的寄存器、按类型符号化并覆盖，返回 PreStateCtx 供求解后取 pre-state。
@@ -2066,6 +2079,15 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
     // target 的执行期初始化须先于首次 SAT 与 checkpoint，声明由后续所有路径共享。
     target.initialize_execution(&mut symbolic_regs, shared_state, &mut solver)?;
 
+    if let Some((_, pc, _)) = &entry_registers {
+        let original = original_pc.unwrap();
+        if independent {
+            if target.pre_state().get(pc).is_none() {
+                let position = solver.declare_bitvector(original.len(), SourceLoc::unknown());
+                symbolic_regs.assign(*pc, Val::Symbolic(position), shared_state);
+            }
+        }
+    }
     // 同步由目标记录且仍对应同一执行初值的前态。其他初态值由样本直接从寄存器表读取。
     let pre_state = target.pre_state_mut();
     let tracked: Vec<_> = if shared_state.initial_constraints.is_empty() {
@@ -2119,15 +2141,17 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         }
         let mut initial = symbolic_regs.clone();
         if let Some((_, pc, next_pc)) = &entry_registers {
-            let Val::Bits(address) = symbolic_regs.get_last_if_initialized(*pc).unwrap() else {
-                panic!("模型入口 PC 必须是具体位向量");
+            let address = symbolic_regs.get_last_if_initialized(*pc).unwrap();
+            assert!(width > 0 && width % 8 == 0, "指令编码必须由完整字节组成");
+            let delta = B::new(u64::from(width / 8), original_pc.unwrap().len());
+            let sequential = match address {
+                Val::Bits(address) => Val::Bits(*address + delta),
+                Val::Symbolic(sym) => Val::Symbolic(solver.define_bitvector(
+                    Exp::Bvadd(Box::new(Exp::Var(*sym)), Box::new(smt_value(&Val::Bits(delta), SourceLoc::unknown())?)),
+                    SourceLoc::unknown(),
+                )),
+                _ => panic!("入口位置必须为位向量"),
             };
-            let bytes = match width {
-                16 => 2,
-                32 => 4,
-                _ => panic!("单指令入口的编码位宽必须为 16 或 32"),
-            };
-            let sequential = Val::Bits(*address + B::new(bytes, address.len()));
             if fixed_inputs.prestate.get(next_pc).is_some_and(|fixed| *fixed != sequential) {
                 if fixed_inputs.instruction.is_some() {
                     return Err(ExecError::Type(
@@ -2615,6 +2639,18 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                     return;
                                 }
                             }
+                            if independent && samples.writer.is_some() {
+                                if !matches!(
+                                    error_recorder.terminal_work_or_stop(
+                                        super::samples::bind_export(&sample_path, target, &mut solver),
+                                        "绑定具体入口失败"
+                                    ),
+                                    Some(true)
+                                ) {
+                                    submit_trace(frame, &mut trace_diagnostics);
+                                    return;
+                                }
+                            }
                             let output_path =
                                 samples.writer.as_ref().map(|writer| writer.start_path(frame.path_signature()));
                             let mode = if execution_options.path_merge.path_merging
@@ -2693,6 +2729,11 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                     let Some(sample) = error_recorder.terminal_work_or_stop(result, "样本具体化失败")
                                     else {
                                         writer.finish_interrupted_path(output_path.unwrap());
+                                        return;
+                                    };
+                                    let Some(sample) = sample else {
+                                        writer.finish_path(output_path.unwrap(), false);
+                                        submit_trace(frame, &mut trace_diagnostics);
                                         return;
                                     };
                                     let accepted = writer.append(output_path.unwrap(), 0, &[], sample);
@@ -3498,25 +3539,36 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
     let start_consumers = !invalid_exploration && isla_lib::executor::program_control::reason().is_none();
     let mut paths = resident_paths.into_inner().unwrap();
     let count = paths.len();
+    let position = if independent {
+        super::resident::PathPositionSemantics::Independent
+    } else if let Some(pc) = original_pc {
+        super::resident::PathPositionSemantics::Fixed { pc: pc.lower_u64() }
+    } else {
+        super::resident::PathPositionSemantics::EntryOnly
+    };
+    // 即使没有保留任何终态，子句的探索范围也独立存在。
+    let coverage = super::resident::ClauseCoverage {
+        position,
+        complete: matches!(state.summary.status(), "finished" | "not-applicable")
+            && state.summary.assertion_filtered_paths == 0
+            && state.summary.execution_timeouts == 0
+            && state.summary.smt_timeouts == 0
+            && fixed_inputs.instruction.is_none()
+            && fixed_inputs.prestate.is_empty()
+            && hint_label.is_none()
+            && slice_label.is_none()
+            && case_limit.is_none()
+            && quota.is_none()
+            && !execution_options.limits.has_control_flow_budget()
+            && start_consumers,
+        filtered: !samples.filter_model_exceptions.is_empty() || !execution_options.filter_model_exceptions.is_empty(),
+        ..super::resident::ClauseCoverage::complete(count)
+    };
     for path in &mut paths {
-        path.coverage = super::resident::ClauseCoverage {
-            entry_events: path.coverage.entry_events,
-            complete: state.summary.status() == "finished"
-                && state.summary.assertion_filtered_paths == 0
-                && state.summary.execution_timeouts == 0
-                && state.summary.smt_timeouts == 0
-                && fixed_inputs.instruction.is_none()
-                && fixed_inputs.prestate.is_empty()
-                && hint_label.is_none()
-                && slice_label.is_none()
-                && case_limit.is_none()
-                && quota.is_none()
-                && start_consumers,
-            filtered: !samples.filter_model_exceptions.is_empty(),
-            ..super::resident::ClauseCoverage::complete(count)
-        };
+        path.coverage = super::resident::ClauseCoverage { entry_events: path.coverage.entry_events, ..coverage };
     }
     if let Some(session) = samples.fuzz.as_ref().filter(|_| start_consumers) {
+        cache.coverage = Some(coverage);
         if let Some(memory_layout) = session.difftest_memory_layout() {
             super::path_cache::adapt_paths_to_target(&mut paths, shared_state, target, Some(&memory_layout));
         }
@@ -3543,17 +3595,23 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             paths
                 .iter()
                 .map(|_| {
-                    isla_lib::executor::path_cache::Facts { guard_unique: false, post_unique: false, simple_pre: false }
-                        .into()
+                    isla_lib::executor::path_cache::Facts {
+                        proof_version: Some(2),
+                        guard_unique: false,
+                        post_unique: false,
+                        simple_pre: false,
+                    }
+                    .into()
                 })
                 .collect()
         } else {
-            super::path_cache::analyze(&paths, &mut timing)
+            super::path_cache::analyze(&paths, &mut timing)?
         };
         cache.stages.record("fast_facts", facts_started.elapsed().as_secs_f64(), serde_json::json!({"z3_replay_seconds":timing.facts_replay_seconds,"analysis_seconds":timing.facts_seconds}));
         super::path_cache::save(
             &samples.path_cache,
             instruction_name,
+            coverage,
             &paths,
             &facts,
             shared_state,
@@ -3794,9 +3852,15 @@ mod tests {
                 ..Default::default()
             },
             clause,
+            super::super::resident::ClauseCoverage::complete(paths.len()),
             &paths,
-            &[isla_lib::executor::path_cache::Facts { guard_unique: false, post_unique: false, simple_pre: false }
-                .into()],
+            &[isla_lib::executor::path_cache::Facts {
+                proof_version: Some(2),
+                guard_unique: false,
+                post_unique: false,
+                simple_pre: false,
+            }
+            .into()],
             &shared,
             &target,
             path_cache::build_manifest_memory_layout(&target, None),
@@ -4443,6 +4507,9 @@ mod tests {
         EntryError,
         TerminalDeadline,
         PrestateDeadline,
+        EmptyFixed,
+        EmptyLimited,
+        AllFiltered,
     }
 
     /// 内联 collector 夹具的译码器：原夹具只检查编码路径，这里补回环所需的
@@ -4856,6 +4923,24 @@ mod tests {
                 vec![Instr::Arbitrary]
             };
         }
+        if matches!(mode, EncodingFixture::AllFiltered) {
+            execute_body = vec![
+                Instr::Call(
+                    Loc::Id(isla_lib::ir::CURRENT_EXCEPTION),
+                    false,
+                    internal,
+                    vec![isla_lib::ir::Exp::String("fixture".into())],
+                    source,
+                ),
+                Instr::Copy(Loc::Id(isla_lib::ir::HAVE_EXCEPTION), isla_lib::ir::Exp::Bool(true), source),
+                Instr::Copy(
+                    Loc::Id(isla_lib::ir::THROW_LOCATION),
+                    isla_lib::ir::Exp::String("fixture.sail:42".into()),
+                    source,
+                ),
+                Instr::Arbitrary,
+            ];
+        }
         if matches!(mode, EncodingFixture::MixedModelExceptions) {
             execute_body = vec![Instr::Decl(bit, Ty::Bits(1), source), Instr::Decl(condition, Ty::Bool, source)];
             let mut exits = Vec::new();
@@ -5011,7 +5096,9 @@ mod tests {
         // 配置约束必须先于编码域判空；矛盾初态与空编码域使用不同路径。
         let expression = match mode {
             EncodingFixture::ContradictoryPrestate => Some("false"),
-            EncodingFixture::Impossible => Some("= mstatus #x0000000000000000"),
+            EncodingFixture::Impossible | EncodingFixture::EmptyFixed | EncodingFixture::EmptyLimited => {
+                Some("= mstatus #x0000000000000000")
+            }
             _ => None,
         };
         if let Some(expression) = expression {
@@ -5076,6 +5163,10 @@ mod tests {
             EncodingFixture::SailException
                 | EncodingFixture::UnexplainedPoison
                 | EncodingFixture::MixedModelExceptions
+                | EncodingFixture::AllFiltered
+                | EncodingFixture::Impossible
+                | EncodingFixture::EmptyFixed
+                | EncodingFixture::EmptyLimited
                 | EncodingFixture::FilteredModelExceptionArm
                 | EncodingFixture::TerminalDeadline
                 | EncodingFixture::PrestateDeadline
@@ -5106,10 +5197,17 @@ mod tests {
             None,
             &limits,
             None,
-            &FixedSolveInputs { instruction: fixed, ..FixedSolveInputs::default() },
+            &FixedSolveInputs {
+                instruction: fixed,
+                prestate: if matches!(mode, EncodingFixture::EmptyFixed) {
+                    HashMap::from([(mstatus, Val::Bits(B64::zeros(64)))])
+                } else {
+                    HashMap::new()
+                },
+            },
             None,
-            None,
-            None,
+            matches!(mode, EncodingFixture::EmptyLimited).then_some("测试切片"),
+            matches!(mode, EncodingFixture::EmptyLimited).then_some(1),
             &sample_session,
         );
         drop(target.terminal_query_start.take());
@@ -5145,6 +5243,33 @@ mod tests {
             assert_eq!(manifest["execution_error_paths"], 0);
             assert_eq!(manifest["errors"]["errors"], 0);
             return;
+        }
+        if matches!(
+            mode,
+            EncodingFixture::Impossible
+                | EncodingFixture::EmptyFixed
+                | EncodingFixture::EmptyLimited
+                | EncodingFixture::AllFiltered
+        ) {
+            use crate::isarch::path_cache::{load, Encoding, Stages};
+            assert!(execution.error.is_none());
+            let expected = match mode {
+                EncodingFixture::Impossible => (true, false, 0),
+                EncodingFixture::AllFiltered => (true, true, 0),
+                EncodingFixture::EmptyFixed | EncodingFixture::EmptyLimited => (false, false, 0),
+                _ => unreachable!(),
+            };
+            for encoding in [Encoding::Json, Encoding::Bin] {
+                let loaded =
+                    load(&cache_dir, encoding, true, &shared, &clause, &Stages::new(None, std::time::Instant::now()));
+                let coverage = loaded.clauses[&clause].coverage;
+                assert_eq!(loaded.paths.len(), 0);
+                assert_eq!((coverage.complete, coverage.filtered, coverage.path_count), expected);
+            }
+            std::fs::remove_dir_all(&cache_dir).unwrap();
+            if !matches!(mode, EncodingFixture::Impossible) {
+                return;
+            }
         }
         if matches!(mode, EncodingFixture::FilteredModelExceptionArm) {
             assert!(execution.error.is_none());
@@ -5458,6 +5583,12 @@ mod tests {
     #[test]
     fn collector_reports_empty_encoding_domain_as_not_applicable() {
         check_encoding_fixture(EncodingFixture::Impossible);
+    }
+    #[test]
+    fn collector_empty_clause_records_restrictions_after_roundtrip() {
+        check_encoding_fixture_with_filter(EncodingFixture::AllFiltered, false, &["Error_internal_error"]);
+        check_encoding_fixture(EncodingFixture::EmptyFixed);
+        check_encoding_fixture(EncodingFixture::EmptyLimited);
     }
     #[test]
     fn collector_reports_dead_encoder_domain_as_not_applicable() {

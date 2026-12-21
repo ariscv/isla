@@ -7,9 +7,10 @@ use isla_lib::{
     executor::samples::{
         fast::FastFacts,
         mutation::{ExhaustionReason, GuardTarget, MutationHistory, MutationOutcome, PathMutationSchema, PathMutator},
-        JudgedSample, Sample,
+        CertifyFatal, CertifyOutcome, JudgeReject, JudgedSample, Sample, UnknownReason,
     },
     ir::SharedState,
+    log,
     smt::{Context, Model, Solver},
 };
 use rand::RngCore;
@@ -40,11 +41,39 @@ pub(super) fn solve_attempt<T, E>(
     }
 }
 
+pub(super) enum MutationMiss<E> {
+    Exhausted(E),
+    Rejected(JudgeReject),
+    Unknown(UnknownReason),
+}
+
+/// 拒绝一个见证或求解未决都不能关闭整个变异目标。
+pub(super) fn solve_mutation<T, E>(
+    limit: Duration,
+    solve: impl FnOnce() -> Result<Result<T, MutationMiss<E>>, ExecError>,
+) -> Attempt<T, E> {
+    match solve_attempt(limit, solve) {
+        Attempt::Generated(value) => Attempt::Generated(value),
+        Attempt::Stopped => Attempt::Stopped,
+        Attempt::Deferred => Attempt::Deferred,
+        Attempt::ProvenExhausted(MutationMiss::Exhausted(reason)) => Attempt::ProvenExhausted(reason),
+        Attempt::ProvenExhausted(MutationMiss::Rejected(reason)) => {
+            isla_lib::log!(isla_lib::log::SYM_EXEC, &format!("变异见证被拒绝 {reason:?}"));
+            Attempt::Deferred
+        }
+        Attempt::ProvenExhausted(MutationMiss::Unknown(reason)) => {
+            isla_lib::log!(isla_lib::log::SYM_EXEC, &format!("变异认证未决 {reason:?}"));
+            Attempt::Deferred
+        }
+    }
+}
+
 pub(super) type PathKey<'a> = (&'a str, u64);
 pub(super) type SchemaSlot<B> = OnceLock<Arc<PathMutationSchema<B>>>;
 
 /// 所有生产者共用路径历史表与静态变异骨架。热槽按 LRU 复用求解器，不再为跨路径跳转创建临时 Context。
 pub(super) struct HotMutators<'a, 'ctx, 'ir, B: BV> {
+    pub(super) isa: Option<&'a dyn crate::isarch::isa::Isa>,
     histories: &'ctx BTreeMap<PathKey<'a>, MutationHistory>,
     schemas: &'ctx BTreeMap<PathKey<'a>, SchemaSlot<B>>,
     mutators: BTreeMap<PathKey<'a>, SolverMutator<'a, 'ctx, 'ir, B>>,
@@ -73,6 +102,7 @@ impl<'a, 'ctx, 'ir, B: BV> HotMutators<'a, 'ctx, 'ir, B> {
     ) -> Self {
         assert!(capacity > 0, "热槽容量必须大于 0");
         Self {
+            isa: None,
             histories,
             schemas,
             mutators: BTreeMap::new(),
@@ -107,7 +137,11 @@ impl<'a, 'ctx, 'ir, B: BV> HotMutators<'a, 'ctx, 'ir, B> {
             }
             let history = self.histories[&key].clone();
             let schema_slot = &self.schemas[&key];
-            self.mutators.insert(key, create(history, schema_slot));
+            let mut mutator = create(history, schema_slot);
+            if self.isa.is_some() {
+                mutator.isa = self.isa;
+            }
+            self.mutators.insert(key, mutator);
             self.order.push_back(key);
             #[cfg(test)]
             {
@@ -143,6 +177,7 @@ impl<'a, 'ctx, 'ir, B: BV> HotMutators<'a, 'ctx, 'ir, B> {
 
 pub struct SolverMutator<'a, 'ctx, 'ir, B: BV> {
     pub path: &'a ResidentPath<B>,
+    isa: Option<&'a dyn crate::isarch::isa::Isa>,
     facts: Option<&'a FastFacts>,
     shared: &'a SharedState<'ir, B>,
     target: &'a dyn Target<B>,
@@ -160,11 +195,13 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         shared: &'a SharedState<'ir, B>,
         target: &'a dyn Target<B>,
     ) -> Self {
-        let solver = Solver::from_checkpoint(context, path.checkpoint.clone());
+        let mut solver = Solver::from_checkpoint(context, path.checkpoint.clone());
+        crate::isarch::samples::bind_payload(&path.path, target, &mut solver);
         let schema = schema_slot.get_or_init(|| Arc::new(PathMutationSchema::new(&path.path, &solver, &path.records)));
         let mutator = PathMutator::from_schema(Arc::clone(schema), &solver, history);
         Self {
             path,
+            isa: target.sample_isa(),
             facts,
             shared,
             target,
@@ -188,12 +225,12 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         Ok(())
     }
 
-    fn certify_in_place(
+    fn certify_in_place<E>(
         &self,
         solver: &mut Solver<'ctx, B>,
         sample: Sample,
         guard_vector: String,
-    ) -> Result<JudgedSample, ExecError> {
+    ) -> Result<Result<JudgedSample, MutationMiss<E>>, ExecError> {
         let shadow = sample.shadow.clone();
         let consume = |s: &mut Sample, model: &mut Model<B>| {
             s.clause_id.clone_from(&self.path.clause_id);
@@ -201,23 +238,30 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
             s.isa_state = crate::isarch::samples::isa_state(self.target, s, model, self.shared)?;
             Ok(())
         };
-        if let Some(facts) = self.facts {
-            self.path.path.certify_materialized(
-                solver,
-                self.shared,
-                sample,
-                guard_vector,
-                &self.path.records,
-                self.path.signature,
-                facts,
-                consume,
-            )
-        } else {
-            Ok(self
-                .path
-                .path
-                .judge(solver, self.shared, &sample, &self.path.records, self.path.signature, consume)?
-                .expect("原地生成的样本必须被当前路径接纳"))
+        if self.isa.is_some_and(|isa| !isa.layout_allowed(&sample)) {
+            return Ok(Err(MutationMiss::Rejected(JudgeReject::UninstallableLayout)));
+        }
+        // 快档直接返回给定样本。认证前扩展安装字节，导出时保留原始实际访问足迹。
+        let input = super::classifier::installed_input(&sample, self.isa);
+        match self.path.path.certify_materialized_typed(
+            solver,
+            self.shared,
+            input,
+            guard_vector,
+            &self.path.records,
+            self.path.signature,
+            self.facts,
+            consume,
+        ) {
+            Ok(CertifyOutcome::Accepted(mut row)) => {
+                row.sample.pre_memory = sample.pre_memory;
+                Ok(Ok(row))
+            }
+            Err(CertifyFatal::Internal(error)) => Err(error),
+            Err(CertifyFatal::Stopped) => Err(ExecError::ProgramStopped),
+            Err(CertifyFatal::InvalidCorpus(_)) => unreachable!("原地认证不读取外部语料"),
+            Ok(CertifyOutcome::Rejected(reason)) => Ok(Err(MutationMiss::Rejected(reason))),
+            Ok(CertifyOutcome::Unknown(reason)) => Ok(Err(MutationMiss::Unknown(reason))),
         }
     }
 
@@ -238,7 +282,7 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         parent: &Sample,
         record: &Value,
         rng: &mut ChaCha8Rng,
-    ) -> Result<Result<(Sample, JudgedSample), ExhaustionReason>, ExecError> {
+    ) -> Result<Result<(Sample, JudgedSample), MutationMiss<ExhaustionReason>>, ExecError> {
         let identity: ClassIdentity = serde_json::from_value(record["target_identity"].clone()).unwrap();
         assert_eq!(identity.path_key(), (self.path.clause_id.as_str(), self.path.signature));
         assert_eq!(parent.clause_id, identity.clause_id);
@@ -259,13 +303,14 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         }
         let changed = match outcome? {
             MutationOutcome::Mutated(changed) => changed,
-            MutationOutcome::Exhausted(reason) => return Ok(Err(reason)),
+            MutationOutcome::Exhausted(reason) => return Ok(Err(MutationMiss::Exhausted(reason))),
         };
         *self.changes.borrow_mut() = changed.changes;
         let mut sample = changed.sample;
         sample.sample_id = record["sample_id"].as_u64().unwrap();
-        let judged = self.certify_in_place(&mut solver, sample.clone(), identity.guard_vector)?;
-        Ok(Ok((judged.sample.clone(), judged)))
+        Ok(self
+            .certify_in_place(&mut solver, sample, identity.guard_vector)?
+            .map(|judged| (judged.sample.clone(), judged)))
     }
 
     pub(super) fn generate_cross_path(
@@ -279,7 +324,7 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
     ) -> Attempt<(Sample, ClassIdentity, JudgedSample), ()> {
         let mut solver = self.solver.borrow_mut();
         let mut mutator = self.mutator.borrow_mut();
-        solve_attempt(smt_timeout, || {
+        solve_mutation(smt_timeout, || {
             let changed = mutator.generate_cross_path_with_model(
                 &self.path.path,
                 &mut solver,
@@ -293,12 +338,15 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
                 eprintln!("[FUZZ_SOLVER_PROFILE] {}", serde_json::to_string(&mutator.profile).unwrap());
             }
             let Some(changed) = changed else {
-                return Ok(Err(()));
+                return Ok(Err(MutationMiss::Exhausted(())));
             };
             *self.changes.borrow_mut() = changed.changes;
             let mut sample = changed.sample;
             sample.sample_id = sample_id;
-            let judged = self.certify_in_place(&mut solver, sample, changed.guard_vector.clone())?;
+            let judged = match self.certify_in_place(&mut solver, sample, changed.guard_vector.clone())? {
+                Ok(row) => row,
+                Err(reason) => return Ok(Err(reason)),
+            };
             let realized = ClassIdentity {
                 scenario_config_id: scenario.to_owned(),
                 clause_id: self.path.clause_id.clone(),

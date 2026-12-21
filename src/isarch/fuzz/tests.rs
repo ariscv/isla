@@ -262,7 +262,7 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
     let facts = [FastFacts::analyze(&path, &mut solver, &[]).unwrap()];
     assert!(!facts[0].is_complete());
     let paths = [ResidentPath {
-        coverage: Default::default(),
+        coverage: crate::isarch::resident::ClauseCoverage::complete(1),
         clause_id: String::new(),
         signature: 123,
         checkpoint: checkpoint(&mut solver),
@@ -352,7 +352,7 @@ fn 快档与认证档跨批次绑定确定的后态并逐路径释放求解器()
     assert!(facts.is_complete());
     let facts = [facts];
     let paths = [ResidentPath {
-        coverage: Default::default(),
+        coverage: crate::isarch::resident::ClauseCoverage::complete(1),
         clause_id: String::new(),
         signature: 123,
         checkpoint: checkpoint(&mut solver),
@@ -396,7 +396,7 @@ fn check_duplicate_paths(
     // 两条路径都接纳此输入。第二次判定必须在第一个求解器释放后进行。
     let [first] = paths;
     let second = ResidentPath {
-        coverage: Default::default(),
+        coverage: crate::isarch::resident::ClauseCoverage::complete(2),
         clause_id: first.clause_id.clone(),
         signature: 124,
         checkpoint: first.checkpoint.clone(),
@@ -1140,14 +1140,8 @@ fn target_scope_cli_parsing_prefix_matching_and_fail_fast_validation() {
     }
 
     // 1. 缺省为空：全部子句均在被测范围内。
-    let base_args = [
-        "--fuzz-mode",
-        "campaign",
-        "--fuzz-scenario",
-        "scope-cli",
-        "--fuzz-output",
-        "/tmp/target-scope-cli-test",
-    ];
+    let base_args =
+        ["--fuzz-mode", "campaign", "--fuzz-scenario", "scope-cli", "--fuzz-output", "/tmp/target-scope-cli-test"];
     let parsed_default = Options::parse(&opts.parse(&base_args).unwrap()).unwrap();
     assert!(parsed_default.target_scope.is_empty());
     assert!(parsed_default.target_scope.matches_clause("zLOAD"));

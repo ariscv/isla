@@ -200,6 +200,31 @@ impl SampleSession {
 }
 
 /// 从真实完成检查点导出，现场帧和缓存使用同一守卫枚举器。
+/// 具体样本的生成器独占此求解器，驻留检查点保留模型自身的所有位置约束。
+pub(super) fn bind_payload<B: BV>(path: &SamplePath<B>, target: &dyn Target<B>, solver: &mut Solver<B>) {
+    if let Some(entry) = target.instruction_entry_registers() {
+        if let (Some(pc), Some(Val::Symbolic(symbol))) = (entry.payload_addr, path.pre.get(entry.pc)) {
+            let width = solver.length(*symbol).expect("入口地址必须为位向量");
+            solver.assert_eq(isla_lib::smt::smtlib::Exp::Var(*symbol), isla_lib::smt::smtlib::bits64(pc, width));
+        }
+    }
+}
+
+pub(super) fn bind_export<B: BV>(
+    path: &SamplePath<B>,
+    target: &dyn Target<B>,
+    solver: &mut Solver<B>,
+) -> Result<bool, ExecError> {
+    bind_payload(path, target, solver);
+    solver.check_sat(SourceLoc::unknown()).is_sat()
+}
+
+pub enum CachedExport {
+    NotEnumerated,
+    SlotUnsat,
+    Enumerated(serde_json::Value),
+}
+
 pub fn export_cached_path<B: BV>(
     path: &super::resident::ResidentPath<B>,
     solver: &mut Solver<B>,
@@ -209,7 +234,7 @@ pub fn export_cached_path<B: BV>(
     writer: Option<&SampleOutputs>,
     checker: Option<&SampleChecker>,
     witness_seed: Option<u64>,
-) -> Result<Option<serde_json::Value>, ExecError> {
+) -> Result<CachedExport, ExecError> {
     use isla_lib::executor::{MergeEnumeration, TaskState};
     if let Some(checker) = checker {
         checker.check_path_with_judge(&path.path, solver, shared, path.signature, &path.records, |sample, model| {
@@ -217,7 +242,10 @@ pub fn export_cached_path<B: BV>(
             Ok(())
         })?;
     }
-    let Some(writer) = writer else { return Ok(None) };
+    let Some(writer) = writer else { return Ok(CachedExport::NotEnumerated) };
+    if !bind_export(&path.path, target, solver)? {
+        return Ok(CachedExport::SlotUnsat);
+    }
     let output_path = writer.start_path(path.signature);
     let complete = |class, metadata: &serde_json::Value| {
         writer.finish_class(output_path, Some(class), metadata);
@@ -253,8 +281,12 @@ pub fn export_cached_path<B: BV>(
     )?;
     // 关闭枚举时只输出每条缓存路径的一个模型。judge 已使用上方的原路径约束。
     if enumeration.is_none() && writer.stop_reason().is_none() {
-        let mut sample =
-            concretize_path_sample(&path.path, solver, shared, target, "merge", path.signature, witness_seed)?;
+        let Some(mut sample) =
+            concretize_path_sample(&path.path, solver, shared, target, "merge", path.signature, witness_seed)?
+        else {
+            writer.finish_path(output_path, false);
+            return Ok(CachedExport::SlotUnsat);
+        };
         sample.clause_id.clone_from(&path.clause_id);
         let accepted = writer.append(output_path, 0, &[], sample);
         if writer.grouped() && accepted {
@@ -267,7 +299,7 @@ pub fn export_cached_path<B: BV>(
     }
     writer
         .finish_path(output_path, enumeration.as_ref().is_some_and(|value| value["path_truncated"].as_bool().unwrap()));
-    Ok(enumeration)
+    Ok(enumeration.map_or(CachedExport::NotEnumerated, CachedExport::Enumerated))
 }
 
 /// 未枚举时，现场终态和缓存路径都只具体化一个代表。
@@ -279,16 +311,18 @@ pub(super) fn concretize_path_sample<B: BV>(
     mode: &str,
     signature: u64,
     witness_seed: Option<u64>,
-) -> Result<Sample, ExecError> {
+) -> Result<Option<Sample>, ExecError> {
     let concretize = |solver: &mut Solver<B>, seed| {
-        assert!(solver.check_sat(SourceLoc::unknown()).is_sat()?, "完成路径必须可满足");
+        if !solver.check_sat(SourceLoc::unknown()).is_sat()? {
+            return Ok(None);
+        }
         if let Some(seed) = seed {
             solver.fill_unassigned_witness(seed)?;
         }
         let mut model = Model::new(solver);
         let mut sample = path.materialize(&mut model, shared, mode, signature, None)?;
         sample.isa_state = isa_state(target, &sample, &mut model, shared)?;
-        Ok(sample)
+        Ok(Some(sample))
     };
     if let Some(seed) = witness_seed {
         let seed = sample_witness_seed(seed, signature, 0, 0);

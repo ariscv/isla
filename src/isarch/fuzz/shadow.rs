@@ -10,7 +10,7 @@ pub(super) use chain::prove_chain;
 #[cfg(test)]
 pub(super) use chain::prove_chain_with_context;
 pub(super) use chain::prove_chain_with_steps_and_context;
-pub use chain::ChainMetrics;
+pub use chain::{ChainMetrics, ChainQuery};
 use isla_lib::{
     bitvector::{b64::B64, BV},
     executor::samples::{Sample, SamplePath, ShadowSpec, Terminal},
@@ -372,15 +372,20 @@ fn top_ctor_name<B: BV>(val: &Val<B>, decode_name: &impl Fn(Name) -> String) -> 
 }
 
 fn val_can_retire<B: BV>(val: &Val<B>, decode_name: &impl Fn(Name) -> String, isa: &dyn Isa) -> bool {
-    match val {
-        Val::Unit | Val::Bool(true) | Val::Symbolic(_) => true,
-        Val::Ctor(name, _) => isa.outcome_ctor_can_retire(&decode_name(*name)),
-        Val::Guarded(_, pair) => val_can_retire(&pair.0, decode_name, isa) || val_can_retire(&pair.1, decode_name, isa),
-        Val::SymbolicCtor(_, choices) => {
-            choices.iter().any(|(name, _)| isa.outcome_ctor_can_retire(&decode_name(*name)))
+    let mut pending = vec![val];
+    while let Some(value) = pending.pop() {
+        match value {
+            Val::Guarded(_, pair) => pending.extend([&pair.1, &pair.0]),
+            Val::Ctor(name, _) if !isa.outcome_ctor_can_retire(&decode_name(*name)) => (),
+            Val::SymbolicCtor(_, choices)
+                if !choices.keys().any(|name| isa.outcome_ctor_can_retire(&decode_name(*name))) =>
+            {
+                ()
+            }
+            _ => return true,
         }
-        _ => true,
     }
+    false
 }
 
 fn encoding_bit_width<B: BV>(val: Option<&Val<B>>, types: &HashMap<Sym, Ty>) -> Option<u32> {
@@ -1622,7 +1627,7 @@ pub struct ShadowCatalog<B: BV = B64> {
     pub signatures: Vec<ClauseIoSignature>,
     pub(super) chain_candidates: Vec<usize>,
     chain_profiles: Vec<chain::ChainStepProfile>,
-    encoding_masks: Vec<Option<chain::EncodingMask>>,
+    pub(super) by_clause: BTreeMap<String, Vec<usize>>,
     by_key: BTreeMap<(String, u64), usize>,
     cluster_index: BTreeMap<SemanticClusterKey, BTreeMap<String, Vec<usize>>>,
     encoding_checkpoints: Vec<Option<Checkpoint<B>>>,
@@ -1645,8 +1650,8 @@ impl<B: BV> ShadowCatalog<B> {
             signatures: Vec::new(),
             chain_candidates: Vec::new(),
             chain_profiles: Vec::new(),
-            encoding_masks: Vec::new(),
             by_key: BTreeMap::new(),
+            by_clause: BTreeMap::new(),
             cluster_index: BTreeMap::new(),
             encoding_checkpoints: Vec::new(),
             encoding_cache: Mutex::new(HashMap::new()),
@@ -1658,10 +1663,12 @@ impl<B: BV> ShadowCatalog<B> {
         let signatures = analyze_paths(paths, shared, threads, isa);
         let analyze_ms = t_start.elapsed().as_millis();
         let mut by_key = BTreeMap::new();
+        let mut by_clause = BTreeMap::<String, Vec<usize>>::new();
         let mut cluster_index = BTreeMap::<SemanticClusterKey, BTreeMap<String, Vec<usize>>>::new();
         let mut candidates = 0;
         let mut needs_encoding = vec![false; signatures.len()];
         for (index, sig) in signatures.iter().enumerate() {
+            by_clause.entry(sig.clause_id.clone()).or_default().push(sig.path_index);
             by_key.insert((sig.clause_id.clone(), sig.path_signature), index);
             if sig.is_normal_terminal && sig.encoding_bits.is_some_and(|w| isa.is_valid_shadow_encoding_width(w)) {
                 needs_encoding[index] = true;
@@ -1743,7 +1750,6 @@ impl<B: BV> ShadowCatalog<B> {
         }
         let chain_profiles: Vec<chain::ChainStepProfile> =
             paths.iter().map(|path| chain::ChainStepProfile::new(path, shared, isa)).collect();
-        let encoding_masks: Vec<Option<chain::EncodingMask>> = paths.iter().map(chain::extract_encoding_mask).collect();
         let chain_candidates: Vec<usize> = signatures
             .iter()
             .enumerate()
@@ -1759,8 +1765,8 @@ impl<B: BV> ShadowCatalog<B> {
             signatures,
             chain_candidates,
             chain_profiles,
-            encoding_masks,
             by_key,
+            by_clause,
             cluster_index,
             encoding_checkpoints,
             encoding_cache: Mutex::new(HashMap::new()),

@@ -3,8 +3,8 @@ use super::target::Target;
 use isla_lib::bitvector::BV;
 use isla_lib::executor::samples::{profile, SampleChecker, SamplePath};
 use isla_lib::executor::MergeHistory;
-use isla_lib::ir::SharedState;
-use isla_lib::smt::{Checkpoint, Config, Context, Solver};
+use isla_lib::ir::{Name, SharedState, Val};
+use isla_lib::smt::{smtlib::Exp, Checkpoint, Config, Context, Solver, Sym};
 use isla_lib::timing::thread_cpu_time;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -17,9 +17,44 @@ use std::time::Instant;
 #[path = "resident_fast.rs"]
 mod fast;
 
+/// 未声明位置语义的旧缓存仅可按原入口解释。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PathPositionSemantics {
+    #[default]
+    EntryOnly,
+    Fixed {
+        pc: u64,
+    },
+    Independent,
+}
+
+/// 子句的编码探索范围独立于每条路径的检查点，空编码域也占一项。
+#[derive(Clone)]
+pub struct ClausePositionCoverage<B: BV> {
+    pub coverage: ClauseCoverage,
+    pub entry: BTreeMap<String, isla_lib::ir::Val<B>>,
+}
+
+impl<B: BV> ClausePositionCoverage<B> {
+    pub(super) fn position_matches(&self, position: PathPositionSemantics, pc: u64, name: &str) -> bool {
+        match position {
+            PathPositionSemantics::Independent => true,
+            PathPositionSemantics::Fixed { pc: original } => original == pc,
+            PathPositionSemantics::EntryOnly => {
+                matches!(self.entry.get(name),Some(isla_lib::ir::Val::Bits(value)) if value.lower_u64()==pc)
+            }
+        }
+    }
+}
+
 /// 与每条路径一起搬移，合并多个缓存时不能借用首个子句的完整性。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClauseCoverage {
+    /// 早期空子句可能丢失过滤和探索限制。缺少版本的记录不能证明空域。
+    #[serde(default)]
+    pub proof_version: u32,
+    #[serde(default)]
+    pub position: PathPositionSemantics,
     pub complete: bool,
     pub filtered: bool,
     pub source_matches: bool,
@@ -28,12 +63,26 @@ pub struct ClauseCoverage {
 }
 
 impl ClauseCoverage {
+    const PROOF_VERSION: u32 = 1;
+
     pub fn complete(path_count: usize) -> Self {
-        Self { complete: true, filtered: false, source_matches: true, path_count, entry_events: 0 }
+        Self {
+            proof_version: Self::PROOF_VERSION,
+            position: PathPositionSemantics::EntryOnly,
+            complete: true,
+            filtered: false,
+            source_matches: true,
+            path_count,
+            entry_events: 0,
+        }
     }
 
     pub fn permits(self, count: usize) -> bool {
-        self.complete && !self.filtered && self.source_matches && count != 0 && self.path_count == count
+        self.complete
+            && !self.filtered
+            && self.source_matches
+            && self.path_count == count
+            && (count != 0 || self.proof_version == Self::PROOF_VERSION)
     }
 }
 
@@ -46,6 +95,191 @@ pub struct ResidentPath<B: BV> {
     pub records: MergeHistory<B>,
     pub signature: u64,
     pub pure_definitions: Vec<(u32, u32)>,
+}
+
+pub(super) type FieldConditions = BTreeMap<String, BTreeMap<Vec<Name>, Exp<Sym>>>;
+
+/// 访问检查和见证复核共用从根到叶的字段路径。非结构体寄存器用空路径表示整值。
+pub(super) fn register_fields<B: BV>(value: &Val<B>) -> impl Iterator<Item = (Vec<Name>, &Val<B>)> {
+    let mut pending = vec![(Vec::new(), value)];
+    std::iter::from_fn(move || {
+        while let Some((path, value)) = pending.pop() {
+            let Val::Struct(fields) = value else { return Some((path, value)) };
+            for (field, child) in fields {
+                let mut nested = path.clone();
+                nested.push(*field);
+                pending.push((nested, child));
+            }
+        }
+        None
+    })
+}
+
+impl<B: BV> ResidentPath<B> {
+    /// 返回覆盖前读取的条件，以及写回时各叶字段仍保留入口值的条件。
+    pub(super) fn register_access_conditions(
+        &self,
+        shared: &SharedState<B>,
+        names: &std::collections::BTreeSet<String>,
+    ) -> (Exp<Sym>, FieldConditions) {
+        use isla_lib::{
+            smt::{smtlib::Def, Accessor, Event},
+            zencode,
+        };
+        let mut partial = FieldConditions::new();
+        if names.is_empty() {
+            return (Exp::Bool(false), partial);
+        }
+        let mut written = FieldConditions::new();
+        let mut conflict = Exp::Bool(false);
+        let mut traced = BTreeMap::<String, Vec<_>>::new();
+        let covered = |writes: &BTreeMap<Vec<Name>, Exp<Sym>>, path: &[Name]| {
+            (0..=path.len())
+                .filter_map(|len| writes.get(&path[..len]))
+                .fold(Exp::Bool(false), |acc, guard| Exp::Or(Box::new(acc), Box::new(guard.clone())).eval())
+        };
+        let trace = self.checkpoint.trace();
+        let events = trace.iter().flat_map(|t| t.events_with_guards_rev()).collect::<Vec<_>>();
+        if self.coverage.entry_events > events.len() {
+            return (Exp::Bool(true), partial);
+        }
+        for &(event, guard) in events.iter().rev().skip(self.coverage.entry_events) {
+            let (id, fields, write) = match event {
+                Event::WriteReg(id, fields, _) => (id, fields, true),
+                Event::ReadReg(id, fields, _) | Event::AssumeReg(id, fields, _) => (id, fields, false),
+                _ => continue,
+            };
+            let name = zencode::decode(shared.symtab.to_str(*id));
+            if !names.contains(&name) {
+                continue;
+            }
+            let active = guard.cloned().unwrap_or(Exp::Bool(true));
+            let writes = written.entry(name.clone()).or_default();
+            let mut path: Vec<_> = fields.iter().map(|Accessor::Field(field)| *field).collect();
+            if write {
+                let guard = writes.entry(path).or_insert(Exp::Bool(false));
+                *guard = Exp::Or(Box::new(std::mem::replace(guard, Exp::Bool(false))), Box::new(active)).eval();
+            } else {
+                // 执行器按从内到外的次序记录读字段，写字段则从根开始。只有祖先或同一字段的写能覆盖读。
+                path.reverse();
+                let read = Exp::And(Box::new(active), Box::new(Exp::Not(Box::new(covered(writes, &path)))));
+                conflict = Exp::Or(Box::new(conflict), Box::new(read)).eval();
+                traced.entry(name).or_default().push(path);
+            }
+        }
+        // 读事件只解释该字段及其子树。兄弟字段即使共用一个符号，也要独立追溯。
+        let mut untraced = Default::default();
+        for name in names {
+            let entry = self.path.pre.get(name);
+            let writes = written.get(name).filter(|writes| writes.keys().any(|path| !path.is_empty()));
+            if writes.is_some() && !matches!(entry, Some(Val::Struct(_))) {
+                return (Exp::Bool(true), partial);
+            }
+            let Some(entry) = entry else { continue };
+            let reads = traced.get(name);
+            let post: BTreeMap<_, _> = match self.path.register_write_guards.get(name) {
+                None | Some(Exp::Bool(false)) => BTreeMap::new(),
+                Some(_) => self.path.post.get(name).into_iter().flat_map(register_fields).collect(),
+            };
+            for (path, value) in register_fields(entry) {
+                if !reads.is_some_and(|reads| reads.iter().any(|read| path.starts_with(read))) {
+                    value.collect_symbolic_variables(&mut untraced);
+                }
+                // 整寄存器写也可能原样带回入口符号。跳过这类依赖时，见证必须沿用原步骤的表达式。
+                if post.get(&path) == Some(&value) && value.is_symbolic() {
+                    partial.entry(name.clone()).or_default().insert(path, Exp::Bool(true));
+                } else if let Some(writes) = writes {
+                    let uncovered = Exp::Not(Box::new(covered(writes, &path))).eval();
+                    partial.entry(name.clone()).or_default().insert(path, uncovered);
+                }
+            }
+        }
+        if untraced.is_empty() {
+            return (conflict, partial);
+        }
+        // 部分检查点仅保存 SMT 定义。无读事件时还须追溯访存和路径可达性，单纯保留原值不算读取。
+        let mut used = self.path.result.symbolic_variables();
+        for (name, value) in &self.path.post {
+            // 只收集发生变化的字段。写 A 后原样保留的 B 不是计算依赖。
+            let mut pending = vec![(self.path.pre.get(name), value)];
+            while let Some((before, after)) = pending.pop() {
+                if before == Some(after) {
+                    continue;
+                }
+                if let (Some(Val::Struct(old)), Val::Struct(new)) = (before, after) {
+                    pending.extend(new.iter().map(|(field, child)| (old.get(field), child)));
+                } else {
+                    after.collect_symbolic_variables(&mut used);
+                }
+            }
+        }
+        for event in &self.path.memory {
+            event.collect_memory_symbolic_variables(&mut used);
+        }
+        for guard in self.path.register_write_guards.values().chain(self.path.memory_guards.values()) {
+            guard.collect_variables(&mut used);
+        }
+        // 逆序扫描保证先看到使用点，再沿定义回溯到入口符号。
+        for (event, guard) in events {
+            match event {
+                Event::Smt(Def::Assert(exp), ..) => {
+                    exp.collect_variables(&mut used);
+                    if let Some(guard) = guard {
+                        guard.collect_variables(&mut used);
+                    }
+                }
+                Event::Smt(Def::DefineConst(sym, exp), ..) if used.contains(sym) => exp.collect_variables(&mut used),
+                _ => (),
+            }
+        }
+        if !untraced.is_disjoint(&used) {
+            return (Exp::Bool(true), partial);
+        }
+        (conflict, partial)
+    }
+
+    pub(super) fn pc_independent(&self, shared: &SharedState<B>, isa: &dyn super::isa::Isa) -> bool {
+        use isla_lib::{
+            smt::{smtlib::Exp, Event},
+            zencode,
+        };
+        let path = &self.path;
+        let decode = |name| zencode::decode(shared.symtab.to_str(name));
+        let mut reads_pc = false;
+        let has_trace = if let Some(trace) = self.checkpoint.trace() {
+            let events: Vec<_> = trace.events_with_guards_rev().collect();
+            if self.coverage.entry_events <= events.len() {
+                for (event, _) in events.into_iter().rev() {
+                    if let Event::ReadReg(name, ..) | Event::AssumeReg(name, ..) = event {
+                        if isa.is_program_counter_register(&decode(*name)) {
+                            reads_pc = true;
+                            break;
+                        }
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let reg_traced = |name: &str| {
+            shared.symtab.get(&zencode::encode(name)).is_some_and(|n| !shared.untraced_registers.contains(&n))
+        };
+        let guard_inactive = |name: &str| matches!(path.register_write_guards.get(name), None | Some(Exp::Bool(false)));
+        let pc_preserved = isa.chain_entry_registers().is_some_and(|(pc_name, next_name)| {
+            reg_traced(pc_name)
+                && reg_traced(next_name)
+                && path.pre.get(pc_name).is_some()
+                && path.post.get(pc_name) == path.pre.get(pc_name)
+                && guard_inactive(pc_name)
+                && path.pre.get(next_name).is_some()
+                && path.post.get(next_name) == path.pre.get(next_name)
+                && guard_inactive(next_name)
+        });
+        has_trace && !reads_pc && pc_preserved
+    }
 }
 
 fn thread_cpu_seconds() -> f64 {

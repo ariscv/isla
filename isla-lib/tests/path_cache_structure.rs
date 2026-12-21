@@ -128,7 +128,7 @@ fn fixture() -> (Vec<Segment<B64>>, Vec<CachedPath<B64>>, SharedState<'static, B
             checkpoint,
             path: path.into(),
             records: vec![record],
-            facts: Facts { guard_unique: true, post_unique: true, simple_pre: false },
+            facts: Facts { proof_version: Some(2), guard_unique: true, post_unique: true, simple_pre: false },
         }],
         shared,
     )

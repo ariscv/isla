@@ -1,10 +1,12 @@
 //! 快档只使用当前路径的静态充分条件，不读取历史证明或输入期望。
+use super::super::program_control;
 use super::*;
 use crate::smt::smtlib::Def;
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 #[derive(Clone, Serialize)]
 pub struct FastFacts {
+    proof_version: Option<u32>,
     pub(super) guard_unique: bool,
     pub(super) post_unique: bool,
     simple_pre: bool,
@@ -29,105 +31,140 @@ fn implies(a: Exp<Sym>, b: Exp<Sym>) -> Exp<Sym> {
 }
 
 impl<B: BV> Dependencies<'_, '_, B> {
-    fn symbol(&mut self, symbol: Sym) -> Exp<Sym> {
-        if self.inputs.contains(&symbol) {
-            return Exp::Bool(true);
-        }
-        if let Some(found) = self.cache.get(&symbol) {
-            return found.clone();
-        }
-        // 读取绑定与原定义可能相互引用；循环不构成充分证明，保留认证查询。
-        if !self.visiting.insert(symbol) {
-            return Exp::Bool(false);
-        }
-        let mut determined =
-            self.definitions.get(&symbol).cloned().map(|exp| self.exp(&exp)).unwrap_or(Exp::Bool(false));
-        for (address, commit) in self.reads.get(&symbol).cloned().unwrap_or_default() {
-            let condition = and(self.exp(&commit), and(commit.clone(), self.exp(&address)));
-            determined = Exp::Or(Box::new(determined), Box::new(condition)).eval();
-        }
-        self.visiting.remove(&symbol);
-        // 多个后继可共享同一项条件证明。给复合式命名，避免克隆已展开的整棵树。
-        let determined = match determined {
-            Exp::Bool(_) | Exp::Var(_) => determined,
-            condition => Exp::Var(self.solver.define_const(condition, SourceLoc::unknown())),
-        };
-        self.cache.insert(symbol, determined.clone());
-        determined
-    }
-
-    fn exp(&mut self, exp: &Exp<Sym>) -> Exp<Sym> {
-        match exp {
-            Exp::Var(symbol) => self.symbol(*symbol),
-            Exp::Ite(condition, yes, no) => {
-                let arms = Exp::Ite(condition.clone(), Box::new(self.exp(yes)), Box::new(self.exp(no))).eval();
-                and(self.exp(condition), arms)
+    fn symbol(&mut self, root: Sym) -> Result<Exp<Sym>, ExecError> {
+        // 定义按后序处理。回边在当前证明中按未确定处理，不沿定义链递归。
+        let mut pending = vec![(root, false)];
+        while let Some((symbol, finish)) = pending.pop() {
+            if program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
             }
-            Exp::And(a, b) => and(self.exp(a), implies((**a).clone(), self.exp(b))),
-            Exp::Or(a, b) => and(self.exp(a), implies(Exp::Not(a.clone()), self.exp(b))),
-            _ => {
-                let mut unsupported = false;
-                exp.clone().modify(&mut |part| {
-                    // 未解释函数及浮点欠规定行为不能按普通纯函数放行。
-                    if matches!(
-                        part,
-                        Exp::App(..)
-                            | Exp::FPUnary(..)
-                            | Exp::FPBinary(..)
-                            | Exp::FPRoundingUnary(..)
-                            | Exp::FPRoundingBinary(..)
-                            | Exp::FPfma(..)
-                    ) {
-                        unsupported = true;
-                    }
-                });
-                if unsupported {
-                    return Exp::Bool(false);
+            if self.inputs.contains(&symbol) || self.cache.contains_key(&symbol) {
+                continue;
+            }
+            if !finish {
+                if !self.visiting.insert(symbol) {
+                    continue;
                 }
-                exp.variables()
+                pending.push((symbol, true));
+                for expr in self
+                    .definitions
+                    .get(&symbol)
                     .into_iter()
-                    .fold(Exp::Bool(true), |condition, symbol| and(condition, self.symbol(symbol)))
+                    .chain(self.reads.get(&symbol).into_iter().flatten().flat_map(|(a, c)| [a, c]))
+                {
+                    pending.extend(expr.variables().into_iter().map(|v| (v, false)));
+                }
+                continue;
             }
+            let mut proof =
+                self.definitions.get(&symbol).map(|e| self.resolved(e)).transpose()?.unwrap_or(Exp::Bool(false));
+            for (addr, commit) in self.reads.get(&symbol).into_iter().flatten() {
+                let condition = and(self.resolved(commit)?, and(commit.clone(), self.resolved(addr)?));
+                proof = Exp::Or(Box::new(proof), Box::new(condition)).eval();
+            }
+            self.visiting.remove(&symbol);
+            let proof = match proof {
+                Exp::Bool(_) | Exp::Var(_) => proof,
+                other => Exp::Var(self.solver.define_const(other, SourceLoc::unknown())),
+            };
+            self.cache.insert(symbol, proof);
+        }
+        Ok(self.known(root))
+    }
+
+    fn known(&self, symbol: Sym) -> Exp<Sym> {
+        if self.inputs.contains(&symbol) {
+            Exp::Bool(true)
+        } else {
+            self.cache.get(&symbol).cloned().unwrap_or(Exp::Bool(false))
         }
     }
 
-    fn value(&mut self, value: &Val<B>) -> Exp<Sym> {
-        match value {
-            Val::Struct(fields) => fields.values().fold(Exp::Bool(true), |a, v| and(a, self.value(v))),
-            Val::Ctor(_, value) => self.value(value),
-            Val::Vector(values) | Val::List(values) => {
-                values.iter().fold(Exp::Bool(true), |a, v| and(a, self.value(v)))
+    fn resolved(&self, exp: &Exp<Sym>) -> Result<Exp<Sym>, ExecError> {
+        exp.try_fold(|node, mut args| {
+            if program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
             }
-            Val::Guarded(guard, values) => {
-                let active = Exp::Ite(
-                    Box::new(Exp::Var(*guard)),
-                    Box::new(self.value(&values.0)),
-                    Box::new(self.value(&values.1)),
-                )
-                .eval();
-                and(self.symbol(*guard), active)
-            }
-            Val::SymbolicCtor(..) | Val::Poison => Exp::Bool(false),
-            _ => value.symbolic_variables().into_iter().fold(Exp::Bool(true), |a, symbol| and(a, self.symbol(symbol))),
-        }
+            Ok(match node {
+                Exp::Var(symbol) => self.known(*symbol),
+                Exp::Ite(condition, ..) => {
+                    let known = args.next().unwrap();
+                    let arms =
+                        Exp::Ite(condition.clone(), Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))
+                            .eval();
+                    and(known, arms)
+                }
+                Exp::And(a, _) => and(args.next().unwrap(), implies((**a).clone(), args.next().unwrap())),
+                Exp::Or(a, _) => and(args.next().unwrap(), implies(Exp::Not(a.clone()), args.next().unwrap())),
+                Exp::App(..)
+                | Exp::FPUnary(..)
+                | Exp::FPBinary(..)
+                | Exp::FPRoundingUnary(..)
+                | Exp::FPRoundingBinary(..)
+                | Exp::FPfma(..) => Exp::Bool(false),
+                _ => conjunction(args),
+            })
+        })
     }
-}
 
-fn simple<B: BV>(value: &Val<B>) -> bool {
-    match value {
-        Val::Guarded(..) | Val::SymBits { .. } | Val::VectorPrefix { .. } | Val::SymbolicCtor(..) | Val::Poison => {
-            false
+    fn exp(&mut self, exp: &Exp<Sym>) -> Result<Exp<Sym>, ExecError> {
+        for symbol in exp.variables() {
+            self.symbol(symbol)?;
         }
-        Val::Struct(fields) => fields.values().all(simple),
-        Val::Ctor(_, value) => simple(value),
-        Val::Vector(values) | Val::List(values) => values.iter().all(simple),
-        _ => true,
+        self.resolved(exp)
+    }
+
+    fn value(&mut self, value: &Val<B>) -> Result<Exp<Sym>, ExecError> {
+        crate::smt::smtlib::tree::try_fold(
+            value,
+            |v| v,
+            |v, pending| match v {
+                Val::Struct(fields) => fields.values().for_each(|v| pending.push(v)),
+                Val::Ctor(_, v) => pending.push(v),
+                Val::Vector(values) | Val::List(values) => values.iter().for_each(|v| pending.push(v)),
+                Val::Guarded(_, arms) | Val::StringConcat(arms) => {
+                    pending.push(&arms.1);
+                    pending.push(&arms.0);
+                }
+                _ => (),
+            },
+            |v, mut children| {
+                if program_control::stopping() {
+                    return Err(ExecError::ProgramStopped);
+                }
+                Ok(match v {
+                    Val::Struct(_) | Val::Ctor(..) | Val::Vector(_) | Val::List(_) | Val::StringConcat(_) => {
+                        conjunction(children)
+                    }
+                    Val::Guarded(g, _) => {
+                        let active = Exp::Ite(
+                            Box::new(Exp::Var(*g)),
+                            Box::new(children.next().unwrap()),
+                            Box::new(children.next().unwrap()),
+                        )
+                        .eval();
+                        let proof = and(self.symbol(*g)?, active);
+                        match proof {
+                            Exp::Bool(_) | Exp::Var(_) => proof,
+                            _ => Exp::Var(self.solver.define_const(proof, SourceLoc::unknown())),
+                        }
+                    }
+                    Val::SymbolicCtor(..) | Val::Poison => Exp::Bool(false),
+                    _ => v
+                        .symbolic_variables()
+                        .into_iter()
+                        .try_fold(Exp::Bool(true), |a, symbol| Ok::<_, ExecError>(and(a, self.symbol(symbol)?)))?,
+                })
+            },
+        )
     }
 }
 
 impl FastFacts {
+    /// 版本 2 同时证明已提交的数据、标签和访问足迹唯一。
+    pub const PROOF_VERSION: u32 = 2;
     pub fn is_complete(&self) -> bool {
-        self.guard_unique && self.post_unique && self.simple_pre
+        self.proof_version == Some(Self::PROOF_VERSION) && self.guard_unique && self.post_unique && self.simple_pre
     }
 
     pub fn analyze<B: BV>(
@@ -136,10 +173,13 @@ impl FastFacts {
         records: &[super::super::RegionMergeRecord<B>],
     ) -> Result<Self, ExecError> {
         assert_eq!(solver.transaction_depth(), 0);
-        if matches!(path.terminal, super::Terminal::ExecutionError { .. }) {
-            return Ok(Self { guard_unique: false, post_unique: false, simple_pre: false });
+        if program_control::stopping() {
+            return Err(ExecError::ProgramStopped);
         }
-        let simple_pre = path.pre.values().all(simple);
+        if matches!(path.terminal, super::Terminal::ExecutionError { .. }) {
+            return Ok(Self { proof_version: None, guard_unique: false, post_unique: false, simple_pre: false });
+        }
+
         let mut dependencies = Dependencies {
             solver,
             definitions: HashMap::new(),
@@ -149,16 +189,48 @@ impl FastFacts {
             visiting: HashSet::new(),
         };
         for event in dependencies.solver.trace().to_vec().into_iter().rev() {
+            if program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
             if let Event::Smt(Def::DefineConst(symbol, exp), ..) = event {
                 dependencies.definitions.insert(*symbol, exp.clone());
             }
         }
-        if simple_pre {
-            for value in path.pre.values() {
-                dependencies.inputs.extend(value.symbolic_variables());
+        let mut simple_pre = true;
+        let mut pending = path.pre.values().collect::<Vec<_>>();
+        while let Some(value) = pending.pop() {
+            if program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
+            match value {
+                Val::Guarded(..)
+                | Val::SymBits { .. }
+                | Val::VectorPrefix { .. }
+                | Val::SymbolicCtor(..)
+                | Val::Poison => {
+                    simple_pre = false;
+                    dependencies.inputs.clear();
+                    break;
+                }
+                Val::Struct(fields) => pending.extend(fields.values()),
+                Val::Ctor(_, value) => pending.push(value),
+                Val::Vector(values) | Val::List(values) => pending.extend(values),
+                Val::StringConcat(parts) => pending.extend([&parts.0, &parts.1]),
+                _ => value.collect_symbolic_variables(&mut dependencies.inputs),
             }
         }
         for (index, event) in path.memory.iter().enumerate() {
+            if program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
+            if let Event::ReadMem { address, tag_value: Some(Val::Symbolic(symbol)), .. } = event {
+                if dependencies.solver.length(*symbol) == Some(1) {
+                    dependencies.reads.entry(*symbol).or_default().push((
+                        smt_value(address, SourceLoc::unknown())?,
+                        path.memory_guards.get(&index).cloned().unwrap_or(Exp::Bool(true)),
+                    ));
+                }
+            }
             if let Event::ReadMem { address, value: Val::Symbolic(symbol), bytes, .. } = event {
                 // 只有整个读取值都被绑定时，才能把整个符号作为已知量。
                 if dependencies.solver.length(*symbol) == Some(8 * bytes) && *bytes > 0 {
@@ -170,41 +242,51 @@ impl FastFacts {
             }
         }
         let transaction = dependencies.solver.start_transaction();
-        let by_id = records.iter().map(|record| (record.record_id, record)).collect();
-        let mut contexts = std::collections::HashMap::new();
-        let mut visiting = std::collections::HashSet::new();
-        let mut guard_condition = Exp::Bool(true);
-        for record in records {
-            let context = super::super::merge_record::context(record, &by_id, &mut visiting, &mut contexts);
-            guard_condition = and(guard_condition, dependencies.exp(&and(context, Exp::Var(record.condition))));
-        }
-        let mut post_condition = dependencies.value(&path.result);
-        for value in path.post.values() {
-            post_condition = and(post_condition, dependencies.value(value));
-        }
-        for guard in path.register_write_guards.values() {
-            post_condition = and(post_condition, dependencies.exp(guard));
-        }
-        // 地址、活动条件、数据全部确定，便确定完整触碰范围与按事件顺序覆盖后的内存。
-        for (address, data, commit, _) in path.accesses() {
-            let active = and(dependencies.exp(&address), dependencies.exp(&data));
-            post_condition = and(post_condition, and(dependencies.exp(&commit), implies(commit, active)));
-        }
-        let solver = dependencies.solver;
-        let mut prove = |condition: Exp<Sym>| -> Result<bool, ExecError> {
-            match condition.eval() {
-                Exp::Bool(value) => Ok(value),
-                condition => match solver.check_sat_with(&Exp::Not(Box::new(condition)), SourceLoc::unknown()) {
-                    SmtResult::Unsat => Ok(true),
-                    SmtResult::Sat | SmtResult::Unproven(_) => Ok(false),
-                    SmtResult::Error(error) => Err(ExecError::Smt(error)),
-                },
+        let result = (|| {
+            let by_id = records.iter().map(|record| (record.record_id, record)).collect();
+            let mut contexts = std::collections::HashMap::new();
+            let mut visiting = std::collections::HashSet::new();
+            let mut guard_condition = Exp::Bool(true);
+            for record in records {
+                let context = super::super::merge_record::context(record, &by_id, &mut visiting, &mut contexts);
+                guard_condition = and(guard_condition, dependencies.exp(&and(context, Exp::Var(record.condition)))?);
             }
-        };
-        let result = prove(guard_condition).and_then(|guard_unique| {
-            prove(post_condition).map(|post_unique| Self { guard_unique, post_unique, simple_pre })
-        });
-        solver.rollback_transaction(transaction);
+            let mut post_condition = dependencies.value(&path.result)?;
+            for value in path.post.values() {
+                post_condition = and(post_condition, dependencies.value(value)?);
+            }
+            for guard in path.register_write_guards.values() {
+                post_condition = and(post_condition, dependencies.exp(guard)?);
+            }
+            // 地址、活动条件、数据全部确定，便确定完整触碰范围与按事件顺序覆盖后的内存。
+            for (address, data, commit, _) in path.accesses()?.into_iter().chain(path.tag_accesses()?) {
+                let active = and(dependencies.exp(&address)?, dependencies.exp(&data)?);
+                post_condition = and(post_condition, and(dependencies.exp(&commit)?, implies(commit, active)));
+            }
+            let solver = &mut *dependencies.solver;
+            let mut prove = |condition: Exp<Sym>| -> Result<bool, ExecError> {
+                if program_control::stopping() {
+                    return Err(ExecError::ProgramStopped);
+                }
+                match condition.eval() {
+                    Exp::Bool(value) => Ok(value),
+                    condition => match solver.check_sat_with(&Exp::Not(Box::new(condition)), SourceLoc::unknown()) {
+                        SmtResult::Unsat => Ok(true),
+                        SmtResult::Sat | SmtResult::Unproven(_) => Ok(false),
+                        SmtResult::Error(error) => Err(ExecError::Smt(error)),
+                    },
+                }
+            };
+            prove(guard_condition).and_then(|guard_unique| {
+                prove(post_condition).map(|post_unique| Self {
+                    proof_version: (guard_unique && post_unique && simple_pre).then_some(Self::PROOF_VERSION),
+                    guard_unique,
+                    post_unique,
+                    simple_pre,
+                })
+            })
+        })();
+        dependencies.solver.rollback_transaction(transaction);
         result
     }
 }
@@ -272,8 +354,22 @@ impl<B: BV> SamplePath<B> {
         facts: &FastFacts,
         consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
     ) -> Result<Option<JudgedSample>, ExecError> {
+        Self::legacy_row(self.classify_core(solver, shared, input, records, signature, facts, false, consume)?)
+    }
+
+    pub(super) fn classify_core(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        input: &Sample,
+        records: &[super::super::RegionMergeRecord<B>],
+        signature: u64,
+        facts: &FastFacts,
+        strict: bool,
+        consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+    ) -> Result<CertifyOutcome<JudgedSample>, ExecError> {
         if matches!(self.terminal, super::Terminal::ExecutionError { .. }) {
-            return self.judge(solver, shared, input, records, signature, consume);
+            return self.judge_core(solver, shared, input, records, signature, strict, consume);
         }
         let mut memory = BTreeMap::new();
         let mut functional = true;
@@ -292,11 +388,11 @@ impl<B: BV> SamplePath<B> {
             writes |= event.is_memory_write();
             writes && event.is_memory_read()
         });
-        if !facts.is_complete() || !functional || reads_after_writes {
-            return self.judge(solver, shared, input, records, signature, consume);
+        if !facts.is_complete() || !self.inputs_bound(input) || !functional || reads_after_writes {
+            return self.judge_core(solver, shared, input, records, signature, strict, consume);
         }
         if !self.accepts_encoding_input(input) {
-            return Ok(None);
+            return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch));
         }
         assert_eq!(solver.transaction_depth(), 0, "快档必须在路径结束后运行");
         let timing = profile::Span::new("fast_bind");
@@ -305,50 +401,31 @@ impl<B: BV> SamplePath<B> {
             if let Some(reg) = self.pre.get(name) {
                 let eq = input_equal(reg, value, shared, solver)?;
                 if eq == Exp::Bool(false) {
-                    return Ok(None);
+                    return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch));
                 }
                 condition = and(condition, eq);
             }
         }
-        // 一次绑定整次读取，等价于原来的逐字节析取；候选基址必须覆盖全部字节。
-        for (index, event) in self.memory.iter().enumerate() {
-            let Event::ReadMem { address, value, bytes, .. } = event else {
-                continue;
-            };
-            if *bytes == 0 {
-                continue;
-            }
-            let mut candidates = Exp::Bool(false);
-            for base in memory.keys() {
-                let data = (0..*bytes)
-                    .map(|offset| memory.get(&base.wrapping_add(u64::from(offset))).copied())
-                    .collect::<Option<Vec<_>>>();
-                if let Some(data) = data {
-                    let bits =
-                        data.into_iter().flat_map(|byte| (0..8).map(move |bit| byte & (1 << bit) != 0)).collect();
-                    let hit = and(
-                        Exp::Eq(
-                            Box::new(smt_value(address, SourceLoc::unknown())?),
-                            Box::new(Exp::Bits64(B64::new(*base, 64))),
-                        ),
-                        Exp::Eq(
-                            Box::new(Exp::Extract(8 * bytes - 1, 0, Box::new(smt_value(value, SourceLoc::unknown())?))),
-                            Box::new(Exp::Bits(bits)),
-                        ),
-                    );
-                    candidates = Exp::Or(Box::new(candidates), Box::new(hit)).eval();
-                }
-            }
-            condition =
-                and(condition, implies(self.memory_guards.get(&index).cloned().unwrap_or(Exp::Bool(true)), candidates));
+        let (valid, covered) = self.read_conditions(solver, input)?;
+        condition = and(condition, valid);
+        if strict
+            && covered != Exp::Bool(true)
+            && solver
+                .check_sat_with(&and(condition.clone(), Exp::Not(Box::new(covered.clone()))), SourceLoc::unknown())
+                .is_sat()?
+        {
+            return Ok(CertifyOutcome::Unknown(UnknownReason::MissingInput));
         }
+        condition = and(condition, covered);
         let result = solver.check_sat_with(&condition, SourceLoc::unknown());
         drop(timing);
         match result {
             SmtResult::Sat => {
-                Ok(Some(self.concretize_judged(solver, shared, input.sample_id, records, signature, consume)?.0))
+                let mut row = self.concretize_judged(solver, shared, input.sample_id, records, signature, consume)?.0;
+                row.sample.pre_tags.extend(input.pre_tags.iter().filter(|(a, _)| row.sample.post_tags.contains_key(a)));
+                Ok(CertifyOutcome::Accepted(row))
             }
-            SmtResult::Unsat => Ok(None),
+            SmtResult::Unsat => Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch)),
             SmtResult::Unproven(error) => Err(ExecError::Unproven(error)),
             SmtResult::Error(error) => Err(ExecError::Smt(error)),
         }
@@ -357,12 +434,22 @@ impl<B: BV> SamplePath<B> {
 
 impl From<FastFacts> for crate::executor::path_cache::Facts {
     fn from(value: FastFacts) -> Self {
-        Self { guard_unique: value.guard_unique, post_unique: value.post_unique, simple_pre: value.simple_pre }
+        Self {
+            proof_version: value.proof_version,
+            guard_unique: value.guard_unique,
+            post_unique: value.post_unique,
+            simple_pre: value.simple_pre,
+        }
     }
 }
 impl From<crate::executor::path_cache::Facts> for FastFacts {
     fn from(value: crate::executor::path_cache::Facts) -> Self {
-        Self { guard_unique: value.guard_unique, post_unique: value.post_unique, simple_pre: value.simple_pre }
+        Self {
+            proof_version: value.proof_version,
+            guard_unique: value.guard_unique,
+            post_unique: value.post_unique,
+            simple_pre: value.simple_pre,
+        }
     }
 }
 
@@ -398,12 +485,45 @@ mod sample_fast_dependency_tests {
             previous = dependencies.solver.define_const(expr.clone(), info);
             dependencies.definitions.insert(previous, expr);
         }
-        let mut proof = dependencies.symbol(previous);
+        let mut proof = dependencies.symbol(previous).unwrap();
         let mut nodes = 0;
         proof.modify(&mut |_| nodes += 1);
         assert!(nodes < 100, "条件依赖展开为 {nodes} 个节点");
         let different = Exp::Neq(Box::new(proof), Box::new(Exp::Var(input)));
         assert_eq!(solver.check_sat_with(&different, info), SmtResult::Unsat);
+    }
+
+    #[test]
+    fn 深嵌套守卫表达式按后序求证() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut guard = Exp::Bool(true);
+        for _ in 0..4096 {
+            guard = Exp::Not(Box::new(guard));
+        }
+        let flag = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        let mut result = Val::Unit;
+        for _ in 0..4096 {
+            result = Val::Guarded(flag, Box::new((result, Val::Bool(false))));
+        }
+        let mut path = SamplePath {
+            terminal: Default::default(),
+            pre: BTreeMap::from([("flag".into(), Val::Symbolic(flag))]),
+            post: Default::default(),
+            result,
+            memory: vec![],
+            memory_guards: Default::default(),
+            register_write_guards: BTreeMap::from([("r".into(), guard)]),
+        };
+        assert!(FastFacts::analyze(&path, &mut solver, &[]).unwrap().is_complete());
+        let stopped =
+            crate::executor::program_control::stop_after_checks(32, || FastFacts::analyze(&path, &mut solver, &[]));
+        assert!(matches!(stopped, Err(ExecError::ProgramStopped)));
+        while let Val::Guarded(_, pair) = path.result {
+            path.result = pair.0;
+        }
+        assert_eq!(solver.transaction_depth(), 0);
     }
 
     #[test]
@@ -423,7 +543,7 @@ mod sample_fast_dependency_tests {
         };
         let mut previous = value;
         // 每层引用同一前驱两次，原始数据仍是线性 DAG；确定性证明也必须保持常量。
-        for index in 2..10 {
+        for index in 2..4098 {
             let next = Sym::from_u32(index);
             dependencies.definitions.insert(
                 next,
@@ -431,6 +551,10 @@ mod sample_fast_dependency_tests {
             );
             previous = next;
         }
-        assert_eq!(dependencies.symbol(previous), Exp::Bool(true), "完整输入已确定的纯计算不应展开成指数证明树");
+        assert_eq!(
+            dependencies.symbol(previous).unwrap(),
+            Exp::Bool(true),
+            "完整输入已确定的纯计算不应展开成指数证明树"
+        );
     }
 }

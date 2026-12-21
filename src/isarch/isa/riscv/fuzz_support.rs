@@ -171,7 +171,7 @@ fn chain_memory_addr_allowed(
     payload_end: u64,
     replay: Option<&RiscvReplayConfig>,
 ) -> bool {
-    if (payload_start..payload_end).contains(&addr) {
+    if (addr & !7) < payload_end && (addr | 7) >= payload_start {
         return false;
     }
     if let Some(cfg) = replay {
@@ -179,7 +179,7 @@ fn chain_memory_addr_allowed(
         if (res_start..res_end).contains(&addr) {
             return false;
         }
-        if !cfg.ram(addr & !7) {
+        if !cfg.readable_memory_range(addr & !7, 8) {
             return false;
         }
     }
@@ -1019,6 +1019,10 @@ impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
         shadow_encoding_allowed(sample, bytes, XLEN, self.replay.as_deref())
     }
 
+    fn installation(&self) -> Option<&dyn super::super::Installation> {
+        self.replay.as_deref().map(|platform| platform as &dyn super::super::Installation)
+    }
+
     fn chain_installable(&self, sample: &Sample) -> bool {
         self.replay.as_ref().is_some_and(|config| super::sample::generate_case(sample, config, true).is_ok())
     }
@@ -1038,7 +1042,7 @@ impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
         let read_only_ranges: Vec<(u64, u64)> = cfg
             .regions
             .iter()
-            .filter(|r| !r.forbidden && r.attributes.readable && !r.attributes.writable && r.size > 0)
+            .filter(|r| r.is_readable_memory() && !r.attributes.writable && r.size > 0)
             .map(|r| (r.base, r.base.saturating_add(r.size)))
             .collect();
         let mut excluded_ranges: Vec<(u64, u64)> = cfg

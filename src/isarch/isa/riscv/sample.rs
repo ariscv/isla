@@ -1,4 +1,5 @@
 //! 只恢复实际访存路径上的 PTE 地址；期望结果直接取样本，不重做模型裁决。
+use super::super::Installation;
 use super::*;
 use isla_lib::executor::samples::{MemoryCell, Terminal};
 use std::collections::{BTreeMap, BTreeSet};
@@ -184,6 +185,32 @@ impl Region {
 
     pub(crate) fn is_readable_memory(&self) -> bool {
         !self.forbidden && self.attributes.readable && self.attributes.cacheable
+    }
+}
+
+impl Installation for RiscvReplayConfig {
+    fn slot_bytes(&self) -> u64 {
+        8
+    }
+    fn fill_byte(&self) -> u8 {
+        0x5a
+    }
+    fn initial_write_byte(&self, post_byte: u8) -> u8 {
+        post_byte ^ 0xff
+    }
+    fn slot_allowed(&self, address: u64, written: bool) -> bool {
+        let base = address & !(self.slot_bytes() - 1);
+        if written {
+            self.ram(base)
+        } else {
+            self.readable_memory_range(base, self.slot_bytes())
+        }
+    }
+    fn payload_allowed(&self, pc: u64, payload_len: u64) -> bool {
+        pc.checked_add(payload_len)
+            .and_then(|end| end.checked_add(256))
+            .is_some_and(|limit| limit < self.harness.reserved[1])
+            && self.region(pc, payload_len).is_some_and(|r| r.is_ram() && r.attributes.executable)
     }
 }
 
@@ -436,13 +463,21 @@ pub(crate) fn read_word(memory: &BTreeMap<u64, Option<u8>>, address: u64) -> Res
     Ok(u64::from_le_bytes(bytes))
 }
 
-fn fill_touched_slots(filled: &mut BTreeMap<u64, Option<u8>>, expected_memory: &mut BTreeMap<u64, Option<u8>>) {
-    let slots = filled.keys().chain(expected_memory.keys()).map(|address| address & !7).collect::<BTreeSet<_>>();
+fn fill_touched_slots(
+    platform: &dyn Installation,
+    filled: &mut BTreeMap<u64, Option<u8>>,
+    expected_memory: &mut BTreeMap<u64, Option<u8>>,
+) {
+    let slots = filled
+        .keys()
+        .chain(expected_memory.keys())
+        .map(|address| address & !(platform.slot_bytes() - 1))
+        .collect::<BTreeSet<_>>();
     for slot in slots {
-        for offset in 0..8 {
+        for offset in 0..platform.slot_bytes() {
             let address = slot + offset;
-            filled.entry(address).or_insert(Some(0x5a));
-            expected_memory.entry(address).or_insert(Some(0x5a));
+            filled.entry(address).or_insert(Some(platform.fill_byte()));
+            expected_memory.entry(address).or_insert(Some(platform.fill_byte()));
         }
     }
 }
@@ -885,6 +920,9 @@ pub(super) fn generate_case(
     if sample.schema_version != 1 || sample.truncated {
         return Err("要求返回完整执行结果的 samples v1 样本".into());
     }
+    if !sample.pre_tags.is_empty() || !sample.post_tags.is_empty() {
+        return Err(CaseGenerationError::UnobservableState("内存标签".into()));
+    }
     let pre = &sample.pre_registers;
     let instruction_bytes = instruction_encoding(sample)?;
     let xlen = platform.xlen;
@@ -1005,8 +1043,7 @@ pub(super) fn generate_case(
     let reads_atomic_memory = all_chain_insns().any(|b| matches!(b, [a, _, _, d] if a & 127 == 0x2f && d >> 3 != 3));
     for (address, byte) in &mut before {
         let written = sample.checks.written_memory.contains(address) || (*byte != post[address]);
-        let allowed =
-            if written { platform.ram(*address & !7) } else { platform.readable_memory_range(*address & !7, 8) };
+        let allowed = platform.slot_allowed(*address, written);
         if !allowed {
             return Err(CaseGenerationError::OutsideCommonRam(*address));
         }
@@ -1017,7 +1054,7 @@ pub(super) fn generate_case(
             if !sample.checks.written_memory.contains(address) {
                 return Err("没有已提交写入证据的内存字节缺少前态".into());
             }
-            *byte = Some(post[address].unwrap() ^ 0xff);
+            *byte = Some(platform.initial_write_byte(post[address].unwrap()));
         }
     }
     let pages = if xlen == 32 {
@@ -1191,7 +1228,7 @@ pub(super) fn generate_case(
         }
     }
 
-    fill_touched_slots(&mut before, &mut post);
+    fill_touched_slots(platform.as_ref(), &mut before, &mut post);
     let addresses: BTreeSet<_> = before.keys().map(|address| address & !7).collect();
     let memory_writes: Vec<MemoryWrite> = addresses
         .into_iter()
@@ -1221,8 +1258,7 @@ pub(super) fn generate_case(
         let Some(payload_end) = pc.checked_add(payload_len) else {
             return Err(CaseGenerationError::UnobservableState("链式载荷地址溢出".into()));
         };
-        if payload_end.checked_add(256).is_none_or(|limit| limit >= platform.harness.reserved[1])
-            || !platform.region(pc, payload_len).is_some_and(|r| r.is_ram() && r.attributes.executable)
+        if !platform.payload_allowed(pc, payload_len)
             || memory_writes.iter().any(|w| w.address < payload_end && w.address.saturating_add(8) > pc)
         {
             return Err(CaseGenerationError::UnobservableState("链式载荷安装地址窗口不可用或与访存冲突".into()));

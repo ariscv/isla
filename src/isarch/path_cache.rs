@@ -154,8 +154,9 @@ mod tests {
         save(
             &options,
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(paths.len()),
             &paths,
-            &[Facts { guard_unique: false, post_unique: false, simple_pre: false }.into()],
+            &[Facts { proof_version: Some(2), guard_unique: false, post_unique: false, simple_pre: false }.into()],
             &shared,
             &RV64::default(),
             None,
@@ -230,8 +231,9 @@ mod tests {
         save(
             &options,
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(paths.len()),
             &paths,
-            &[Facts { guard_unique: false, post_unique: false, simple_pre: false }.into()],
+            &[Facts { proof_version: Some(2), guard_unique: false, post_unique: false, simple_pre: false }.into()],
             &shared,
             &RV64::default(),
             None,
@@ -272,8 +274,9 @@ mod tests {
         save(
             &candidate_options,
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(paths.len()),
             &paths,
-            &[Facts { guard_unique: false, post_unique: false, simple_pre: false }.into()],
+            &[Facts { proof_version: Some(2), guard_unique: false, post_unique: false, simple_pre: false }.into()],
             &shared,
             &RV64::default(),
             None,
@@ -363,7 +366,12 @@ mod tests {
             .join(format!("output/reapply-cache-filter-{}", std::process::id()));
         let directory = root.join("source");
         let facts: Vec<Facts> = (0..4)
-            .map(|index| Facts { guard_unique: index == 0, post_unique: index == 3, simple_pre: false })
+            .map(|index| Facts {
+                proof_version: Some(2),
+                guard_unique: index == 0,
+                post_unique: index == 3,
+                simple_pre: false,
+            })
             .collect();
         let stages = Stages::new(None, Instant::now());
         let source = json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}});
@@ -374,6 +382,7 @@ mod tests {
                 ..Default::default()
             },
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(paths.len()),
             &paths,
             &facts.iter().cloned().map(Into::into).collect::<Vec<FastFacts>>(),
             &shared,
@@ -405,6 +414,7 @@ mod tests {
                     ..Default::default()
                 },
                 "generic",
+                loaded.clauses["generic"].coverage,
                 &loaded.paths,
                 &loaded.facts.iter().cloned().map(Into::into).collect::<Vec<FastFacts>>(),
                 &shared,
@@ -468,7 +478,8 @@ mod tests {
             },
             records: Vec::new().into(),
         }];
-        let facts = vec![Facts { guard_unique: true, post_unique: true, simple_pre: true }.into()];
+        let facts =
+            vec![Facts { proof_version: Some(2), guard_unique: true, post_unique: true, simple_pre: true }.into()];
         let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
             "output/path-cache/unit-{}-{}",
             std::process::id(),
@@ -482,6 +493,7 @@ mod tests {
         save(
             &options,
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(paths.len()),
             &paths,
             &facts,
             &shared,
@@ -536,7 +548,21 @@ mod tests {
 
         let current_json = fs::read(directory.join("segments.json")).unwrap();
         let current_bin = fs::read(directory.join("segments.bin")).unwrap();
+        let paths_json = fs::read(directory.join("paths.json")).unwrap();
+        let paths_bin = fs::read(directory.join("paths.bin")).unwrap();
+        let unversioned: Envelope<CachedPath<B64, dto::PathData<B64>, dto::LegacyFacts>> =
+            serde_json::from_slice(&paths_json).unwrap();
+        fs::write(directory.join("paths.json"), serde_json::to_vec(&unversioned).unwrap()).unwrap();
+        fs::write(directory.join("paths.bin"), bincode::serialize(&unversioned).unwrap()).unwrap();
         let mut previous = original.clone();
+        previous["encoding_schema_version"] = json!(2);
+        fs::write(directory.join("manifest.json"), serde_json::to_vec(&previous).unwrap()).unwrap();
+        for encoding in [Encoding::Json, Encoding::Bin] {
+            let loaded =
+                load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
+            assert_eq!(loaded.facts[0].proof_version, None);
+            assert!(loaded.facts[0].post_unique);
+        }
         previous["encoding_schema_version"] = json!(1);
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&previous).unwrap()).unwrap();
         for encoding in [Encoding::Json, Encoding::Bin] {
@@ -547,9 +573,8 @@ mod tests {
         }
         // 写出两种真实旧版布局，验证按清单版本选择二进制解码。
         let legacy_segments: Envelope<LegacyLinkedSegment<B64>> = serde_json::from_slice(&current_json).unwrap();
-        let paths_json = fs::read(directory.join("paths.json")).unwrap();
-        let paths_bin = fs::read(directory.join("paths.bin")).unwrap();
-        let legacy_paths: Envelope<CachedPath<B64, LegacyPathData<B64>>> = serde_json::from_slice(&paths_json).unwrap();
+        let legacy_paths: Envelope<CachedPath<B64, LegacyPathData<B64>, dto::LegacyFacts>> =
+            serde_json::from_slice(&paths_json).unwrap();
         fs::write(directory.join("paths.json"), serde_json::to_vec(&legacy_paths).unwrap()).unwrap();
         fs::write(directory.join("paths.bin"), bincode::serialize(&legacy_paths).unwrap()).unwrap();
         let mut legacy = original;
@@ -612,7 +637,9 @@ mod tests {
             assert_eq!(loaded.paths.len(), 1);
             assert_eq!(loaded.paths[0].signature, 42);
             assert_eq!(loaded.paths[0].path.result, Val::Bits(B64::new(7, 8)));
-            assert_eq!(loaded.facts, json.facts);
+            let mut expected = json.facts.clone();
+            expected[0].proof_version = None;
+            assert_eq!(loaded.facts, expected);
             let mut rv = RV64::<B64>::default();
             rv.platform = RiscvPlatformConfig::from_merged_toml(
                 &"[[pma_regions]]\nname='ram.first'\nbase=0\nsize='symbolic'\nattr='ram'".parse().unwrap(),
@@ -677,6 +704,7 @@ mod tests {
                 ..Default::default()
             },
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(0),
             &[],
             &[],
             &shared,
@@ -690,11 +718,31 @@ mod tests {
         let loaded = load(&directory, Encoding::Bin, true, &shared, "generic", &stages);
         assert!(loaded.manifest.model_bindings.is_empty());
         assert!(loaded.paths.is_empty());
+        assert_eq!(loaded.clauses["generic"].coverage.path_count, 0);
+        assert_eq!(
+            loaded.clauses["generic"].coverage.position,
+            super::super::resident::PathPositionSemantics::EntryOnly
+        );
         let mut restored = RV64::<B64>::default();
         restored.platform = target.platform;
         restore_target(&loaded.manifest, &mut restored);
         assert!(restored.model_bindings().is_empty());
         let mut corrupted: Value = serde_json::from_slice(&fs::read(directory.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(corrupted["position_coverage"]["proof_version"], 1);
+        corrupted["position_coverage"].as_object_mut().unwrap().remove("proof_version").unwrap();
+        fs::write(directory.join("manifest.json"), serde_json::to_vec(&corrupted).unwrap()).unwrap();
+        let unversioned = load(&directory, Encoding::Json, true, &shared, "generic", &stages);
+        assert!(!unversioned.clauses["generic"].coverage.permits(0));
+        corrupted.as_object_mut().unwrap().remove("position_coverage").unwrap();
+        fs::write(directory.join("manifest.json"), serde_json::to_vec(&corrupted).unwrap()).unwrap();
+        let legacy = load(&directory, Encoding::Bin, true, &shared, "generic", &stages);
+        assert!(legacy.manifest.position_coverage.is_none());
+        assert!(!legacy.clauses["generic"].coverage.complete);
+        assert_eq!(
+            legacy.clauses["generic"].coverage.position,
+            super::super::resident::PathPositionSemantics::EntryOnly
+        );
+        assert_eq!(legacy.clauses["generic"].coverage.path_count, 0);
         corrupted["model_bindings"] = json!([[key, 19]]);
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&corrupted).unwrap()).unwrap();
         let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -962,6 +1010,114 @@ mod tests {
     }
 
     #[test]
+    fn 原入口不可达时具体化跳过并保留驻留路径() {
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        use isla_lib::{
+            bitvector::BV,
+            executor::samples::{SamplePath, Terminal},
+            ir::Val,
+            smt::{
+                checkpoint,
+                smtlib::{bits64, Exp},
+                SmtResult,
+            },
+            source_loc::SourceLoc,
+        };
+        let shared = SharedState::<B64>::empty(Symtab::new());
+        let context = Context::new(Config::for_model());
+        let mut solver = Solver::<B64>::new(&context);
+        let pc = solver.declare_bitvector(64, SourceLoc::unknown());
+        solver.assert_eq(Exp::Var(pc), bits64(0x1004, 64));
+        let point = checkpoint(&mut solver);
+        let path = SamplePath {
+            pre: std::collections::BTreeMap::from([("PC".into(), Val::Symbolic(pc))]),
+            post: Default::default(),
+            memory: vec![],
+            memory_guards: Default::default(),
+            register_write_guards: Default::default(),
+            result: Val::Bits(B64::new(1, 1)),
+            terminal: Terminal::Normal,
+        };
+        let target = AdaptTestTarget { payload_addr: Some(0x1000), csrs: vec![], pre: Default::default() };
+        assert!(!crate::isarch::samples::bind_export(&path, &target, &mut solver).unwrap());
+        for seed in [None, Some(17)] {
+            assert!(crate::isarch::samples::concretize_path_sample(
+                &path,
+                &mut solver,
+                &shared,
+                &target,
+                "fork",
+                1,
+                seed
+            )
+            .unwrap()
+            .is_none());
+        }
+        let mut restored = Solver::from_checkpoint(&context, point);
+        assert_eq!(restored.check_sat(SourceLoc::unknown()), SmtResult::Sat);
+    }
+
+    #[test]
+    fn 旧空子句只接受缓存保存的具体入口且合并顺序无关() {
+        use crate::isarch::{resident::PathPositionSemantics, target::RV64};
+        use isla_lib::{bitvector::BV, ir::Val};
+        let temp = TempDiscoveryDir::new("原入口");
+        let mut symtab = Symtab::new();
+        let pc = symtab.intern("zPC");
+        let shared = SharedState::<B64>::empty(symtab);
+        let stages = Stages::new(None, Instant::now());
+        let build = |name: &str, saved: bool, legacy: bool| {
+            let dir = temp.join(name);
+            let mut target = RV64::<B64>::default();
+            if saved {
+                target.pre_state_mut().insert(pc, Val::Bits(B64::new(0x1000, 64)));
+            }
+            let mut coverage = ClauseCoverage::complete(0);
+            coverage.position = PathPositionSemantics::Independent;
+            save(
+                &Options {
+                    write: Some(dir.clone()),
+                    format: vec![Encoding::Bin, Encoding::Json],
+                    ..Default::default()
+                },
+                name,
+                coverage,
+                &[],
+                &[],
+                &shared,
+                &target,
+                None,
+                &crate::isarch::solve_summary::SolveSummary::default().json(),
+                &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
+                &mut Timing::default(),
+                &stages,
+            );
+            if legacy {
+                let file = dir.join("manifest.json");
+                let mut json: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                json.as_object_mut().unwrap().remove("position_coverage").unwrap();
+                fs::write(file, serde_json::to_vec(&json).unwrap()).unwrap();
+            }
+            let loaded = load(&dir, Encoding::Bin, true, &shared, name, &stages);
+            ResidentCache { paths: loaded.paths, facts: loaded.facts, clauses: loaded.clauses }
+        };
+        let new = build("new", true, false);
+        let old = build("old", true, true);
+        let missing = build("missing", false, true);
+        for order in [[new.clone(), old.clone(), missing.clone()], [missing, old, new]] {
+            let merged = ResidentCache::merge(order, &RV64::default());
+            let at = |id: &str, pc| {
+                let c = &merged.clauses[id];
+                c.position_matches(c.coverage.position, pc, "PC")
+            };
+            assert_eq!(
+                (at("new", 0x1004), at("old", 0x1000), at("old", 0x1004), at("missing", 0x1000)),
+                (true, true, false, false)
+            );
+        }
+    }
+
+    #[test]
     fn adapt_paths_relocates_independent_concrete_pc_and_keeps_pc_dependent_paths() {
         use isla_lib::{
             executor::samples::{SamplePath, Terminal},
@@ -1007,11 +1163,9 @@ mod tests {
             records: Default::default(),
             pure_definitions: Vec::new(),
             coverage: super::super::resident::ClauseCoverage {
-                complete: true,
-                filtered: false,
-                source_matches: true,
-                path_count: 2,
+                position: super::super::resident::PathPositionSemantics::Independent,
                 entry_events: 1,
+                ..ClauseCoverage::complete(2)
             },
         };
 
@@ -1026,9 +1180,12 @@ mod tests {
         path1.checkpoint = ckpt1;
 
         let target = AdaptTestTarget { payload_addr: Some(0x8000_1000), csrs: Vec::new(), pre: Default::default() };
-        let mut paths = vec![path0, path1];
+        let mut legacy = path0.clone();
+        legacy.coverage.position = super::super::resident::PathPositionSemantics::EntryOnly;
+        let mut paths = vec![path0, path1, legacy];
         adapt_paths_to_target(&mut paths, &shared, &target, None);
 
+        assert_eq!(paths[2].path.pre["PC"], Val::Bits(B64::new(0x1000_0000, 64)));
         assert_eq!(paths[0].path.pre["PC"], Val::Bits(B64::new(0x8000_1000, 64)));
         assert_eq!(paths[0].path.pre["nextPC"], Val::Bits(B64::new(0x8000_1004, 64)));
         assert_eq!(paths[0].path.post["PC"], Val::Bits(B64::new(0x8000_1000, 64)));
@@ -1039,14 +1196,14 @@ mod tests {
     }
 
     #[test]
-    fn adapt_paths_constrains_symbolic_pc_to_payload_addr() {
+    fn adapt_paths_keeps_symbolic_pc_available_for_each_slot() {
         use isla_lib::{
             executor::samples::{SamplePath, Terminal},
             ir::{SharedState, Val},
             smt::{
                 checkpoint,
                 smtlib::{Exp, Ty},
-                Config, Model,
+                Config,
             },
             source_loc::SourceLoc,
         };
@@ -1087,9 +1244,10 @@ mod tests {
 
         let mut replayed = Solver::<B64>::from_checkpoint(&ctx, paths[0].checkpoint.clone());
         assert!(replayed.check_sat(SourceLoc::unknown()).is_sat().unwrap());
-        let mut model = Model::new(&replayed);
-        model.set_complete_model(true);
-        assert_eq!(model.get_var(pc_sym).unwrap().unwrap_exp(), Exp::Bits64(B64::new(0x8000_1000, 64)));
+        for pc in [0x8000_1000, 0x8000_1004] {
+            let at = Exp::Eq(Box::new(Exp::Var(pc_sym)), Box::new(Exp::Bits64(B64::new(pc, 64))));
+            assert!(replayed.check_sat_with(&at, SourceLoc::unknown()).is_sat().unwrap());
+        }
     }
 
     #[test]
@@ -1480,9 +1638,13 @@ mod tests {
     }
 }
 
-use super::{resident::ResidentPath, target::Target};
+use super::{
+    resident::{ClauseCoverage, ClausePositionCoverage, ResidentPath},
+    target::Target,
+};
 use isla_lib::{
     bitvector::BV,
+    error::ExecError,
     executor::{
         path_cache::{
             self as dto, CachedPath, Facts, LegacyLinkedSegment, LegacyPathData, LinkedSegment, NameEnvironment,
@@ -1495,6 +1657,7 @@ use isla_lib::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::{
     fs::{self, File},
     io::Write,
@@ -1536,7 +1699,7 @@ impl Stages {
 
 // schema 10 移除模型异常过滤统计，分片格式沿用既有布局。
 pub(super) const CACHE_SCHEMA_VERSION: u32 = 12;
-const ENCODING_SCHEMA_VERSION: u32 = 2;
+const ENCODING_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encoding {
@@ -1890,6 +2053,9 @@ pub fn validate_multi_cache_memory_layouts(
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Manifest<B> {
+    /// 不依赖路径条数的编码探索覆盖，旧清单只保留原入口语义。
+    #[serde(default)]
+    pub position_coverage: Option<ClauseCoverage>,
     /// 旧缓存没有入口事件边界和异常过滤记录，仍可回放主指令。
     #[serde(default)]
     pub clause_coverage: Vec<super::resident::ClauseCoverage>,
@@ -1940,7 +2106,58 @@ pub struct Timing {
     pub segments: usize,
     pub unshared_segments: u64,
 }
+/// 磁盘加载和内存构造共用同一组驻留路径、证明与子句目录。
+#[derive(Clone)]
+pub struct ResidentCache<B: BV> {
+    pub paths: Vec<ResidentPath<B>>,
+    pub facts: Vec<Facts>,
+    pub clauses: BTreeMap<String, ClausePositionCoverage<B>>,
+}
+
+impl<B: BV> ResidentCache<B> {
+    pub fn from_clause(
+        clause: String,
+        position: ClausePositionCoverage<B>,
+        paths: Vec<ResidentPath<B>>,
+        facts: Vec<Facts>,
+    ) -> Self {
+        assert!(paths.iter().all(|path| path.clause_id == clause), "驻留路径子句不一致");
+        assert_eq!(paths.len(), facts.len(), "缓存路径与证明数量不同");
+        Self { paths, facts, clauses: BTreeMap::from([(clause, position)]) }
+    }
+
+    pub fn merge(caches: impl IntoIterator<Item = Self>, target: &dyn Target<B>) -> Self {
+        let mut clauses = BTreeMap::new();
+        let mut pairs = Vec::new();
+        for cache in caches {
+            for (name, position) in cache.clauses {
+                assert!(clauses.insert(name.clone(), position).is_none(), "多子句缓存重复加载子句 {name}");
+            }
+            assert_eq!(cache.paths.len(), cache.facts.len(), "缓存路径与证明数量不同");
+            pairs.extend(cache.paths.into_iter().zip(cache.facts));
+        }
+        // 位置值由各子句的入口语义解释。寄存器集合和其他值仍须逐项一致。
+        let isa = target.sample_isa();
+        let mut entries = clauses.iter();
+        if let Some((first, reference)) = entries.next() {
+            for (name, clause) in entries {
+                assert!(
+                    clause.entry.keys().chain(reference.entry.keys()).all(|reg| {
+                        isa.is_some_and(|isa| isa.is_program_counter_register(reg))
+                            || clause.entry.get(reg) == reference.entry.get(reg)
+                    }),
+                    "多子句缓存 {name} 与 {first} 的前态环境不一致"
+                );
+            }
+        }
+        pairs.sort_by(|(a, _), (b, _)| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
+        let (paths, facts) = pairs.into_iter().unzip();
+        Self { paths, facts, clauses }
+    }
+}
+
 pub struct Loaded<B: BV> {
+    pub clauses: BTreeMap<String, ClausePositionCoverage<B>>,
     /// 当前策略下保留的路径清单；manifest 继续保留缓存原始来源记录。
     pub path_signatures: Vec<u64>,
     pub paths: Vec<ResidentPath<B>>,
@@ -1955,6 +2172,9 @@ impl<B: BV> Loaded<B> {
         shared: &SharedState<B>,
     ) -> super::solve_summary::SolveSummary {
         let mut summary = restored_summary(&self.manifest.errors);
+        for clause in self.clauses.values_mut() {
+            clause.coverage.filtered |= !names.is_empty();
+        }
         for path in &mut self.paths {
             path.coverage.filtered |= !names.is_empty();
         }
@@ -2059,10 +2279,15 @@ pub fn current_source() -> Value {
     let image = Path::new("/proc/self/exe");
     #[cfg(not(target_os = "linux"))]
     let image = executable.as_path();
-    let bytes = fs::read(image).expect("读取可执行文件失败");
-    let mut digest = Sha256::new();
-    digest.input(bytes);
-    source["binary"] = json!({"path":executable,"sha256":format!("{:x}",digest.result())});
+    // 同一进程发布多个子句时运行镜像不变，各子句的模型、配置输入仍逐次核对。
+    static BINARY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let hash = BINARY.get_or_init(|| {
+        let bytes = fs::read(image).expect("读取可执行文件失败");
+        let mut digest = Sha256::new();
+        digest.input(bytes);
+        format!("{:x}", digest.result())
+    });
+    source["binary"] = json!({"path":executable,"sha256":hash});
     source
 }
 
@@ -2362,11 +2587,26 @@ fn load_inner<B: BV>(
     let segments = read_segments(encoding);
     let read_paths = |encoding| -> Vec<CachedPath<B>> {
         match manifest.encoding_schema_version {
-            0 => read_data::<CachedPath<B, LegacyPathData<B>>>(dir, &manifest.paths, encoding, &manifest.batch_id)
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-            1 | ENCODING_SCHEMA_VERSION => read_data(dir, &manifest.paths, encoding, &manifest.batch_id),
+            0 => read_data::<CachedPath<B, LegacyPathData<B>, dto::LegacyFacts>>(
+                dir,
+                &manifest.paths,
+                encoding,
+                &manifest.batch_id,
+            )
+            .into_iter()
+            .map(CachedPath::<B, LegacyPathData<B>>::from)
+            .map(Into::into)
+            .collect(),
+            1 | 2 => read_data::<CachedPath<B, dto::PathData<B>, dto::LegacyFacts>>(
+                dir,
+                &manifest.paths,
+                encoding,
+                &manifest.batch_id,
+            )
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+            ENCODING_SCHEMA_VERSION => read_data(dir, &manifest.paths, encoding, &manifest.batch_id),
             version => panic!("缓存编码格式版本 {version} 不兼容，请重新生成缓存"),
         }
     };
@@ -2437,6 +2677,16 @@ fn load_inner<B: BV>(
     let mut facts = Vec::new();
     let current_inputs = super::solve_summary::input_manifest();
     let source_matches = source_matches(&manifest.source, &current_inputs["inputs"]);
+    let complete = manifest.completeness == "complete"
+        && !manifest.errors.uncertified
+        && manifest.errors.stop_reason.is_none()
+        && manifest.errors.assertion_filtered_paths == 0
+        && manifest.errors.sampled_paths == 0
+        && manifest.errors.pending_batches == 0
+        && manifest.errors.omitted_cases == 0
+        && manifest.errors.execution_timeouts == 0
+        && manifest.errors.smt_timeouts == 0
+        && manifest.errors.model_query_timeouts == 0;
     let restored_paths: Vec<ResidentPath<B>> = paths
         .iter()
         .enumerate()
@@ -2444,20 +2694,11 @@ fn load_inner<B: BV>(
             facts.push(p.facts.clone());
             let mut coverage = manifest.clause_coverage.get(index).copied().unwrap_or_default();
             coverage.source_matches &= source_matches;
-            coverage.complete &= manifest.clause_coverage.len() == paths.len()
-                && manifest.completeness == "complete"
+            coverage.complete &= complete
+                && manifest.clause_coverage.len() == paths.len()
                 && manifest.errors.status == "finished"
-                && manifest.errors.stop_reason.is_none()
-                && !manifest.errors.uncertified
-                && manifest.errors.assertion_filtered_paths == 0
-                && manifest.errors.sampled_paths == 0
-                && manifest.errors.pending_batches == 0
-                && manifest.errors.omitted_cases == 0
-                && manifest.errors.execution_timeouts == 0
-                && manifest.errors.smt_timeouts == 0
-                && manifest.errors.model_query_timeouts == 0
                 && manifest.schema_version == CACHE_SCHEMA_VERSION
-                && manifest.encoding_schema_version == ENCODING_SCHEMA_VERSION;
+                && matches!(manifest.encoding_schema_version, 2 | ENCODING_SCHEMA_VERSION);
             ResidentPath {
                 coverage,
                 clause_id: manifest.clause.clone(),
@@ -2498,7 +2739,28 @@ fn load_inner<B: BV>(
         timing.rebuild_seconds,
         json!({"dto_equal":true,"paths":paths.len(),"segments":segments.len()}),
     );
-    Loaded { path_signatures: manifest.path_signatures.clone(), paths: restored_paths, facts, manifest, timing }
+    let entry = manifest
+        .pre_state
+        .iter()
+        .map(|(name, val)| {
+            (isla_lib::zencode::decode(&manifest.names.symbols[name.as_u32() as usize]), val.clone().into())
+        })
+        .collect();
+    let mut coverage = manifest.position_coverage.unwrap_or_else(|| ClauseCoverage {
+        complete: !restored_paths.is_empty(),
+        source_matches: true,
+        path_count: restored_paths.len(),
+        ..Default::default()
+    });
+    coverage.source_matches &= source_matches;
+    coverage.complete &= complete;
+    let ResidentCache { paths, facts, clauses } = ResidentCache::from_clause(
+        manifest.clause.clone(),
+        ClausePositionCoverage { coverage, entry },
+        restored_paths,
+        facts,
+    );
+    Loaded { path_signatures: manifest.path_signatures.clone(), paths, facts, clauses, manifest, timing }
 }
 
 pub fn restore_target<B: BV>(manifest: &Manifest<B>, target: &mut dyn Target<B>) {
@@ -2578,7 +2840,7 @@ pub fn memory_layout_assertions(
     Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(valid))
 }
 
-/// 将从通用缓存读回的路径按当前目标配置的 `payload_addr` 完成入口 PC 重定位或符号 PC 约束注入，
+/// 将从通用缓存读回的路径按当前目标配置的 `payload_addr` 处理可证明独立的具体入口。符号位置只在查询时绑定，
 /// 为当前目标 `[symbolic_registers]` 中带有 `pin_mask != 0` 的符号寄存器注入位级固定约束，
 /// 并在启用 `difftest`（提供 `memory_layout`）时为活跃访存事件注入 `commit => memory_layout_ok` 约束。
 /// 完全基于通用 IR/事件流数据流无关性，不硬编码任何 ISA 指令名或寄存器名。
@@ -2609,20 +2871,18 @@ pub fn adapt_paths_to_target<B: BV>(
         (None, None, false)
     };
     let mut relocated_concrete_pc = 0usize;
-    let mut constrained_symbolic_pc = 0usize;
     let mut constrained_symbolic_registers = 0usize;
     let mut constrained_ram_events = 0usize;
 
     for resident in paths.iter_mut() {
         let mut concrete_pc_candidate: Option<(u64, u32)> = None;
-        let mut symbolic_pc: Option<Sym> = None;
 
         if let Some((ref entry, target_pc)) = pc_entry {
             match resident.path.pre.get(entry.pc) {
-                Some(Val::Symbolic(sym)) => {
-                    symbolic_pc = Some(*sym);
-                }
-                Some(Val::Bits(old_pc)) if old_pc.lower_u64() != target_pc => {
+                Some(Val::Bits(old_pc))
+                    if old_pc.lower_u64() != target_pc
+                        && resident.coverage.position == super::resident::PathPositionSemantics::Independent =>
+                {
                     if let Some(Val::Bits(old_next)) = resident.path.pre.get(entry.next_pc) {
                         let width = old_pc.len();
                         let post_pc_unchanged = resident
@@ -2687,16 +2947,11 @@ pub fn adapt_paths_to_target<B: BV>(
         }
 
         let ram_mem_events = if memory_layout.is_some() { resident.path.active_memory_events() } else { Vec::new() };
-        if concrete_pc_candidate.is_none()
-            && symbolic_pc.is_none()
-            && pinned_targets.is_empty()
-            && ram_mem_events.is_empty()
-        {
+        if concrete_pc_candidate.is_none() && pinned_targets.is_empty() && ram_mem_events.is_empty() {
             continue;
         }
 
         let mut pc_touched_in_body = concrete_pc_candidate.is_some() && !can_trace_pc;
-        let mut symbolic_pc_width: Option<u32> = None;
         let mut pinned_widths: Vec<Option<u32>> = vec![None; pinned_targets.len()];
         if let Some(trace) = resident.checkpoint.trace() {
             let events = trace.to_vec();
@@ -2704,13 +2959,11 @@ pub fn adapt_paths_to_target<B: BV>(
             if concrete_pc_candidate.is_some() && entry_events > events.len() {
                 pc_touched_in_body = true;
             }
-            for (idx, event) in events.iter().rev().enumerate() {
-                if concrete_pc_candidate.is_some() && !pc_touched_in_body && idx >= entry_events {
+            for event in events.iter().rev() {
+                if concrete_pc_candidate.is_some() && !pc_touched_in_body {
                     if let (Some(pc_id), Some(next_pc_id)) = (pc_id, next_pc_id) {
                         match event {
-                            isla_lib::smt::Event::ReadReg(name, ..)
-                            | isla_lib::smt::Event::WriteReg(name, ..)
-                            | isla_lib::smt::Event::AssumeReg(name, ..)
+                            isla_lib::smt::Event::ReadReg(name, ..) | isla_lib::smt::Event::AssumeReg(name, ..)
                                 if *name == pc_id || *name == next_pc_id =>
                             {
                                 pc_touched_in_body = true;
@@ -2724,9 +2977,6 @@ pub fn adapt_paths_to_target<B: BV>(
                     ..,
                 ) = event
                 {
-                    if symbolic_pc == Some(*sym) {
-                        symbolic_pc_width = Some(*w);
-                    }
                     for ((_, target_sym), width_slot) in pinned_targets.iter().zip(pinned_widths.iter_mut()) {
                         if *sym == *target_sym {
                             *width_slot = Some(*w);
@@ -2755,11 +3005,6 @@ pub fn adapt_paths_to_target<B: BV>(
         }
 
         let mut extra_assertions: Vec<Exp<Sym>> = Vec::new();
-        if let (Some((_, target_pc)), Some(pc_sym), Some(width)) = (&pc_entry, symbolic_pc, symbolic_pc_width) {
-            extra_assertions
-                .push(Exp::Eq(Box::new(Exp::Var(pc_sym)), Box::new(isla_lib::smt::smtlib::bits64(*target_pc, width))));
-            constrained_symbolic_pc += 1;
-        }
         for ((csr, sym), width_opt) in pinned_targets.into_iter().zip(pinned_widths.into_iter()) {
             let Some(width) = width_opt else {
                 continue;
@@ -2788,17 +3033,12 @@ pub fn adapt_paths_to_target<B: BV>(
         }
     }
 
-    if relocated_concrete_pc > 0
-        || constrained_symbolic_pc > 0
-        || constrained_symbolic_registers > 0
-        || constrained_ram_events > 0
-    {
+    if relocated_concrete_pc > 0 || constrained_symbolic_registers > 0 || constrained_ram_events > 0 {
         eprintln!(
             "[PATH_CACHE_ADAPT] {}",
             json!({
                 "paths": paths.len(),
                 "relocated_concrete_pc": relocated_concrete_pc,
-                "constrained_symbolic_pc": constrained_symbolic_pc,
                 "constrained_symbolic_registers": constrained_symbolic_registers,
                 "constrained_ram_events": constrained_ram_events,
             })
@@ -2820,7 +3060,31 @@ fn capture_path<B: BV>(path: &ResidentPath<B>, checkpoint: dto::CheckpointData, 
     }
 }
 
-pub fn analyze<B: BV>(paths: &[ResidentPath<B>], timing: &mut Timing) -> Vec<FastFacts> {
+pub(super) fn restored_facts<B: BV>(paths: &[ResidentPath<B>], saved: &[Facts]) -> Result<Vec<FastFacts>, ExecError> {
+    assert_eq!(paths.len(), saved.len());
+    let mut context = ManagedContext::new(Config::for_model());
+    paths
+        .iter()
+        .zip(saved)
+        .map(|(path, fact)| {
+            if fact.proof_version != Some(FastFacts::PROOF_VERSION)
+                && path.path.memory.iter().any(|event| {
+                    matches!(
+                        event,
+                        isla_lib::smt::Event::ReadMem { tag_value: Some(_), .. }
+                            | isla_lib::smt::Event::WriteMem { tag_value: Some(_), .. }
+                    )
+                })
+            {
+                context.with_solver(&path.checkpoint, |solver| FastFacts::analyze(&path.path, solver, &path.records))
+            } else {
+                Ok(fact.clone().into())
+            }
+        })
+        .collect()
+}
+
+pub fn analyze<B: BV>(paths: &[ResidentPath<B>], timing: &mut Timing) -> Result<Vec<FastFacts>, ExecError> {
     let mut context = ManagedContext::new(Config::for_model());
     paths
         .iter()
@@ -2829,7 +3093,7 @@ pub fn analyze<B: BV>(paths: &[ResidentPath<B>], timing: &mut Timing) -> Vec<Fas
             context.with_solver(&path.checkpoint, |solver| {
                 timing.facts_replay_seconds += started.elapsed().as_secs_f64();
                 let started = Instant::now();
-                let facts = FastFacts::analyze(&path.path, solver, &path.records).expect("路径静态事实分析失败");
+                let facts = FastFacts::analyze(&path.path, solver, &path.records);
                 timing.facts_seconds += started.elapsed().as_secs_f64();
                 facts
             })
@@ -2841,17 +3105,20 @@ pub(super) fn recompute_facts<B: BV>(
     paths: &[ResidentPath<B>],
     saved_facts: &[isla_lib::executor::path_cache::Facts],
     timing: &mut Timing,
-) -> Vec<FastFacts> {
-    let recomputed = analyze(paths, timing);
+) -> Result<Vec<FastFacts>, ExecError> {
+    let recomputed = analyze(paths, timing)?;
     let verified = recomputed.iter().cloned().map(Into::into).collect::<Vec<isla_lib::executor::path_cache::Facts>>();
     // false 表示未证明，允许读回后取得更强证明；缓存声称已证明的条件仍须逐项核对。
     assert_eq!(saved_facts.len(), verified.len(), "缓存静态事实条目数变化");
     for (saved, current) in saved_facts.iter().zip(&verified) {
+        if saved.proof_version != Some(FastFacts::PROOF_VERSION) {
+            continue;
+        }
         assert!(!saved.guard_unique || current.guard_unique, "缓存守卫唯一性证明重新分析不一致");
         assert!(!saved.post_unique || current.post_unique, "缓存后态唯一性证明重新分析不一致");
         assert!(!saved.simple_pre || current.simple_pre, "缓存前态形状证明重新分析不一致");
     }
-    recomputed
+    Ok(recomputed)
 }
 
 pub fn write_provenance<B>(output: &Path, manifest: Option<&Manifest<B>>, source: &Value, options: &Options) {
@@ -2876,6 +3143,7 @@ pub struct Run<B: BV> {
     pub clause: String,
     pub(super) summary: super::solve_summary::SolveSummary,
     pub loaded: Option<Loaded<B>>,
+    pub(super) coverage: Option<ClauseCoverage>,
     pub memory_layout: Option<ManifestMemoryLayout>,
     pub started: Instant,
     pub stages: Stages,
@@ -2888,6 +3156,7 @@ impl<B: BV> Run<B> {
             clause: clause.into(),
             summary: Default::default(),
             loaded: None,
+            coverage: None,
             memory_layout: None,
             started,
             stages: Stages::new(Some(output), started),

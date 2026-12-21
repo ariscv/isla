@@ -69,6 +69,8 @@ pub(in crate::isarch::fuzz) fn sample(
         post_registers: BTreeMap::new(),
         checks: Default::default(),
         isa_state: BTreeMap::new(),
+        pre_tags: Default::default(),
+        post_tags: Default::default(),
         pre_memory: ptes_and_data.iter().flat_map(|&(address, value)| word(address, value)).collect(),
         post_memory: Vec::new(),
         result,

@@ -531,10 +531,14 @@ pub fn with_interruptible_query<T>(
     f: impl FnOnce() -> Result<Option<T>, crate::error::ExecError>,
 ) -> Result<Option<T>, crate::error::ExecError> {
     with_interruptible_timeout(limit, || match f() {
-        _ if crate::executor::program_control::stopping() => Err(crate::error::ExecError::ProgramStopped),
+        Ok(_) if crate::executor::program_control::stopping() => Err(crate::error::ExecError::ProgramStopped),
         Ok(v) => Ok(v),
         Err(crate::error::ExecError::ProgramStopped | crate::error::ExecError::Smt(SmtError::ProgramStopped)) => {
-            Ok(None)
+            if crate::executor::program_control::stopping() {
+                Err(crate::error::ExecError::ProgramStopped)
+            } else {
+                Ok(None)
+            }
         }
         Err(
             crate::error::ExecError::Unproven(_)
@@ -544,7 +548,13 @@ pub fn with_interruptible_query<T>(
                 | SmtError::Z3ResourceExhausted(_)
                 | SmtError::Z3Unknown(_),
             ),
-        ) => Ok(None),
+        ) => {
+            if crate::executor::program_control::stopping() {
+                Err(crate::error::ExecError::ProgramStopped)
+            } else {
+                Ok(None)
+            }
+        }
         Err(e) => Err(e),
     })
 }

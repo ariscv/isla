@@ -443,6 +443,8 @@ mod tests {
             class_id: Some(0),
             truncated: false,
             pre_registers,
+            pre_tags: Default::default(),
+            post_tags: Default::default(),
             pre_memory: Vec::new(),
             post_registers,
             post_memory: Vec::new(),

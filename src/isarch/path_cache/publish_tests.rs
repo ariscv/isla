@@ -81,8 +81,9 @@ fn dag_export_reads_binary_cache_and_matches_all_four_files() {
     save(
         &Options { write: Some(cache.clone()), format: vec![Encoding::Bin], ..Default::default() },
         "generic",
+        crate::isarch::resident::ClauseCoverage::complete(1),
         &[path],
-        &[Facts { guard_unique: false, post_unique: false, simple_pre: false }.into()],
+        &[Facts { proof_version: Some(2), guard_unique: false, post_unique: false, simple_pre: false }.into()],
         &shared,
         &RV64::default(),
         None,
@@ -148,8 +149,8 @@ fn shared_arm_error_leaf_publication_matches_legacy_cache_and_judge() {
         })
         .collect::<Vec<_>>();
     let facts = [
-        Facts { guard_unique: true, post_unique: true, simple_pre: true },
-        Facts { guard_unique: false, post_unique: true, simple_pre: true },
+        Facts { proof_version: Some(2), guard_unique: true, post_unique: true, simple_pre: true },
+        Facts { proof_version: Some(2), guard_unique: false, post_unique: true, simple_pre: true },
     ];
     let fast_facts = facts.clone().map(Into::into);
     let directory =
@@ -164,6 +165,7 @@ fn shared_arm_error_leaf_publication_matches_legacy_cache_and_judge() {
         save(
             &Options { write: Some(dir), format: vec![Encoding::Json, Encoding::Bin], ..Default::default() },
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(paths.len()),
             paths,
             &fast_facts,
             &shared,

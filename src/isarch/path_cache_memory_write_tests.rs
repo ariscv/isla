@@ -78,8 +78,9 @@ fn guarded_memory_write_roundtrips_in_both_cache_encodings_and_judge() {
     save(
         &Options { write: Some(directory.clone()), format: vec![Encoding::Json, Encoding::Bin], ..Default::default() },
         "generic",
+        crate::isarch::resident::ClauseCoverage::complete(paths.len()),
         &paths,
-        &[Facts { guard_unique: true, post_unique: true, simple_pre: true }.into()],
+        &[Facts { proof_version: Some(2), guard_unique: true, post_unique: true, simple_pre: true }.into()],
         &shared,
         &RV64::default(),
         None,
