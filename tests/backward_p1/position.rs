@@ -1,11 +1,11 @@
 use super::fixture::*;
 use isla::isarch::{
-    fuzz::backward::SlotOutcome,
+    fuzz::{backward::SlotOutcome, Classification, DagClassKey},
     path_cache::ResidentCache,
     resident::{ClauseCoverage, ClausePositionCoverage, PathPositionSemantics as Position},
 };
 use isla_lib::{
-    executor::samples::UnknownReason,
+    executor::samples::{CertifyOutcome, UnknownReason},
     ir::Val,
     smt::{
         smtlib::{bits64, Exp},
@@ -113,69 +113,97 @@ fn r28_动态绑定不得删去模型自带的下一地址约束() {
     assert!(matches!(query.bind_slot(&q, PC + 4), Ok(SlotOutcome::Unsat)));
 }
 
-fn mixed(old_first: bool, empty: bool, constrain_next: bool) {
-    let mut dag = dynamic(constrain_next);
-    if empty {
-        // 编码域只在后缀开放。分别求解反事实与原入口，不向认证器提供被丢弃的路径。
-        let mut solver = Solver::<isla_lib::bitvector::b64::B64>::new(&dag.context);
-        let pc = solver.declare_bitvector(64, loc());
-        let encoding = solver.declare_bitvector(32, loc());
-        solver.assert_eq(Exp::Var(pc), bits64(0x8000_1004, 64));
-        solver.assert_eq(Exp::Var(encoding), bits64(Q.into(), 32));
-        let at = |n| Exp::Eq(Box::new(Exp::Var(pc)), Box::new(bits64(n, 64)));
-        assert!(matches!(solver.check_sat_with(&at(0x8000_1000), loc()), SmtResult::Unsat));
-        assert!(matches!(solver.check_sat_with(&at(0x8000_1004), loc()), SmtResult::Sat));
-        drop(solver);
-        add_empty(&mut dag, Position::Fixed { pc: PC });
-    } else {
-        add_legacy(&mut dag, true);
-        dag.caches[1].clauses.get_mut("old").unwrap().coverage.position = Position::Fixed { pc: PC };
-    }
-    if old_first {
-        dag.caches.reverse();
-    }
+fn competing(old_first: bool, path_fixed: bool) {
+    let mut dag = dynamic(false);
     let mut q = sample("Q", 201, Q);
-    if !empty {
+    let (path_position, clause_position, reason) = if path_fixed {
+        add_legacy(&mut dag, true);
         q.pre_registers.insert("x1".into(), bits(PC + 0x10));
         q.post_registers.insert("x1".into(), bits(PC + 0x10));
         q.checks.preserved_registers.insert("x1".into());
+        (Position::Fixed { pc: PC }, Position::Independent, UnknownReason::Relocation)
+    } else {
+        dag.add(vec![dag.path("old", 301, Q, |_, _| {})]);
+        dag.caches[1].clauses.get_mut("old").unwrap().coverage.position = Position::Fixed { pc: PC };
+        (Position::Independent, Position::Fixed { pc: PC }, UnknownReason::IncompleteCoverage)
+    };
+    if old_first {
+        dag.caches.reverse();
+    }
+    let mut query = dag.query();
+    assert_eq!(query.clauses["Q"].coverage.position, Position::Independent);
+    assert_eq!(query.clauses["old"].coverage.position, clause_position);
+    assert_eq!(query.clauses["old"].coverage.path_count, 1);
+    assert_eq!(query.paths[1].coverage.position, path_position);
+    let SlotOutcome::Unknown(actual) = query.bind_slot(&q, PC + 4).unwrap() else { panic!("竞争路径应未决") };
+    assert_eq!(actual, reason);
+}
+
+#[test]
+fn r29_先新后旧_仅竞争路径不可重定位() {
+    competing(false, true);
+}
+#[test]
+fn r29_先旧后新_仅竞争路径不可重定位() {
+    competing(true, true);
+}
+#[test]
+fn r29_先新后旧_仅竞争子句缺少覆盖() {
+    competing(false, false);
+}
+#[test]
+fn r29_先旧后新_仅竞争子句缺少覆盖() {
+    competing(true, false);
+}
+
+fn mixed(old_first: bool, constrain_next: bool) {
+    let mut dag = dynamic(constrain_next);
+    // 编码域只在后缀开放。分别求解反事实与原入口，不向认证器提供被丢弃的路径。
+    let mut solver = Solver::<isla_lib::bitvector::b64::B64>::new(&dag.context);
+    let pc = solver.declare_bitvector(64, loc());
+    let encoding = solver.declare_bitvector(32, loc());
+    solver.assert_eq(Exp::Var(pc), bits64(0x8000_1004, 64));
+    solver.assert_eq(Exp::Var(encoding), bits64(Q.into(), 32));
+    let at = |n| Exp::Eq(Box::new(Exp::Var(pc)), Box::new(bits64(n, 64)));
+    assert!(matches!(solver.check_sat_with(&at(0x8000_1000), loc()), SmtResult::Unsat));
+    assert!(matches!(solver.check_sat_with(&at(0x8000_1004), loc()), SmtResult::Sat));
+    drop(solver);
+    add_empty(&mut dag, Position::Fixed { pc: PC });
+    if old_first {
+        dag.caches.reverse();
     }
     let mut query = dag.query();
     assert_eq!(query.clauses["old"].coverage.position, Position::Fixed { pc: PC });
     assert_eq!(query.clauses["Q"].coverage.position, Position::Independent);
-    assert_eq!(query.clauses["old"].coverage.path_count, usize::from(!empty));
-    if !empty {
-        assert_eq!(query.paths[1].coverage.position, Position::Fixed { pc: PC });
-    }
-    assert!(matches!(query.bind_slot(&q, PC + 4), Ok(SlotOutcome::Unknown(UnknownReason::IncompleteCoverage))));
+    assert_eq!(query.clauses["old"].coverage.path_count, 0);
+    assert!(matches!(
+        query.bind_slot(&sample("Q", 201, Q), PC + 4),
+        Ok(SlotOutcome::Unknown(UnknownReason::IncompleteCoverage))
+    ));
 }
 
 #[test]
-fn r29_先新后旧_编码相容的竞争路径不可重定位() {
-    mixed(false, false, false);
-}
-#[test]
-fn r29_先旧后新_编码相容的竞争路径不可重定位() {
-    mixed(true, false, false);
-}
-#[test]
 fn r30_先新后旧_空子句仍缺目标槽位覆盖证明() {
-    mixed(false, true, false);
+    mixed(false, false);
 }
 #[test]
 fn r30_先旧后新_空子句仍缺目标槽位覆盖证明() {
-    mixed(true, true, false);
+    mixed(true, false);
 }
 
 #[test]
 fn r30_新路径不可满足也不能用旧空子句证明不可满足() {
-    mixed(false, true, true);
+    mixed(false, true);
 }
 
 fn add_empty(dag: &mut Dag, position: Position) {
     let mut coverage = ClauseCoverage::complete(0);
-    coverage.position = position;
-    let entry = if position == Position::Independent { BTreeMap::new() } else { fixed_entry() };
+    if position != Position::EntryOnly {
+        coverage.position = position;
+    }
+    assert_eq!(coverage.position, position);
+    let entry =
+        if position == Position::Independent { dag.caches[0].clauses["Q"].entry.clone() } else { fixed_entry() };
     dag.caches.push(ResidentCache::from_clause(
         "old".into(),
         ClausePositionCoverage { coverage, entry },
@@ -198,11 +226,86 @@ fn r30_完整位置无关空子句不妨碍后缀绑定() {
 #[test]
 fn r30_旧空子句在原入口仍可复用() {
     let mut dag = dynamic(false);
-    add_empty(&mut dag, Position::Fixed { pc: PC });
+    add_empty(&mut dag, Position::EntryOnly);
     dag.caches.reverse();
     let SlotOutcome::Sat(row) = dag.query().bind_slot(&sample("Q", 201, Q), PC).unwrap() else {
         panic!("原入口覆盖充分")
     };
     assert_eq!(row.path_signature, 201);
     assert_eq!(row.sample.pre_registers["PC"], bits(PC));
+}
+
+fn with_empty(old_first: bool, position: Position) -> Dag {
+    let mut dag = dynamic(false);
+    dag.add(vec![dag.path("P", 101, P, |_, _| {})]);
+    add_empty(&mut dag, position);
+    if old_first {
+        dag.caches.reverse();
+    }
+    dag
+}
+
+#[test]
+fn r30_符号位置和具体位置可按两种顺序合并() {
+    for old_first in [false, true] {
+        let mut dag = with_empty(old_first, Position::EntryOnly);
+        for clause in dag.caches.iter_mut().flat_map(|cache| cache.clauses.values_mut()) {
+            clause.entry.insert("x1".into(), bv(7));
+        }
+        let query = dag.query();
+        assert_eq!(query.clauses.len(), 3);
+        assert_eq!(query.clauses["old"].coverage, ClauseCoverage::complete(0));
+        for name in ["PC", "nextPC"] {
+            assert_eq!(query.clauses["old"].entry[name], fixed_entry()[name]);
+            assert!(matches!(query.clauses["Q"].entry[name], Val::Symbolic(_)));
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "前态环境不一致")]
+fn r30_非位置寄存器冲突拒绝合并() {
+    let mut dag = with_empty(false, Position::EntryOnly);
+    for cache in &mut dag.caches {
+        for (name, clause) in &mut cache.clauses {
+            clause.entry.insert("x1".into(), bv(if name == "old" { 8 } else { 7 }));
+        }
+    }
+    dag.query();
+}
+
+fn external_chain(old_first: bool) {
+    let dag = with_empty(old_first, Position::EntryOnly);
+    let mut query = dag.query();
+    assert_eq!(query.clauses["old"].coverage.position, Position::EntryOnly);
+    assert_eq!(query.clauses["old"].coverage.path_count, 0);
+    let external = serde_json::from_slice(&serde_json::to_vec(&chain(30)).unwrap()).unwrap();
+    assert!(matches!(
+        query.certify_with_steps(&external, Classification::ExternalCorpus).unwrap(),
+        CertifyOutcome::Unknown(UnknownReason::IncompleteCoverage)
+    ));
+}
+
+#[test]
+fn r30_先新后旧_双步外部链缺少旧空子句覆盖() {
+    external_chain(false);
+}
+
+#[test]
+fn r30_先旧后新_双步外部链缺少旧空子句覆盖() {
+    external_chain(true);
+}
+
+#[test]
+fn r30_位置无关空子句允许双步外部链重验() {
+    for old_first in [false, true] {
+        let dag = with_empty(old_first, Position::Independent);
+        let CertifyOutcome::Accepted((row, steps)) =
+            dag.query().certify_with_steps(&chain(30), Classification::ExternalCorpus).unwrap()
+        else {
+            panic!("完整空子句应允许后缀重验")
+        };
+        assert_eq!(row.path_signature, 101);
+        assert_eq!(steps, [DagClassKey::new("Q", 201, "")]);
+    }
 }

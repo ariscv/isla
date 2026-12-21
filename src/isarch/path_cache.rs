@@ -721,6 +721,15 @@ mod tests {
         restore_target(&loaded.manifest, &mut restored);
         assert!(restored.model_bindings().is_empty());
         let mut corrupted: Value = serde_json::from_slice(&fs::read(directory.join("manifest.json")).unwrap()).unwrap();
+        corrupted.as_object_mut().unwrap().remove("position_coverage").unwrap();
+        fs::write(directory.join("manifest.json"), serde_json::to_vec(&corrupted).unwrap()).unwrap();
+        let legacy = load(&directory, Encoding::Bin, true, &shared, "generic", &stages);
+        assert!(legacy.manifest.position_coverage.is_none());
+        assert_eq!(
+            legacy.clauses["generic"].coverage.position,
+            super::super::resident::PathPositionSemantics::EntryOnly
+        );
+        assert_eq!(legacy.clauses["generic"].coverage.path_count, 0);
         corrupted["model_bindings"] = json!([[key, 19]]);
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&corrupted).unwrap()).unwrap();
         let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1994,7 +2003,7 @@ impl<B: BV> ResidentCache<B> {
         Self { paths, facts, clauses: BTreeMap::from([(clause, position)]) }
     }
 
-    pub fn merge(caches: impl IntoIterator<Item = Self>) -> Self {
+    pub fn merge(caches: impl IntoIterator<Item = Self>, target: &dyn Target<B>) -> Self {
         let mut clauses = BTreeMap::new();
         let mut pairs = Vec::new();
         for cache in caches {
@@ -2003,6 +2012,22 @@ impl<B: BV> ResidentCache<B> {
             }
             assert_eq!(cache.paths.len(), cache.facts.len(), "缓存路径与证明数量不同");
             pairs.extend(cache.paths.into_iter().zip(cache.facts));
+        }
+        // 位置值由各子句的入口语义解释。寄存器集合和其他值仍须逐项一致。
+        let isa = target.sample_isa();
+        let mut entries = clauses.iter();
+        if let Some((first, reference)) = entries.next() {
+            for (name, clause) in entries {
+                assert!(
+                    clause.entry.len() == reference.entry.len()
+                        && reference.entry.iter().all(|(reg, value)| {
+                            clause.entry.get(reg).is_some_and(|other| {
+                                value == other || isa.is_some_and(|isa| isa.is_program_counter_register(reg))
+                            })
+                        }),
+                    "多子句缓存 {name} 与 {first} 的前态环境不一致"
+                );
+            }
         }
         pairs.sort_by(|(a, _), (b, _)| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
         let (paths, facts) = pairs.into_iter().unzip();

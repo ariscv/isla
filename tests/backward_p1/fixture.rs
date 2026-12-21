@@ -81,7 +81,7 @@ impl Dag {
     }
 
     pub fn query(&self) -> ChainQuery<'_, 'static, B64> {
-        let merged = ResidentCache::merge(self.caches.clone());
+        let merged = ResidentCache::merge(self.caches.clone(), &self.target);
         ChainQuery::new(merged, &self.shared, &self.target, &self.isa, &self.directory, "test")
     }
 

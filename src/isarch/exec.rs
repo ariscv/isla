@@ -1452,11 +1452,6 @@ pub fn solve_state_main<'ir, B: BV>(
             )
             .unwrap_or_else(|e| panic!("{e}"));
             if let Some(first) = &first_loaded {
-                assert_eq!(
-                    loaded.manifest.pre_state, first.manifest.pre_state,
-                    "多子句缓存 {} 与 {} 的前态环境不一致",
-                    loaded.manifest.clause, first.manifest.clause
-                );
                 super::path_cache::validate_multi_cache_memory_layouts(
                     &first.manifest.clause,
                     first.manifest.memory_layout.as_ref(),
@@ -1512,7 +1507,7 @@ pub fn solve_state_main<'ir, B: BV>(
             );
         }
         let super::path_cache::ResidentCache { mut paths, facts, clauses } =
-            super::path_cache::ResidentCache::merge(caches);
+            super::path_cache::ResidentCache::merge(caches, target);
         let memory_layout = session.difftest_memory_layout();
         super::path_cache::adapt_paths_to_target(&mut paths, shared_state, target, memory_layout.as_ref());
         let mut master = first_loaded.expect("多子句缓存至少包含两项");
