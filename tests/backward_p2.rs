@@ -535,3 +535,45 @@ fn 重绑定前的断言在独立恢复与事务导入时等价() {
         joint.rollback_transaction(tx);
     }
 }
+
+#[test]
+fn 嵌套向量和列表逐元素反推符号寄存器() {
+    for outer_vector in [true, false] {
+        let composite = |a, b| {
+            if outer_vector {
+                Val::Vector(vec![Val::List(vec![a, b]), Val::List(vec![])])
+            } else {
+                Val::List(vec![Val::Vector(vec![a, b]), Val::Vector(vec![])])
+            }
+        };
+        let mut dag = Dag::new();
+        dag.add(vec![dag.path("P", 101, P, |s, p| {
+            let x = Val::Symbolic(s.declare_bitvector(64, loc()));
+            let z = Val::Symbolic(s.declare_bitvector(64, loc()));
+            p.pre.insert("x1".into(), x.clone());
+            p.pre.insert("x6".into(), z.clone());
+            put(p, "x5", composite(x, z));
+        })]);
+        dag.add(vec![dag.path("Q", 201, Q, |s, p| {
+            let y = s.declare_bitvector(64, loc());
+            s.assert_eq(Exp::Var(y), bits64(42, 64));
+            p.pre.insert("x5".into(), composite(Val::Symbolic(y), bv(9)));
+        })]);
+        let proof = sat(dag.query().prepend_symbolic("P", &sample("Q", 201, Q), None));
+        assert_eq!(proof.steps[0].pre_registers["x1"], bits(42));
+        assert_eq!(proof.steps[0].pre_registers["x6"], bits(9));
+        assert_eq!(proof.steps[0].post_registers["x5"], proof.steps[1].pre_registers["x5"]);
+    }
+}
+
+#[test]
+fn 复合寄存器长度或元素冲突时排除候选() {
+    for values in [vec![bv(1)], vec![bv(1), bv(3)]] {
+        let mut dag = Dag::new();
+        dag.add(vec![dag.path("P", 101, P, |_, p| put(p, "x5", Val::List(vec![bv(1), bv(2)])))]);
+        dag.add(vec![dag.path("Q", 201, Q, |_, p| {
+            p.pre.insert("x5".into(), Val::List(values));
+        })]);
+        assert!(matches!(dag.query().prepend_symbolic("P", &sample("Q", 201, Q), None), ProvenUnsat));
+    }
+}
