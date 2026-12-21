@@ -724,6 +724,15 @@ enum EvalFrame<'a> {
         hi: u32,
         lo: u32,
     },
+    ExtractLshr {
+        inner: &'a Exp<Sym>,
+        hi: u32,
+        lo: u32,
+    },
+    FinishLshrConst {
+        shift_u128: u128,
+        shift_w: u32,
+    },
     SelectIdx {
         array: &'a Exp<Sym>,
         bit_slice: Option<(u32, u32)>,
@@ -850,6 +859,13 @@ impl<'a> ConcreteEvaluator<'a> {
                             if hi >= lo {
                                 stack.push(EvalFrame::SelectIdx { array: arr, bit_slice: Some((*hi, *lo)) });
                                 stack.push(EvalFrame::Enter(idx));
+                            } else {
+                                results.push(ConcreteEvalResult::Unsupported("oob_extract"));
+                            }
+                        } else if let Exp::Bvlshr(inner, shift_exp) = cur {
+                            if hi >= lo {
+                                stack.push(EvalFrame::ExtractLshr { inner, hi: *hi, lo: *lo });
+                                stack.push(EvalFrame::Enter(shift_exp));
                             } else {
                                 results.push(ConcreteEvalResult::Unsupported("oob_extract"));
                             }
@@ -1049,6 +1065,64 @@ impl<'a> ConcreteEvaluator<'a> {
                                 ConcreteEvalResult::Unsupported("non_bv_extract")
                             }
                         }
+                        other => other,
+                    };
+                    results.push(out);
+                }
+                EvalFrame::ExtractLshr { inner, hi, lo } => {
+                    let res = results.pop().expect("ExtractLshr 缺少移位量结果");
+                    match res {
+                        ConcreteEvalResult::Value(shift_val) => {
+                            let Some((shift_u128, shift_w)) = exp_to_u128(&shift_val) else {
+                                results.push(ConcreteEvalResult::Unsupported("non_bv_lshr_shift"));
+                                continue;
+                            };
+                            let mut cur = inner;
+                            let mut hops = 0usize;
+                            while let Exp::Var(s) = cur {
+                                if hops >= 64
+                                    || self.env.contains_key(s)
+                                    || self.cache.contains_key(s)
+                                    || self.visiting.contains(s)
+                                {
+                                    break;
+                                }
+                                if let Some(def) = self.defs.get(s) {
+                                    cur = def;
+                                    hops += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if let (Exp::Select(arr, idx), Ok(shift_u32)) = (cur, u32::try_from(shift_u128)) {
+                                if let (Some(new_hi), Some(new_lo)) =
+                                    (hi.checked_add(shift_u32), lo.checked_add(shift_u32))
+                                {
+                                    if new_hi < shift_w {
+                                        stack.push(EvalFrame::SelectIdx {
+                                            array: arr,
+                                            bit_slice: Some((new_hi, new_lo)),
+                                        });
+                                        stack.push(EvalFrame::Enter(idx));
+                                        continue;
+                                    }
+                                }
+                            }
+                            stack.push(EvalFrame::FinishExtract { hi, lo });
+                            stack.push(EvalFrame::FinishLshrConst { shift_u128, shift_w });
+                            stack.push(EvalFrame::Enter(inner));
+                        }
+                        other => results.push(other),
+                    }
+                }
+                EvalFrame::FinishLshrConst { shift_u128, shift_w } => {
+                    let res = results.pop().expect("FinishLshrConst 缺少左值结果");
+                    let out = match res {
+                        ConcreteEvalResult::Value(inner_val) => eval_binary_op(
+                            &Exp::Bvlshr(Box::new(Exp::Bool(false)), Box::new(Exp::Bool(false))),
+                            inner_val,
+                            u128_to_exp(shift_u128, shift_w),
+                        ),
                         other => other,
                     };
                     results.push(out);
@@ -2768,15 +2842,34 @@ impl<B: BV> CompiledResidentPath<B> {
                                     }
                                 }
                             }
-                            if let Some(prev) = partial_sym_known.get_mut(sym) {
+                            let (acc_mask, acc_val) = if let Some(prev) = partial_sym_known.get_mut(sym) {
                                 let overlap = prev.0 & mask;
                                 if (prev.1 & overlap) != (val & overlap) {
                                     return Ok(false);
                                 }
                                 prev.0 |= mask;
-                                prev.1 |= val;
+                                prev.1 = (prev.1 & !mask) | val;
+                                *prev
                             } else {
                                 partial_sym_known.insert(*sym, (mask, val));
+                                (mask, val)
+                            };
+                            if let Some(&decl_w) = self.sym_lengths.get(sym) {
+                                let full_mask = mask_u64(decl_w);
+                                if decl_w > 0
+                                    && decl_w <= 64
+                                    && (acc_mask & full_mask) == full_mask
+                                    && !self.defs.contains_key(sym)
+                                {
+                                    let bound = bits64(acc_val & full_mask, decl_w);
+                                    if let Some(existing) = evaluator.env.get(sym) {
+                                        if concrete_eq(existing, &bound) != Some(true) {
+                                            return Ok(false);
+                                        }
+                                    } else {
+                                        evaluator.bind(*sym, bound);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2952,6 +3045,11 @@ impl<B: BV> OfflineReplayEvaluator<B> {
             let line = line_res.map_err(|e| format!("读取 Spike commitlog 失败：{e}"))?;
             if step_count >= max_steps {
                 break;
+            }
+            if is_spike_exception_line(&line) {
+                rolling.invalidate_trap_affected_csrs();
+                diag.trap_events += 1;
+                continue;
             }
             let Some(parsed) = parse_spike_commit_line(&line) else {
                 continue;
