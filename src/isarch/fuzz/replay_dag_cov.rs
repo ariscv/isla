@@ -571,81 +571,142 @@ fn mask_u128(width: u32) -> u128 {
 /// 从 `Exp<Sym>` 提取静态位掩码（返回 `(width, fixed_mask, fixed_value)`，全程使用 `u64` 中间值防 32 位移位溢出）。
 /// 遇到无定义但有已知位宽的声明符号时，返回 `(width, 0, 0)` 以保留同 `Concat` 内其他常量位！
 fn exp_encoding_mask(
-    exp: &Exp<Sym>,
+    root: &Exp<Sym>,
     defs: &HashMap<Sym, Exp<Sym>>,
     sym_lengths: &HashMap<Sym, u32>,
-    depth: usize,
+    _depth: usize,
 ) -> Option<(u32, u64, u64)> {
-    if depth > 64 {
-        return None;
+    enum Task<'e> {
+        Enter(&'e Exp<Sym>),
+        FinishConcatHi(&'e Exp<Sym>),
+        FinishConcatLo((u32, u64, u64)),
+        FinishExtract { w: u32, lo: u32 },
+        FinishZeroExtend(u32),
+        LeaveSym(Sym),
     }
-    match exp {
-        Exp::Bits64(bv) => {
-            let w = bv.len();
-            if w == 0 || w > 32 {
-                return None;
-            }
-            let m = mask_u64(w);
-            Some((w, m, bv.lower_u64() & m))
-        }
-        Exp::Bits(bits) => {
-            let w = bits.len() as u32;
-            if w == 0 || w > 32 {
-                return None;
-            }
-            let mut val = 0u64;
-            for (i, &b) in bits.iter().enumerate() {
-                if b {
-                    val |= 1u64 << i;
+    let mut stack = vec![Task::Enter(root)];
+    let mut results: Vec<Option<(u32, u64, u64)>> = Vec::new();
+    let mut visiting: HashSet<Sym> = HashSet::new();
+    let mut memo: HashMap<Sym, Option<(u32, u64, u64)>> = HashMap::new();
+
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Enter(exp) => match exp {
+                Exp::Bits64(bv) => {
+                    let w = bv.len();
+                    if w == 0 || w > 32 {
+                        results.push(None);
+                    } else {
+                        let m = mask_u64(w);
+                        results.push(Some((w, m, bv.lower_u64() & m)));
+                    }
                 }
-            }
-            Some((w, mask_u64(w), val))
-        }
-        Exp::Var(sym) => {
-            if let Some(def) = defs.get(sym) {
-                exp_encoding_mask(def, defs, sym_lengths, depth + 1)
-            } else if let Some(&w) = sym_lengths.get(sym) {
-                if w > 0 && w <= 32 {
-                    Some((w, 0, 0))
+                Exp::Bits(bits) => {
+                    let w = bits.len() as u32;
+                    if w == 0 || w > 32 {
+                        results.push(None);
+                    } else {
+                        let mut val = 0u64;
+                        for (i, &b) in bits.iter().enumerate() {
+                            if b {
+                                val |= 1u64 << i;
+                            }
+                        }
+                        results.push(Some((w, mask_u64(w), val)));
+                    }
+                }
+                Exp::Var(sym) => {
+                    if let Some(&cached) = memo.get(sym) {
+                        results.push(cached);
+                    } else if let Some(def) = defs.get(sym) {
+                        if visiting.insert(*sym) {
+                            stack.push(Task::LeaveSym(*sym));
+                            stack.push(Task::Enter(def));
+                        } else {
+                            results.push(None);
+                        }
+                    } else if let Some(&w) = sym_lengths.get(sym) {
+                        if w > 0 && w <= 32 {
+                            results.push(Some((w, 0, 0)));
+                        } else {
+                            results.push(None);
+                        }
+                    } else {
+                        results.push(None);
+                    }
+                }
+                Exp::Concat(hi, lo) => {
+                    stack.push(Task::FinishConcatHi(lo));
+                    stack.push(Task::Enter(hi));
+                }
+                Exp::Extract(hi, lo, inner) => {
+                    let Some(w) = hi.checked_sub(*lo).and_then(|v| v.checked_add(1)) else {
+                        results.push(None);
+                        continue;
+                    };
+                    if w == 0 || w > 32 {
+                        results.push(None);
+                    } else {
+                        stack.push(Task::FinishExtract { w, lo: *lo });
+                        stack.push(Task::Enter(inner));
+                    }
+                }
+                Exp::ZeroExtend(ext, inner) => {
+                    stack.push(Task::FinishZeroExtend(*ext));
+                    stack.push(Task::Enter(inner));
+                }
+                _ => results.push(None),
+            },
+            Task::FinishConcatHi(lo) => {
+                if let Some(hi_res) = results.pop().flatten() {
+                    stack.push(Task::FinishConcatLo(hi_res));
+                    stack.push(Task::Enter(lo));
                 } else {
-                    None
+                    results.push(None);
                 }
-            } else {
-                None
+            }
+            Task::FinishConcatLo((hw, hm, hv)) => {
+                let out = results.pop().flatten().and_then(|(lw, lm, lv)| {
+                    let w = hw.checked_add(lw)?;
+                    if w == 0 || w > 32 {
+                        None
+                    } else {
+                        Some((w, (hm << lw) | lm, (hv << lw) | lv))
+                    }
+                });
+                results.push(out);
+            }
+            Task::FinishExtract { w, lo } => {
+                let out = match results.pop().flatten() {
+                    Some((_, im, iv)) => {
+                        let m = mask_u64(w);
+                        Some((w, (im >> lo) & m, (iv >> lo) & m))
+                    }
+                    None => Some((w, 0, 0)),
+                };
+                results.push(out);
+            }
+            Task::FinishZeroExtend(ext) => {
+                let out = results.pop().flatten().and_then(|(iw, im, iv)| {
+                    let w = iw.checked_add(ext)?;
+                    if w == 0 || w > 32 {
+                        None
+                    } else {
+                        let ext_mask = if ext == 0 { 0 } else { mask_u64(ext) << iw };
+                        Some((w, im | ext_mask, iv))
+                    }
+                });
+                results.push(out);
+            }
+            Task::LeaveSym(sym) => {
+                visiting.remove(&sym);
+                if let Some(&res) = results.last() {
+                    memo.insert(sym, res);
+                }
             }
         }
-        Exp::Concat(hi, lo) => {
-            let (hw, hm, hv) = exp_encoding_mask(hi, defs, sym_lengths, depth + 1)?;
-            let (lw, lm, lv) = exp_encoding_mask(lo, defs, sym_lengths, depth + 1)?;
-            let w = hw.checked_add(lw)?;
-            if w == 0 || w > 32 {
-                return None;
-            }
-            Some((w, (hm << lw) | lm, (hv << lw) | lv))
-        }
-        Exp::Extract(hi, lo, inner) => {
-            let w = hi.checked_sub(*lo)?.checked_add(1)?;
-            if w == 0 || w > 32 {
-                return None;
-            }
-            if let Some((_, im, iv)) = exp_encoding_mask(inner, defs, sym_lengths, depth + 1) {
-                let m = mask_u64(w);
-                Some((w, (im >> lo) & m, (iv >> lo) & m))
-            } else {
-                Some((w, 0, 0))
-            }
-        }
-        Exp::ZeroExtend(ext, inner) => {
-            let (iw, im, iv) = exp_encoding_mask(inner, defs, sym_lengths, depth + 1)?;
-            let w = iw.checked_add(*ext)?;
-            if w == 0 || w > 32 {
-                return None;
-            }
-            let ext_mask = if *ext == 0 { 0 } else { mask_u64(*ext) << iw };
-            Some((w, im | ext_mask, iv))
-        }
-        _ => None,
     }
+    results.pop().flatten()
 }
 
 /// 从 `Val<B>` 与符号定义表提取静态编码掩码（全程 `u64` 移位，安全支持 32 位整段）。
@@ -757,6 +818,12 @@ enum EvalFrame<'a> {
         w: u32,
     },
     FinishSliceAnd(Exp<Sym>),
+    ExtractIte {
+        t: &'a Exp<Sym>,
+        e: &'a Exp<Sym>,
+        hi: u32,
+        lo: u32,
+    },
     FinishZeroExtend(u32),
     ExtractLshr {
         inner: &'a Exp<Sym>,
@@ -874,6 +941,7 @@ impl<'a> ConcreteEvaluator<'a> {
         let mut stack: Vec<WidthTask<'_>> = vec![WidthTask::Enter(root)];
         let mut results: Vec<Option<u32>> = Vec::new();
         let mut visiting: HashSet<Sym> = HashSet::new();
+        let mut memo: HashMap<Sym, Option<u32>> = HashMap::new();
 
         while let Some(task) = stack.pop() {
             match task {
@@ -883,6 +951,8 @@ impl<'a> ConcreteEvaluator<'a> {
                     Exp::Var(sym) => {
                         if let Some(val) = self.env.get(sym) {
                             stack.push(WidthTask::Enter(val));
+                        } else if let Some(&cached) = memo.get(sym) {
+                            results.push(cached);
                         } else if let Some(def) = self.defs.get(sym) {
                             if visiting.insert(*sym) {
                                 stack.push(WidthTask::LeaveSym(*sym));
@@ -975,6 +1045,9 @@ impl<'a> ConcreteEvaluator<'a> {
                 }
                 WidthTask::LeaveSym(sym) => {
                     visiting.remove(&sym);
+                    if let Some(&w) = results.last() {
+                        memo.insert(sym, w);
+                    }
                 }
             }
         }
@@ -1265,6 +1338,10 @@ impl<'a> ConcreteEvaluator<'a> {
                         stack.push(EvalFrame::ExtractAndMask { lhs: a, hi, lo });
                         stack.push(EvalFrame::ExtractSlice { exp: b, hi, lo });
                     }
+                    Exp::Ite(c, t, e) => {
+                        stack.push(EvalFrame::ExtractIte { t, e, hi, lo });
+                        stack.push(EvalFrame::Enter(c));
+                    }
                     Exp::Concat(high, low) => {
                         if let Some(low_w) = self.infer_bv_width(low) {
                             if hi < low_w {
@@ -1377,6 +1454,21 @@ impl<'a> ConcreteEvaluator<'a> {
                         other => other,
                     };
                     results.push(out);
+                }
+                EvalFrame::ExtractIte { t, e, hi, lo } => {
+                    let res = results.pop().expect("ExtractIte 缺少条件结果");
+                    match res {
+                        ConcreteEvalResult::Value(Exp::Bool(true)) => {
+                            stack.push(EvalFrame::ExtractSlice { exp: t, hi, lo });
+                        }
+                        ConcreteEvalResult::Value(Exp::Bool(false)) => {
+                            stack.push(EvalFrame::ExtractSlice { exp: e, hi, lo });
+                        }
+                        ConcreteEvalResult::Value(_) => {
+                            results.push(ConcreteEvalResult::Unsupported("non_bool_ite_cond"));
+                        }
+                        other => results.push(other),
+                    }
                 }
                 EvalFrame::FinishConcatSlices => {
                     let low_res = results.pop().expect("FinishConcatSlices 缺少低位结果");
@@ -1571,6 +1663,8 @@ impl<'a> ConcreteEvaluator<'a> {
                             if wa_u128 == target_idx && wa_w == target_w {
                                 if let Some((hi, lo)) = bit_slice {
                                     stack.push(EvalFrame::ExtractSlice { exp: wval, hi, lo });
+                                } else if let Some(w) = self.infer_bv_width(wval).filter(|&w| w > 0) {
+                                    stack.push(EvalFrame::ExtractSlice { exp: wval, hi: w - 1, lo: 0 });
                                 } else {
                                     stack.push(EvalFrame::Enter(wval));
                                 }
@@ -1924,67 +2018,83 @@ fn bind_encoding_bits<B: BV>(
 }
 
 fn bind_exp_from_bits(
-    exp: &Exp<Sym>,
-    value: u64,
-    width: u32,
+    root: &Exp<Sym>,
+    root_value: u64,
+    root_width: u32,
     defs: &HashMap<Sym, Exp<Sym>>,
     sym_lengths: &HashMap<Sym, u32>,
     env: &mut HashMap<Sym, Exp<Sym>>,
-    depth: usize,
+    _depth: usize,
 ) -> Result<(), bool> {
-    if depth > 32 || width == 0 || width > 64 {
-        return Ok(());
+    enum Task<'e> {
+        Enter(&'e Exp<Sym>, u64, u32),
+        LeaveSym(Sym),
     }
-    match exp {
-        Exp::Bits64(bv) => {
-            if bv.len() != width || (bv.lower_u64() & mask_u64(width)) != (value & mask_u64(width)) {
-                return Err(false);
+    let mut stack = vec![Task::Enter(root, root_value, root_width)];
+    let mut visiting: HashSet<Sym> = HashSet::new();
+
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::LeaveSym(sym) => {
+                visiting.remove(&sym);
             }
-            Ok(())
-        }
-        Exp::Bits(bits) => {
-            if bits.len() as u32 != width {
-                return Err(false);
-            }
-            let mut expected = 0u64;
-            for (i, &b) in bits.iter().enumerate() {
-                if b {
-                    expected |= 1u64 << i;
+            Task::Enter(exp, value, width) => {
+                if width == 0 || width > 64 {
+                    continue;
                 }
-            }
-            if expected != (value & mask_u64(width)) {
-                return Err(false);
-            }
-            Ok(())
-        }
-        Exp::Var(sym) => {
-            if let Some(def) = defs.get(sym) {
-                bind_exp_from_bits(def, value, width, defs, sym_lengths, env, depth + 1)
-            } else {
-                let bound = bits64(value & mask_u64(width), width);
-                if let Some(existing) = env.get(sym) {
-                    if concrete_eq(existing, &bound) != Some(true) {
-                        return Err(false);
+                match exp {
+                    Exp::Bits64(bv) => {
+                        if bv.len() != width || (bv.lower_u64() & mask_u64(width)) != (value & mask_u64(width)) {
+                            return Err(false);
+                        }
                     }
-                } else {
-                    env.insert(*sym, bound);
+                    Exp::Bits(bits) => {
+                        if bits.len() as u32 != width {
+                            return Err(false);
+                        }
+                        let mut expected = 0u64;
+                        for (i, &b) in bits.iter().enumerate() {
+                            if b {
+                                expected |= 1u64 << i;
+                            }
+                        }
+                        if expected != (value & mask_u64(width)) {
+                            return Err(false);
+                        }
+                    }
+                    Exp::Var(sym) => {
+                        if let Some(def) = defs.get(sym) {
+                            if visiting.insert(*sym) {
+                                stack.push(Task::LeaveSym(*sym));
+                                stack.push(Task::Enter(def, value, width));
+                            }
+                        } else {
+                            let bound = bits64(value & mask_u64(width), width);
+                            if let Some(existing) = env.get(sym) {
+                                if concrete_eq(existing, &bound) != Some(true) {
+                                    return Err(false);
+                                }
+                            } else {
+                                env.insert(*sym, bound);
+                            }
+                        }
+                    }
+                    Exp::Concat(hi, lo) => {
+                        let lw = exp_width(lo, defs, sym_lengths, 0);
+                        let hw = exp_width(hi, defs, sym_lengths, 0);
+                        if let (Some(hw), Some(lw)) = (hw, lw) {
+                            if hw + lw == width {
+                                stack.push(Task::Enter(hi, value >> lw, hw));
+                                stack.push(Task::Enter(lo, value & mask_u64(lw), lw));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                Ok(())
             }
         }
-        Exp::Concat(hi, lo) => {
-            let lw = exp_width(lo, defs, sym_lengths, depth + 1);
-            let hw = exp_width(hi, defs, sym_lengths, depth + 1);
-            if let (Some(hw), Some(lw)) = (hw, lw) {
-                if hw + lw == width {
-                    bind_exp_from_bits(lo, value & mask_u64(lw), lw, defs, sym_lengths, env, depth + 1)?;
-                    bind_exp_from_bits(hi, value >> lw, hw, defs, sym_lengths, env, depth + 1)?;
-                }
-            }
-            Ok(())
-        }
-        _ => Ok(()),
     }
+    Ok(())
 }
 
 fn exp_width(
@@ -2004,6 +2114,7 @@ fn exp_width(
     let mut stack = vec![Task::Enter(root)];
     let mut results: Vec<Option<u32>> = Vec::new();
     let mut visiting: HashSet<Sym> = HashSet::new();
+    let mut memo: HashMap<Sym, Option<u32>> = HashMap::new();
 
     while let Some(task) = stack.pop() {
         match task {
@@ -2013,6 +2124,8 @@ fn exp_width(
                 Exp::Var(sym) => {
                     if let Some(&w) = sym_lengths.get(sym) {
                         results.push(Some(w));
+                    } else if let Some(&cached) = memo.get(sym) {
+                        results.push(cached);
                     } else if let Some(d) = defs.get(sym) {
                         if visiting.insert(*sym) {
                             stack.push(Task::LeaveSym(*sym));
@@ -2080,6 +2193,9 @@ fn exp_width(
             },
             Task::LeaveSym(sym) => {
                 visiting.remove(&sym);
+                if let Some(&w) = results.last() {
+                    memo.insert(sym, w);
+                }
             }
         }
     }
@@ -2810,7 +2926,10 @@ impl<B: BV> CompiledResidentPath<B> {
             }
         }
 
-        if unknown_direct_syms.iter().any(|s| env.contains_key(s)) {
+        if unknown_direct_syms
+            .iter()
+            .any(|s| env.contains_key(s) || partial_sym_known.get(s).is_some_and(|&(m, _)| m != 0))
+        {
             return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
         }
 
@@ -3021,8 +3140,11 @@ impl<B: BV> CompiledResidentPath<B> {
             }
         }
         // 在全部前态/守卫/访存绑定收敛后再次核验：任何异常失效 CSR 直接引用的自由符号
-        // 若被其他寄存器/守卫/ReadMem 绑定为具体值，均视为不可证实约束并拒绝。
-        if unknown_direct_syms.iter().any(|s| evaluator.env.contains_key(s)) {
+        // 若被其他寄存器/守卫/ReadMem 完整或部分绑定，均视为不可证实约束并拒绝。
+        if unknown_direct_syms
+            .iter()
+            .any(|s| evaluator.env.contains_key(s) || partial_sym_known.get(s).is_some_and(|&(m, _)| m != 0))
+        {
             return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
         }
         for (sym, expected) in derived_pre_checks.drain(..) {
