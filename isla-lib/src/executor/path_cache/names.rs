@@ -13,8 +13,9 @@ pub struct NameEnvironment {
     pub mangled_names: Vec<(Name, String)>,
     pub enums: Vec<(Name, Vec<(Name, String)>)>,
     pub files: Vec<String>,
-    /// 创建缓存时的 `SharedState::untraced_registers` 快照；旧缓存缺失此字段时为 `None`。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// 创建缓存时的 `SharedState::untraced_registers` 快照；旧 JSON 缓存缺失此字段时反序列化为 `None`。
+    /// 不使用 `skip_serializing_if`，保证 bincode 固定字段数往返编解码一致。
+    #[serde(default)]
     pub untraced_registers: Option<Vec<Name>>,
 }
 

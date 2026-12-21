@@ -739,6 +739,12 @@ enum EvalFrame<'a> {
         hi: u32,
         lo: u32,
     },
+    ExtractSlice {
+        exp: &'a Exp<Sym>,
+        hi: u32,
+        lo: u32,
+    },
+    FinishConcatSlices,
     FinishZeroExtend(u32),
     ExtractLshr {
         inner: &'a Exp<Sym>,
@@ -822,6 +828,75 @@ impl<'a> ConcreteEvaluator<'a> {
         }
     }
 
+    /// 静态推断表达式位宽（供 `Extract(Concat(hi, lo))` 按需拆分目标子表达式使用）。
+    fn infer_bv_width(&self, exp: &Exp<Sym>, depth: usize) -> Option<u32> {
+        if depth >= 64 {
+            return None;
+        }
+        match exp {
+            Exp::Bits(bits) => Some(bits.len() as u32),
+            Exp::Bits64(bv) => Some(bv.len()),
+            Exp::Var(sym) => {
+                if let Some(val) = self.env.get(sym) {
+                    self.infer_bv_width(val, depth + 1)
+                } else if let Some(def) = self.defs.get(sym) {
+                    self.infer_bv_width(def, depth + 1)
+                } else {
+                    None
+                }
+            }
+            Exp::Extract(hi, lo, _) if hi >= lo => Some(hi - lo + 1),
+            Exp::ZeroExtend(ext, a) | Exp::SignExtend(ext, a) => {
+                self.infer_bv_width(a, depth + 1).and_then(|w| w.checked_add(*ext))
+            }
+            Exp::Concat(a, b) => self
+                .infer_bv_width(a, depth + 1)
+                .and_then(|wa| self.infer_bv_width(b, depth + 1).and_then(|wb| wa.checked_add(wb))),
+            Exp::Select(arr, _) => {
+                let mut cur = arr.as_ref();
+                let mut hops = 0usize;
+                while hops < 64 {
+                    match cur {
+                        Exp::Store(prev, _, _) => {
+                            cur = prev;
+                            hops += 1;
+                        }
+                        Exp::Var(s) => {
+                            if let Some(def) = self.defs.get(s) {
+                                cur = def;
+                                hops += 1;
+                            } else {
+                                return self.array_val_bits.and_then(|m| m.get(s).copied());
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                None
+            }
+            Exp::Bvnot(a) | Exp::Bvneg(a) => self.infer_bv_width(a, depth + 1),
+            Exp::Bvand(a, _)
+            | Exp::Bvor(a, _)
+            | Exp::Bvxor(a, _)
+            | Exp::Bvnand(a, _)
+            | Exp::Bvnor(a, _)
+            | Exp::Bvxnor(a, _)
+            | Exp::Bvadd(a, _)
+            | Exp::Bvsub(a, _)
+            | Exp::Bvmul(a, _)
+            | Exp::Bvudiv(a, _)
+            | Exp::Bvsdiv(a, _)
+            | Exp::Bvurem(a, _)
+            | Exp::Bvsrem(a, _)
+            | Exp::Bvsmod(a, _)
+            | Exp::Bvshl(a, _)
+            | Exp::Bvlshr(a, _)
+            | Exp::Bvashr(a, _) => self.infer_bv_width(a, depth + 1),
+            Exp::Ite(_, t, e) => self.infer_bv_width(t, depth + 1).or_else(|| self.infer_bv_width(e, depth + 1)),
+            _ => None,
+        }
+    }
+
     /// 显式堆栈迭代求值，支持数千层无环 `DefineConst` 链绝不栈溢出。
     pub fn eval_exp<'b>(&mut self, root: &'b Exp<Sym>) -> ConcreteEvalResult
     where
@@ -852,42 +927,10 @@ impl<'a> ConcreteEvaluator<'a> {
                         results.push(ConcreteEvalResult::Value(exp.clone()));
                     }
                     Exp::Extract(hi, lo, a) => {
-                        // 若被切片目标是内存数组 `Select(arr, idx)`（含穿过 DefineConst 别名），直接按位段求值，
-                        // 仅要求覆盖 `lo/8 ..= hi/8` 的字节存在，避免无关相邻字节缺失导致合法窄访存误报 Unbound。
-                        let mut cur = a.as_ref();
-                        let mut hops = 0usize;
-                        while let Exp::Var(s) = cur {
-                            if hops >= 64
-                                || self.env.contains_key(s)
-                                || matches!(self.cache.get(s), Some(ConcreteEvalResult::Value(_)))
-                                || self.visiting.contains(s)
-                            {
-                                break;
-                            }
-                            if let Some(def) = self.defs.get(s) {
-                                cur = def;
-                                hops += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        if let Exp::Select(arr, idx) = cur {
-                            if hi >= lo {
-                                stack.push(EvalFrame::SelectIdx { array: arr, bit_slice: Some((*hi, *lo)) });
-                                stack.push(EvalFrame::Enter(idx));
-                            } else {
-                                results.push(ConcreteEvalResult::Unsupported("oob_extract"));
-                            }
-                        } else if let Exp::Bvlshr(inner, shift_exp) = cur {
-                            if hi >= lo {
-                                stack.push(EvalFrame::ExtractLshr { inner, hi: *hi, lo: *lo });
-                                stack.push(EvalFrame::Enter(shift_exp));
-                            } else {
-                                results.push(ConcreteEvalResult::Unsupported("oob_extract"));
-                            }
+                        if hi >= lo {
+                            stack.push(EvalFrame::ExtractSlice { exp: a, hi: *hi, lo: *lo });
                         } else {
-                            stack.push(EvalFrame::FinishUnary(exp));
-                            stack.push(EvalFrame::Enter(a));
+                            results.push(ConcreteEvalResult::Unsupported("oob_extract"));
                         }
                     }
                     Exp::Not(a) | Exp::Bvnot(a) | Exp::Bvneg(a) | Exp::ZeroExtend(_, a) | Exp::SignExtend(_, a) => {
@@ -1085,6 +1128,69 @@ impl<'a> ConcreteEvaluator<'a> {
                     };
                     results.push(out);
                 }
+                EvalFrame::ExtractSlice { exp, hi, lo } => {
+                    let mut cur = exp;
+                    let mut hops = 0usize;
+                    while let Exp::Var(s) = cur {
+                        if hops >= 64
+                            || self.env.contains_key(s)
+                            || matches!(self.cache.get(s), Some(ConcreteEvalResult::Value(_)))
+                            || self.visiting.contains(s)
+                        {
+                            break;
+                        }
+                        if let Some(def) = self.defs.get(s) {
+                            cur = def;
+                            hops += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    match cur {
+                        Exp::Select(arr, idx) => {
+                            stack.push(EvalFrame::SelectIdx { array: arr, bit_slice: Some((hi, lo)) });
+                            stack.push(EvalFrame::Enter(idx));
+                        }
+                        Exp::Bvlshr(inner, shift_exp) => {
+                            stack.push(EvalFrame::ExtractLshr { inner, hi, lo });
+                            stack.push(EvalFrame::Enter(shift_exp));
+                        }
+                        Exp::Concat(high, low) => {
+                            if let Some(low_w) = self.infer_bv_width(low, 0) {
+                                if hi < low_w {
+                                    stack.push(EvalFrame::ExtractSlice { exp: low, hi, lo });
+                                } else if lo >= low_w {
+                                    stack.push(EvalFrame::ExtractSlice { exp: high, hi: hi - low_w, lo: lo - low_w });
+                                } else {
+                                    // 跨字切片（如 Concat(word1, word0)）：分别只求高/低两字实际涉及的位段后拼接。
+                                    stack.push(EvalFrame::FinishConcatSlices);
+                                    stack.push(EvalFrame::ExtractSlice { exp: low, hi: low_w - 1, lo });
+                                    stack.push(EvalFrame::ExtractSlice { exp: high, hi: hi - low_w, lo: 0 });
+                                }
+                            } else {
+                                stack.push(EvalFrame::FinishExtract { hi, lo });
+                                stack.push(EvalFrame::Enter(cur));
+                            }
+                        }
+                        _ => {
+                            stack.push(EvalFrame::FinishExtract { hi, lo });
+                            stack.push(EvalFrame::Enter(cur));
+                        }
+                    }
+                }
+                EvalFrame::FinishConcatSlices => {
+                    let low_res = results.pop().expect("FinishConcatSlices 缺少低位结果");
+                    let high_res = results.pop().expect("FinishConcatSlices 缺少高位结果");
+                    let out = match (high_res, low_res) {
+                        (ConcreteEvalResult::Value(hv), ConcreteEvalResult::Value(lv)) => {
+                            eval_binary_op(&Exp::Concat(Box::new(Exp::Bool(false)), Box::new(Exp::Bool(false))), hv, lv)
+                        }
+                        (other @ ConcreteEvalResult::Unsupported(_), _)
+                        | (other @ ConcreteEvalResult::Unbound(_), _) => other,
+                        (_, other) => other,
+                    };
+                    results.push(out);
+                }
                 EvalFrame::FinishZeroExtend(ext) => {
                     let res = results.pop().expect("FinishZeroExtend 缺少求值结果");
                     let out = match res {
@@ -1115,35 +1221,17 @@ impl<'a> ConcreteEvaluator<'a> {
                                 results.push(ConcreteEvalResult::Value(u128_to_exp(0, out_w)));
                                 continue;
                             }
-                            let mut cur = inner;
-                            let mut hops = 0usize;
-                            while let Exp::Var(s) = cur {
-                                if hops >= 64
-                                    || self.env.contains_key(s)
-                                    || matches!(self.cache.get(s), Some(ConcreteEvalResult::Value(_)))
-                                    || self.visiting.contains(s)
-                                {
-                                    break;
-                                }
-                                if let Some(def) = self.defs.get(s) {
-                                    cur = def;
-                                    hops += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            if let (Exp::Select(arr, idx), Ok(shift_u32)) = (cur, u32::try_from(shift_u128)) {
+                            if let Ok(shift_u32) = u32::try_from(shift_u128) {
                                 if let (Some(new_hi), Some(new_lo)) =
                                     (hi.checked_add(shift_u32), lo.checked_add(shift_u32))
                                 {
-                                    // 支持跨零填充边界的右移切片（如 64 位字右移 60 位取低 8 位仅需字节 7，高位补零）。
+                                    // 统一通过 ExtractSlice 下推至 Select / Concat，支持跨字及跨零填充边界。
                                     let eff_hi = new_hi.min(shift_w - 1);
                                     let zero_ext = new_hi.saturating_sub(shift_w - 1);
                                     if zero_ext > 0 {
                                         stack.push(EvalFrame::FinishZeroExtend(zero_ext));
                                     }
-                                    stack.push(EvalFrame::SelectIdx { array: arr, bit_slice: Some((eff_hi, new_lo)) });
-                                    stack.push(EvalFrame::Enter(idx));
+                                    stack.push(EvalFrame::ExtractSlice { exp: inner, hi: eff_hi, lo: new_lo });
                                     continue;
                                 }
                             }
@@ -2256,6 +2344,11 @@ impl<B: BV> CompiledResidentPath<B> {
                 continue;
             };
             let leaf_val = unwrap_single_field_struct(val);
+            // 对未知（异常失效）或部分已知的寄存器前态，在首次自由等式传播前即递归收集所有候选分支
+            // 及其 DefineConst 依赖链上的自由符号，禁止通过路径断言反向推断未观测位。
+            if matches!(observed, ConcreteInputVal::Unknown | ConcreteInputVal::PartialBits { .. }) {
+                self.collect_free_deps_from_val(leaf_val, &mut forbidden_free_syms);
+            }
             match (leaf_val, observed) {
                 (Val::Bits(expected_bv), ConcreteInputVal::Bits { value, width }) => {
                     let w = expected_bv.len();
@@ -2475,7 +2568,9 @@ impl<B: BV> CompiledResidentPath<B> {
             return Ok(None);
         }
 
-        // 校验派生寄存器前态（位向量与枚举）。
+        // 校验派生寄存器前态（位向量与枚举）；若依赖尚未执行的 ReadMem 或待收敛守卫前态，则延迟到访存后复核。
+        let can_defer_derived = !self.mem_events.is_empty() || !guarded_pre_checks.is_empty();
+        let mut deferred_derived_pre = Vec::new();
         for (sym, expected) in derived_pre_checks.drain(..) {
             match evaluator.eval_sym(sym) {
                 ConcreteEvalResult::Value(actual) => {
@@ -2483,9 +2578,14 @@ impl<B: BV> CompiledResidentPath<B> {
                         return Ok(None);
                     }
                 }
+                ConcreteEvalResult::Unbound(_) if can_defer_derived => {
+                    deferred_derived_pre.push((sym, expected));
+                }
                 other => return Err(other),
             }
         }
+        derived_pre_checks = deferred_derived_pre;
+        let mut deferred_derived_enum = Vec::new();
         for (sym, obs_name) in derived_enum_checks.drain(..) {
             match evaluator.eval_sym(sym) {
                 ConcreteEvalResult::Value(Exp::Enum(actual_member)) => {
@@ -2494,9 +2594,13 @@ impl<B: BV> CompiledResidentPath<B> {
                     }
                 }
                 ConcreteEvalResult::Value(_) => return Err(ConcreteEvalResult::Unsupported("non_enum_derived_pre")),
+                ConcreteEvalResult::Unbound(_) if can_defer_derived => {
+                    deferred_derived_enum.push((sym, obs_name));
+                }
                 other => return Err(other),
             }
         }
+        derived_enum_checks = deferred_derived_enum;
 
         // 验证绑定后的完整 `$encoding`（涵盖 Val::Symbolic 与 Val::MixedBits 所有位段）确实等于实际机器码。
         match verify_bound_encoding(enc_val, step.encoding, step.width, &self.defs, &self.sym_lengths, &mut evaluator) {
@@ -2814,6 +2918,117 @@ impl<B: BV> CompiledResidentPath<B> {
             }
             if !progressed {
                 break;
+            }
+        }
+    }
+
+    /// 迭代收集寄存器前态（含 `Val::Guarded` 各分支、`Val::MixedBits` 及 `DefineConst` 定义链）引用的全部自由符号，
+    /// 用于禁止 `propagate_free_equalities` 通过路径断言反向猜测未知/部分已知 CSR。
+    fn collect_free_deps_from_val(&self, root: &Val<B>, out: &mut HashSet<Sym>) {
+        let mut val_stack: Vec<&Val<B>> = vec![root];
+        let mut sym_worklist: Vec<Sym> = Vec::new();
+        let mut visited_vals = 0usize;
+        while let Some(v) = val_stack.pop() {
+            if visited_vals >= 256 {
+                break;
+            }
+            visited_vals += 1;
+            match unwrap_single_field_struct(v) {
+                Val::Symbolic(sym) => sym_worklist.push(*sym),
+                Val::MixedBits(segments) => {
+                    for seg in segments {
+                        if let BitsSegment::Symbolic(sym) = seg {
+                            sym_worklist.push(*sym);
+                        }
+                    }
+                }
+                Val::Guarded(_, branches) => {
+                    val_stack.push(&branches.0);
+                    val_stack.push(&branches.1);
+                }
+                _ => {}
+            }
+        }
+        let mut visited_syms: HashSet<Sym> = HashSet::new();
+        let mut exp_stack: Vec<&Exp<Sym>> = Vec::new();
+        while let Some(sym) = sym_worklist.pop() {
+            if !visited_syms.insert(sym) {
+                continue;
+            }
+            if let Some(def) = self.defs.get(&sym) {
+                exp_stack.push(def);
+                while let Some(e) = exp_stack.pop() {
+                    match e {
+                        Exp::Var(s) => sym_worklist.push(*s),
+                        Exp::Not(a)
+                        | Exp::Bvnot(a)
+                        | Exp::Bvneg(a)
+                        | Exp::Extract(_, _, a)
+                        | Exp::ZeroExtend(_, a)
+                        | Exp::SignExtend(_, a)
+                        | Exp::FPUnary(_, a) => exp_stack.push(a),
+                        Exp::And(a, b)
+                        | Exp::Or(a, b)
+                        | Exp::Eq(a, b)
+                        | Exp::Neq(a, b)
+                        | Exp::Bvand(a, b)
+                        | Exp::Bvor(a, b)
+                        | Exp::Bvxor(a, b)
+                        | Exp::Bvnand(a, b)
+                        | Exp::Bvnor(a, b)
+                        | Exp::Bvxnor(a, b)
+                        | Exp::Bvadd(a, b)
+                        | Exp::Bvsub(a, b)
+                        | Exp::Bvmul(a, b)
+                        | Exp::Bvudiv(a, b)
+                        | Exp::Bvsdiv(a, b)
+                        | Exp::Bvurem(a, b)
+                        | Exp::Bvsrem(a, b)
+                        | Exp::Bvsmod(a, b)
+                        | Exp::Bvult(a, b)
+                        | Exp::Bvslt(a, b)
+                        | Exp::Bvule(a, b)
+                        | Exp::Bvsle(a, b)
+                        | Exp::Bvuge(a, b)
+                        | Exp::Bvsge(a, b)
+                        | Exp::Bvugt(a, b)
+                        | Exp::Bvsgt(a, b)
+                        | Exp::Bvshl(a, b)
+                        | Exp::Bvlshr(a, b)
+                        | Exp::Bvashr(a, b)
+                        | Exp::Concat(a, b)
+                        | Exp::Select(a, b)
+                        | Exp::FPRoundingUnary(_, a, b)
+                        | Exp::FPBinary(_, a, b) => {
+                            exp_stack.push(a);
+                            exp_stack.push(b);
+                        }
+                        Exp::Ite(a, b, c) | Exp::Store(a, b, c) | Exp::FPRoundingBinary(_, a, b, c) => {
+                            exp_stack.push(a);
+                            exp_stack.push(b);
+                            exp_stack.push(c);
+                        }
+                        Exp::FPfma(a, b, c, d) => {
+                            exp_stack.push(a);
+                            exp_stack.push(b);
+                            exp_stack.push(c);
+                            exp_stack.push(d);
+                        }
+                        Exp::Distinct(items) | Exp::App(_, items) => {
+                            for item in items {
+                                exp_stack.push(item);
+                            }
+                        }
+                        Exp::Bits(_)
+                        | Exp::Bits64(_)
+                        | Exp::Bool(_)
+                        | Exp::Enum(_)
+                        | Exp::FPConstant(..)
+                        | Exp::FPRoundingMode(_) => {}
+                    }
+                }
+            } else {
+                out.insert(sym);
             }
         }
     }
@@ -5104,5 +5319,50 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             &mut diag,
         );
         assert!(res.is_ok(), "达到 max_steps 后不应继续读取第二行：{res:?}");
+
+        // 4. r20 P1-1/P1-2/P1-3: Guarded 失效 CSR、DefineConst 派生失效 CSR、RV32 部分写回 mstatus 均不得被断言反向绑定。
+        let mut s_p1 = Solver::<B64>::new(&context);
+        let g_true = s_p1.define_const(Exp::Bool(true), loc);
+        let s_free = s_p1.declare_const(Ty::BitVec(64), loc);
+        let d_alias = s_p1.define_const(Exp::Var(s_free), loc);
+        s_p1.assert_eq(Exp::Var(s_free), bits64(0x0000_0200_0000_0000, 64));
+        let res_p1 = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "TRAP_DERIVED_GUARDED".into(),
+            signature: 88,
+            checkpoint: checkpoint(&mut s_p1),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x3020_0073, 32))),
+                    ("mstatus".into(), Val::Guarded(g_true, Box::new((Val::Symbolic(d_alias), Val::Poison)))),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_p1 = CompiledResidentPath::from_resident(&res_p1, None, true);
+        let mut rv32_trap = SpikeRollingState::new(32, BTreeMap::new());
+        rv32_trap.invalidate_trap_affected_csrs();
+        rv32_trap.apply_commits(&[SpikeCommit::Csr("mstatus".into(), 0)]);
+        let pre_rv32_partial = rv32_trap.prestate_for_line(&line);
+        assert_eq!(c_p1.evaluate_step(&pre_rv32_partial), Err(ConcreteEvalResult::Unbound(s_free)));
+
+        // 5. r20 P2-3: 跨字 Concat(word1, word0) 窄切片 Extract(71, 56, ...) 仅需 0x1007 与 0x1008 两字节。
+        let arr2 = Sym::from_u32(910);
+        let w0 = Exp::Select(Box::new(Exp::Var(arr2)), Box::new(bits64(0x1000 / 8, 64)));
+        let w1 = Exp::Select(Box::new(Exp::Var(arr2)), Box::new(bits64(0x1008 / 8, 64)));
+        let cross_extract = Exp::Extract(71, 56, Box::new(Exp::Concat(Box::new(w1), Box::new(w0))));
+        let defs_empty = HashMap::new();
+        let arr2_bits = HashMap::from([(arr2, 64u32)]);
+        let mem_cross = BTreeMap::from([(0x1007u64, 0x34u8), (0x1008u64, 0x12u8)]);
+        let mut eval_cross = ConcreteEvaluator::with_memory(&defs_empty, HashMap::new(), &mem_cross, &arr2_bits);
+        assert_eq!(eval_cross.eval_exp(&cross_extract), ConcreteEvalResult::Value(bits64(0x1234, 16)));
     }
 }

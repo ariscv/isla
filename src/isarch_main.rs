@@ -601,34 +601,37 @@ fn run_replay_dag_cov_cli(matches: &getopts::Matches, program_started: std::time
             return 1;
         }
     };
-    let resolve_isa_and_xlen = |detected_xlen: Option<u32>| -> Result<(String, u32), String> {
-        match &cli_spike_isa {
-            Some(isa) => {
-                let isa_lower = isa.to_ascii_lowercase();
-                let isa_xlen = if isa_lower.starts_with("rv32") {
-                    Some(32)
-                } else if isa_lower.starts_with("rv64") {
-                    Some(64)
-                } else {
-                    None
-                };
-                if let (Some(explicit_xlen), Some(cache_xlen)) = (isa_xlen, detected_xlen) {
-                    if explicit_xlen != cache_xlen {
-                        return Err(format!(
-                            "--spike-isa={isa}（XLEN={explicit_xlen}）与路径缓存检测到的 XLEN={cache_xlen} 不一致"
-                        ));
+    let resolve_isa_and_xlen =
+        |detected_xlen: Option<u32>| -> Result<(String, u32), String> {
+            match &cli_spike_isa {
+                Some(isa) => {
+                    let isa_lower = isa.to_ascii_lowercase();
+                    let isa_xlen = if isa_lower.starts_with("rv32") {
+                        Some(32)
+                    } else if isa_lower.starts_with("rv64") {
+                        Some(64)
+                    } else {
+                        None
+                    };
+                    if let (Some(explicit_xlen), Some(cache_xlen)) = (isa_xlen, detected_xlen) {
+                        if explicit_xlen != cache_xlen {
+                            return Err(format!(
+                                "--spike-isa={isa}（XLEN={explicit_xlen}）与路径缓存检测到的 XLEN={cache_xlen} 不一致"
+                            ));
+                        }
                     }
+                    let xlen = detected_xlen.or(isa_xlen).unwrap_or(64);
+                    Ok((isa.clone(), xlen))
                 }
-                let xlen = detected_xlen.or(isa_xlen).unwrap_or(64);
-                Ok((isa.clone(), xlen))
+                None => match detected_xlen {
+                    Some(32) => Ok(("rv32imac".to_owned(), 32)),
+                    Some(64) => Ok(("rv64gc".to_owned(), 64)),
+                    Some(other) => Err(format!("路径缓存检测到不支持的 XLEN={other}，请显式传入 --spike-isa")),
+                    None => Err("路径缓存无法自动判定目标 XLEN（例如零路径且未记录 PC 位宽），请显式传入 --spike-isa"
+                        .to_owned()),
+                },
             }
-            None => {
-                let xlen = detected_xlen.unwrap_or(64);
-                let default_isa = if xlen == 32 { "rv32imac" } else { "rv64gc" };
-                Ok((default_isa.to_owned(), xlen))
-            }
-        }
-    };
+        };
 
     let run_result = match bit_width {
         64 => isarch::path_cache::with_offline_replay_cache::<isla_lib::bitvector::b64::B64, _>(
