@@ -5305,6 +5305,24 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.performance_info.assign_cost(exp);
             return Unsat;
         }
+        // 整式可能在构造查询时就开始搜索，大型前缀须先取得原有许可。
+        let prefix_search = if fresh_prefix_solver {
+            let deadline = z3_timeout::query_deadline();
+            match query::HEAVY_QUERIES.acquire_until(deadline.map(|deadline| deadline.until)) {
+                Ok(Some(search)) => Some(search),
+                Ok(None) => {
+                    return self.logical_timeout(
+                        info,
+                        SmtOperation::CheckSatAssuming,
+                        deadline.expect("有截止时间的准入等待才会超时"),
+                        SmtDumpRequest::CheckSatWith(exp.clone()),
+                    );
+                }
+                Err(error) => return Error(error),
+            }
+        } else {
+            None
+        };
         let flat_query = if let Some(mode) = flat_mode {
             match self.flat_query(&assumptions, pending.len(), &derived, unsimplified_target, info, mode) {
                 Ok(Some(query::FlatQuery::ProvenUnsat)) => {
@@ -5328,23 +5346,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if deferred_boolean && !flat {
             return finite_proof(self, finite);
         }
-        let prefix_search = if fresh_prefix_solver {
-            let deadline = z3_timeout::query_deadline();
-            match query::HEAVY_QUERIES.acquire_until(deadline.map(|deadline| deadline.until)) {
-                Ok(Some(search)) => Some(search),
-                Ok(None) => {
-                    return self.logical_timeout(
-                        info,
-                        SmtOperation::CheckSatAssuming,
-                        deadline.expect("有截止时间的准入等待才会超时"),
-                        SmtDumpRequest::CheckSatWith(exp.clone()),
-                    );
-                }
-                Err(error) => return Error(error),
-            }
-        } else {
-            None
-        };
         let sat_query = if !flat
             && matches!(
                 purpose,

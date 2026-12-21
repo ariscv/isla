@@ -2474,6 +2474,52 @@ fn region_prefix_proves_group_dead_under_buffered_assertion_and_active_guard() {
     });
 }
 
+#[cfg(has_bitwuzla)]
+#[test]
+fn bitwuzla_checks_complete_region_prefix_and_retracts_the_active_guard() {
+    if !query::tests::backend_child(
+        "smt::query_tests::bitwuzla_checks_complete_region_prefix_and_retracts_the_active_guard",
+    ) || SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
+    {
+        return;
+    }
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    for (value, expected) in [(5, Unsat), (6, Sat)] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let prefix = flat_query_prefix(&mut solver, info);
+        let word = entry_xor(&mut solver, info);
+        let enum_id = solver.get_enum(Name::from_u32(105), 5);
+        let tag = solver.declare_const(Ty::Enum(enum_id), info);
+        let label = Enum(EnumMember { enum_id, member: 4 });
+        let guard = entry_eq(Var(tag), label.clone());
+        let byte = |n| smtlib::bits64(n, 8);
+        let remainder = Bvsrem(Box::new(word.clone()), Box::new(byte(10)));
+        let target = Not(Box::new(entry_eq(remainder, byte(5))));
+        solver.with_deferred_region_queries(|solver| {
+            let tx = solver.start_transaction_with_guard(Some(guard.clone()));
+            let selected = Ite(Box::new(guard.clone()), Box::new(byte(value)), Box::new(byte(9)));
+            solver.assert(entry_eq(word.clone(), selected));
+            let before = bitwuzla::TEST_SESSIONS.get();
+            assert_eq!(solver.check_region_prefix_candidate(&target, info), expected);
+            assert_eq!(bitwuzla::TEST_SESSIONS.get() - before, 1);
+            assert_eq!(query::HEAVY_QUERIES.active(), 0);
+            assert!(solver.region_query.is_none());
+            if expected == Sat {
+                let mut model = Model::new(solver);
+                assert_eq!(model.get_var(prefix).unwrap().unwrap_exp(), smtlib::bits64(513, 16));
+                assert_eq!(model.get_var(tag).unwrap().unwrap_exp(), label);
+                assert_eq!(model.get_exp(&word).unwrap().unwrap_exp(), byte(6));
+            }
+            solver.rollback_transaction(tx);
+            assert!(!solver.has_stashed_model());
+        });
+        let next = entry_and(Not(Box::new(guard)), entry_eq(word, byte(8)));
+        assert_eq!(solver.check_sat_with(&next, info), Sat);
+        assert_eq!(solver.check_sat_with(&entry_eq(Var(prefix), smtlib::bits64(514, 16)), info), Unsat);
+    }
+}
+
 #[test]
 fn large_region_prefix_query_releases_native_solver_and_keeps_complete_model() {
     in_default_process("large_region_prefix_query_releases_native_solver_and_keeps_complete_model", || {
