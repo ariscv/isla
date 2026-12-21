@@ -1884,6 +1884,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
         // 已预留名额的臂由线程池优先派发。唤醒请求先于尚未取得名额的普通任务。
         let mut next = None;
         let mut failed = Vec::new();
+        let mut pressure = false;
         loop {
             if let Some(workers) = &self.workers {
                 if reuse_spare || permits.sleeping != 0 {
@@ -1904,11 +1905,23 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                     }
                 }
             }
-            if permits.active == self.limit || self.resume_requests.load(Ordering::Acquire) != 0 {
+            if permits.active == self.limit
+                || self.resume_requests.load(Ordering::Acquire) != 0
+                || permits.queued_tasks.is_empty()
+            {
                 break;
             }
+            // 每个普通任务都会新建上下文。水位未回落时先让在途工作归还内存，
+            // 最后一个名额仍可推进队列，不能等待只有执行任务才能释放的检查点。
+            if permits.active != 0 {
+                let memory = crate::smt::SolverOptions::current().memory;
+                if memory.budget_mb != 0 && memory.under_pressure(crate::smt::memory_reclaim::estimated_bytes()) {
+                    pressure = true;
+                    break;
+                }
+            }
             // 优先继续最近分叉，避免宽前沿同时驻留。
-            let Some(task) = permits.queued_tasks.pop_back() else { break };
+            let task = permits.queued_tasks.pop_back().unwrap();
             permits.active += 1;
             if let Some(workers) = &self.workers {
                 workers.push(WorkerJob::Task(task));
@@ -1916,7 +1929,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                 self.spawn_task_without_pool(scope, task, permits);
             }
         }
-        if queued_before != permits.queued_tasks.len() {
+        if pressure || queued_before != permits.queued_tasks.len() {
             self.shared_state.execution_stats.task_queue_changed(permits.queued_tasks.len());
         }
         self.publish_idle_slots(permits);
