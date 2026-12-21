@@ -468,7 +468,24 @@ impl SpikeRollingState {
                             self.invalidated_csrs.insert("mhpmevent".into());
                         }
                     }
-                    // 共享位 CSR 视图（sstatus/mstatus、sie/mie、sip/mip、mideleg）：写入任一侧时失效关联视图，杜绝共享位过期。
+                    // 共享位 CSR 视图（sstatus/mstatus、sie/mie、sip/mip、mideleg、pmp*、tselect/tdata*）：
+                    // 写入任一侧时失效关联视图或底层向量，杜绝共享位/多槽/向量前态过期。
+                    if name == "pmpcfg_n" || name.starts_with("pmpcfg") {
+                        self.csrs.remove("pmpcfg_n");
+                        self.partial_csrs.remove("pmpcfg_n");
+                        self.invalidated_csrs.insert("pmpcfg_n".into());
+                        if name == "pmpcfg_n" {
+                            continue;
+                        }
+                    }
+                    if name == "pmpaddr_n" || name.starts_with("pmpaddr") {
+                        self.csrs.remove("pmpaddr_n");
+                        self.partial_csrs.remove("pmpaddr_n");
+                        self.invalidated_csrs.insert("pmpaddr_n".into());
+                        if name == "pmpaddr_n" {
+                            continue;
+                        }
+                    }
                     let shared_view_invalidation: &[&str] = match name.as_str() {
                         "sstatus" => &["mstatus", "mstatush"],
                         "mstatus" | "mstatush" => &["sstatus"],
@@ -477,6 +494,14 @@ impl SpikeRollingState {
                         "sip" => &["mip"],
                         "mip" => &["sip"],
                         "mideleg" => &["sie", "sip"],
+                        "tselect" => &[
+                            "tdata1", "tdata2", "tdata3", "tinfo", "tdata1_0", "tdata1_1", "tdata1_2", "tdata1_3",
+                            "tdata2_0", "tdata2_1", "tdata2_2", "tdata2_3", "tdata3_0", "tdata3_1", "tdata3_2",
+                            "tdata3_3",
+                        ],
+                        "tdata1" => &["tdata1_0", "tdata1_1", "tdata1_2", "tdata1_3"],
+                        "tdata2" => &["tdata2_0", "tdata2_1", "tdata2_2", "tdata2_3"],
+                        "tdata3" => &["tdata3_0", "tdata3_1", "tdata3_2", "tdata3_3"],
                         _ => &[],
                     };
                     for &alias in shared_view_invalidation {
@@ -1085,7 +1110,9 @@ impl<'a> ConcreteEvaluator<'a> {
                             results.push(None);
                         }
                     }
-                    Exp::Extract(hi, lo, _) if hi >= lo => results.push(Some(hi - lo + 1)),
+                    Exp::Extract(hi, lo, _) => {
+                        results.push(hi.checked_sub(*lo).and_then(|d| d.checked_add(1)));
+                    }
                     Exp::ZeroExtend(ext, a) | Exp::SignExtend(ext, a) => {
                         stack.push(WidthTask::AddConst(*ext));
                         stack.push(WidthTask::Enter(a));
@@ -1470,8 +1497,7 @@ impl<'a> ConcreteEvaluator<'a> {
                         stack.push(EvalFrame::Enter(c));
                     }
                     Exp::Extract(ihi, ilo, inner) => {
-                        if ilo <= ihi {
-                            let inner_w = ihi - ilo + 1;
+                        if let Some(inner_w) = ihi.checked_sub(*ilo).and_then(|d| d.checked_add(1)) {
                             if hi < inner_w {
                                 match self.infer_bv_width(inner) {
                                     Some(src_w) if *ihi >= src_w => {
@@ -1659,7 +1685,10 @@ impl<'a> ConcreteEvaluator<'a> {
                                 results.push(ConcreteEvalResult::Unsupported("oob_extract"));
                                 continue;
                             }
-                            let out_w = hi - lo + 1;
+                            let Some(out_w) = hi.checked_sub(lo).and_then(|d| d.checked_add(1)) else {
+                                results.push(ConcreteEvalResult::Unsupported("oob_extract"));
+                                continue;
+                            };
                             // 逻辑右移使得目标位段完全落在零填充区时，结果恒为 0，无需读取无关字节。
                             if shift_u128 >= u128::from(shift_w)
                                 || u128::from(lo).saturating_add(shift_u128) >= u128::from(shift_w)
@@ -2249,7 +2278,7 @@ fn bind_exp_from_bits(
                     Exp::Extract(hi, lo, inner) => {
                         // 拆分立即数（含嵌套 Extract 与 DefineConst 别名链，如 STORE/BRANCH/JAL）：
                         // 合并内外切片偏移，按源自由符号累计已知位并检测重叠冲突，全位齐备后立即绑定。
-                        if hi >= lo && (hi - lo + 1) == width {
+                        if hi.checked_sub(*lo).and_then(|d| d.checked_add(1)) == Some(width) {
                             let mut eff_lo = *lo;
                             let mut eff_hi = *hi;
                             let mut cur = inner.as_ref();
@@ -2269,14 +2298,16 @@ fn bind_exp_from_bits(
                                         }
                                     }
                                     Exp::Extract(ihi, ilo, next) => {
-                                        if ilo <= ihi && eff_hi < (ihi - ilo + 1) {
-                                            if let (Some(nhi), Some(nlo)) =
-                                                (eff_hi.checked_add(*ilo), eff_lo.checked_add(*ilo))
-                                            {
-                                                eff_hi = nhi;
-                                                eff_lo = nlo;
-                                                cur = next.as_ref();
-                                                continue;
+                                        if let Some(inner_w) = ihi.checked_sub(*ilo).and_then(|d| d.checked_add(1)) {
+                                            if eff_hi < inner_w {
+                                                if let (Some(nhi), Some(nlo)) =
+                                                    (eff_hi.checked_add(*ilo), eff_lo.checked_add(*ilo))
+                                                {
+                                                    eff_hi = nhi;
+                                                    eff_lo = nlo;
+                                                    cur = next.as_ref();
+                                                    continue;
+                                                }
                                             }
                                         }
                                         ok_chain = false;
@@ -2943,8 +2974,23 @@ impl<B: BV> CompiledResidentPath<B> {
                 continue;
             }
             let Some(observed) = step.registers.get(name) else {
-                // 未观测架构寄存器前态引用的自由符号禁止通过路径断言反向推断，仅允许编码固定位与内部缩写参与传播。
-                self.collect_free_deps_from_val(unwrap_single_field_struct(val), &mut forbidden_free_syms);
+                // 未观测架构寄存器前态引用的自由符号：禁止被路径断言反向推断，
+                // 且其直接自由符号若被其他观测寄存器绑定同样视为未经证实的共享前态并拒绝。
+                let leaf_unobs = unwrap_single_field_struct(val);
+                self.collect_free_deps_from_val(leaf_unobs, &mut forbidden_free_syms);
+                match leaf_unobs {
+                    Val::Symbolic(sym) if !self.defs.contains_key(sym) => unknown_direct_syms.push(*sym),
+                    Val::MixedBits(segments) => {
+                        for seg in segments {
+                            if let BitsSegment::Symbolic(sym) = seg {
+                                if !self.defs.contains_key(sym) {
+                                    unknown_direct_syms.push(*sym);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 continue;
             };
             let leaf_val = unwrap_single_field_struct(val);
@@ -3586,10 +3632,7 @@ impl<B: BV> CompiledResidentPath<B> {
                                     let Exp::Extract(hi, lo, inner) = cur else {
                                         return None;
                                     };
-                                    if hi < lo {
-                                        return None;
-                                    }
-                                    let seg_w = hi - lo + 1;
+                                    let seg_w = hi.checked_sub(*lo).and_then(|d| d.checked_add(1))?;
                                     let mut eff_lo = *lo;
                                     let mut eff_hi = *hi;
                                     let mut inner_cur = inner.as_ref();
@@ -3607,7 +3650,8 @@ impl<B: BV> CompiledResidentPath<B> {
                                                 }
                                             }
                                             Exp::Extract(ihi, ilo, next) => {
-                                                if ilo <= ihi && eff_hi < (ihi - ilo + 1) {
+                                                let inner_w = ihi.checked_sub(*ilo).and_then(|d| d.checked_add(1))?;
+                                                if eff_hi < inner_w {
                                                     eff_hi = eff_hi.checked_add(*ilo)?;
                                                     eff_lo = eff_lo.checked_add(*ilo)?;
                                                     inner_cur = next.as_ref();
@@ -6391,5 +6435,33 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             eval_x8.eval_exp(&Exp::Extract(8, 8, Box::new(Exp::Var(x8)))),
             ConcreteEvalResult::Unsupported("oob_extract")
         );
+
+        // 14. r29 回归：双向中断共享位（mie→sie, sip↔mip, mideleg→sie/sip）、PMP 向量失效、tselect 槽位失效、
+        // 嵌套 Extract(u32::MAX, 0, ...) 不溢出且报 oob_extract、未观测寄存器共享符号拒绝。
+        let mut rv64_bidir = SpikeRollingState::new(64, BTreeMap::new());
+        rv64_bidir.apply_commits(&[SpikeCommit::Csr("sie".into(), 0x2), SpikeCommit::Csr("mie".into(), 0x0)]);
+        assert_eq!(rv64_bidir.prestate_for_line(&line).registers.get("sie"), Some(&ConcreteInputVal::Unknown));
+        rv64_bidir.apply_commits(&[SpikeCommit::Csr("mip".into(), 0x2), SpikeCommit::Csr("sip".into(), 0x0)]);
+        assert_eq!(rv64_bidir.prestate_for_line(&line).registers.get("mip"), Some(&ConcreteInputVal::Unknown));
+        rv64_bidir.apply_commits(&[SpikeCommit::Csr("sip".into(), 0x2), SpikeCommit::Csr("mip".into(), 0x0)]);
+        assert_eq!(rv64_bidir.prestate_for_line(&line).registers.get("sip"), Some(&ConcreteInputVal::Unknown));
+        rv64_bidir.apply_commits(&[
+            SpikeCommit::Csr("sie".into(), 0x2),
+            SpikeCommit::Csr("sip".into(), 0x2),
+            SpikeCommit::Csr("mideleg".into(), 0x0),
+            SpikeCommit::Csr("pmpaddr0".into(), 0x400),
+            SpikeCommit::Csr("tselect".into(), 1),
+            SpikeCommit::Csr("tdata2".into(), 0x1000),
+            SpikeCommit::Csr("tselect".into(), 0),
+        ]);
+        let pre_bidir = rv64_bidir.prestate_for_line(&line);
+        assert_eq!(pre_bidir.registers.get("sie"), Some(&ConcreteInputVal::Unknown));
+        assert_eq!(pre_bidir.registers.get("sip"), Some(&ConcreteInputVal::Unknown));
+        assert_eq!(pre_bidir.registers.get("pmpaddr_n"), Some(&ConcreteInputVal::Unknown));
+        assert_eq!(pre_bidir.registers.get("tdata2"), Some(&ConcreteInputVal::Unknown));
+
+        let max_oob = Exp::Extract(0, 0, Box::new(Exp::Extract(u32::MAX, 0, Box::new(bits64(0xaa, 8)))));
+        let mut eval_max_oob = ConcreteEvaluator::new(&defs_empty, HashMap::new());
+        assert_eq!(eval_max_oob.eval_exp(&max_oob), ConcreteEvalResult::Unsupported("oob_extract"));
     }
 }
