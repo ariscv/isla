@@ -367,10 +367,7 @@ impl<B: BV> ResidentView<'_, B> {
         self.clauses.iter().filter(|(id, _)| scope.is_none_or(|selected| selected == id.as_str())).all(
             |(id, clause)| {
                 let c = clause.coverage;
-                c.complete
-                    && !c.filtered
-                    && c.source_matches
-                    && c.path_count == counts.get(id.as_str()).copied().unwrap_or(0)
+                c.permits(counts.get(id.as_str()).copied().unwrap_or(0))
                     && match slot {
                         Some((pc, name)) => clause.position_matches(c.position, pc, name),
                         None => c.position == crate::isarch::resident::PathPositionSemantics::Independent,

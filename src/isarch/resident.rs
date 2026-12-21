@@ -50,6 +50,9 @@ impl<B: BV> ClausePositionCoverage<B> {
 /// 与每条路径一起搬移，合并多个缓存时不能借用首个子句的完整性。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClauseCoverage {
+    /// 早期空子句可能丢失过滤和探索限制。缺少版本的记录不能证明空域。
+    #[serde(default)]
+    pub proof_version: u32,
     #[serde(default)]
     pub position: PathPositionSemantics,
     pub complete: bool,
@@ -60,8 +63,11 @@ pub struct ClauseCoverage {
 }
 
 impl ClauseCoverage {
+    const PROOF_VERSION: u32 = 1;
+
     pub fn complete(path_count: usize) -> Self {
         Self {
+            proof_version: Self::PROOF_VERSION,
             position: PathPositionSemantics::EntryOnly,
             complete: true,
             filtered: false,
@@ -72,7 +78,11 @@ impl ClauseCoverage {
     }
 
     pub fn permits(self, count: usize) -> bool {
-        self.complete && !self.filtered && self.source_matches && count != 0 && self.path_count == count
+        self.complete
+            && !self.filtered
+            && self.source_matches
+            && self.path_count == count
+            && (count != 0 || self.proof_version == Self::PROOF_VERSION)
     }
 }
 

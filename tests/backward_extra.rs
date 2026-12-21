@@ -247,3 +247,32 @@ fn 非确定前态的任意见证不能排除带守卫的竞争读取() {
         }
     }
 }
+
+#[test]
+fn 历史空子句不能证明完整覆盖() {
+    let mut coverage = ClauseCoverage::complete(0);
+    coverage.position = PathPositionSemantics::Independent;
+    for version in [None, Some(0), Some(1)] {
+        let mut dag = Dag::new();
+        dag.add(vec![dag.path("P", 101, P, |_, _| {})]);
+        let mut record = serde_json::to_value(coverage).unwrap();
+        if let Some(version) = version {
+            record["proof_version"] = version.into();
+        } else {
+            record.as_object_mut().unwrap().remove("proof_version");
+        }
+        let coverage = serde_json::from_value(record).unwrap();
+        dag.caches.push(ResidentCache::from_clause(
+            "empty".into(),
+            ClausePositionCoverage { coverage, entry: BTreeMap::new() },
+            vec![],
+            vec![],
+        ));
+        let result = dag.query().certify(&sample("P", 101, P), Classification::Certified);
+        if version == Some(1) {
+            assert!(matches!(result, Ok(CertifyOutcome::Accepted(_))));
+        } else {
+            assert!(matches!(result, Ok(CertifyOutcome::Unknown(UnknownReason::IncompleteCoverage))));
+        }
+    }
+}

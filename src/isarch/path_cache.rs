@@ -728,10 +728,16 @@ mod tests {
         restore_target(&loaded.manifest, &mut restored);
         assert!(restored.model_bindings().is_empty());
         let mut corrupted: Value = serde_json::from_slice(&fs::read(directory.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(corrupted["position_coverage"]["proof_version"], 1);
+        corrupted["position_coverage"].as_object_mut().unwrap().remove("proof_version").unwrap();
+        fs::write(directory.join("manifest.json"), serde_json::to_vec(&corrupted).unwrap()).unwrap();
+        let unversioned = load(&directory, Encoding::Json, true, &shared, "generic", &stages);
+        assert!(!unversioned.clauses["generic"].coverage.permits(0));
         corrupted.as_object_mut().unwrap().remove("position_coverage").unwrap();
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&corrupted).unwrap()).unwrap();
         let legacy = load(&directory, Encoding::Bin, true, &shared, "generic", &stages);
         assert!(legacy.manifest.position_coverage.is_none());
+        assert!(!legacy.clauses["generic"].coverage.complete);
         assert_eq!(
             legacy.clauses["generic"].coverage.position,
             super::super::resident::PathPositionSemantics::EntryOnly
@@ -1157,12 +1163,9 @@ mod tests {
             records: Default::default(),
             pure_definitions: Vec::new(),
             coverage: super::super::resident::ClauseCoverage {
-                complete: true,
-                filtered: false,
-                source_matches: true,
-                path_count: 2,
                 position: super::super::resident::PathPositionSemantics::Independent,
                 entry_events: 1,
+                ..ClauseCoverage::complete(2)
             },
         };
 
@@ -2743,7 +2746,12 @@ fn load_inner<B: BV>(
             (isla_lib::zencode::decode(&manifest.names.symbols[name.as_u32() as usize]), val.clone().into())
         })
         .collect();
-    let mut coverage = manifest.position_coverage.unwrap_or_else(|| ClauseCoverage::complete(restored_paths.len()));
+    let mut coverage = manifest.position_coverage.unwrap_or_else(|| ClauseCoverage {
+        complete: !restored_paths.is_empty(),
+        source_matches: true,
+        path_count: restored_paths.len(),
+        ..Default::default()
+    });
     coverage.source_matches &= source_matches;
     coverage.complete &= complete;
     let ResidentCache { paths, facts, clauses } = ResidentCache::from_clause(
