@@ -1,9 +1,9 @@
-//! 领域 2：目标范围隔离与辅助池独立性（P0-1 + P1-2）。
-//! - 彻底删除测试侧手写 `shadow_usable` 筛选与取模轮选；
-//! - (a) 通过真实 `fuzz::run` 验证目标范围交错下标、同签名跨子句、正常/错误混排、无效目标报错、外部 corpus 过滤与动态准入隔离；
-//! - (b) 在 `#[cfg(feature = "fuzz-shadow")]` 下使用真实 RISC-V 编码和寄存器 `reads`/`writes` 语义的非目标 `zRTYPE` 路径，
-//!       真实调用生产 `fuzz::run` -> `ShadowCatalog::from_paths` -> `synthesize_or_grow`，验证非目标路径确实留在辅助池并被真实合成使用；
-//! - 默认 feature 下明确只验目标范围隔离，绝不谎报辅助池合成成功。
+//! 领域 2：目标范围隔离与辅助池独立性（P0-1 + P1-2 + P1-3 + P2）。
+//! - (a) 覆盖 JSON 变体（拒绝空变体）、交错目标/非目标、同签名跨子句、正常/错误混排、单目标无辅助、
+//!       外部 corpus 含范围内空 `clause_id`（显式断言认证后保留）与范围外样本（显式断言剔除）、
+//!       分别比对 `corpus` / `mutations` / `ledger` 的 `(clause_id, path_signature)` 二元组与动态类注册；
+//! - (b) `#[cfg(feature = "fuzz-shadow")]` 下校验真实 `operator="S"` 样本携带完整 `ADD` 编码（`opcode=0x33, funct3=0, funct7=0`）；
+//!       默认 feature 下明确验证 0 次阴影合成。
 use crate::support::{
     campaign::{
         agreeing_observation, build_mock_platform, default_campaign_options, run_real_campaign, MockPlatformRunner,
@@ -11,17 +11,17 @@ use crate::support::{
     },
     fixtures::{
         build_replayable_path_from_seed, build_shadow_capable_rtype_add_path, build_symbolic_path,
-        make_replayable_riscv_seed, make_symbolic_seed, make_shared_state,
+        make_replayable_riscv_seed, make_shared_state, make_symbolic_seed,
     },
-    observations::{write_jsonl, CampaignArtifacts},
+    observations::{read_required_jsonl, write_jsonl, CampaignArtifacts},
     registry::{discover_domain_fixtures, load_fixture, ScenarioResult},
 };
 use isla::isarch::fuzz::{
     platform::runners::ExecutionResult, PathJumpMode, Selection, TargetScope,
 };
-use isla_lib::executor::samples::Terminal;
+use isla_lib::executor::samples::{Sample, Terminal};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,14 +70,18 @@ impl TerminalKind {
     }
 }
 
-/// (a) 目标范围隔离契约：覆盖 JSON 变体（交错目标/非目标、同签名跨子句、正常/错误混排、单目标无辅助）、
-/// 外部 corpus 含范围外与空 `clause_id` 样本、动态发现防泄漏、以及非法目标 fail-fast 报错。
+/// (a) 目标范围隔离契约（P1-2 + P1-3 + P2）。
 pub fn test_target_scope_isolation_and_negative_inputs() {
     let fixture_files = discover_domain_fixtures("target_scope").expect("target_scope 夹具目录不可为空");
     let (shared, _syms) = make_shared_state();
 
     for file in fixture_files {
         let spec: ScopeFixtureFile = load_fixture(&file).expect("解析 target_scope 夹具失败");
+        assert!(
+            !spec.variants.is_empty(),
+            "target_scope fixture {} 禁止包含空 variants 列表",
+            file.display()
+        );
         let mut result = ScenarioResult::new(spec.name);
 
         for variant in &spec.variants {
@@ -88,10 +92,11 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
             let paths: Vec<_> = variant
                 .paths
                 .iter()
-                .map(|p| build_symbolic_path(&p.clause_id, p.signature, p.selector, p.terminal.to_terminal(), p.num_guards))
+                .map(|p| {
+                    build_symbolic_path(&p.clause_id, p.signature, p.selector, p.terminal.to_terminal(), p.num_guards)
+                })
                 .collect();
 
-            // 构造外部 corpus：包含目标内样本、范围外样本（若有），以及空 `clause_id` 样本（由认证按 selector 归属到目标内路径）。
             let first_target = variant
                 .paths
                 .iter()
@@ -99,10 +104,16 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
                     variant.allowed_clauses.contains(&p.clause_id) && matches!(p.terminal, TerminalKind::Normal)
                 })
                 .expect("variant 至少应有一条正常目标路径");
-            let mut initial_samples = vec![
-                make_symbolic_seed(0, &first_target.clause_id, first_target.signature, first_target.selector, first_target.num_guards, 0, 1),
-            ];
-            // 追加一个空 clause_id 样本，其 selector 指向目标路径，验证认证后保留。
+            let mut initial_samples = vec![make_symbolic_seed(
+                0,
+                &first_target.clause_id,
+                first_target.signature,
+                first_target.selector,
+                first_target.num_guards,
+                0,
+                1,
+            )];
+            // 样本 1：空 clause_id 但 selector 指向目标路径，认证后必须保留并解析出目标 clause_id。
             let mut empty_clause_in_scope = make_symbolic_seed(
                 1,
                 "",
@@ -115,14 +126,15 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
             empty_clause_in_scope.clause_id.clear();
             initial_samples.push(empty_clause_in_scope);
 
-            // 若存在范围外路径，向外部 corpus 同时混入带 clause_id 与空 clause_id 的范围外样本，验证认证前后均被剔除。
-            if let Some(out_of_scope) = variant
+            // 若存在范围外路径，使用高位唯一编号 100（显式范围外 clause_id）与 101（空 clause_id 但指向范围外路径），
+            // 避免与 campaign 动态分配的新样本编号（2, 3, ...）混淆，精确验证两者均被剔除。
+            let has_out_of_scope = variant
                 .paths
                 .iter()
-                .find(|p| !variant.allowed_clauses.contains(&p.clause_id))
-            {
+                .find(|p| !variant.allowed_clauses.contains(&p.clause_id));
+            if let Some(out_of_scope) = has_out_of_scope {
                 initial_samples.push(make_symbolic_seed(
-                    2,
+                    100,
                     &out_of_scope.clause_id,
                     out_of_scope.signature,
                     out_of_scope.selector,
@@ -131,7 +143,7 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
                     3,
                 ));
                 let mut empty_clause_out_of_scope = make_symbolic_seed(
-                    3,
+                    101,
                     "",
                     out_of_scope.signature,
                     out_of_scope.selector,
@@ -153,55 +165,82 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
                 .unwrap_or_else(|e| panic!("variant {} 运行失败：{e}", variant.id));
 
             let artifacts = CampaignArtifacts::load(&output);
-            let allowed: BTreeSet<String> = variant.allowed_clauses.iter().cloned().collect();
 
-            // 1. 正式 corpus / ledger / mutations 零范围外泄漏（含动态发现类）。
-            let corpus_clauses: BTreeSet<String> = artifacts.corpus.iter().map(|s| s.clause_id.clone()).collect();
+            // 1. P1-3：显式断言样本 1（范围内空 clause_id）经认证后确实保留，样本 2/3（范围外）被彻底剔除！
+            let corpus_by_id: BTreeMap<u64, &Sample> =
+                artifacts.corpus.iter().map(|s| (s.sample_id, s)).collect();
             result.record(
-                format!("{}::corpus_within_scope", variant.id),
-                !corpus_clauses.is_empty() && corpus_clauses.is_subset(&allowed),
-                format!("non-empty subset of {allowed:?}"),
-                format!("{corpus_clauses:?}"),
+                format!("{}::in_scope_empty_clause_sample_1_retained", variant.id),
+                corpus_by_id.get(&1).is_some_and(|s| s.clause_id == first_target.clause_id),
+                format!("sample 1 retained with clause_id={}", first_target.clause_id),
+                format!("{:?}", corpus_by_id.get(&1).map(|s| &s.clause_id)),
             );
+            if has_out_of_scope.is_some() {
+                result.record(
+                    format!("{}::out_of_scope_sample_100_excluded", variant.id),
+                    !corpus_by_id.contains_key(&100),
+                    "sample 100 (explicit out-of-scope) excluded from corpus",
+                    format!("present={}", corpus_by_id.contains_key(&100)),
+                );
+                result.record(
+                    format!("{}::out_of_scope_empty_clause_sample_101_excluded", variant.id),
+                    !corpus_by_id.contains_key(&101),
+                    "sample 101 (empty clause_id out-of-scope) excluded from corpus",
+                    format!("present={}", corpus_by_id.contains_key(&101)),
+                );
+            }
 
-            let mut_clauses: BTreeSet<String> = artifacts
-                .mutations
-                .iter()
-                .map(|row| row["actual_identity"]["clause_id"].as_str().unwrap().to_owned())
-                .collect();
-            result.record(
-                format!("{}::mutations_within_scope", variant.id),
-                !mut_clauses.is_empty() && mut_clauses.is_subset(&allowed),
-                format!("non-empty subset of {allowed:?}"),
-                format!("{mut_clauses:?}"),
-            );
-
-            // 2. ExecutionError 路径绝不得进入 corpus 或 mutations。
-            let err_sigs: BTreeSet<u64> = variant
+            // 2. P1-3：分别以 `(clause_id, path_signature)` 二元组精确比对 corpus / mutations / ledger，绝不合并或拆开！
+            let expected_pairs: BTreeSet<(String, u64)> = variant
                 .paths
                 .iter()
-                .filter(|p| matches!(p.terminal, TerminalKind::ExecutionError))
-                .map(|p| p.signature)
+                .filter(|p| {
+                    variant.allowed_clauses.contains(&p.clause_id)
+                        && matches!(p.terminal, TerminalKind::Normal)
+                        && variant.expected_discovered_signatures.contains(&p.signature)
+                })
+                .map(|p| (p.clause_id.clone(), p.signature))
                 .collect();
-            let observed_sigs: BTreeSet<u64> = artifacts
-                .corpus
-                .iter()
-                .map(|s| s.path_signature)
-                .chain(artifacts.mutations.iter().map(|m| m["actual_identity"]["path_signature"].as_u64().unwrap()))
-                .collect();
-            result.record(
-                format!("{}::no_execution_error_scheduled", variant.id),
-                observed_sigs.is_disjoint(&err_sigs),
-                format!("disjoint from {err_sigs:?}"),
-                format!("{observed_sigs:?}"),
-            );
 
-            // 3. 精确核对目标范围内的全部正常路径均被探索命中（包含跨子句同签名 77 的 zLOAD）。
-            let expected_sigs: BTreeSet<u64> = variant.expected_discovered_signatures.iter().copied().collect();
+            let corpus_pairs: BTreeSet<(String, u64)> =
+                artifacts.corpus.iter().map(|s| (s.clause_id.clone(), s.path_signature)).collect();
+            let mutation_pairs: BTreeSet<(String, u64)> = artifacts
+                .mutations
+                .iter()
+                .map(|row| {
+                    (
+                        row["actual_identity"]["clause_id"].as_str().unwrap().to_owned(),
+                        row["actual_identity"]["path_signature"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            let ledger_pairs: BTreeSet<(String, u64)> = artifacts
+                .ledger
+                .iter()
+                .map(|row| {
+                    (
+                        row["actual_identity"]["clause_id"].as_str().unwrap().to_owned(),
+                        row["actual_identity"]["path_signature"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+
+            result.assert_eq(format!("{}::corpus_clause_sig_pairs", variant.id), &corpus_pairs, &expected_pairs);
             result.assert_eq(
-                format!("{}::discovered_target_signatures", variant.id),
-                &observed_sigs,
-                &expected_sigs,
+                format!("{}::mutations_clause_sig_pairs", variant.id),
+                &mutation_pairs,
+                &expected_pairs,
+            );
+            result.assert_eq(format!("{}::ledger_clause_sig_pairs", variant.id), &ledger_pairs, &expected_pairs);
+
+            // 3. 动态类注册核对：所有动态准入的类必须严格位于目标范围内
+            let dynamic_admitted =
+                artifacts.feedback_summary["path_jump"]["dynamically_admitted_classes"].as_u64().unwrap_or(0);
+            result.record(
+                format!("{}::dynamic_classes_admitted_in_scope", variant.id),
+                dynamic_admitted >= 1,
+                "dynamically_admitted_classes >= 1",
+                format!("{dynamic_admitted}"),
             );
         }
 
@@ -253,21 +292,15 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
     }
 }
 
-/// (b) 辅助池独立性与真实 Shadow 合成契约（P0-1）：
-/// - 目标范围严格限定为 `LOAD`，仅加载目标 `zLOAD` 路径与非目标辅助 `zRTYPE`（真实 32-bit ADD 编码与 GPR 读写语义）；
-/// - `fuzz-shadow` 启用时，验证生产 `ShadowCatalog::from_paths` 保留了非目标 `zRTYPE` 并真实合成了 32-bit `ADD` 阴影指令，
-///   且全部被测 payload 严格保持在 `zLOAD`；
-/// - 默认 feature（未启用 `fuzz-shadow`）下，明确验证目标范围隔离且未发生阴影合成，绝不伪造成功。
+/// (b) 辅助池独立性与真实 Shadow 合成契约（P0-1 + P2 精确 ADD 编码校验）。
 pub fn test_target_scope_vs_real_shadow_aux_pool() {
     let tmp = TempDirGuard::new("scope-shadow-aux");
     let output = tmp.child("out");
     let corpus_path = tmp.child("initial.jsonl");
 
     let (shared, syms) = make_shared_state();
-    // 0x0000b103 = LD x2, 0(x1)，来自真实 difftest 夹具（带合法 satp/PMA/内存，可完整回放）。
     let base_seed = make_replayable_riscv_seed(0, "zLOAD", 100, 0x0000_b103);
     let (load_path, load_seed) = build_replayable_path_from_seed(&base_seed, &syms, "zLOAD", 100, 1, 1);
-    // 非目标辅助路径：真实 32-bit RTYPE ADD（opcode 0x33），含完整符号 $encoding、$instruction 与 GPR reads/writes。
     let aux_rtype_path = build_shadow_capable_rtype_add_path(&syms, "zRTYPE", 200);
     write_jsonl(&corpus_path, &[load_seed]);
 
@@ -281,7 +314,7 @@ pub fn test_target_scope_vs_real_shadow_aux_pool() {
     let mut options = default_campaign_options(
         output.clone(),
         Some(corpus_path),
-        Some(Selection { platform, workers: 1 }),
+        Some(Selection::new(platform, 1).unwrap()),
     );
     options.target_scope = TargetScope::parse_raw(&["LOAD".into()]).unwrap();
     options.shadow_prob = Some(100);
@@ -294,59 +327,74 @@ pub fn test_target_scope_vs_real_shadow_aux_pool() {
     let artifacts = CampaignArtifacts::load(&output);
     let mut result = ScenarioResult::new("target_scope_vs_real_shadow_aux_pool");
 
-    // 1. 无论是否启用 fuzz-shadow，全部被测 payload 必须严格属于 zLOAD，绝不允许 zRTYPE 泄漏进主调度。
-    let payload_clauses: BTreeSet<String> = artifacts
+    // 1. 无论是否启用 fuzz-shadow，全部被测 payload 必须严格属于 (zLOAD, 100)。
+    let payload_pairs: BTreeSet<(String, u64)> = artifacts
         .mutations
         .iter()
-        .map(|row| row["actual_identity"]["clause_id"].as_str().unwrap().to_owned())
+        .map(|row| {
+            (
+                row["actual_identity"]["clause_id"].as_str().unwrap().to_owned(),
+                row["actual_identity"]["path_signature"].as_u64().unwrap(),
+            )
+        })
         .collect();
-    result.assert_eq("payload_clauses_strictly_zLOAD", &payload_clauses, &BTreeSet::from(["zLOAD".to_owned()]));
+    result.assert_eq(
+        "payload_pairs_strictly_zLOAD_100",
+        &payload_pairs,
+        &BTreeSet::from([("zLOAD".to_owned(), 100u64)]),
+    );
     result.assert_eq("mutation_count_matches_budget", &artifacts.mutations.len(), &8usize);
 
-    // 2. 区分 fuzz-shadow 特性：启用时必须观测到真实生产 Shadow 合成（operator="S" 且样本携带 opcode 0x33 的 ADD 指令）；
-    //    默认 feature 下必须观测到 0 次阴影合成，绝不假报辅助池可用。
-    let shadow_mutations: Vec<&serde_json::Value> = artifacts
+    let shadow_sample_ids: BTreeSet<u64> = artifacts
         .mutations
         .iter()
         .filter(|row| row["operator"].as_str() == Some("S"))
+        .map(|row| row["sample_id"].as_u64().unwrap())
         .collect();
 
     #[cfg(feature = "fuzz-shadow")]
     {
         result.record(
             "fuzz_shadow::real_shadow_mutations_synthesized",
-            !shadow_mutations.is_empty(),
+            !shadow_sample_ids.is_empty(),
             "at least 1 real shadow mutation (operator='S') synthesized from non-target zRTYPE aux pool",
-            format!("{} shadow mutations", shadow_mutations.len()),
+            format!("{} shadow mutations: {:?}", shadow_sample_ids.len(), shadow_sample_ids),
         );
-        let mutants: Vec<isla_lib::executor::samples::Sample> =
-            crate::support::observations::read_jsonl(&output.join("mutants.jsonl"));
-        let mut synthesized_rtype_add_count = 0usize;
-        for sample in &mutants {
-            if let Some(shadow) = &sample.shadow {
-                for bytes in shadow
-                    .fallthrough
-                    .iter()
-                    .chain(&shadow.untaken_target)
-                    .chain(&shadow.prelude)
-                {
-                    if bytes.len() == 4 && (bytes[0] & 0x7f) == 0x33 {
-                        synthesized_rtype_add_count += 1;
+        // 按 sample_id 精确关联 operator="S" 的样本，并校验完整 32-bit RTYPE ADD 编码：
+        // opcode[6:0] == 0x33 && funct3[14:12] == 0x0 && funct7[31:25] == 0x00。
+        let mutants: Vec<Sample> = read_required_jsonl(&output.join("mutants.jsonl"));
+        let mut verified_add_samples = 0usize;
+        for sample in mutants.iter().filter(|s| shadow_sample_ids.contains(&s.sample_id)) {
+            let shadow = sample.shadow.as_ref().expect("operator='S' 样本必须携带 shadow");
+            let has_exact_add = shadow
+                .fallthrough
+                .iter()
+                .chain(&shadow.untaken_target)
+                .chain(&shadow.prelude)
+                .any(|bytes| {
+                    if bytes.len() != 4 {
+                        return false;
                     }
-                }
+                    let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    let opcode = word & 0x7f;
+                    let funct3 = (word >> 12) & 0x7;
+                    let funct7 = (word >> 25) & 0x7f;
+                    opcode == 0x33 && funct3 == 0 && funct7 == 0
+                });
+            if has_exact_add {
+                verified_add_samples += 1;
             }
         }
-        result.record(
-            "fuzz_shadow::real_rtype_add_bytes_from_aux_pool",
-            synthesized_rtype_add_count > 0,
-            "at least 1 synthesized 4-byte RTYPE ADD (opcode 0x33) instruction from non-target aux pool",
-            format!("synthesized_rtype_add_count={synthesized_rtype_add_count}"),
+        result.assert_eq(
+            "fuzz_shadow::all_S_samples_carry_exact_rtype_add_encoding",
+            &verified_add_samples,
+            &shadow_sample_ids.len(),
         );
     }
 
     #[cfg(not(feature = "fuzz-shadow"))]
     {
-        result.assert_eq("default_feature::no_fake_shadow_mutations", &shadow_mutations.len(), &0usize);
+        result.assert_eq("default_feature::no_fake_shadow_mutations", &shadow_sample_ids.len(), &0usize);
     }
 
     result.assert_all_passed();

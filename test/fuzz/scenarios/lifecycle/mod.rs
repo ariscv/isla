@@ -1,4 +1,4 @@
-//! 领域 6：真实 campaign 停机条件与控制文件热重载（含非法 TOML 负向测试）。
+//! 领域 6：真实 campaign 停机条件与控制文件热重载（有效重载生效 + 非法 TOML 负向测试）。
 use crate::support::{
     campaign::{
         agreeing_observation, build_mock_platform, default_campaign_options, disagreeing_observation,
@@ -12,11 +12,7 @@ use crate::support::{
     registry::ScenarioResult,
 };
 use isla::isarch::fuzz::{
-    platform::{
-        observation::ObservedSideOutcome,
-        runners::ExecutionResult,
-        SideObservation,
-    },
+    platform::{observation::ObservedSideOutcome, runners::ExecutionResult, SideObservation},
     FeedbackSelection, Selection,
 };
 use isla_lib::executor::samples::Terminal;
@@ -69,7 +65,6 @@ pub fn test_campaign_stop_conditions_and_hot_reload_control_file() {
             |_| {},
             MockPlatformRunner::new(|sample, case, req| {
                 let mut res = ExecutionResult::new(req.submit_index, agreeing_observation(sample, case));
-                // 恒定返回空覆盖 -> 每次执行都无新进展，连续 3 次触发 stall-samples。
                 res.parsed_coverage = Some(Default::default());
                 res
             }),
@@ -77,7 +72,7 @@ pub fn test_campaign_stop_conditions_and_hot_reload_control_file() {
         let mut options = default_campaign_options(
             output.clone(),
             Some(corpus_path),
-            Some(Selection { platform, workers: 1 }),
+            Some(Selection::new(platform, 1).unwrap()),
         );
         options.feedback = "verilator_cov".parse().unwrap();
         options.budget = Some(50);
@@ -122,7 +117,7 @@ pub fn test_campaign_stop_conditions_and_hot_reload_control_file() {
         let mut options = default_campaign_options(
             output.clone(),
             Some(corpus_path),
-            Some(Selection { platform, workers: 1 }),
+            Some(Selection::new(platform, 1).unwrap()),
         );
         options.feedback = FeedbackSelection::All;
         options.budget = Some(50);
@@ -138,14 +133,13 @@ pub fn test_campaign_stop_conditions_and_hot_reload_control_file() {
         );
     }
 
-    // 4. 控制文件热重载（含真实非法 TOML 负向测试：不得导致 campaign 崩溃，且维持合法配置安全退出）
+    // 4. 控制文件热重载（正向：合法 TOML 真正生效并核对 hot_reloads/生效配置）
     {
-        let tmp = TempDirGuard::new("lifecycle-hot-reload-invalid-toml");
+        let tmp = TempDirGuard::new("lifecycle-hot-reload-valid-toml");
         let output = tmp.child("out");
         let corpus_path = tmp.child("initial.jsonl");
         let control_path = tmp.child("control.toml");
-        // 故意写入语法非法的控制文件，验证生产 AutoBalancer 安全忽略而不崩溃。
-        std::fs::write(&control_path, "core_budget = \"not_a_number\"\n[[invalid_toml").unwrap();
+        std::fs::write(&control_path, "producers = 2\nworkers = 3\n").unwrap();
 
         let base_seed = make_replayable_riscv_seed(0, "zLOAD", 72, 0x0000_b103);
         let (path, seed) = build_replayable_path_from_seed(&base_seed, &syms, "zLOAD", 72, 1, 1);
@@ -160,15 +154,66 @@ pub fn test_campaign_stop_conditions_and_hot_reload_control_file() {
         let mut options = default_campaign_options(
             output.clone(),
             Some(corpus_path),
-            Some(Selection { platform, workers: 1 }),
+            Some(Selection::new(platform, 1).unwrap()),
+        );
+        options.fuzz_core_budget = Some(4);
+        options.fuzz_control_file = Some(control_path);
+        options.budget = Some(4);
+        run_real_campaign(&options, vec![path], &shared, 2).expect("合法热重载控制文件 campaign 必须成功");
+
+        let timing = read_json(&output.join("timing.json"));
+        let ab = &timing.get("campaign").unwrap_or(&timing)["auto_balance"];
+        result.assert_eq("hot_reload_valid::hot_reloads", &ab["hot_reloads"].as_u64().unwrap(), &1u64);
+        result.assert_eq(
+            "hot_reload_valid::mode_switched_to_manual",
+            &ab["mode"].as_str().unwrap().to_owned(),
+            &"manual".to_owned(),
+        );
+        result.assert_eq(
+            "hot_reload_valid::effective_producers_workers",
+            &(ab["final_producers"].as_u64().unwrap(), ab["final_workers"].as_u64().unwrap()),
+            &(2u64, 3u64),
+        );
+    }
+
+    // 5. 控制文件热重载（负向：非法 TOML 被安全忽略，hot_reloads == 0 且保持原 auto 配置安全退出）
+    {
+        let tmp = TempDirGuard::new("lifecycle-hot-reload-invalid-toml");
+        let output = tmp.child("out");
+        let corpus_path = tmp.child("initial.jsonl");
+        let control_path = tmp.child("control.toml");
+        std::fs::write(&control_path, "core_budget = \"not_a_number\"\n[[invalid_toml").unwrap();
+
+        let base_seed = make_replayable_riscv_seed(0, "zLOAD", 73, 0x0000_b103);
+        let (path, seed) = build_replayable_path_from_seed(&base_seed, &syms, "zLOAD", 73, 1, 1);
+        write_jsonl(&corpus_path, &[seed]);
+
+        let platform = build_mock_platform(
+            |_| {},
+            MockPlatformRunner::new(|sample, case, req| {
+                ExecutionResult::new(req.submit_index, agreeing_observation(sample, case))
+            }),
+        );
+        let mut options = default_campaign_options(
+            output.clone(),
+            Some(corpus_path),
+            Some(Selection::new(platform, 1).unwrap()),
         );
         options.fuzz_core_budget = Some(4);
         options.fuzz_control_file = Some(control_path);
         options.budget = Some(4);
         run_real_campaign(&options, vec![path], &shared, 2).expect("非法热重载控制文件不应导致 campaign 崩溃");
 
+        let timing = read_json(&output.join("timing.json"));
+        let ab = &timing.get("campaign").unwrap_or(&timing)["auto_balance"];
         let artifacts = CampaignArtifacts::load(&output);
-        result.assert_eq("hot_reload_invalid_toml::completed_budget", &artifacts.ledger.len(), &4usize);
+        result.assert_eq("hot_reload_invalid::hot_reloads_zero", &ab["hot_reloads"].as_u64().unwrap(), &0u64);
+        result.assert_eq(
+            "hot_reload_invalid::preserves_auto_mode",
+            &ab["mode"].as_str().unwrap().to_owned(),
+            &"auto".to_owned(),
+        );
+        result.assert_eq("hot_reload_invalid::completed_budget", &artifacts.ledger.len(), &4usize);
     }
 
     result.assert_all_passed();

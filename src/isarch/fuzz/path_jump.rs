@@ -60,14 +60,14 @@ impl FromStr for PathJumpMode {
 }
 
 #[derive(Clone, Debug)]
-pub struct DagPathMeta {
-    pub path_index: usize,
-    pub clause_id: String,
-    pub signature: u64,
-    pub num_guards: usize,
-    pub is_normal_terminal: bool,
-    pub executable: bool,
-    pub family: String,
+pub(super) struct DagPathMeta {
+    pub(super) path_index: usize,
+    pub(super) clause_id: String,
+    pub(super) signature: u64,
+    pub(super) num_guards: usize,
+    pub(super) is_normal_terminal: bool,
+    pub(super) executable: bool,
+    pub(super) family: String,
 }
 
 /// 从子句标识提取结构相近前缀（仅作跨子句邻近度决胜，不硬编码具体指令语义）。
@@ -82,11 +82,11 @@ fn clause_family(clause_id: &str) -> String {
     }
 }
 
-pub struct DagCatalog {
-    pub paths: Vec<DagPathMeta>,
-    pub by_key: BTreeMap<(String, u64), usize>,
-    pub by_clause: BTreeMap<String, Vec<usize>>,
-    pub executable_indices: Vec<usize>,
+pub(super) struct DagCatalog {
+    pub(super) paths: Vec<DagPathMeta>,
+    pub(super) by_key: BTreeMap<(String, u64), usize>,
+    pub(super) by_clause: BTreeMap<String, Vec<usize>>,
+    pub(super) executable_indices: Vec<usize>,
 }
 
 impl DagCatalog {
@@ -629,22 +629,24 @@ mod tests {
         let paths = vec![
             // 0: 父路径 zLOAD Normal (sig=101, 4 guards)
             make_path("zLOAD", 101, Terminal::Normal, 4),
-            // 1: 同子句异路径 zLOAD Normal (sig=102, 4 guards)
-            make_path("zLOAD", 102, Terminal::Normal, 4),
-            // 2: 同家族 zLOADW Normal (sig=200, 4 guards) — 验证末尾 W 家族归一
+            // 1: 同子句近邻兄弟 zLOAD Normal (sig=102, 5 guards -> |5-4|=1)
+            make_path("zLOAD", 102, Terminal::Normal, 5),
+            // 2: 同子句远邻兄弟 zLOAD Normal (sig=103, 12 guards -> |12-4|=8)
+            make_path("zLOAD", 103, Terminal::Normal, 12),
+            // 3: 同家族 zLOADW Normal (sig=200, 4 guards) — 验证末尾 W 家族归一
             make_path("zLOADW", 200, Terminal::Normal, 4),
-            // 3: 异家族重路径 zMUL Normal (sig=300, 129 guards -> heavy > 128)
+            // 4: 异家族重路径 zMUL Normal (sig=300, 129 guards -> heavy > 128)
             make_path("zMUL", 300, Terminal::Normal, 129),
-            // 4: 异家族轻路径 zDIV Normal (sig=301, 128 guards -> light <= 128)
+            // 5: 异家族轻路径 zDIV Normal (sig=301, 128 guards -> light <= 128)
             make_path("zDIV", 301, Terminal::Normal, 128),
-            // 5: 异终态异家族 zSTORE SailException (sig=400, 129 guards -> 不同终态优先于轻重)
-            make_path("zSTORE", 400, Terminal::SailException { throw_location: "trap:1".into() }, 129),
+            // 6: 异终态异家族轻路径 zSTORE SailException (sig=400, 16 guards -> 异终态优先于同终态)
+            make_path("zSTORE", 400, Terminal::SailException { throw_location: "trap:1".into() }, 16),
         ];
         let catalog = DagCatalog::from_paths_with_scope(&paths, &TargetScope::default());
         assert_eq!(catalog.paths[0].family, "LOAD");
-        assert_eq!(catalog.paths[2].family, "LOAD", "末尾 W 必须归入同一家族 LOAD");
-        assert_eq!(catalog.paths[3].num_guards, 129);
-        assert_eq!(catalog.paths[4].num_guards, 128);
+        assert_eq!(catalog.paths[3].family, "LOAD", "末尾 W 必须归入同一家族 LOAD");
+        assert_eq!(catalog.paths[4].num_guards, 129);
+        assert_eq!(catalog.paths[5].num_guards, 128);
 
         let parent = ClassIdentity {
             scenario_config_id: "s".into(),
@@ -652,36 +654,57 @@ mod tests {
             path_signature: 101,
             guard_vector: "0000".into(),
         };
-        let path_hits = vec![1, 0, 0, 0, 0, 0];
+        let path_hits = vec![1, 0, 0, 0, 0, 0, 0];
         let mut path_exhausted = vec![false; paths.len()];
         let empty = BTreeSet::new();
         let mut rng = crate::isarch::fuzz::random_stream(42, "path-jump-unit", 0);
 
-        // Near jump: tier1 同路径翻守卫优先于跨路径
+        // Near jump:
+        // Tier 1: 同路径翻守卫 (idx=0)
+        // Tier 2: 同子句兄弟路径按守卫差升序 -> idx=1 (|5-4|=1) 严格优先于 idx=2 (|12-4|=8)
         let near = catalog.plan_near_jump(&parent, &path_hits, &path_exhausted, &empty, &empty, &mut rng);
         assert!(matches!(near[0], PathJumpStep::SamePathGuardFlip { path_index: 0, only_unvisited: true, .. }));
-        assert!(matches!(near[1], PathJumpStep::CrossResidentPath { path_index: 1, .. }));
-        assert!(matches!(near[2], PathJumpStep::CrossResidentPath { path_index: 2, .. }));
+        assert!(
+            matches!(near[1], PathJumpStep::CrossResidentPath { path_index: 1, .. }),
+            "近跳同子句兄弟应优先选守卫差更小的 idx=1，实际：{near:?}"
+        );
 
         // Far jump:
-        // Tier 1: 同子句未访问路径 (idx=1)
+        // Tier 1 (Top2): 同子句未访问远端路径 -> 守卫差更大的 idx=2 (|12-4|=8) 严格排在 idx=1 (|5-4|=1) 之前
         // Tier 2: 同路径 >=3 守卫远端翻转 (idx=0)
-        // Tier 3: 跨子句未访问路径 — 轻路径 (128 guards, idx=4) 严格优先于重路径 (129 guards, idx=3,5)
         let far = catalog.plan_far_jump(&parent, &path_hits, &path_exhausted, &empty, &mut rng);
-        assert!(matches!(far[0], PathJumpStep::CrossResidentPath { path_index: 1, .. }), "Tier 1 应为同子句未访问路径：{far:?}");
         assert!(
-            matches!(far[1], PathJumpStep::SamePathGuardFlip { path_index: 0, min_dist: 3, .. }),
+            matches!(far[0], PathJumpStep::CrossResidentPath { path_index: 2, .. }),
+            "远跳同子句兄弟 Top1 应为守卫差更大的 idx=2，实际：{far:?}"
+        );
+        assert!(
+            matches!(far[1], PathJumpStep::CrossResidentPath { path_index: 1, .. }),
+            "远跳同子句兄弟 Top2 应为守卫差较小的 idx=1，实际：{far:?}"
+        );
+        assert!(
+            matches!(far[2], PathJumpStep::SamePathGuardFlip { path_index: 0, min_dist: 3, .. }),
             "Tier 2 应为同路径 >=3 守卫远端翻转：{far:?}"
         );
-        // 单独验证 128 vs 129 守卫轻重临界值：仅剩 idx=3 (129) 与 idx=4 (128) 可跨子句选择时，必须优先选中 128 守卫轻路径。
+
+        // 异终态远跳优先级：跨子句轻路径中，异终态 SailException (idx=6) 严格优先于同终态 Normal (idx=5)
+        let mut cross_light_only = vec![true; paths.len()];
+        cross_light_only[5] = false;
+        cross_light_only[6] = false;
+        let far_diff_term = catalog.plan_far_jump(&parent, &path_hits, &cross_light_only, &empty, &mut rng);
+        assert!(
+            matches!(far_diff_term[0], PathJumpStep::CrossResidentPath { path_index: 6, .. }),
+            "异终态远跳 (idx=6) 必须严格优先于同终态 (idx=5)：{far_diff_term:?}"
+        );
+
+        // 128 vs 129 守卫轻重临界值：仅剩 idx=4 (129) 与 idx=5 (128) 可跨子句选择时，必须优先选中 128 守卫轻路径。
         let mut only_128_129_exhausted = vec![true; paths.len()];
-        only_128_129_exhausted[3] = false;
         only_128_129_exhausted[4] = false;
+        only_128_129_exhausted[5] = false;
         let far_boundary =
             catalog.plan_far_jump(&parent, &path_hits, &only_128_129_exhausted, &empty, &mut rng);
         assert!(
-            matches!(far_boundary[0], PathJumpStep::CrossResidentPath { path_index: 4, .. }),
-            "128 守卫轻路径 (idx=4) 必须严格优先于 129 守卫重路径 (idx=3)：{far_boundary:?}"
+            matches!(far_boundary[0], PathJumpStep::CrossResidentPath { path_index: 5, .. }),
+            "128 守卫轻路径 (idx=5) 必须严格优先于 129 守卫重路径 (idx=4)：{far_boundary:?}"
         );
 
         // 耗尽过滤：标记 idx=1 耗尽且 unvisited_near_exhausted 含 (0, "0000")，两者均不得出现在计划中。

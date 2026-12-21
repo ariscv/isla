@@ -87,15 +87,11 @@ fn reject_unchanged(root: &Path) {
         .or_else(|| err.downcast_ref::<&str>().copied())
         .unwrap_or("");
     assert!(
-        msg.contains("摘要")
-            || msg.contains("损坏")
-            || msg.contains("校验")
-            || msg.contains("不匹配")
-            || msg.contains("截断")
-            || msg.contains("超过")
-            || msg.contains("行尾")
-            || msg.contains("提交"),
-        "完整性拒绝必须包含明确诊断消息，实际 panic: {msg:?}"
+        msg.contains("输出或元数据与日志不符")
+            || msg.contains("提交位置不在行尾")
+            || msg.contains("校验点")
+            || msg.contains("流长度"),
+        "完整性拒绝必须命中具体日志完整性诊断，实际 panic: {msg:?}"
     );
     assert_eq!(snapshot(root), before);
 }

@@ -44,11 +44,6 @@ impl TempDirGuard {
         Self(path)
     }
 
-    #[allow(dead_code)]
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
-
     pub fn child(&self, name: &str) -> PathBuf {
         self.0.join(name)
     }

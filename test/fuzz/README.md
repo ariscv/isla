@@ -1,15 +1,16 @@
-# External Behavioral Test Suite (`test/fuzz/`)
+# 外部行为验收测试套件（`test/fuzz/`）
 
-Independent external behavioral acceptance suite (`cargo test --test fuzz_behavioral`) exercising the real production `isla::isarch::fuzz` public entry points (`Session::new`, `fuzz::run`, `Platform::new`, `PlatformRunner`, `TargetScope`, `KnownBugPolicy`, `ThreeWayOracle`) with zero Verilator subprocess dependency and zero internal state-machine mutation.
+独立外部行为验收套件（`cargo test --test fuzz_behavioral`），仅通过 `isla::isarch::fuzz` 稳定公共入口（`Session::new`、`fuzz::run`、`Platform::new`、`Selection::new`、`PlatformRunner`、`TargetScope`、`KnownBugPolicy`、`ThreeWayOracle`）驱动真实生产 campaign 链路，零 Verilator 仿真器依赖，零内部状态机直改。
 
-## Design Boundaries
+## 设计边界与环境依赖
 
-- **External tests (`test/fuzz/`)** verify end-to-end campaign behavior through real public entry points and real persisted artifacts (`corpus.jsonl`, `corpus-added.jsonl`, `ledger.jsonl`, `mutations.jsonl`, `feedback-observations.jsonl`, `feedback-summary.json`, `findings-summary.json`, `campaign-summary.json`, `statistics.json`, `difftest/input-*/result.json`). Expensive hardware simulators are replaced by a pure-Rust deterministic `MockPlatformRunner` implementing the public `PlatformRunner` trait.
-- **Internal unit tests (`src/isarch/fuzz/**`)** cover pure algorithms, scoring formulas, `FeedbackScheduler` / `RoundProgress` / `StopProgress` / `ReplayScheduler` invariants, `DagCatalog` candidate ordering and `128/129` guard-distance boundaries, `SemanticPriorTracker` sliding window, `DataDiversityTracker` boundary masks, `BalancerCore` / `DynamicConcurrencyGate`, and `Journal` / `PointTable` internals.
-- **No fake counter-examples**: synthetic `--simulate-broken` branches that overwrite or invert production outputs are removed. Negative tests mutate real inputs, files, or configurations (tampered committed journal, truncated crash tail, valid+nonexistent target scope, out-of-scope external corpus, invalid hot-reload TOML).
-- **No default production binary pollution**: `test/fuzz/` is compiled strictly as the Cargo integration test `[[test]] name = "fuzz_behavioral"`, not as a `[[bin]]`.
+- **外部契约测试（`test/fuzz/`）**：通过真实公共入口与真实持久化产物（`corpus.jsonl`、`corpus-added.jsonl`、`ledger.jsonl`、`mutations.jsonl`、`feedback-observations.jsonl`、`feedback-summary.json`、`findings-summary.json`、`schedule-scores.jsonl`、`timing.json`、`statistics.json`、`difftest/input-*/result.json`）验证端到端外部行为。昂贵的硬件仿真器由纯 Rust 确定性 `MockPlatformRunner`（实现公共 `PlatformRunner` trait）替换。
+- **内部单元测试（`src/isarch/fuzz/**`）**：覆盖纯算法、打分公式、`FeedbackScheduler` / `RoundProgress` / `StopProgress` / `ReplayScheduler` 不变量、`DagCatalog` 候选排序与 `128/129` 守卫临界值、`SemanticPriorTracker` 滑窗、`DataDiversityTracker` 边界掩码、`BalancerCore` / `DynamicConcurrencyGate` 并发门控、`input_key_on_path` 输入键不变性，以及 `Journal` / `PointTable` 内部快照恢复。
+- **禁止伪造反例**：不保留靠覆写/反转生产输出制造失败的 `--simulate-broken` 分支；所有负向测试均修改真实输入、文件或配置（已提交日志篡改、崩溃尾部截断、含不存在子句的目标范围、全范围外外部语料、非法热重载控制 TOML、`Selection::new(..., 0)`）。
+- **不污染生产二进制**：仅注册为 Cargo 集成测试 `[[test]] name = "fuzz_behavioral"`，不作为默认 `[[bin]]` 构建。
+- **构建依赖**：difftest 路径测试会通过真实 `Platform::run_case` 汇编并链接最小 `_start: nop` ELF，需要本机已安装 RISC-V 汇编与链接工具链（`riscv64-unknown-elf-as`、`riscv64-unknown-elf-ld`）。
 
-## Directory Layout (6 Behavioral Domains)
+## 目录结构（6 大外部行为领域）
 
 ```text
 test/fuzz/
@@ -17,27 +18,27 @@ test/fuzz/
 ├── suite.rs
 ├── support/
 │   ├── mod.rs
-│   ├── campaign.rs       # Pure-Rust MockPlatformRunner + real fuzz::run() harness + RAII TempDirGuard
-│   ├── fixtures.rs       # Minimal real ResidentPath<B64>, SharedState<B64>, and replayable RISC-V Sample builders
-│   ├── observations.rs   # Structured readers for real campaign JSON / JSONL artifacts
-│   └── registry.rs       # Unified fixture discovery (non-empty, error-propagating) & strict ScenarioResult
+│   ├── campaign.rs       # 纯 Rust 确定性 MockPlatformRunner + 真实 fuzz::run 驱动 + RAII TempDirGuard
+│   ├── fixtures.rs       # 最小真实 ResidentPath<B64>、SharedState<B64> 与可回放 RISC-V Sample 构造器
+│   ├── observations.rs   # 严格区分必需/可选产物的 JSON / JSONL 结构化读取器
+│   └── registry.rs       # 统一夹具发现（非空、错误透传）与结构化 ScenarioResult
 └── scenarios/
-    ├── scheduling/       # Real campaign anti-starvation + probe lifecycle + 75/25 path-jump & guided throttle
-    ├── target_scope/     # Target scope isolation + negative inputs + real ShadowCatalog aux-pool synthesis under fuzz-shadow
-    ├── feedback_admission/ # Feedback mode isolation (VectorUarch / FcovData / DataDiversity) & corpus admission
-    ├── recovery/         # Narrow-scope resume unique disk max sample_id + full journal recovery & tamper rejection
-    ├── oracle_policy/    # Real MismatchRules + ThreeWayOracle end-to-end Filter / Guide / Seed policy verification
-    └── lifecycle/        # Real campaign stop conditions (max-rounds, stall-samples, stop-on-bugs) & invalid TOML hot-reload
+    ├── scheduling/       # 真实 campaign 防饿死（窗口分离 + 两次探底 + 在途保护）与 75/25 路径跳转及引导节流
+    ├── target_scope/     # 目标范围隔离 + 负向输入 + fuzz-shadow 下真实 ShadowCatalog 辅助池 ADD 合成
+    ├── feedback_admission/ # 反馈模式隔离（VectorUarch / 纯 Δcycle FcovData / DataDiversity）与语料准入
+    ├── recovery/         # 窄范围续跑磁盘唯一最大 sample_id + 完整日志恢复、二次回放与篡改完整性拒绝
+    ├── oracle_policy/    # 真实 MismatchRules + ThreeWayOracle 端到端 Filter/Guide/Seed 与 source_priv/空后态对照
+    └── lifecycle/        # 真实 campaign 停机条件（max-rounds / stall-samples / stop-on-bugs）与控制文件热重载
 ```
 
-## Running the Suite
+## 运行方式
 
 ```bash
-# Default features (validates target scope isolation without faking shadow aux synthesis)
+# 默认 features（验证目标范围隔离，且明确校验零 Shadow 合成）
 CARGO_TARGET_DIR=/tmp_ssd/baiyifan/target-refactor-fuzz-tests \
   cargo test --test fuzz_behavioral
 
-# Full features including fuzz-shadow (also validates real ShadowCatalog aux-pool synthesis)
+# 全量 features 含 fuzz-shadow（额外验证真实 ShadowCatalog 辅助池合成 32-bit RTYPE ADD）
 CARGO_TARGET_DIR=/tmp_ssd/baiyifan/target-refactor-fuzz-tests \
   cargo test --test fuzz_behavioral \
   --features fuzz-ablation,fuzz-drvfuzz,fuzz-divefuzz,fuzz-mab,fuzz-simfuzz,fuzz-shadow

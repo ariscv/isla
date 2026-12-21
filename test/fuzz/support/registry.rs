@@ -43,11 +43,6 @@ impl ScenarioResult {
         !self.checks.is_empty() && self.checks.iter().all(|c| c.passed)
     }
 
-    #[allow(dead_code)]
-    pub fn failed_ids(&self) -> Vec<&str> {
-        self.checks.iter().filter(|c| !c.passed).map(|c| c.id.as_str()).collect()
-    }
-
     pub fn assert_all_passed(&self) {
         assert!(
             !self.checks.is_empty(),

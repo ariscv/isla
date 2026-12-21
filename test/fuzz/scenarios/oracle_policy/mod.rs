@@ -1,7 +1,8 @@
-//! 领域 5：三方裁决与已知缺陷策略（P0-3）。
-//! - 彻底删除测试侧手写 `obs.mismatch.filtered = ...` 与 `details["policy"]` 的代码；
-//! - 通过真实 `Platform::new` -> `Platform::run_case` -> `MismatchRules::apply` -> `ThreeWayOracle` -> `fuzz::run`
-//!   对同一个已知缺陷分别运行 `Filter` / `Guide` / `Seed` 三种策略，精确核对过滤状态、反馈记录、corpus 准入数量和 `known_bug_seed` 来源。
+//! 领域 5：三方裁决与已知缺陷策略（P0-3 + P1-1 + P1-2）。
+//! - 完全经由真实 `Platform::run_case` -> `MismatchRules::apply` -> `ThreeWayOracle` -> `fuzz::run` 跑通 `Filter`/`Guide`/`Seed`；
+//! - P1-1：精确核对三种策略的全部准入记录（数量、来源、样本编号）、过滤总数，以及 `Filter` 与 `Guide` 在模型/覆盖反馈上的实际差异；
+//! - P1-2：传入真实 `ExpectedOutcome::SyncTrap` 验证 `source_priv` 一致（agree=true）与失配（agree=false）对照，
+//!         并验证 `UnmodeledSailException` 空后态（`retired_poststate = []`）拒绝与非空一致后态放行对照。
 use crate::support::{
     campaign::{
         build_mock_platform, default_campaign_options, disagreeing_observation, run_real_campaign, MockPlatformRunner,
@@ -14,27 +15,41 @@ use crate::support::{
 use isla::isarch::{
     fuzz::{
         platform::{
-            observation::{MismatchCategory, ObservedSideOutcome, RunStatus},
+            observation::{ObservedSideOutcome, RunStatus},
             runners::ExecutionResult,
             DifftestObservation, SideObservation,
         },
         FeedbackSelection, KnownBugPolicy, Oracle, Selection, ThreeWayOracle,
     },
-    isa::Privilege,
+    isa::{ExpectedOutcome, Privilege},
 };
 use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 
-/// P0-3：对同一个已知缺陷分别运行 `Filter` / `Guide` / `Seed`，完全由生产 `MismatchRules::apply` 决定裁决与策略！
+/// P0-3 + P1-1 + P1-2：对同一个已知缺陷分别运行 `Filter` / `Guide` / `Seed`，精确比较全部准入、过滤与反馈差异，
+/// 并验证 `ThreeWayOracle` 的 `source_priv` 一致/失配对照与 `UnmodeledSailException` 空后态拒绝。
 pub fn test_known_bug_policy_filter_guide_seed_end_to_end() {
     let (shared, syms) = make_shared_state();
-    // 0x0000b103 = LD x2, 0(x1)，来自真实 difftest 夹具（预期 SyncTrap cause=13）。
+    // 0x0000b103 = LD x2, 0(x1)，来自真实 RISC-V 夹具（预期 SyncTrap cause=13）。
     let base_seed = make_replayable_riscv_seed(0, "zLOAD", 123, 0x0000_b103);
     let mut result = ScenarioResult::new("known_bug_policy_filter_guide_seed_end_to_end");
 
-    for (policy, policy_str, expect_filtered, expect_seed_admitted) in [
-        (KnownBugPolicy::Filter, "filter", true, 0usize),
-        (KnownBugPolicy::Guide, "guide", false, 0usize),
-        (KnownBugPolicy::Seed, "seed", false, 2usize),
+    for (policy, policy_str, expect_filtered, expect_cov_preserved, expect_admissions) in [
+        (KnownBugPolicy::Filter, "filter", true, false, vec![]),
+        (KnownBugPolicy::Guide, "guide", false, true, vec![]),
+        (
+            KnownBugPolicy::Seed,
+            "seed",
+            false,
+            true,
+            vec![(1u64, "known_bug_seed".to_owned()), (2u64, "known_bug_seed".to_owned())],
+        ),
     ] {
         let tmp = TempDirGuard::new(&format!("oracle-{policy_str}"));
         let output = tmp.child("out");
@@ -43,8 +58,11 @@ pub fn test_known_bug_policy_filter_guide_seed_end_to_end() {
         let (path, seed) = build_replayable_path_from_seed(&base_seed, &syms, "zLOAD", 123, 1, 1);
         write_jsonl(&corpus_path, &[seed]);
 
-        // MockPlatformRunner 只返回原始 DUT/REF 两侧观测，绝不手写 mismatch.category / filtered / details["policy"]！
-        // 这些字段全部由生产 Platform::run_case -> MismatchRules::apply 计算得出。
+        // 每次执行附带唯一核心覆盖点，使 Filter（过滤丢弃反馈）与 Guide（保留反馈但绝不准入）在模型/覆盖反馈上产生明确可观测差异！
+        let cov_seq = Arc::new(AtomicUsize::new(0));
+        let cov_seq_cb = Arc::clone(&cov_seq);
+
+        // MockPlatformRunner 只返回原始 DUT/REF 两侧观测，绝不手写 mismatch.category / filtered / policy！
         let platform = build_mock_platform(
             |config| {
                 config.rules.known_bug_policy = policy;
@@ -61,7 +79,8 @@ pub fn test_known_bug_policy_filter_guide_seed_end_to_end() {
                     }
                 }));
             },
-            MockPlatformRunner::new(|sample, case, req| {
+            MockPlatformRunner::new(move |sample, case, req| {
+                let n = cov_seq_cb.fetch_add(1, Ordering::SeqCst);
                 let dut = SideObservation::new(
                     "DUT",
                     ObservedSideOutcome::SyncTrap {
@@ -81,14 +100,16 @@ pub fn test_known_bug_policy_filter_guide_seed_end_to_end() {
                     },
                 );
                 let obs = disagreeing_observation(sample, case, dut, reference);
-                ExecutionResult::new(req.submit_index, obs)
+                let mut res = ExecutionResult::new(req.submit_index, obs);
+                res.parsed_coverage = Some(BTreeMap::from([(format!("TOP.core.memBlock.lsq.kb_pt_{n}"), 1)]));
+                res
             }),
         );
 
         let mut options = default_campaign_options(
             output.clone(),
             Some(corpus_path),
-            Some(Selection { platform, workers: 1 }),
+            Some(Selection::new(platform, 1).unwrap()),
         );
         options.known_bug_policy = policy;
         options.feedback = FeedbackSelection::All;
@@ -122,7 +143,7 @@ pub fn test_known_bug_policy_filter_guide_seed_end_to_end() {
             &policy_str.to_owned(),
         );
 
-        // 2. 核对 findings-summary.json 与 feedback-observations.jsonl
+        // 2. 核对 findings-summary.json（已知缺陷数、新分歧数与过滤总数）
         let findings = artifacts.findings_summary.as_ref().expect("必须生成 findings-summary.json");
         result.assert_eq(
             format!("{policy_str}::findings_known_bugs"),
@@ -134,42 +155,106 @@ pub fn test_known_bug_policy_filter_guide_seed_end_to_end() {
             &findings["new_disagreements"].as_u64().unwrap(),
             &0u64,
         );
-
-        let known_obs: Vec<&serde_json::Value> = artifacts
-            .feedback_observations
-            .iter()
-            .filter(|o| o["finding"]["mismatch_category"] == "known_bug")
-            .collect();
         result.assert_eq(
-            format!("{policy_str}::feedback_known_bug_obs_count"),
-            &known_obs.len(),
+            format!("{policy_str}::findings_allowed_mismatches"),
+            &findings["allowed_mismatches"].as_u64().unwrap(),
+            &0u64,
+        );
+
+        // 3. 精确核对 Filter vs Guide/Seed 在模型与覆盖反馈上的实际差异（P1-1）
+        result.assert_eq(
+            format!("{policy_str}::feedback_obs_count"),
+            &artifacts.feedback_observations.len(),
             &2usize,
         );
-        result.assert_eq(
-            format!("{policy_str}::feedback_obs_policy"),
-            &known_obs[0]["finding"]["known_bug_policy"].as_str().unwrap().to_owned(),
-            &policy_str.to_owned(),
-        );
+        let obs_new_cov: Vec<u64> = artifacts
+            .feedback_observations
+            .iter()
+            .map(|o| o["new_coverage"].as_u64().unwrap())
+            .collect();
+        let obs_feature_present: Vec<bool> = artifacts
+            .feedback_observations
+            .iter()
+            .map(|o| !o["feature"].is_null())
+            .collect();
+        if expect_cov_preserved {
+            // Guide / Seed 保留模型语义反馈（第 1 条额外贡献 2 个模型桶 -> new_coverage=[3, 1]，feature=[true, false]）
+            result.assert_eq(
+                format!("{policy_str}::preserves_model_and_cov_feedback"),
+                &obs_new_cov,
+                &vec![3u64, 1u64],
+            );
+            result.assert_eq(
+                format!("{policy_str}::preserves_model_feature"),
+                &obs_feature_present,
+                &vec![true, false],
+            );
+        } else {
+            // Filter 过滤丢弃模型语义反馈（仅保留硬件覆盖点计数 -> new_coverage=[1, 1]，feature=[false, false]）
+            result.assert_eq(
+                format!("{policy_str}::filter_suppresses_model_feedback_buckets"),
+                &obs_new_cov,
+                &vec![1u64, 1u64],
+            );
+            result.assert_eq(
+                format!("{policy_str}::filter_suppresses_model_feature"),
+                &obs_feature_present,
+                &vec![false, false],
+            );
+        }
 
-        // 3. 核对 corpus-added.jsonl 中的 known_bug_seed 准入数量与来源
-        let seed_admissions: Vec<&serde_json::Value> = artifacts
+        // 4. 核对全部 corpus-added.jsonl（不仅筛 known_bug_seed，彻底杜绝 Guide 误以 novel 来源准入！）
+        let actual_admissions: Vec<(u64, String)> = artifacts
             .corpus_added
             .iter()
-            .filter(|row| row["origin"] == "known_bug_seed")
+            .map(|row| (row["sample_id"].as_u64().unwrap(), row["origin"].as_str().unwrap().to_owned()))
             .collect();
         result.assert_eq(
-            format!("{policy_str}::known_bug_seed_admissions"),
-            &seed_admissions.len(),
-            &expect_seed_admitted,
+            format!("{policy_str}::exact_all_corpus_admissions"),
+            &actual_admissions,
+            &expect_admissions,
         );
     }
 
-    // 4. 直接验证 ThreeWayOracle 对 source_priv 失配与未建模空后态的裁决契约
+    // 5. P1-2：传入真实 ExpectedOutcome::SyncTrap，构造 source_priv 一致（agree=true）与失配（agree=false）对照！
     let oracle = ThreeWayOracle;
-    let mut obs_priv = DifftestObservation::from_sides(
+    let expected_trap = ExpectedOutcome::SyncTrap {
+        cause: 13,
+        tval: Some(0x1000),
+        partial_checks: Default::default(),
+    };
+
+    let obs_priv_match = DifftestObservation::from_sides(
         10,
+        "agree".into(),
+        Some(&expected_trap),
+        SideObservation::new(
+            "DUT",
+            ObservedSideOutcome::SyncTrap {
+                cause: 13,
+                tval: Some(0x1000),
+                trap_priv: Some(Privilege::Supervisor),
+                source_priv: Some(Privilege::User),
+            },
+        ),
+        SideObservation::new(
+            "REF",
+            ObservedSideOutcome::SyncTrap {
+                cause: 13,
+                tval: Some(0x1000),
+                trap_priv: Some(Privilege::Supervisor),
+                source_priv: Some(Privilege::User),
+            },
+        ),
+        RunStatus::Completed,
+    );
+    result.assert_eq("oracle::source_priv_match_agrees", &obs_priv_match.agree, &true);
+    result.assert_eq("oracle::source_priv_match_no_finding", &oracle.compare(&obs_priv_match).is_none(), &true);
+
+    let mut obs_priv_mismatch = DifftestObservation::from_sides(
+        11,
         "dut!=ref".into(),
-        None,
+        Some(&expected_trap),
         SideObservation::new(
             "DUT",
             ObservedSideOutcome::SyncTrap {
@@ -190,20 +275,49 @@ pub fn test_known_bug_policy_filter_guide_seed_end_to_end() {
         ),
         RunStatus::Completed,
     );
-    obs_priv.evidence.extend(
+    obs_priv_mismatch.evidence.extend(
         json!({"phase": "execute", "reason": "source_priv", "log": "", "elf_sha256": "mock"})
             .as_object()
             .unwrap()
             .clone(),
     );
-    result.assert_eq("oracle::source_priv_disagrees", &obs_priv.agree, &false);
-    let finding = oracle.compare(&obs_priv).expect("source_priv 失配必须产出裁决 finding");
+    result.assert_eq("oracle::source_priv_mismatch_disagrees", &obs_priv_mismatch.agree, &false);
+    let finding = oracle.compare(&obs_priv_mismatch).expect("source_priv 失配必须产出裁决 finding");
     result.assert_eq(
         "oracle::source_priv_mismatch_category",
         &finding["mismatch_category"].as_str().unwrap().to_owned(),
         &"unknown".to_owned(),
     );
-    let _ = MismatchCategory::KnownBug;
+
+    // 6. P1-2：恢复 UnmodeledSailException 空后态（retired_poststate = []）拒绝与非空一致后态放行对照
+    let expected_unmodeled = ExpectedOutcome::UnmodeledSailException { location: "trap:1".into() };
+    let mut dut_empty = SideObservation::new("DUT", ObservedSideOutcome::Retired);
+    let mut ref_empty = SideObservation::new("REF", ObservedSideOutcome::Retired);
+    dut_empty.evidence.insert("retired_poststate".into(), json!([]));
+    ref_empty.evidence.insert("retired_poststate".into(), json!([]));
+    let obs_empty_poststate = DifftestObservation::from_sides(
+        12,
+        "dut!=ref".into(),
+        Some(&expected_unmodeled),
+        dut_empty,
+        ref_empty,
+        RunStatus::Completed,
+    );
+    result.assert_eq("oracle::unmodeled_empty_poststate_rejected", &obs_empty_poststate.agree, &false);
+
+    let mut dut_with_post = SideObservation::new("DUT", ObservedSideOutcome::Retired);
+    let mut ref_with_post = SideObservation::new("REF", ObservedSideOutcome::Retired);
+    dut_with_post.evidence.insert("retired_poststate".into(), json!([0x1234]));
+    ref_with_post.evidence.insert("retired_poststate".into(), json!([0x1234]));
+    let obs_matching_poststate = DifftestObservation::from_sides(
+        13,
+        "agree".into(),
+        Some(&expected_unmodeled),
+        dut_with_post,
+        ref_with_post,
+        RunStatus::Completed,
+    );
+    result.assert_eq("oracle::unmodeled_matching_poststate_agrees", &obs_matching_poststate.agree, &true);
 
     result.assert_all_passed();
 }

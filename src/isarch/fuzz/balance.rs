@@ -173,6 +173,8 @@ struct GateState {
 pub(super) struct DynamicConcurrencyGate {
     state: Mutex<GateState>,
     changed: Condvar,
+    #[cfg(test)]
+    waiter_changed: Condvar,
 }
 
 pub(super) struct GatePermit {
@@ -192,6 +194,8 @@ impl DynamicConcurrencyGate {
                 waiters: 0,
             }),
             changed: Condvar::new(),
+            #[cfg(test)]
+            waiter_changed: Condvar::new(),
         })
     }
 
@@ -202,7 +206,7 @@ impl DynamicConcurrencyGate {
             #[cfg(test)]
             {
                 state.waiters += 1;
-                self.changed.notify_all();
+                self.waiter_changed.notify_all();
             }
             state = self.changed.wait(state).unwrap_or_else(|poison| poison.into_inner());
             #[cfg(test)]
@@ -257,7 +261,7 @@ impl DynamicConcurrencyGate {
             if remaining.is_zero() {
                 return false;
             }
-            let (next, result) = self.changed.wait_timeout(state, remaining).unwrap_or_else(|p| p.into_inner());
+            let (next, result) = self.waiter_changed.wait_timeout(state, remaining).unwrap_or_else(|p| p.into_inner());
             state = next;
             if result.timed_out() && state.waiters < expected {
                 return false;
@@ -1297,15 +1301,17 @@ mod tests {
         // 另一个线程已拿到许可后再次 acquire 阻塞，此时两个线程都在等待门控。
         assert!(gate.wait_for_waiters(2, Duration::from_secs(2)), "扩容后等待队列应重新稳定为 2");
 
+        // 关键：在保持 p2 存活（绝不提前 drop）的情况下调用 close()，确保唤醒完全由 close() 自身广播触发。
         gate.close();
-        drop(p2);
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), false);
         for _ in 0..2 {
-            exit_rx.recv_timeout(Duration::from_secs(2)).expect("关闭门控后等待线程必须在有界超时内退出，不得死锁");
+            exit_rx.recv_timeout(Duration::from_secs(2)).expect("close() 必须独立唤醒全部等待线程，不得依赖 drop(p2)");
         }
         for handle in handles {
             handle.join().expect("门控等待线程不应 panic");
         }
+        assert_eq!(gate.active(), 1, "p2 仍存活时 active 必须保持为 1");
+        drop(p2);
         assert_eq!(gate.active(), 0);
     }
 

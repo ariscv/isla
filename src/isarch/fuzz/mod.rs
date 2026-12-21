@@ -4,7 +4,7 @@ mod campaign;
 mod classifier;
 mod corpus;
 mod dag;
-pub mod data_diversity;
+mod data_diversity;
 mod difftest;
 #[cfg(feature = "fuzz-divefuzz")]
 pub(crate) mod divefuzz;
@@ -20,11 +20,11 @@ pub(crate) mod mab;
 mod mutator;
 mod options;
 mod oracle;
-pub mod path_jump;
+mod path_jump;
 pub mod platform;
 #[cfg(feature = "fuzz-prelude")]
 pub mod prelude;
-pub mod prior;
+mod prior;
 mod replay;
 mod report;
 #[cfg(feature = "fuzz-shadow")]
@@ -127,7 +127,6 @@ pub mod testcase;
 mod traits;
 
 pub use corpus::ClassIdentity;
-pub use data_diversity::{DataDiversityTracker, DataObservation};
 pub use difftest::Selection;
 #[cfg(feature = "fuzz-divefuzz")]
 pub use divefuzz::DiveFuzzMode;
@@ -142,7 +141,7 @@ pub use options::{AblationOptions, ShadowMode};
 pub use options::{KnownBugPolicy, Mode, Options, TargetScope};
 pub use oracle::ThreeWayOracle;
 pub use path_jump::PathJumpMode;
-pub use prior::{PriorTableMode, SemanticPriorClass, SemanticPriorTracker};
+pub use prior::PriorTableMode;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use sha2::{Digest, Sha256};

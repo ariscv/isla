@@ -1,8 +1,9 @@
 //! 领域 4：窄范围续跑编号唯一最大值与完整日志恢复语义（P1-5 + P1-6）。
-//! - P1-5：磁盘 corpus=42 为**唯一最大值**（内存过滤后仅剩 0，ledger/difftest 均 < 42），
-//!         通过真实续跑入口验证下一个真实写入编号精确为 `43`（随后 `44`），跨目录导入精确过滤 `corpus-added.jsonl`；
-//! - P1-6：通过真实 `Session::new` + `fuzz::run` 续跑入口验证 `PointTable` 字典加载回放、崩溃尾部截断恢复、
-//!         恢复后继续追加、二次恢复、反馈状态一致，以及真实篡改已提交日志被明确完整性错误拒绝且全部文件零修改。
+//! - P1-5：磁盘 corpus=42 为**唯一最大值**（内存中经 `target_scope` 过滤后仅剩 0，`difftest/input-000015` 为 15 < 42，无 ledger），
+//!         验证跨目录导入过滤 `corpus-added.jsonl` 及续跑下一个真实写入编号精确为 `43, 44`；
+//! - P1-6：通过正常续跑入口 `Session::new` + `fuzz::run` 验证 `PointTable` 字典加载回放、崩溃尾截断恢复、
+//!         恢复后继续追加 `pt_c`、二次恢复重放 `pt_c` 不重复计新颖，以及篡改已提交 `ledger.jsonl` 被 `journal.rs:40`
+//!         明确完整性错误（`提交 Some(1) 输出或元数据与日志不符`）拒绝且整个目录树（含 `difftest/` 子目录）字节级不变。
 use crate::support::{
     campaign::{
         agreeing_observation, build_mock_platform, default_campaign_options, run_real_campaign, MockPlatformRunner,
@@ -46,8 +47,8 @@ pub fn test_narrow_scope_resume_unique_disk_max_sample_id() {
         ]
     };
 
-    // 构造源目录：磁盘 corpus.jsonl 含 0 (zLOAD) 与 42 (zMUL)，而 ledger 仅到 10，difftest 仅到 15。
-    // 磁盘 corpus=42 是全目录**唯一最大值**！
+    // 构造源目录：磁盘 corpus.jsonl 含 0 (zLOAD) 与 42 (zMUL)，difftest 仅到 15，且无 ledger.jsonl。
+    // 磁盘 corpus=42 是全目录**唯一最大值**（若移除磁盘 corpus 扫描，最大编号将退化为 difftest 的 15 -> 16）。
     let s_load = make_symbolic_seed(0, "zLOAD", 10, 1, 1, 0, 1);
     let s_mul = make_symbolic_seed(42, "zMUL", 20, 2, 1, 0, 2);
     write_jsonl(&source_dir.join("corpus.jsonl"), &[s_load, s_mul]);
@@ -62,8 +63,7 @@ pub fn test_narrow_scope_resume_unique_disk_max_sample_id() {
 
     let mut result = ScenarioResult::new("narrow_scope_resume_unique_disk_max_sample_id");
 
-    // 1. 跨目录导入（target_scope = LOAD，内存中过滤后仅剩 sample_id=0）：
-    //    新目录 corpus-added.jsonl 仅保留 sample_id=0，且首个新生成样本编号必须精确为 43！
+    // 1. 跨目录导入（target_scope = LOAD，内存中过滤后仅剩 sample_id=0）
     {
         let mut options = default_campaign_options(
             import_dir.clone(),
@@ -90,8 +90,7 @@ pub fn test_narrow_scope_resume_unique_disk_max_sample_id() {
         result.assert_eq("cross_dir_import::new_sample_ids_start_at_43", &new_mut_ids, &vec![43u64, 44u64]);
     }
 
-    // 2. 原地续跑（in-place resume + target_scope = LOAD）：
-    //    磁盘仍含 sample_id=42，内存过滤后仅剩 sample_id=0，真实新写入编号必须精确从 43 起步！
+    // 2. 原地续跑（in-place resume + target_scope = LOAD）
     {
         let mut options = default_campaign_options(
             source_dir.clone(),
@@ -114,23 +113,26 @@ pub fn test_narrow_scope_resume_unique_disk_max_sample_id() {
     result.assert_all_passed();
 }
 
-fn snapshot_dir_files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    let mut map = BTreeMap::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        if path.is_file() {
-            map.insert(entry.file_name().to_string_lossy().into_owned(), std::fs::read(&path).unwrap());
+/// 递归快照整个输出目录树（包含 `difftest/` 等全部子目录中的所有普通文件）。
+fn snapshot_dir_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else if path.is_file() {
+                let rel = path.strip_prefix(base).unwrap().to_string_lossy().into_owned();
+                out.insert(rel, std::fs::read(&path).unwrap());
+            }
         }
     }
+    let mut map = BTreeMap::new();
+    walk(root, root, &mut map);
     map
 }
 
-/// P1-6：通过正常续跑入口 `Session::new` + `fuzz::run` 验证：
-/// 1. 首次运行写入 PointTable 字典与覆盖点日志；
-/// 2. 模拟崩溃尾部损坏（向 ledger / journal / dictionary 追加半截垃圾字节）后正常续跑；
-/// 3. 验证 PointTable 字典已加载回放（旧覆盖点不再重复计新颖）、恢复后继续追加、二次恢复状态一致；
-/// 4. 负向测试：篡改已提交 ledger 行后，`Session::new` 以明确完整性错误拒绝且全部文件字节级不变。
+/// P1-6：通过正常续跑入口 `Session::new` + `fuzz::run` 验证完整恢复闭环与精确完整性拒绝。
 pub fn test_full_journal_recovery_resume_and_tamper_rejection() {
     let tmp = TempDirGuard::new("recovery-journal-full");
     let output = tmp.child("campaign");
@@ -142,9 +144,7 @@ pub fn test_full_journal_recovery_resume_and_tamper_rejection() {
     write_jsonl(&initial_corpus, &[seed0]);
 
     let make_runner = |cov_points: BTreeMap<String, u64>| {
-        let step = Arc::new(AtomicUsize::new(0));
         MockPlatformRunner::new(move |sample, case, req| {
-            let _ = step.fetch_add(1, Ordering::SeqCst);
             let mut res = ExecutionResult::new(req.submit_index, agreeing_observation(sample, case));
             res.parsed_coverage = Some(cov_points.clone());
             res
@@ -153,7 +153,7 @@ pub fn test_full_journal_recovery_resume_and_tamper_rejection() {
 
     let mut result = ScenarioResult::new("full_journal_recovery_resume_and_tamper_rejection");
 
-    // 阶段 1：首次运行（产出 2 个覆盖点 pt_a, pt_b，建立 PointTable 字典与检查点）
+    // 阶段 1：首次运行（产出 pt_a, pt_b，建立 PointTable 字典与检查点）
     let cov_phase1 = BTreeMap::from([
         ("TOP.core.memBlock.lsq.pt_a".to_owned(), 1u64),
         ("TOP.core.memBlock.lsq.pt_b".to_owned(), 2u64),
@@ -163,7 +163,7 @@ pub fn test_full_journal_recovery_resume_and_tamper_rejection() {
         let mut options = default_campaign_options(
             output.clone(),
             Some(initial_corpus),
-            Some(Selection { platform, workers: 1 }),
+            Some(Selection::new(platform, 1).unwrap()),
         );
         options.feedback = "verilator_cov".parse().unwrap();
         options.feedback_mode = FeedbackMode::VectorUarch;
@@ -181,7 +181,7 @@ pub fn test_full_journal_recovery_resume_and_tamper_rejection() {
         dict_before,
     );
 
-    // 阶段 2：向多个日志尾部追加未提交的半截崩溃垃圾字节，通过正常续跑入口恢复并追加 2 条新样本
+    // 阶段 2：向多个日志尾部追加未提交的半截崩溃垃圾字节，正常续跑恢复并追加 pt_c
     for tail_file in ["ledger.jsonl", "feedback-state.jsonl", "coverage-points.dict.jsonl"] {
         OpenOptions::new()
             .append(true)
@@ -191,22 +191,19 @@ pub fn test_full_journal_recovery_resume_and_tamper_rejection() {
             .unwrap();
     }
 
+    let mut cov_with_pt_c = cov_phase1.clone();
+    cov_with_pt_c.insert("TOP.core.backend.rob.pt_c".to_owned(), 1);
     {
-        // 续跑阶段第 1 条返回与阶段 1 完全相同的覆盖点（验证 PointTable 正确回放 -> 不应判新颖），
-        // 第 2 条返回全新覆盖点 pt_c（验证恢复后可继续向字典与日志追加）。
         let seq = Arc::new(AtomicUsize::new(0));
         let seq_cb = Arc::clone(&seq);
         let cov_old = cov_phase1.clone();
+        let cov_new = cov_with_pt_c.clone();
         let platform = build_mock_platform(
             |_| {},
             MockPlatformRunner::new(move |sample, case, req| {
                 let idx = seq_cb.fetch_add(1, Ordering::SeqCst);
                 let mut res = ExecutionResult::new(req.submit_index, agreeing_observation(sample, case));
-                let mut cov = cov_old.clone();
-                if idx == 1 {
-                    cov.insert("TOP.core.backend.rob.pt_c".to_owned(), 1);
-                }
-                res.parsed_coverage = Some(cov);
+                res.parsed_coverage = Some(if idx == 0 { cov_old.clone() } else { cov_new.clone() });
                 res
             }),
         );
@@ -214,7 +211,7 @@ pub fn test_full_journal_recovery_resume_and_tamper_rejection() {
         let mut options = default_campaign_options(
             output.clone(),
             Some(output.join("corpus.jsonl")),
-            Some(Selection { platform, workers: 1 }),
+            Some(Selection::new(platform, 1).unwrap()),
         );
         options.feedback = "verilator_cov".parse().unwrap();
         options.feedback_mode = FeedbackMode::VectorUarch;
@@ -224,26 +221,25 @@ pub fn test_full_journal_recovery_resume_and_tamper_rejection() {
 
     let after_phase2 = CampaignArtifacts::load(&output);
     result.assert_eq("phase2::ledger_accumulated_to_4", &after_phase2.ledger.len(), &4usize);
-    // 阶段 2 第 1 条（index 2）重复旧覆盖点 -> novel == false；第 2 条（index 3）新增 pt_c -> novel == true。
     result.assert_eq(
         "phase2::replayed_old_points_not_novel",
         &after_phase2.feedback_observations[2]["novel"].as_bool().unwrap(),
         &false,
     );
     result.assert_eq(
-        "phase2::new_point_after_recovery_is_novel",
+        "phase2::new_point_pt_c_after_recovery_is_novel",
         &after_phase2.feedback_observations[3]["novel"].as_bool().unwrap(),
         &true,
     );
 
-    // 阶段 3：二次恢复续跑 1 条，验证连续恢复与反馈状态完全一致。
+    // 阶段 3：二次恢复续跑并重放阶段 2 新增的 pt_c（含 pt_a/pt_b/pt_c），证明新追加覆盖点在二次恢复后完整保留！
     {
-        let platform = build_mock_platform(|_| {}, make_runner(cov_phase1));
+        let platform = build_mock_platform(|_| {}, make_runner(cov_with_pt_c));
         let (path2, _) = build_replayable_path_from_seed(&base_seed, &syms, "zLOAD", 60, 1, 1);
         let mut options = default_campaign_options(
             output.clone(),
             Some(output.join("corpus.jsonl")),
-            Some(Selection { platform, workers: 1 }),
+            Some(Selection::new(platform, 1).unwrap()),
         );
         options.feedback = "verilator_cov".parse().unwrap();
         options.feedback_mode = FeedbackMode::VectorUarch;
@@ -253,24 +249,20 @@ pub fn test_full_journal_recovery_resume_and_tamper_rejection() {
     let after_phase3 = CampaignArtifacts::load(&output);
     result.assert_eq("phase3::second_resume_ledger_len", &after_phase3.ledger.len(), &5usize);
     result.assert_eq(
-        "phase3::second_resume_old_points_still_not_novel",
+        "phase3::second_resume_replayed_pt_c_not_novel",
         &after_phase3.feedback_observations[4]["novel"].as_bool().unwrap(),
         &false,
     );
 
-    // 阶段 4（真实负向测试）：篡改已提交 ledger.jsonl 中的一个字节 -> Session::new 必须以明确完整性错误拒绝，
-    // 且整个输出目录所有文件保持字节级完全不变！
+    // 阶段 4（真实负向测试）：篡改已提交 ledger.jsonl 首字节 -> Session::new 必须命中 journal.rs:40 的具体诊断，
+    // 且整个输出目录树（含 difftest/ 子目录）字节级完全不变！
     let ledger_path = output.join("ledger.jsonl");
     let mut tampered = std::fs::read(&ledger_path).unwrap();
     tampered[0] = if tampered[0] == b'{' { b'[' } else { b'{' };
     std::fs::write(&ledger_path, &tampered).unwrap();
 
-    let before_tamper_check = snapshot_dir_files(&output);
-    let options_tampered = default_campaign_options(
-        output.clone(),
-        Some(output.join("corpus.jsonl")),
-        None,
-    );
+    let before_tamper_check = snapshot_dir_tree(&output);
+    let options_tampered = default_campaign_options(output.clone(), Some(output.join("corpus.jsonl")), None);
     let panic_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = Session::new(&options_tampered);
     }))
@@ -280,21 +272,15 @@ pub fn test_full_journal_recovery_resume_and_tamper_rejection() {
         .map(String::as_str)
         .or_else(|| panic_err.downcast_ref::<&str>().copied())
         .unwrap_or("");
-    let is_integrity_err = panic_msg.contains("摘要")
-        || panic_msg.contains("损坏")
-        || panic_msg.contains("校验")
-        || panic_msg.contains("不匹配")
-        || panic_msg.contains("不符")
-        || panic_msg.contains("行尾");
     result.record(
-        "negative::tampered_committed_ledger_rejected_with_integrity_error",
-        is_integrity_err,
-        "explicit integrity error message (摘要/损坏/校验/不匹配)",
+        "negative::tampered_committed_ledger_exact_integrity_diagnostic",
+        panic_msg.contains("提交 Some(1) 输出或元数据与日志不符"),
+        "panic containing exact diagnostic '提交 Some(1) 输出或元数据与日志不符'",
         panic_msg.to_owned(),
     );
-    let after_tamper_check = snapshot_dir_files(&output);
+    let after_tamper_check = snapshot_dir_tree(&output);
     result.assert_eq(
-        "negative::tamper_rejection_leaves_all_files_unchanged",
+        "negative::tamper_rejection_leaves_entire_dir_tree_unchanged",
         &after_tamper_check,
         &before_tamper_check,
     );

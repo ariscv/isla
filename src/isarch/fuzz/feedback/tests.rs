@@ -851,3 +851,24 @@ fn vector_uarch_exact_full_gain_vector_uncore_zero_and_repeat_reward() {
     assert_eq!(o_mmu.strict_subspace_novelty, exp_mmu_strict);
     assert_eq!(o_mmu.vector_gain, exp_mmu_gain);
 }
+
+#[test]
+fn passive_cycle_delta_refreshes_min_baseline_and_tiers() {
+    let sel: FeedbackSelection = "dut_native_perf".parse().unwrap();
+    let mut state = FeedbackState::with_mode(&sel, FeedbackMode::FcovData);
+    let path_key = Some(("zDIV", 99u64));
+
+    // 序列 [100, 80, 100, 102, 140]：
+    // 100 -> 建基线 min=100, novelty=0
+    //  80 -> 刷新更低基线 min=80, novelty=0
+    // 100 -> excess=(100-80)/8=2 -> tier=1 新档位, novelty=1
+    // 102 -> excess=(102-80)/8=2 -> tier=1 重复档位, novelty=0
+    // 140 -> excess=(140-80)/8=7 -> tier=2 新档位, novelty=1
+    let mut actual_novelties = Vec::new();
+    for cycles in [100u64, 80, 100, 102, 140] {
+        let perf = BTreeMap::from([("hardware_cycles".into(), cycles)]);
+        let out = state.record_observation_with_data(None, None, path_key, None, Some(&perf));
+        actual_novelties.push(out.admission_novelty);
+    }
+    assert_eq!(actual_novelties, vec![0, 0, 1, 0, 1]);
+}

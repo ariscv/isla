@@ -1,6 +1,5 @@
-//! 领域 3：反馈模式隔离与语料准入链路。
-//! 通过真实 `fuzz::run` + `MockPlatformRunner` 分别运行 `VectorUarch`、`DataDiversity`、`FcovData`，
-//! 核对 `feedback-summary.json`、`feedback-observations.jsonl` 与 `corpus-added.jsonl` 的真实准入行为。
+//! 领域 3：反馈模式隔离与语料准入链路（P1-5）。
+//! 通过真实 `fuzz::run` + `MockPlatformRunner` 分别运行 `VectorUarch`、`FcovData`（纯被动周期隔离）、`DataDiversity`（验证变异新增指纹与真实准入）。
 use crate::support::{
     campaign::{
         agreeing_observation, build_mock_platform, default_campaign_options, run_real_campaign, MockPlatformRunner,
@@ -42,16 +41,13 @@ pub fn test_feedback_mode_isolation_and_corpus_admission() {
                 let idx = step_cb.fetch_add(1, Ordering::SeqCst);
                 let mut res = ExecutionResult::new(req.submit_index, agreeing_observation(sample, case));
                 res.parsed_coverage = Some(if idx == 0 {
-                    // 第 1 次：纯 uncore / debug 噪声点 -> 零核心新颖性
                     BTreeMap::from([
                         ("TOP.soc.uncore.plic.irq0".into(), 1),
                         ("TOP.soc.debug.jtag_dtm.state".into(), 1),
                     ])
                 } else if idx == 1 {
-                    // 第 2 次：真实核心 LSU 覆盖点 -> 触发准入
                     BTreeMap::from([("TOP.core.memBlock.lsq.loadQueue.enq".into(), 1)])
                 } else {
-                    // 第 3 次：重复核心覆盖点 -> 零新增
                     BTreeMap::from([("TOP.core.memBlock.lsq.loadQueue.enq".into(), 1)])
                 });
                 res
@@ -61,7 +57,7 @@ pub fn test_feedback_mode_isolation_and_corpus_admission() {
         let mut options = default_campaign_options(
             output.clone(),
             Some(corpus_path),
-            Some(Selection { platform, workers: 1 }),
+            Some(Selection::new(platform, 1).unwrap()),
         );
         options.feedback = "verilator_cov".parse().unwrap();
         options.feedback_mode = FeedbackMode::VectorUarch;
@@ -71,27 +67,19 @@ pub fn test_feedback_mode_isolation_and_corpus_admission() {
         let artifacts = CampaignArtifacts::load(&output);
 
         result.assert_eq("vector_uarch::obs_count", &artifacts.feedback_observations.len(), &3usize);
-        result.assert_eq(
-            "vector_uarch::uncore_noise_not_novel",
-            &artifacts.feedback_observations[0]["novel"].as_bool().unwrap(),
-            &false,
-        );
-        result.assert_eq(
-            "vector_uarch::core_lsu_point_novel",
-            &artifacts.feedback_observations[1]["novel"].as_bool().unwrap(),
-            &true,
-        );
-        result.assert_eq(
-            "vector_uarch::duplicate_core_point_not_novel",
-            &artifacts.feedback_observations[2]["novel"].as_bool().unwrap(),
-            &false,
-        );
+        let novelties: Vec<bool> = artifacts
+            .feedback_observations
+            .iter()
+            .map(|o| o["novel"].as_bool().unwrap())
+            .collect();
+        result.assert_eq("vector_uarch::exact_novelty_sequence", &novelties, &vec![false, true, false]);
         result.assert_eq("vector_uarch::corpus_added_exact_one", &artifacts.corpus_added.len(), &1usize);
     }
 
-    // 2. FcovData: 不启用 Verilator 覆盖时，通过被动 Δcycle 停滞梯度产生新颖性并准入 corpus。
+    // 2. FcovData（纯被动周期隔离，不启用 model_semantic/data_diversity）：
+    //    输入 [100, 80, 100, 102, 140]，精确核对最低周期刷新与准入序列 [false, false, true, false, true]！
     {
-        let tmp = TempDirGuard::new("fb-fcov-data");
+        let tmp = TempDirGuard::new("fb-fcov-data-isolated");
         let output = tmp.child("out");
         let corpus_path = tmp.child("initial.jsonl");
         let (path, seed) = build_replayable_path_from_seed(&base_seed, &syms, "zLOAD", 51, 2, 1);
@@ -104,11 +92,7 @@ pub fn test_feedback_mode_isolation_and_corpus_admission() {
             MockPlatformRunner::new(move |sample, case, req| {
                 let idx = step_cb.fetch_add(1, Ordering::SeqCst);
                 let mut res = ExecutionResult::new(req.submit_index, agreeing_observation(sample, case));
-                // 第 1 次建立 cycles=100 基线；第 2 次 cycles=180（明显 Δcycle 停滞档位）；第 3 次重复 cycles=180。
-                let cycles = match idx {
-                    0 => 100,
-                    _ => 180,
-                };
+                let cycles = [100u64, 80, 100, 102, 140][idx.min(4)];
                 res.perf_counters.insert("hardware_cycles".into(), cycles);
                 res
             }),
@@ -117,33 +101,34 @@ pub fn test_feedback_mode_isolation_and_corpus_admission() {
         let mut options = default_campaign_options(
             output.clone(),
             Some(corpus_path),
-            Some(Selection { platform, workers: 1 }),
+            Some(Selection::new(platform, 1).unwrap()),
         );
-        options.feedback = "model_semantic,data_diversity,dut_native_perf".parse().unwrap();
+        // 严格隔离变量：只启用 dut_native_perf，确保全部新颖性与准入 100% 来自被动 Δcycle！
+        options.feedback = "dut_native_perf".parse().unwrap();
         options.feedback_mode = FeedbackMode::FcovData;
-        options.budget = Some(3);
+        options.budget = Some(5);
 
         run_real_campaign(&options, vec![path], &shared, 1).expect("FcovData campaign 必须成功");
         let artifacts = CampaignArtifacts::load(&output);
 
+        let novelties: Vec<bool> = artifacts
+            .feedback_observations
+            .iter()
+            .map(|o| o["novel"].as_bool().unwrap())
+            .collect();
         result.assert_eq(
-            "fcov_data::mode_reported_in_summary",
-            &artifacts.feedback_summary["final"]["fcov_isa"]["mode"].as_str().unwrap().to_owned(),
-            &"fcov_data".to_owned(),
+            "fcov_data::isolated_cycle_delta_novelty_sequence",
+            &novelties,
+            &vec![false, false, true, false, true],
         );
-        let stall_tiers = artifacts.feedback_summary["final"]["fcov_isa"]["stall_tiers_discovered"]
-            .as_u64()
-            .unwrap_or(0);
-        result.assert_eq("fcov_data::stall_tier_discovered", &stall_tiers, &1u64);
-        result.record(
-            "fcov_data::admitted_entries_non_empty",
-            !artifacts.corpus_added.is_empty(),
-            "corpus_added.len() >= 1",
-            format!("{}", artifacts.corpus_added.len()),
+        result.assert_eq(
+            "fcov_data::isolated_cycle_delta_corpus_added_count",
+            &artifacts.corpus_added.len(),
+            &2usize,
         );
     }
 
-    // 3. DataDiversity: 独立于 Verilator 覆盖，按不同数据边界值产生新颖性与准入。
+    // 3. DataDiversity（独立于 Verilator 覆盖）：验证变异相对初始种子确实产生新增指纹（final > initial）与真实准入！
     {
         let tmp = TempDirGuard::new("fb-data-diversity");
         let output = tmp.child("out");
@@ -161,7 +146,7 @@ pub fn test_feedback_mode_isolation_and_corpus_admission() {
         let mut options = default_campaign_options(
             output.clone(),
             Some(corpus_path),
-            Some(Selection { platform, workers: 1 }),
+            Some(Selection::new(platform, 1).unwrap()),
         );
         options.feedback = FeedbackSelection::All;
         options.feedback_mode = FeedbackMode::DataDiversity;
@@ -169,14 +154,23 @@ pub fn test_feedback_mode_isolation_and_corpus_admission() {
 
         run_real_campaign(&options, vec![path], &shared, 1).expect("DataDiversity campaign 必须成功");
         let artifacts = CampaignArtifacts::load(&output);
-        let unique_fp = artifacts.feedback_summary["final"]["data_diversity"]["unique_state_fingerprints"]
+        let initial_fp = artifacts.feedback_summary["initial"]["data_diversity"]["unique_state_fingerprints"]
+            .as_u64()
+            .unwrap_or(0);
+        let final_fp = artifacts.feedback_summary["final"]["data_diversity"]["unique_state_fingerprints"]
             .as_u64()
             .unwrap_or(0);
         result.record(
-            "data_diversity::tracks_unique_fingerprints",
-            unique_fp >= 1,
-            "unique_state_fingerprints >= 1",
-            format!("{unique_fp}"),
+            "data_diversity::mutations_add_new_fingerprints_beyond_initial_seed",
+            final_fp > initial_fp,
+            format!("final_fp > initial_fp ({initial_fp})"),
+            format!("initial_fp={initial_fp}, final_fp={final_fp}"),
+        );
+        result.record(
+            "data_diversity::admits_novel_data_samples",
+            !artifacts.corpus_added.is_empty(),
+            "corpus_added.len() >= 1",
+            format!("{}", artifacts.corpus_added.len()),
         );
     }
 
