@@ -4,7 +4,7 @@ use super::corpus::{incompatible, validate_input, Directory};
 use super::io::{canonical_coordinates, write_json, write_lines};
 use super::{Executor, Mode, ReplayScheduler, Scheduler, Session};
 use crate::isarch::isa::Isa;
-use crate::isarch::resident::ResidentPath;
+use crate::isarch::resident::{ClausePositionCoverage, ResidentPath};
 use crate::isarch::target::Target;
 use isla_lib::bitvector::BV;
 use isla_lib::error::{ExecError, SmtError};
@@ -349,7 +349,35 @@ fn with_path_solver<B: BV, R>(
 
 pub(super) type Classify<'a> = dyn FnMut(&Sample, Classification) -> Result<Option<Value>, ExecError> + 'a;
 
-/// 只有整批恰好一条路径时，才能把 with_solver 的借用延长到整批而不增加分类峰值。
+/// 路径和快档证明按下标配对。子句目录独立保存，也包括没有驻留路径的子句。
+#[derive(Clone, Copy)]
+pub(super) struct ResidentView<'a, B: BV> {
+    pub paths: &'a [ResidentPath<B>],
+    pub facts: &'a [FastFacts],
+    pub clauses: &'a BTreeMap<String, ClausePositionCoverage<B>>,
+}
+
+/// 现场探索的入口来自当前目标。读缓存时必须直接使用加载器保留的完整目录。
+pub(super) fn live_clauses<B: BV>(
+    paths: &[ResidentPath<B>],
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+) -> BTreeMap<String, ClausePositionCoverage<B>> {
+    let mut clauses = BTreeMap::new();
+    for path in paths {
+        if !clauses.contains_key(&path.clause_id) {
+            let entry = target
+                .pre_state()
+                .iter()
+                .map(|(name, value)| (zencode::decode(shared.symtab.to_str(*name)), value.clone()))
+                .collect();
+            clauses.insert(path.clause_id.clone(), ClausePositionCoverage { coverage: path.coverage, entry });
+        }
+    }
+    clauses
+}
+
+#[cfg(test)]
 pub(super) fn with_campaign_classifier<B: BV, R>(
     paths: &[ResidentPath<B>],
     facts: &[FastFacts],
@@ -358,17 +386,25 @@ pub(super) fn with_campaign_classifier<B: BV, R>(
     replay: Option<&dyn Isa>,
     run: impl FnOnce(&mut Classify<'_>) -> R,
 ) -> R {
+    let clauses = live_clauses(paths, shared, target);
+    with_resident_classifier(ResidentView { paths, facts, clauses: &clauses }, shared, target, replay, run)
+}
+
+/// 只有整批恰好一条路径时，才能把 with_solver 的借用延长到整批而不增加分类峰值。
+pub(super) fn with_resident_classifier<B: BV, R>(
+    view: ResidentView<'_, B>,
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+    replay: Option<&dyn Isa>,
+    run: impl FnOnce(&mut Classify<'_>) -> R,
+) -> R {
     let mut context = ManagedContext::new(Config::for_model());
-    if let [path] = paths {
+    if let [path] = view.paths {
         with_path_solver(&mut context, path, |solver| {
-            run(&mut |input, mode| {
-                classify_with(input, mode, paths, Solvers::Single(solver), facts, shared, target, replay)
-            })
+            run(&mut |input, mode| classify_with(input, mode, view, Solvers::Single(solver), shared, target, replay))
         })
     } else {
-        run(&mut |input, mode| {
-            classify_with(input, mode, paths, Solvers::Scan(&mut context), facts, shared, target, replay)
-        })
+        run(&mut |input, mode| classify_with(input, mode, view, Solvers::Scan(&mut context), shared, target, replay))
     }
 }
 
@@ -388,7 +424,9 @@ pub(super) fn classify_input<B: BV>(
     target: &dyn Target<B>,
     replay: Option<&dyn Isa>,
 ) -> Result<Option<Value>, ExecError> {
-    classify_with(input, mode, paths, Solvers::Scan(context), facts, shared, target, replay)
+    let clauses = live_clauses(paths, shared, target);
+    let view = ResidentView { paths, facts, clauses: &clauses };
+    classify_with(input, mode, view, Solvers::Scan(context), shared, target, replay)
 }
 
 fn bv_matches_bits<B: BV>(bv: B, bits: &str) -> bool {
@@ -556,14 +594,13 @@ pub(super) fn classification_row(row: &JudgedSample, clause_id: &str, step_class
 fn classify_with<B: BV>(
     input: &Sample,
     mode: Classification,
-    paths: &[ResidentPath<B>],
+    view: ResidentView<'_, B>,
     solvers: Solvers<'_, '_, B>,
-    facts: &[FastFacts],
     shared: &SharedState<B>,
     target: &dyn Target<B>,
     replay: Option<&dyn Isa>,
 ) -> Result<Option<Value>, ExecError> {
-    Ok(classify_paths(input, mode, paths, solvers, facts, shared, target, replay)?
+    Ok(classify_paths(input, mode, view, solvers, shared, target, replay)?
         .map(|(row, clause, steps)| classification_row(&row, &clause, &steps)))
 }
 
@@ -571,9 +608,8 @@ fn classify_with<B: BV>(
 fn certify_input<B: BV, T>(
     input: &Sample,
     mode: Classification,
-    paths: &[ResidentPath<B>],
+    view: ResidentView<'_, B>,
     context: &mut ManagedContext,
-    facts: &[FastFacts],
     shared: &SharedState<B>,
     target: &dyn Target<B>,
     replay: Option<&dyn Isa>,
@@ -582,19 +618,18 @@ fn certify_input<B: BV, T>(
     accept: impl FnOnce(JudgedSample, Vec<super::DagClassKey>, Value) -> T,
 ) -> CertifyResult<T> {
     let isa = replay.or_else(|| target.sample_isa());
-    for path in paths {
+    for path in view.paths {
         if input.clause_id.is_empty() || input.clause_id == path.clause_id {
             if let Err(error) = validate_input(input, &path.path.pre, shared, isa, allow_prelude) {
                 return Ok(CertifyOutcome::Rejected(JudgeReject::InvalidInput(error)));
             }
         }
     }
-    let (row, clause, steps) =
-        match classify_paths(input, mode, paths, Solvers::Scan(context), facts, shared, target, replay) {
-            Ok(Some(result)) => result,
-            Ok(None) => return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch)),
-            Err(error) => return CertifyOutcome::from_error(error),
-        };
+    let (row, clause, steps) = match classify_paths(input, mode, view, Solvers::Scan(context), shared, target, replay) {
+        Ok(Some(result)) => result,
+        Ok(None) => return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch)),
+        Err(error) => return CertifyOutcome::from_error(error),
+    };
     let value = Some(classification_row(&row, &clause, &steps));
     if let Some(scenario) = check_identity {
         if let Err(error) = Directory::checked_identity(scenario, input, &value, isa) {
@@ -614,9 +649,8 @@ impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
         certify_input(
             input,
             mode,
-            &self.paths,
+            ResidentView { paths: &self.paths, facts: &self.facts, clauses: &self.clauses },
             &mut self.context,
-            &self.facts,
             self.shared,
             self.target,
             Some(self.isa),
@@ -637,13 +671,13 @@ impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
 fn classify_paths<B: BV>(
     input: &Sample,
     mode: Classification,
-    paths: &[ResidentPath<B>],
+    view: ResidentView<'_, B>,
     mut solvers: Solvers<'_, '_, B>,
-    facts: &[FastFacts],
     shared: &SharedState<B>,
     target: &dyn Target<B>,
     replay: Option<&dyn Isa>,
 ) -> Result<Option<(JudgedSample, String, Vec<super::DagClassKey>)>, ExecError> {
+    let ResidentView { paths, facts, .. } = view;
     let chained = input.shadow.as_ref().is_some_and(|s| s.is_chained());
     let isa = replay.or_else(|| target.sample_isa());
     if chained {
@@ -652,7 +686,7 @@ fn classify_paths<B: BV>(
         }
         #[cfg(not(feature = "fuzz-shadow"))]
         {
-            let _ = (paths, &mut solvers, facts, shared, target, replay, mode);
+            let _ = (view.clauses, &mut solvers, shared, target, replay, mode);
             return Ok(None);
         }
         #[cfg(feature = "fuzz-shadow")]
@@ -662,7 +696,7 @@ fn classify_paths<B: BV>(
                 Solvers::Scan(context) => super::shadow::prove_chain_with_steps_and_context(
                     input,
                     mode == Classification::ExternalCorpus,
-                    paths,
+                    view,
                     shared,
                     target,
                     isa,
@@ -674,7 +708,7 @@ fn classify_paths<B: BV>(
                     super::shadow::prove_chain_with_steps_and_context(
                         input,
                         mode == Classification::ExternalCorpus,
-                        paths,
+                        view,
                         shared,
                         target,
                         isa,
@@ -1127,6 +1161,14 @@ pub fn run<B: BV>(
     } else {
         crate::isarch::path_cache::analyze(&paths, &mut cache_timing)
     };
+    let live;
+    let clauses = if let Some(loaded) = &cache.loaded {
+        &loaded.clauses
+    } else {
+        live = live_clauses(&paths, shared, target);
+        &live
+    };
+    let view = ResidentView { paths: &paths, facts: &facts, clauses };
     cache.stages.record("fast_facts", facts_started.elapsed().as_secs_f64(), json!({"paths":paths.len(),"recomputed":cache.loaded.is_none() || cache.options.recompute_facts,"z3_replay_seconds":cache_timing.facts_replay_seconds,"analysis_seconds":cache_timing.facts_seconds}));
     if cache.options.enabled() {
         let source = crate::isarch::path_cache::current_source();
@@ -1187,9 +1229,8 @@ pub fn run<B: BV>(
                 certify_input(
                     input,
                     mode,
-                    &paths,
+                    view,
                     context,
-                    &facts,
                     shared,
                     target,
                     replay,
@@ -1333,8 +1374,7 @@ pub fn run<B: BV>(
             &source_corpus,
             &directory,
             &initial_chain_classes,
-            &paths,
-            &facts,
+            view,
             shared,
             target,
             &lazy_seed_paths,
@@ -1372,8 +1412,6 @@ pub fn run<B: BV>(
             let input_rx = input_rx.clone();
             let output_tx = output_tx.clone();
             let ready_tx = ready_tx.clone();
-            let paths = &paths;
-            let facts = &facts;
             scope.spawn(move || {
                 let work = catch_unwind(AssertUnwindSafe(|| {
                     let mut context = ManagedContext::new(Config::for_model());
@@ -1382,9 +1420,8 @@ pub fn run<B: BV>(
                         let accepted = classify_with(
                             &input,
                             Classification::for_mutant(certified),
-                            paths,
+                            view,
                             Solvers::Scan(&mut context),
-                            facts,
                             shared,
                             target,
                             replay,

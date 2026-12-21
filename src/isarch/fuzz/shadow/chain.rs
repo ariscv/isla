@@ -14,6 +14,7 @@ use serde_json::json;
 
 use super::super::{
     backward::{BackwardChainOutcome, ChainProof, SlotOutcome},
+    classifier::ResidentView,
     Directory,
 };
 use crate::isarch::{path_cache::ResidentCache, resident::ClausePositionCoverage};
@@ -1172,13 +1173,15 @@ fn solve_next_step<B: BV>(
 pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
     input: &Sample,
     external_corpus: bool,
-    paths: &[ResidentPath<B>],
+    view: ResidentView<'_, B>,
     shared: &SharedState<B>,
     target: &dyn Target<B>,
     isa: &dyn Isa,
     replay: Option<&dyn Isa>,
     ctx: &mut ManagedContext,
 ) -> Result<Option<(JudgedSample, String, Vec<super::super::dag_coverage::DagClassKey>)>, ExecError> {
+    let paths = view.paths;
+    assert!(paths.iter().all(|path| view.clauses.contains_key(&path.clause_id)), "驻留路径缺少子句目录项");
     let Some(spec) = &input.shadow else { return Ok(None) };
     if !spec.is_chained() || !(1..=5).contains(&spec.chained_suffix.len()) || !spec.prelude.is_empty() {
         return Ok(None);
@@ -1552,7 +1555,10 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
     replay: Option<&dyn Isa>,
     ctx: &mut ManagedContext,
 ) -> Result<Option<(JudgedSample, String)>, ExecError> {
-    Ok(prove_chain_with_steps_and_context(input, external_corpus, paths, shared, target, isa, replay, ctx)?
+    let clauses = super::super::classifier::live_clauses(paths, shared, target);
+    let facts = crate::isarch::path_cache::analyze(paths, &mut Default::default());
+    let view = ResidentView { paths, facts: &facts, clauses: &clauses };
+    Ok(prove_chain_with_steps_and_context(input, external_corpus, view, shared, target, isa, replay, ctx)?
         .map(|(judged, clause, _)| (judged, clause)))
 }
 

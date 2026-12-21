@@ -1885,6 +1885,7 @@ pub(super) fn run<B: BV>(
     initial_solve: Duration,
 ) -> Result<Value, String> {
     let empty_chain_classes = BTreeMap::new();
+    let clauses = super::classifier::live_clauses(paths, shared, target);
     run_with_chain_classes(
         options,
         history,
@@ -1892,8 +1893,7 @@ pub(super) fn run<B: BV>(
         source_corpus,
         directory,
         &empty_chain_classes,
-        paths,
-        facts,
+        super::classifier::ResidentView { paths, facts, clauses: &clauses },
         shared,
         target,
         lazy_seed_paths,
@@ -1912,8 +1912,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
     source_corpus: &[Sample],
     directory: &Directory,
     initial_chain_classes: &BTreeMap<u64, Vec<super::dag_coverage::DagClassKey>>,
-    paths: &[ResidentPath<B>],
-    facts: &[FastFacts],
+    view: super::classifier::ResidentView<'_, B>,
     shared: &SharedState<B>,
     target: &dyn Target<B>,
     lazy_seed_paths: &[usize],
@@ -1921,6 +1920,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
     threads: usize,
     initial_solve: Duration,
 ) -> Result<Value, String> {
+    let super::classifier::ResidentView { paths, facts, .. } = view;
     options.target_scope.validate_against_paths(paths)?;
     if let Some(warning) = budget_warning(options.budget, corpus.len()) {
         eprintln!("{warning}");
@@ -4336,7 +4336,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                 };
                 let mut managed = ManagedContext::new(Config::for_model());
                 let exit = managed.run_scopes(|ctx, budget| {
-                    super::classifier::with_campaign_classifier(paths, facts, shared, target, replay_isa, |scan| {
+                    super::classifier::with_resident_classifier(view, shared, target, replay_isa, |scan| {
                         batch(ctx, budget, scan)
                     })
                 });
