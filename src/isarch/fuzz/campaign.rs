@@ -36,8 +36,8 @@ mod output;
 mod timing;
 #[cfg(test)]
 use super::Executor;
-pub use output::{recover_history, FeedbackRecord, Journal, PointTable};
 use output::CampaignOutput;
+pub use output::{recover_history, FeedbackRecord, Journal, PointTable};
 use timing::Stage;
 
 pub(super) enum RematerializeCertifyOutcome {
@@ -699,6 +699,8 @@ struct Schedule {
     admitted: usize,
     /// 硬件专用归档语料（hardware-only-corpus.jsonl）的接纳计数（不进入正式恢复）。
     hw_only_admitted: usize,
+    dag_coverage: super::dag_coverage::DagCoverageTracker,
+    history_dag_classes: Vec<super::dag_coverage::DagClassKey>,
     shadow_enabled: bool,
     dead_enabled: bool,
     chain_limit: usize,
@@ -777,6 +779,8 @@ impl Schedule {
             progress: StopProgress::new(now),
             admitted: 0,
             hw_only_admitted: 0,
+            dag_coverage: super::dag_coverage::DagCoverageTracker::default(),
+            history_dag_classes: Vec::new(),
             shadow_enabled: false,
             dead_enabled: false,
             chain_limit: 0,
@@ -813,6 +817,27 @@ impl Schedule {
             if !gvs.contains(&class.guard_vector) {
                 gvs.push(class.guard_vector.clone());
             }
+        }
+    }
+
+    fn init_dag_coverage<B: BV>(
+        &mut self,
+        paths: &[ResidentPath<B>],
+        corpus: &[Sample],
+        directory: &Directory,
+        initial_chain_classes: &BTreeMap<u64, Vec<super::dag_coverage::DagClassKey>>,
+    ) {
+        self.dag_coverage =
+            super::dag_coverage::DagCoverageTracker::from_resident_paths(paths).expect("常驻路径 DAG 守卫结构非法");
+        for sample in corpus {
+            let main_identity = directory.entry_identity(sample.sample_id);
+            let chain_steps = initial_chain_classes.get(&sample.sample_id).map_or(&[][..], Vec::as_slice);
+            let payload_classes = super::dag_coverage::collect_payload_classes(Some(main_identity), chain_steps);
+            self.dag_coverage.record_testcase(&payload_classes);
+        }
+        if !self.history_dag_classes.is_empty() {
+            let history = std::mem::take(&mut self.history_dag_classes);
+            self.dag_coverage.record_testcase(&history);
         }
     }
 
@@ -1468,6 +1493,7 @@ struct Prepared {
     record: Value,
     judged: Option<Value>,
     certificate: Option<Value>,
+    payload_chain_classes: Vec<super::dag_coverage::DagClassKey>,
     hardware_only: bool,
     feature: Option<Feature>,
     extraction: Duration,
@@ -1810,18 +1836,58 @@ pub(super) fn finish_empty(
             "generate_seconds":0.0,"fast_seconds":0.0,"hardware_seconds":0.0,"certify_seconds":0.0,
             "solver_attempts":0,"duplicate_candidates":0,"exhausted_requests":0,"certified":0,"corpus_added":0,
             "completed_samples":0,"stalled":0,"consecutive_invalid":0,"attempts":0,"rounds":0,"mutants":0,
+            "dag_coverage":super::dag_coverage::DagCoverageTracker::default().to_json(),
             "cancelled":false,"stop_reason":reason,"stop_signal":null,"panic":null
         }),
     );
     Ok(())
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run<B: BV>(
     options: &Options,
     history: (Option<&Path>, bool),
     corpus: &[Sample],
     source_corpus: &[Sample],
     directory: &Directory,
+    paths: &[ResidentPath<B>],
+    facts: &[FastFacts],
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+    lazy_seed_paths: &[usize],
+    #[cfg(test)] executor: &mut (impl Executor<Input = super::classifier::Job, Output = super::classifier::Outcome> + Send),
+    threads: usize,
+    initial_solve: Duration,
+) -> Result<Value, String> {
+    let empty_chain_classes = BTreeMap::new();
+    run_with_chain_classes(
+        options,
+        history,
+        corpus,
+        source_corpus,
+        directory,
+        &empty_chain_classes,
+        paths,
+        facts,
+        shared,
+        target,
+        lazy_seed_paths,
+        #[cfg(test)]
+        executor,
+        threads,
+        initial_solve,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_with_chain_classes<B: BV>(
+    options: &Options,
+    history: (Option<&Path>, bool),
+    corpus: &[Sample],
+    source_corpus: &[Sample],
+    directory: &Directory,
+    initial_chain_classes: &BTreeMap<u64, Vec<super::dag_coverage::DagClassKey>>,
     paths: &[ResidentPath<B>],
     facts: &[FastFacts],
     shared: &SharedState<B>,
@@ -1929,6 +1995,7 @@ pub(super) fn run<B: BV>(
         }
     }
     state.init_dag(&dag_catalog, directory);
+    state.init_dag_coverage(paths, corpus, directory, initial_chain_classes);
     state.init_path_priors(paths, isa);
     state.lazy_prestate = lazy_prestate;
     state.lazy_seed_queue = lazy_seed_paths.iter().copied().collect();
@@ -3213,12 +3280,36 @@ pub(super) fn run<B: BV>(
                                 )
                             });
                             let extraction = extraction_started.elapsed();
+                            let payload_chain_classes = if matches!(slots, ShadowAttempt::Chained) {
+                                window
+                                    .get("steps")
+                                    .and_then(Value::as_array)
+                                    .map(|steps| {
+                                        steps
+                                            .iter()
+                                            .filter_map(|step| {
+                                                let clause_id = step.get("clause_id")?.as_str()?;
+                                                let path_signature = step.get("path_signature")?.as_u64()?;
+                                                let guard_vector = step.get("guard_vector")?.as_str()?;
+                                                Some(super::dag_coverage::DagClassKey::new(
+                                                    clause_id,
+                                                    path_signature,
+                                                    guard_vector,
+                                                ))
+                                            })
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
                             let input = Prepared {
                                 judged_sample: Some(candidate.clone()),
                                 sample: candidate,
                                 record: job.record,
                                 judged: Some(row.clone()),
                                 certificate: Some(row),
+                                payload_chain_classes,
                                 hardware_only: false,
                                 feature,
                                 extraction,
@@ -3295,6 +3386,7 @@ pub(super) fn run<B: BV>(
                                     record: job.record,
                                     judged: None,
                                     certificate: None,
+                                    payload_chain_classes: Vec::new(),
                                     hardware_only: true,
                                     feature: None,
                                     extraction: std::time::Duration::ZERO,
@@ -3383,6 +3475,7 @@ pub(super) fn run<B: BV>(
                                     record: job.record,
                                     judged: None,
                                     certificate: None,
+                                    payload_chain_classes: Vec::new(),
                                     hardware_only: true,
                                     feature: None,
                                     extraction: std::time::Duration::ZERO,
@@ -3480,6 +3573,7 @@ pub(super) fn run<B: BV>(
                                     record: job.record,
                                     judged: None,
                                     certificate: None,
+                                    payload_chain_classes: Vec::new(),
                                     hardware_only: true,
                                     feature: None,
                                     extraction: std::time::Duration::ZERO,
@@ -4198,12 +4292,20 @@ pub(super) fn run<B: BV>(
                                 row["sample"]["class_id"] = json!(class_id);
                             }
                         }
+                        let payload_chain_classes = judged
+                            .as_ref()
+                            .and_then(|row| row.get("chain_step_classes"))
+                            .and_then(|steps| {
+                                serde_json::from_value::<Vec<super::dag_coverage::DagClassKey>>(steps.clone()).ok()
+                            })
+                            .unwrap_or_default();
                         let input = Prepared {
                             sample,
                             judged_sample,
                             record,
                             judged,
                             certificate,
+                            payload_chain_classes,
                             hardware_only: false,
                             feature,
                             extraction,
@@ -4369,6 +4471,7 @@ pub(super) fn run<B: BV>(
         "completed_samples":state.progress.completed,
         "stalled":state.progress.stalled,"consecutive_invalid":state.progress.consecutive_invalid,
         "attempts":writer.attempts,"rounds":state.rounds.completed,"mutants":writer.attempts,
+        "dag_coverage":state.dag_coverage.to_json(),
         "cancelled":cancelled.is_some(),"stop_reason":stop_reason,"stop_signal":stop_signal,"panic":panic_message
     });
     if let Some(err) = &fatal_error {

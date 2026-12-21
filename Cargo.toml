@@ -98,6 +98,10 @@ path = "test/smt/thread_interrupt.rs"
 name = "fuzz_behavioral"
 path = "test/fuzz/suite.rs"
 
+[[test]]
+name = "dag_coverage_behavioral"
+path = "test/dag_coverage/suite.rs"
+
 [dependencies]
 libc = "0.2.5"
 crossbeam = "0.8.1"

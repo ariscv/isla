@@ -43,6 +43,7 @@ fn prepared_for_reassignment(sample_id: u64) -> Prepared {
         record: json!({"sample_id":sample_id}),
         judged: Some(row.clone()),
         certificate: Some(row),
+        payload_chain_classes: Vec::new(),
         hardware_only: false,
         extraction: Duration::ZERO,
         feature: None,
@@ -645,6 +646,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
             record: json!({"operator":"given","actual_certified":true,"actual_identity":identity}),
             judged: Some(row.clone()),
             certificate: Some(row),
+            payload_chain_classes: Vec::new(),
             hardware_only: false,
             extraction: Duration::ZERO,
             feature: None,
@@ -1367,6 +1369,7 @@ fn check_stub_campaign(stop_on_round: bool) {
                     record,
                     judged: Some(row.clone()),
                     certificate: Some(row),
+                    payload_chain_classes: Vec::new(),
                     hardware_only: false,
                     extraction: Duration::ZERO,
                     feature,
@@ -2012,6 +2015,7 @@ fn record_feedback_cases(
                     record,
                     judged: Some(row.clone()),
                     certificate: Some(row),
+                    payload_chain_classes: Vec::new(),
                     hardware_only: false,
                     extraction: Duration::ZERO,
                     feature,
@@ -4834,10 +4838,8 @@ fn unscheduled_class_decay_is_one_and_scheduled_stagnant_decays() {
     );
     let fb = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
     let mut state = Schedule::new(vec![vec![e0], vec![e1]], fb, true, Instant::now());
-    let directory = Directory {
-        classes: BTreeMap::from([(c0.clone(), (0, 0)), (c1.clone(), (1, 1))]),
-        entries: BTreeMap::new(),
-    };
+    let directory =
+        Directory { classes: BTreeMap::from([(c0.clone(), (0, 0)), (c1.clone(), (1, 1))]), entries: BTreeMap::new() };
     state.init_classes(&[c0.clone(), c1.clone()], &directory);
 
     // 1. 全局已跑满 20 轮：c0 从未调度，decay 必须为 1.0。
@@ -4850,11 +4852,7 @@ fn unscheduled_class_decay_is_one_and_scheduled_stagnant_decays() {
     state.weighted.as_mut().unwrap().scheduled(0);
     state.rounds.completed = 30;
     assert_eq!(state.class_completed_attempts[0], 0);
-    assert_eq!(
-        state.compute_class_score(0, &c0),
-        1.0,
-        "首次派发在途（尚未完成结果回传）时绝不能被提前衰减"
-    );
+    assert_eq!(state.compute_class_score(0, &c0), 1.0, "首次派发在途（尚未完成结果回传）时绝不能被提前衰减");
 
     // 3. 首次结果在第 30 轮完成回传且无增益：锚定 last_vector_gain_round = 30，当轮 decay 仍为 1.0。
     state.record_class_attempt_completed(0);
@@ -4904,12 +4902,8 @@ fn in_place_resume_with_narrower_target_scope_never_reuses_filtered_sample_ids()
 
     // 1. 模拟原地 --resume 叠加更窄 --fuzz-target-scope LOAD（内存中仅保留 s_load）。
     let filtered_corpus = vec![s_load.clone()];
-    let next_id = super::super::report::next_sample_id(
-        &source_dir,
-        &source_dir.join("difftest"),
-        &filtered_corpus,
-        None,
-    );
+    let next_id =
+        super::super::report::next_sample_id(&source_dir, &source_dir.join("difftest"), &filtered_corpus, None);
     assert_eq!(next_id, 43, "原地续跑叠加更窄 scope 绝不能复用被过滤掉的磁盘 sample_id=42");
 
     // 2. 模拟跨目录导入（resume = false）：新目录 corpus-added.jsonl 仅保留过滤后样本 0，
@@ -5037,10 +5031,7 @@ fn combined_score_multiplier_is_bounded_and_scheduler_never_starves_after_grow()
         "动态扩类 300 次后初始类探底窗口应锚定在 64，而非膨胀到 2*312=624"
     );
     for cold_idx in 2..initial_len {
-        assert!(
-            scheduler.counts[cold_idx] >= 1,
-            "初始冷门类 {cold_idx} 在 250 步调度后仍被饿死（counts == 0）"
-        );
+        assert!(scheduler.counts[cold_idx] >= 1, "初始冷门类 {cold_idx} 在 250 步调度后仍被饿死（counts == 0）");
         assert!(
             scheduler.counts[cold_idx] <= MIN_PROBE_COUNT,
             "初始冷门类 {cold_idx} 完成 {MIN_PROBE_COUNT} 次探底后不应持续插队，实际 counts={}",
@@ -5110,16 +5101,16 @@ fn vector_mode_three_factor_scoring_omits_flush_boost_and_sliding_prior() {
         state.prior_tracker.record(SemanticPriorClass::ExceptionTrap, 0.0);
         state.prior_tracker.record(SemanticPriorClass::PlainAlu, 1.0);
     }
-    assert_ne!(state.prior_tracker.weight(SemanticPriorClass::ExceptionTrap), SemanticPriorClass::ExceptionTrap.prior_weight());
+    assert_ne!(
+        state.prior_tracker.weight(SemanticPriorClass::ExceptionTrap),
+        SemanticPriorClass::ExceptionTrap.prior_weight()
+    );
     assert_eq!(
         state.compute_class_score(0, &c_flush),
         SemanticPriorClass::ExceptionTrap.prior_weight(),
         "向量模式应使用静态 prior_weight，不与 vec_mult*decay 发生双重动态叠乘"
     );
-    assert_eq!(
-        state.compute_class_score(1, &c_plain),
-        SemanticPriorClass::PlainAlu.prior_weight()
-    );
+    assert_eq!(state.compute_class_score(1, &c_plain), SemanticPriorClass::PlainAlu.prior_weight());
 
     // 3. 合成倍率上限放宽至 32.0，且对 NaN / 负能量 / Inf 能量做防御性归零而不透传 NaN。
     state.class_vector_gain[0] = [1_000_000.0; CORE_SUBSPACE_COUNT];

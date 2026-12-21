@@ -4,6 +4,7 @@ mod campaign;
 mod classifier;
 mod corpus;
 mod dag;
+pub mod dag_coverage;
 pub mod data_diversity;
 mod difftest;
 #[cfg(feature = "fuzz-divefuzz")]
@@ -132,6 +133,7 @@ pub use campaign::{
 };
 pub use classifier::order_lazy_seed_paths_in_scope;
 pub use corpus::{input_key_on_path, ClassIdentity, Directory};
+pub use dag_coverage::{DagClassKey, DagCoverageReport, DagCoverageTracker, DagGuardNode, DagPathSpec, GuardArm};
 pub use data_diversity::{DataDiversityTracker, DataObservation};
 #[cfg(feature = "fuzz-divefuzz")]
 pub use divefuzz::DiveFuzzMode;
@@ -147,9 +149,9 @@ pub use options::{KnownBugPolicy, Mode, Options, TargetScope};
 pub use oracle::ThreeWayOracle;
 pub use path_jump::PathJumpMode;
 pub use prior::{PriorTableMode, SemanticPriorClass, SemanticPriorTracker};
-pub use report::{next_sample_id, recorded_max_sample_id};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
+pub use report::{next_sample_id, recorded_max_sample_id};
 use sha2::{Digest, Sha256};
 #[cfg(feature = "fuzz-simfuzz")]
 pub use simfuzz::SimFuzzMode;

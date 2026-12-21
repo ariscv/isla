@@ -129,8 +129,8 @@ impl DifftestResults {
 }
 
 mod journal;
-pub use journal::{recover_history, Journal, PointTable};
 use journal::JOURNAL;
+pub use journal::{recover_history, Journal, PointTable};
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct FeedbackRecord {
@@ -161,6 +161,8 @@ pub struct FeedbackRecord {
     pub points: Option<BTreeMap<String, u64>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     perf: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dag_payload_classes: Vec<crate::isarch::fuzz::dag_coverage::DagClassKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
     difftest: Option<RecordedFinding>,
 }
@@ -399,6 +401,13 @@ impl<'a> CampaignOutput<'a> {
                     .difftest
                     .as_ref()
                     .and_then(|saved| serde_json::from_value::<ClassIdentity>(saved.identity.clone()).ok());
+                if !record.dag_payload_classes.is_empty() {
+                    state.history_dag_classes.extend(record.dag_payload_classes.iter().cloned());
+                } else if let Some(id) = &saved_path {
+                    state
+                        .history_dag_classes
+                        .push(crate::isarch::fuzz::dag_coverage::DagClassKey::from_class_identity(id));
+                }
                 let saved_path_key = saved_path.as_ref().map(ClassIdentity::path_key);
                 state.feedback.record_observation_with_data(
                     record.model.as_ref(),
@@ -559,7 +568,7 @@ impl<'a> CampaignOutput<'a> {
             .then(|| (input.sample.clone(), corpus::input_key(&input.sample)));
 
         let mut chain_gain = None;
-        let (added, shadow_inspect, new_coverage, mut scores, data_obs) = {
+        let (added, shadow_inspect, new_coverage, mut scores, data_obs, dag_payload_classes) = {
             let mut state = schedule.state.lock().unwrap();
             let mut was_new_dynamic_class = false;
             let actual_class = if dynamic_classes_enabled {
@@ -588,6 +597,7 @@ impl<'a> CampaignOutput<'a> {
             let certified_row = input.judged.as_ref().filter(|_| !input.hardware_only);
             #[cfg(any(feature = "fuzz-divefuzz", feature = "fuzz-simfuzz"))]
             let tracker_class = actual_class.or(hw_only_class);
+            let mut dag_payload_classes = Vec::new();
             if effective {
                 if let Some(id) = &identity {
                     if let Some(&pidx) = state.path_key_to_idx.get(&(id.clause_id.clone(), id.path_signature)) {
@@ -596,6 +606,13 @@ impl<'a> CampaignOutput<'a> {
                             state.path_mutant_hits[pidx] += 1;
                         }
                     }
+                }
+                dag_payload_classes = crate::isarch::fuzz::dag_coverage::collect_payload_classes(
+                    identity.as_ref(),
+                    &input.payload_chain_classes,
+                );
+                if !dag_payload_classes.is_empty() {
+                    state.dag_coverage.record_testcase(&dag_payload_classes);
                 }
             }
             let path_key = identity
@@ -851,7 +868,7 @@ impl<'a> CampaignOutput<'a> {
                 }
             });
             schedule.stop_if_ready(&state, options, classes);
-            (added, shadow_inspect, new_coverage, scores, data_obs)
+            (added, shadow_inspect, new_coverage, scores, data_obs, dag_payload_classes)
         };
         if let Some((class, entry_idx)) = shadow_inspect {
             let sample = &added.as_ref().expect("阴影检查仅针对新准入语料").0;
@@ -936,6 +953,7 @@ impl<'a> CampaignOutput<'a> {
             model,
             data_obs,
             perf,
+            dag_payload_classes,
             difftest: observed.map(|observation| RecordedFinding {
                 index,
                 observation,
@@ -999,6 +1017,7 @@ impl<'a> CampaignOutput<'a> {
         #[allow(unused_mut)]
         let mut feedback_summary = json!({
             "selection":options.feedback,"feedback_mode":options.feedback_mode,"enabled":selection,"initial":initial,"final":state.feedback.snapshot(),
+            "dag_coverage":state.dag_coverage.to_json(),
             "corpus_added":state.admitted,"rounds":state.rounds.completed,
             "stages":stages,"attempts":self.attempts,"completed_samples":state.progress.completed,"stalled":state.progress.stalled,
         });

@@ -726,7 +726,7 @@ impl ChainState {
 }
 
 enum StepSolveOutcome {
-    Solved { sample: Sample, bytes: Vec<u8>, raw_hit: bool, stl_hit: bool, sts_hit: bool },
+    Solved { sample: Sample, bytes: Vec<u8>, guard_vector: String, raw_hit: bool, stl_hit: bool, sts_hit: bool },
     Unsat,
     Unknown,
     Cancelled,
@@ -930,7 +930,14 @@ fn solve_next_step<B: BV>(
                         if bytes.len() as u64 != insn_len || !isa.chain_encoding_allowed(base_sample, &bytes) {
                             continue;
                         }
-                        return StepSolveOutcome::Solved { sample, bytes, raw_hit, stl_hit: false, sts_hit: false };
+                        return StepSolveOutcome::Solved {
+                            sample,
+                            bytes,
+                            guard_vector: String::new(),
+                            raw_hit,
+                            stl_hit: false,
+                            sts_hit: false,
+                        };
                     }
                     Ok(None) => continue,
                     // 前一组 hint 一旦超时/未决或取消，立即跳出当前重路径，不再硬试剩余 hint。
@@ -963,7 +970,14 @@ fn solve_next_step<B: BV>(
                             .any(|cell| cell.value.is_some() && state.written_addrs.contains(&cell.address));
                         let sts_hit =
                             row.sample.checks.written_memory.iter().any(|addr| state.written_addrs.contains(addr));
-                        StepSolveOutcome::Solved { sample: row.sample, bytes, raw_hit, stl_hit, sts_hit }
+                        StepSolveOutcome::Solved {
+                            sample: row.sample,
+                            bytes,
+                            guard_vector: row.guard_vector,
+                            raw_hit,
+                            stl_hit,
+                            sts_hit,
+                        }
                     }
                     Ok(Some(_)) => StepSolveOutcome::Unsat,
                     Ok(None) => StepSolveOutcome::Unknown,
@@ -979,7 +993,7 @@ fn solve_next_step<B: BV>(
 
     // 7. 跨路径唯一性认证：仅对 encoding_mask 命中的其他候选路径验证无第二条接纳路径，
     // 确保在线合成与离线 prove_chain_with_context 100% 等价。
-    let StepSolveOutcome::Solved { sample, bytes, raw_hit, stl_hit, sts_hit } = solved else {
+    let StepSolveOutcome::Solved { sample, bytes, guard_vector, raw_hit, stl_hit, sts_hit } = solved else {
         return solved;
     };
     let Some(step_bits) = isa.encoding_le_bytes_to_bitstring(&bytes) else {
@@ -1079,12 +1093,13 @@ fn solve_next_step<B: BV>(
         }
     }
 
-    StepSolveOutcome::Solved { sample, bytes, raw_hit, stl_hit, sts_hit }
+    StepSolveOutcome::Solved { sample, bytes, guard_vector, raw_hit, stl_hit, sts_hit }
 }
 
-/// 独立重放认证整条前向链式序列 $S_0 \xrightarrow{I_1} S_1 \xrightarrow{I_2} \dots \xrightarrow{I_k} S_k$。
+/// 独立重放认证整条前向链式序列 $S_0 \xrightarrow{I_1} S_1 \xrightarrow{I_2} \dots \xrightarrow{I_k} S_k$，
+/// 同时返回后缀每条 payload 指令对应的 `DagClassKey` 供 DAG Coverage 点亮。
 #[allow(clippy::too_many_arguments)]
-pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
+pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
     input: &Sample,
     external_corpus: bool,
     paths: &[ResidentPath<B>],
@@ -1093,7 +1108,7 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
     isa: &dyn Isa,
     replay: Option<&dyn Isa>,
     ctx: &mut ManagedContext,
-) -> Result<Option<(JudgedSample, String)>, ExecError> {
+) -> Result<Option<(JudgedSample, String, Vec<super::super::dag_coverage::DagClassKey>)>, ExecError> {
     let Some(spec) = &input.shadow else { return Ok(None) };
     if !spec.is_chained() || !(1..=5).contains(&spec.chained_suffix.len()) || !spec.prelude.is_empty() {
         return Ok(None);
@@ -1202,6 +1217,7 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
 
     let total_payload_len = main_bytes.len() as u64 + spec.chained_suffix.iter().map(|b| b.len() as u64).sum::<u64>();
     let Some(payload_end) = start_pc.checked_add(total_payload_len) else { return Ok(None) };
+    let mut step_classes: Vec<super::super::dag_coverage::DagClassKey> = Vec::with_capacity(spec.chained_suffix.len());
 
     // 第 2..=k 步：逐条重放后缀指令，确保每一步在完整路径池上唯一且确定性接纳。
     for (step_idx, step_bytes) in spec.chained_suffix.iter().enumerate() {
@@ -1215,7 +1231,7 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
         let step_pre_mem: Vec<MemoryCell> =
             current_mem.iter().map(|(&address, &b)| MemoryCell { address, value: Some(b), bytes: 1 }).collect();
 
-        let mut step_accepted: Option<(usize, Sample, Sample)> = None;
+        let mut step_accepted: Option<(usize, Sample, Sample, String)> = None;
         for (path_idx, ((resident, mask), profile)) in paths.iter().zip(&encoding_masks).zip(&profiles).enumerate() {
             if isla_lib::executor::program_control::stopping() {
                 return Err(ExecError::ProgramStopped);
@@ -1285,10 +1301,15 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
                         SourceLoc::unknown(),
                     ));
                 }
-                step_accepted = Some((path_idx, step_input, row.sample));
+                step_accepted = Some((path_idx, step_input, row.sample, row.guard_vector));
             }
         }
-        let Some((step_path_idx, step_input, step_sample)) = step_accepted else { return Ok(None) };
+        let Some((step_path_idx, step_input, step_sample, step_guard_vector)) = step_accepted else { return Ok(None) };
+        step_classes.push(super::super::dag_coverage::DagClassKey::new(
+            paths[step_path_idx].clause_id.clone(),
+            paths[step_path_idx].signature,
+            step_guard_vector,
+        ));
 
         for cell in step_sample.pre_memory.iter().chain(&step_sample.post_memory) {
             if !isa.chain_memory_addr_allowed(input, cell.address, start_pc, payload_end) {
@@ -1442,7 +1463,23 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
     }
     super::super::classifier::record_chain_proof(&mut final_sample, replay.is_some());
     step1_judged.sample = final_sample;
-    Ok(Some((step1_judged, step1_clause)))
+    Ok(Some((step1_judged, step1_clause, step_classes)))
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
+    input: &Sample,
+    external_corpus: bool,
+    paths: &[ResidentPath<B>],
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+    isa: &dyn Isa,
+    replay: Option<&dyn Isa>,
+    ctx: &mut ManagedContext,
+) -> Result<Option<(JudgedSample, String)>, ExecError> {
+    Ok(prove_chain_with_steps_and_context(input, external_corpus, paths, shared, target, isa, replay, ctx)?
+        .map(|(judged, clause, _)| (judged, clause)))
 }
 
 #[cfg(test)]
@@ -1610,7 +1647,14 @@ impl<B: BV> ShadowCatalog<B> {
                     chain_deadline,
                 );
                 match solved {
-                    StepSolveOutcome::Solved { sample: step_sample, bytes, raw_hit, stl_hit, sts_hit } => {
+                    StepSolveOutcome::Solved {
+                        sample: step_sample,
+                        bytes,
+                        guard_vector,
+                        raw_hit,
+                        stl_hit,
+                        sts_hit,
+                    } => {
                         let step_pc = state.current_pc;
                         let step_len = bytes.len() as u64;
                         match state.try_merge_step(parent, &step_sample, bytes, pc_name, next_name, shared, isa) {
@@ -1638,6 +1682,7 @@ impl<B: BV> ShadowCatalog<B> {
                         step_records.push(json!({
                             "clause_id": sig.clause_id,
                             "path_signature": sig.path_signature,
+                            "guard_vector": guard_vector,
                             "pc": format!("{step_pc:#x}"),
                             "raw_hit": raw_hit,
                             "stl_hit": stl_hit,
