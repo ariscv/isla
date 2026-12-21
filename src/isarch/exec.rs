@@ -898,6 +898,55 @@ struct ErrorRecorder<'a> {
 }
 
 impl ErrorRecorder<'_> {
+    /// 每次查询都重新扣除路径已用时间。偏好冲突时事务恢复原路径的见证。
+    fn check_terminal_model<B: BV>(
+        &self,
+        solver: &mut Solver<B>,
+        idle: Option<Exp<Sym>>,
+        path_budget: Option<(Duration, Duration, std::time::Instant)>,
+        model_timeout: Option<Duration>,
+        on_path_timeout: isla_lib::config::PathFailureAction,
+        frame: &LocalFrame<'_, B>,
+        shared: &SharedState<'_, B>,
+    ) -> Result<bool, ExecError> {
+        let check = |solver: &mut Solver<'_, B>| {
+            let remaining =
+                path_budget.map(|(limit, active, started)| limit.saturating_sub(active + started.elapsed()));
+            let info = SourceLoc::unknown();
+            match remaining.into_iter().chain(model_timeout).min() {
+                Some(Duration::ZERO) => Err(ExecError::Timeout),
+                Some(deadline) => {
+                    let deadline = isla_lib::smt::configured_smt_operation_timeout()
+                        .map_or(deadline, |operation| deadline.min(operation));
+                    solver.check_sat_deadline(info, deadline).is_sat()
+                }
+                None => solver.check_sat(info).is_sat(),
+            }
+        };
+        let result = (|| {
+            if !solver.has_stashed_model() && !check(solver)? {
+                return Ok(false);
+            }
+            solver.try_witness_preference_with(idle, check)?;
+            Ok(true)
+        })();
+        if matches!(result, Err(ExecError::Timeout)) {
+            let (limit, active, started) = path_budget.expect("终值专用时限必须为正数");
+            isla_lib::executor::enforce_path_timeout(
+                on_path_timeout,
+                limit,
+                active + started.elapsed(),
+                "terminal_model",
+                frame,
+                shared,
+            );
+        }
+        if matches!(result, Err(ExecError::Timeout | ExecError::Smt(SmtError::Z3Timeout(_)))) {
+            self.collected.lock().expect("solve collector mutex poisoned").record_model_query_timeout();
+        }
+        result
+    }
+
     fn record_terminal_stop(&self, error: &ExecError) -> bool {
         if error.rejection_reason() != Some(SpeculativeRejectReason::ProgramStopped) {
             return false;
@@ -1423,6 +1472,7 @@ pub fn solve_state_main<'ir, B: BV>(
     execution_options.filter_model_exceptions = samples.filter_model_exceptions.clone().into();
 
     if multi_cache_fuzz {
+        target.validate_cached_idle_masks(shared_state, lets).expect("多目录缓存的空闲偏好配置无效");
         let session = samples.fuzz.as_ref().unwrap();
         let mut cache = super::path_cache::Run::new(&samples.path_cache, "multi", session.output());
         let encoding = samples.path_cache.encoding.unwrap();
@@ -1864,6 +1914,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
     let current_memory_layout = super::path_cache::build_manifest_memory_layout(target, initial_memory.as_ref());
     cache.memory_layout = current_memory_layout.clone();
     if let Some(directory) = &samples.path_cache.read {
+        target.validate_cached_idle_masks(shared_state, lets)?;
         let judge_candidates = samples.fuzz.is_none()
             && samples.writer.is_none()
             && (samples.checker.is_some() || samples.resident.is_some());
@@ -2913,81 +2964,28 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                     }
                                 }
                             }
-                            // 获取ISA状态（寄存器、lets变量等）
-                            // 首先检查solver是否可满足
-                            let smt_result = if solver.has_stashed_model() {
-                                isla_lib::smt::SmtResult::Sat
-                            } else {
-                                let path_remaining = path_budget.map(|(limit, active_wall, started)| {
-                                    let elapsed = active_wall + started.elapsed();
-                                    (limit.saturating_sub(elapsed), limit, elapsed)
-                                });
-                                let info = SourceLoc::unknown();
-                                match path_remaining
-                                    .map(|(remaining, _, _)| remaining)
-                                    .into_iter()
-                                    .chain(model_timeout)
-                                    .min()
-                                {
-                                    Some(deadline) if deadline.is_zero() => {
-                                        let (_, limit, elapsed) = path_remaining.expect("终值专用时限必须为正数");
-                                        isla_lib::executor::enforce_path_timeout(
-                                            execution_options.limits.on_path_timeout,
-                                            limit,
-                                            elapsed,
-                                            "terminal_model",
-                                            frame,
-                                            shared_state,
-                                        );
-                                        collected.lock().unwrap().record_model_query_timeout();
-                                        trace_diagnostics = error_recorder.record_error_diagnostic(
-                                            &ExecError::Timeout,
-                                            frame,
-                                            shared_state,
-                                        );
-                                        submit_trace(frame, &mut trace_diagnostics);
-                                        return;
-                                    }
-                                    Some(deadline) => {
-                                        let deadline = isla_lib::smt::configured_smt_operation_timeout()
-                                            .map_or(deadline, |operation| deadline.min(operation));
-                                        solver.check_sat_deadline(info, deadline)
-                                    }
-                                    None => solver.check_sat(info),
-                                }
-                            };
-                            if let isla_lib::smt::SmtResult::Error(error) = &smt_result {
-                                let error = ExecError::Smt(error.clone());
-                                if matches!(error, ExecError::Smt(SmtError::Z3Timeout(_))) {
-                                    collected
-                                        .lock()
-                                        .expect("solve collector mutex poisoned")
-                                        .record_model_query_timeout();
-                                }
-                                trace_diagnostics = error_recorder.record_error_diagnostic(&error, frame, shared_state);
-                                log!(log::SYM_EXEC, &format!("collector final SMT query failed: {}", error));
-                                submit_trace(frame, &mut trace_diagnostics);
-                                return;
-                            }
-                            if smt_result != isla_lib::smt::SmtResult::Sat {
-                                if smt_result == isla_lib::smt::SmtResult::Unsat {
+                            let idle = idle_preference(&solver);
+                            match error_recorder.check_terminal_model(
+                                &mut solver,
+                                idle,
+                                path_budget,
+                                model_timeout,
+                                execution_options.limits.on_path_timeout,
+                                frame,
+                                shared_state,
+                            ) {
+                                Ok(true) => (),
+                                Ok(false) => {
                                     target.dump_unsat_path(&mut solver, instruction_name, thread);
                                     return;
                                 }
-                                let error = match smt_result {
-                                    isla_lib::smt::SmtResult::Unproven(error) => ExecError::Unproven(error),
-                                    _ => unreachable!(),
-                                };
-                                trace_diagnostics = error_recorder.record_error_diagnostic(&error, frame, shared_state);
-                                submit_trace(frame, &mut trace_diagnostics);
-                                return;
-                            }
-                            // 独立编码求解器已有原路径的见证，偏好冲突时回滚会恢复该模型。
-                            let idle = idle_preference(&solver);
-                            if let Err(error) = solver.try_witness_preference(idle) {
-                                trace_diagnostics = error_recorder.record_error_diagnostic(&error, frame, shared_state);
-                                submit_trace(frame, &mut trace_diagnostics);
-                                return;
+                                Err(error) => {
+                                    trace_diagnostics =
+                                        error_recorder.record_error_diagnostic(&error, frame, shared_state);
+                                    log!(log::SYM_EXEC, &format!("终值查询失败：{error}"));
+                                    submit_trace(frame, &mut trace_diagnostics);
+                                    return;
+                                }
                             }
                             let witness_randomization = samples.witness_randomization_seed.map(|seed| {
                                 let mut symbols = Default::default();
@@ -4287,6 +4285,53 @@ mod tests {
         assert!(Arc::ptr_eq(&recorded, &timeout));
         assert_eq!(diagnostics.len(), 1);
         assert!(timeout.dump.materialize().unwrap().contains("isla_test_argument__s17"));
+    }
+
+    #[test]
+    fn idle_terminal_timeout_restores_stashed_model_and_counts_once() {
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let mut symtab = Symtab::new();
+        let name = symtab.intern("ztest");
+        let shared = SharedState::<B64>::empty(symtab);
+        let frame = LocalFrame::new(name, &[], &Ty::Unit, None, &[]);
+        let context = Context::new(Config::for_model());
+        let mut solver = Solver::new(&context);
+        let loc = SourceLoc::unknown();
+        let flag = solver.declare_const(smtlib::Ty::Bool, loc);
+        assert!(solver.check_sat(loc).is_sat().unwrap());
+        let original = solver.trace().to_vec().len();
+        let limit = Duration::from_secs(60);
+        for (active, model_limit) in [
+            (limit, limit),
+            #[cfg(feature = "smt-thread-interrupt")]
+            (Duration::ZERO, Duration::from_nanos(1)),
+        ] {
+            let collected = Mutex::new(SolveCollectorState::new());
+            let recorder = ErrorRecorder { collected: &collected, on_unknown: None };
+            let result = recorder.check_terminal_model(
+                &mut solver,
+                Some(Exp::Var(flag)),
+                Some((limit, active, std::time::Instant::now())),
+                Some(model_limit),
+                isla_lib::config::PathFailureAction::Dead,
+                &frame,
+                &shared,
+            );
+            if active == limit {
+                assert!(matches!(result, Err(ExecError::Timeout)));
+            } else {
+                assert!(
+                    matches!(result, Err(ExecError::Smt(SmtError::Z3Timeout(Z3Timeout::Interrupted(ref t))))
+                    if t.limit == Duration::from_nanos(1) && t.query_purpose == "terminal_model"),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(collected.into_inner().unwrap().model_query_timeouts, 1);
+            assert_eq!(solver.transaction_depth(), 0);
+            assert_eq!(solver.trace().to_vec().len(), original);
+            assert!(solver.has_stashed_model());
+        }
+        assert!(solver.check_sat_with(&Exp::Not(Box::new(Exp::Var(flag))), loc).is_sat().unwrap());
     }
 
     #[test]

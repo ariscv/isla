@@ -68,8 +68,25 @@ impl<B: BV> PreStateCtx<B> {
     }
 }
 
+fn symbolic_register_type<'a, B: BV>(
+    csr: &SymbolicRegisterConfig,
+    shared_state: &'a SharedState<B>,
+) -> (Name, &'a Ty<Name>) {
+    let symtab = &shared_state.symtab;
+    let name = symtab
+        .get(&zencode::encode(csr.register_name()))
+        .unwrap_or_else(|| panic!("防御性编程：符号化 CSR {} 不在当前 IR symtab", csr.name));
+    let ty =
+        shared_state.registers.get(&name).unwrap_or_else(|| panic!("防御性编程：符号化 CSR {} 不是寄存器", csr.name));
+    (name, ty)
+}
+
 /// 现场前态和缓存前态共用点分字段路径与单字段包装规则。
-pub(super) fn register_symbol<B: BV>(csr: &SymbolicRegisterConfig, symtab: &Symtab, mut value: &Val<B>) -> Option<Sym> {
+pub(super) fn register_value<'a, B: BV>(
+    csr: &SymbolicRegisterConfig,
+    symtab: &Symtab,
+    mut value: &'a Val<B>,
+) -> Option<&'a Val<B>> {
     if csr.name.contains('.') {
         for field in csr.name.split('.').skip(1) {
             let Val::Struct(fields) = value else { return None };
@@ -80,10 +97,7 @@ pub(super) fn register_symbol<B: BV>(csr: &SymbolicRegisterConfig, symtab: &Symt
             value = fields.values().next().unwrap();
         }
     }
-    match value {
-        Val::Symbolic(sym) => Some(*sym),
-        _ => None,
-    }
+    Some(value)
 }
 
 /// 将同一见证的所有空闲位作为一个可撤销的偏好，缺省时不构造断言。
@@ -94,15 +108,28 @@ pub(super) fn idle_register_preference<'a, B: BV + 'a>(
     pre: impl Fn(&str) -> Option<&'a Val<B>>,
 ) -> Option<smtlib::Exp<Sym>> {
     use smtlib::Exp::*;
-    csrs.iter()
-        .filter(|csr| csr.idle_mask.bits() != 0)
-        .filter_map(|csr| {
-            let sym = register_symbol(csr, symtab, pre(csr.register_name())?)?;
-            let width = solver.length(sym).expect("空闲偏好只支持位向量前态");
-            let (mask, value) = csr.idle_expressions(width);
-            Some(Eq(Box::new(Bvand(Box::new(Var(sym)), Box::new(mask))), Box::new(value)))
-        })
-        .reduce(|a, b| And(Box::new(a), Box::new(b)))
+    let mut preference = None;
+    for csr in csrs.iter().filter(|csr| csr.idle_mask.bits() != 0) {
+        // 缓存可能没有记录未使用的寄存器。缺少前态时无法联合验证，不能只施加余下的偏好。
+        let root = pre(csr.register_name())?;
+        let bits =
+            register_value(csr, symtab, root).unwrap_or_else(|| panic!("空闲偏好 {} 的前态字段与 IR 不一致", csr.name));
+        let info = SourceLoc::unknown();
+        let width = match bits {
+            Val::Symbolic(sym) => solver.length(*sym).expect("空闲偏好只支持位向量前态"),
+            Val::Bits(bits) => bits.len(),
+            Val::MixedBits(segments) => isla_lib::primop_util::segments_length(segments, solver, info).unwrap(),
+            _ => panic!("空闲偏好 {} 的前态不是位向量", csr.name),
+        };
+        let (mask, value) = csr.idle_expressions(width);
+        let input = smt_value(bits, info).unwrap();
+        let eq = Eq(Box::new(Bvand(Box::new(input), Box::new(mask))), Box::new(value));
+        preference = Some(match preference {
+            None => eq,
+            Some(previous) => And(Box::new(previous), Box::new(eq)),
+        });
+    }
+    preference
 }
 
 /// 同一指令宽度下配对的 IR 编码与译码入口。
@@ -294,6 +321,68 @@ where
         &[]
     }
 
+    /// 现场注入和缓存读取都按当前 IR 及目标配置解析位宽，不依赖路径是否记录了前态。
+    fn symbolic_register_bits(
+        &self,
+        csr: &SymbolicRegisterConfig,
+        ty: &Ty<Name>,
+        shared_state: &SharedState<B>,
+        lets: &Bindings<B>,
+    ) -> Result<(Vec<Name>, u32), ExecError> {
+        let symtab = &shared_state.symtab;
+        let mut field_path = Vec::new();
+        let mut field_ty = ty;
+        let explicit_path = csr.name.contains('.');
+        for field_text in csr.name.split('.').skip(1) {
+            let Ty::Struct(id) = field_ty else {
+                return Err(ExecError::Type(
+                    format!("symbolic_registers.{}：{} 的上级须为结构体", csr.name, field_text),
+                    SourceLoc::unknown(),
+                ));
+            };
+            let fields = shared_state.type_info.structs.get(id).expect("结构体缺少 IR 类型定义");
+            let field = symtab
+                .get(&zencode::encode(field_text))
+                .filter(|field| fields.contains_key(field))
+                .ok_or_else(|| {
+                    ExecError::Type(
+                        format!("symbolic_registers.{}：IR 中没有字段 {}", csr.name, field_text),
+                        SourceLoc::unknown(),
+                    )
+                })?;
+            field_path.push(field);
+            field_ty = &fields[&field];
+        }
+        if !explicit_path {
+            if let Ty::Struct(id) = field_ty {
+                let fields = shared_state.type_info.structs.get(id).expect("结构体缺少 IR 类型定义");
+                assert_eq!(fields.len(), 1, "符号化寄存器 {} 隐式路径只支持单 bits 字段", csr.name);
+                let (&field, ty) = fields.iter().next().unwrap();
+                field_path.push(field);
+                field_ty = ty;
+            }
+        }
+        let width = match field_ty {
+            Ty::Bits(width) => *width,
+            Ty::Bit => 1,
+            Ty::AnyBits => {
+                self.register_bit_width(&csr.name, lets, symtab).expect("目标须为符号化寄存器提供未定宽位向量的宽度")
+            }
+            other => panic!("符号化寄存器 {} 的 IR 字段类型 {:?} 不是位向量", csr.name, other),
+        };
+        assert!(width > 0, "符号化寄存器 {} 必须为正位宽", csr.name);
+        csr.check_idle_width(width);
+        Ok((field_path, width))
+    }
+
+    fn validate_cached_idle_masks(&self, shared_state: &SharedState<B>, lets: &Bindings<B>) -> Result<(), ExecError> {
+        for csr in self.symbolic_csrs().iter().filter(|csr| csr.idle_mask.bits() != 0) {
+            let (_, ty) = symbolic_register_type(csr, shared_state);
+            self.symbolic_register_bits(csr, ty, shared_state, lets)?;
+        }
+        Ok(())
+    }
+
     /// CSR 符号化注入（setup_pre_state 之后、checkpoint 之前）。对每个
     /// 声明的 CSR 按其 IR 类型声明 solver 符号常量、附加位级钉死断言
     /// `(sym & pin_mask) == pin_value`、位组非零域断言（组内按位或 != 0）与
@@ -313,13 +402,7 @@ where
         let csrs: Vec<SymbolicRegisterConfig> = self.symbolic_csrs().to_vec();
         for csr in &csrs {
             let symtab = &shared_state.symtab;
-            let name = symtab
-                .get(&zencode::encode(csr.register_name()))
-                .unwrap_or_else(|| panic!("防御性编程：符号化 CSR {} 不在当前 IR symtab", csr.name));
-            let ty = shared_state
-                .registers
-                .get(&name)
-                .unwrap_or_else(|| panic!("防御性编程：符号化 CSR {} 不是寄存器", csr.name));
+            let (name, ty) = symbolic_register_type(csr, shared_state);
             if let Some(allowed) = &csr.allowed {
                 let Ty::Enum(enum_name) = ty else {
                     return Err(ExecError::Type(
@@ -364,47 +447,8 @@ where
                 self.pre_state_mut().insert(name, value);
                 continue;
             }
-            let mut field_path = Vec::new();
-            let mut field_ty = ty;
             let explicit_path = csr.name.contains('.');
-            for field_text in csr.name.split('.').skip(1) {
-                let Ty::Struct(id) = field_ty else {
-                    return Err(ExecError::Type(
-                        format!("symbolic_registers.{}：{} 的上级须为结构体", csr.name, field_text),
-                        SourceLoc::unknown(),
-                    ));
-                };
-                let fields = shared_state.type_info.structs.get(id).expect("结构体缺少 IR 类型定义");
-                let field = symtab
-                    .get(&zencode::encode(field_text))
-                    .filter(|field| fields.contains_key(field))
-                    .ok_or_else(|| {
-                        ExecError::Type(
-                            format!("symbolic_registers.{}：IR 中没有字段 {}", csr.name, field_text),
-                            SourceLoc::unknown(),
-                        )
-                    })?;
-                field_path.push(field);
-                field_ty = &fields[&field];
-            }
-            if !explicit_path {
-                if let Ty::Struct(id) = field_ty {
-                    let fields = shared_state.type_info.structs.get(id).expect("结构体缺少 IR 类型定义");
-                    assert_eq!(fields.len(), 1, "符号化寄存器 {} 隐式路径只支持单 bits 字段", csr.name);
-                    let (&field, ty) = fields.iter().next().unwrap();
-                    field_path.push(field);
-                    field_ty = ty;
-                }
-            }
-            let width = match field_ty {
-                Ty::Bits(width) => *width,
-                Ty::Bit => 1,
-                Ty::AnyBits => self
-                    .register_bit_width(&csr.name, lets, symtab)
-                    .expect("目标须为符号化寄存器提供未定宽位向量的宽度"),
-                other => panic!("符号化寄存器 {} 的 IR 字段类型 {:?} 不是位向量", csr.name, other),
-            };
-            assert!(width > 0, "符号化寄存器 {} 必须为正位宽", csr.name);
+            let (field_path, width) = self.symbolic_register_bits(csr, ty, shared_state, lets)?;
             assert!(
                 csr.pin_mask.bits() <= u64::from(width),
                 "符号化寄存器 {} 的 pin_mask 0x{:x} 含超出 {} 位宽的钉死位",
@@ -412,8 +456,6 @@ where
                 csr.pin_mask,
                 width
             );
-
-            csr.check_idle_width(width);
 
             // 复用初态字段的符号，保留配置约束及同一结构内已注入的其他字段。
             let existing = self.pre_state().get(&name);
@@ -1596,6 +1638,95 @@ mod tests {
             nonzero_groups: groups,
             derive_bit: derive,
             allowed: None,
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "idle_mask 0x10000000000000000 含超出 64 位宽")]
+    fn idle_cached_field_checks_width_without_prestate() {
+        use crate::isarch::{
+            exec,
+            path_cache::Encoding,
+            samples::{SampleOptions, SampleSession},
+        };
+        let fixture = symbolic_csr_fixture();
+        let mut target = rv64();
+        let mut csr = symbolic_csr("mstatus.bits", 0, 0, vec![], None);
+        csr.idle_mask = (1u128 << 64).into();
+        target.symbolic_csrs = vec![csr];
+        assert_eq!(target.pre_state().len(), 0);
+        let mut options = SampleOptions::default();
+        options.path_cache.read = Some("未读取的缓存".into());
+        options.path_cache.encoding = Some(Encoding::Json);
+        let samples = SampleSession::new(&options, None).unwrap();
+        exec::run_symbolic_execute_with_target(
+            &mut target,
+            "test",
+            &fixture.shared_state,
+            &RegisterBindings::new(),
+            &Bindings::default(),
+            None,
+            1,
+            None,
+            None,
+            &isla_lib::executor::ExecutionOptions::default(),
+            None,
+            &exec::FixedSolveInputs::default(),
+            None,
+            None,
+            None,
+            &samples,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "idle_mask 0x100 含超出 8 位宽")]
+    fn idle_cached_concrete_rejects_overflow() {
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::for_model());
+        let solver = Solver::<B64>::new(&context);
+        let mut csr = symbolic_csr("r", 0, 0, vec![], None);
+        csr.idle_mask = 0x100u64.into();
+        let pre = Val::Bits(B64::new(0, 8));
+        idle_register_preference(&[csr], &Symtab::new(), &solver, |_| Some(&pre));
+    }
+
+    #[test]
+    fn idle_cached_concrete_field_participates_in_joint_preference() {
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let mut symtab = Symtab::new();
+        let field = symtab.intern("zdata");
+        let csrs = ["r", "s.data"].map(|name| {
+            let mut csr = symbolic_csr(name, 0, 0, vec![], None);
+            csr.idle_mask = 15u64.into();
+            csr.idle_value = 9u64.into();
+            csr
+        });
+        let context = Context::new(Config::for_model());
+        let loc = SourceLoc::unknown();
+        for (bits, preferred, alternative) in [(0xa5, false, SmtResult::Sat), (0xa9, true, SmtResult::Unsat)] {
+            let mut solver = Solver::<B64>::new(&context);
+            let r = solver.declare_bitvector(8, loc);
+            let pre = BTreeMap::from([
+                ("r", Val::Symbolic(r)),
+                ("s", Val::Struct([(field, Val::Bits(B64::new(bits, 8)))].into_iter().collect())),
+            ]);
+            assert_eq!(
+                idle_register_preference(&csrs, &symtab, &solver, |reg| {
+                    if reg == "r" {
+                        pre.get(reg)
+                    } else {
+                        None
+                    }
+                }),
+                None
+            );
+            let idle = idle_register_preference(&csrs, &symtab, &solver, |reg| pre.get(reg));
+            assert_eq!(solver.try_witness_preference(idle).unwrap(), preferred);
+            assert_eq!(solver.transaction_depth(), 0);
+            let other = smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(r)), Box::new(smtlib::bits64(5, 8)));
+            assert_eq!(solver.check_sat_with(&other, loc), alternative);
         }
     }
 

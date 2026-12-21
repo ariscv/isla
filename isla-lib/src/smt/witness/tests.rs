@@ -88,6 +88,29 @@ fn witness_preference_rolls_back_unproven_and_error() {
 }
 
 #[test]
+fn idle_preference_preserves_unproven_in_interruptible_query() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::for_model());
+    let mut solver = Solver::<B64>::new(&context);
+    let loc = SourceLoc::unknown();
+    let flag = solver.declare_const(Ty::Bool, loc);
+    for limit in [Duration::from_secs(60), Duration::ZERO] {
+        let result = with_interruptible_query(limit, || {
+            solver.with_deferred_region_queries(|solver| solver.check_sat_for_witness(Some(Exp::Var(flag))).map(Some))
+        });
+        assert_eq!(solver.transaction_depth(), 0);
+        assert_eq!(solver.check_sat_with(&Exp::Not(Box::new(Exp::Var(flag))), loc), SmtResult::Sat);
+        assert!(
+            matches!(
+                result,
+                Err(ExecError::Unproven(SmtError::DeferredQuery { source_loc, purpose: "model_or_general" })) if source_loc == loc
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
 fn witness_preference_rolls_back_cancellation() {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());

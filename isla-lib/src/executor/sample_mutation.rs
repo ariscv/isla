@@ -601,7 +601,11 @@ impl<B: BV> PathMutator<B> {
     fn prefer_witness(&self, solver: &mut Solver<B>, condition: &mut Exp<Sym>) -> Result<bool, ExecError> {
         let Some(preference) = &self.witness_preference else { return Ok(false) };
         let trial = conjunction([condition.clone(), preference.clone()]);
-        let Some(tx) = solver.start_witness_preference(trial.clone())? else { return Ok(false) };
+        let Some(tx) =
+            solver.start_witness_preference(trial.clone(), |s| s.check_sat(SourceLoc::unknown()).is_sat())?
+        else {
+            return Ok(false);
+        };
         solver.rollback_transaction(tx);
         *condition = Exp::Var(solver.define_const(trial, SourceLoc::unknown()));
         Ok(true)

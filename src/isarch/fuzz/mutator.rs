@@ -371,6 +371,27 @@ impl<B: BV> Mutator for SolverMutator<'_, '_, '_, B> {
 
 #[cfg(test)]
 #[test]
+#[should_panic(expected = "求解器变异失败：SmtError::DeferredQuery: model_or_general")]
+fn idle_mutation_does_not_defer_unproven_preference() {
+    use isla_lib::{
+        bitvector::b64::B64,
+        smt::{
+            smtlib::{Exp, Ty},
+            Config,
+        },
+        source_loc::SourceLoc,
+    };
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::for_model());
+    let mut solver = Solver::<B64>::new(&context);
+    let flag = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+    let _: Attempt<bool, ()> = solve_mutation(Duration::from_secs(60), || {
+        solver.with_deferred_region_queries(|solver| solver.check_sat_for_witness(Some(Exp::Var(flag))).map(Ok))
+    });
+}
+
+#[cfg(test)]
+#[test]
 fn 热槽按lru驱逐保留后态并复用骨架() {
     use crate::isarch::target::RV64;
     use isla_lib::{

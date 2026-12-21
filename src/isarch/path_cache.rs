@@ -2917,13 +2917,13 @@ pub fn adapt_paths_to_target<B: BV>(
 
         let mut pinned_targets: Vec<(&isla_lib::config::SymbolicRegisterConfig, Sym)> = Vec::new();
         for &csr in &pinned_csrs {
-            if let Some(sym) = resident
+            if let Some(Val::Symbolic(sym)) = resident
                 .path
                 .pre
                 .get(csr.register_name())
-                .and_then(|value| super::target::register_symbol(csr, &shared.symtab, value))
+                .and_then(|value| super::target::register_value(csr, &shared.symtab, value))
             {
-                pinned_targets.push((csr, sym));
+                pinned_targets.push((csr, *sym));
             }
         }
 
