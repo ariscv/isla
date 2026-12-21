@@ -425,6 +425,7 @@ impl SpikeRollingState {
                             Some(vec!["minstret".into(), "minstreth".into(), "instret".into(), "instreth".into()])
                         }
                         "time" | "timeh" | "mtime" => Some(vec!["time".into(), "timeh".into(), "mtime".into()]),
+                        "mhpmcounter" | "hpmcounter" => Some(vec!["mhpmcounter".into(), "hpmcounter".into()]),
                         other => {
                             let rest = other.strip_prefix("mhpmcounter").or_else(|| other.strip_prefix("hpmcounter"));
                             rest.and_then(|r| {
@@ -450,6 +451,37 @@ impl SpikeRollingState {
                             self.invalidated_csrs.insert(alias);
                         }
                         continue;
+                    }
+                    // Sail 将事件选择器建模为向量寄存器 `mhpmevent`；无论 RV32 还是 RV64，写入任意 `mhpmevent*` 均同步失效原名 `mhpmevent`。
+                    if name == "mhpmevent" {
+                        self.csrs.remove("mhpmevent");
+                        self.partial_csrs.remove("mhpmevent");
+                        self.invalidated_csrs.insert("mhpmevent".into());
+                        continue;
+                    }
+                    if let Some(rest) = name.strip_prefix("mhpmevent") {
+                        let num = rest.strip_suffix('h').unwrap_or(rest);
+                        if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                            self.csrs.remove("mhpmevent");
+                            self.partial_csrs.remove("mhpmevent");
+                            self.invalidated_csrs.insert("mhpmevent".into());
+                        }
+                    }
+                    // `sstatus` 与 `mstatus`/`mstatush` 共享特权状态位：写入任一侧时失效对侧视图，避免沿用过期共享位。
+                    match name.as_str() {
+                        "sstatus" => {
+                            for alias in ["mstatus", "mstatush"] {
+                                self.csrs.remove(alias);
+                                self.partial_csrs.remove(alias);
+                                self.invalidated_csrs.insert(alias.into());
+                            }
+                        }
+                        "mstatus" | "mstatush" => {
+                            self.csrs.remove("sstatus");
+                            self.partial_csrs.remove("sstatus");
+                            self.invalidated_csrs.insert("sstatus".into());
+                        }
+                        _ => {}
                     }
                     // RV32 下 Sail 的 64 位 CSR（mstatus/menvcfg/mseccfg/henvcfg/mcyclecfg/minstretcfg/stimecmp/vstimecmp/mhpmevent*）
                     // 在 Spike 中按低/高 32 位成对提交，须按高低半部累计已知位，全 64 位均观测后才提升为完整值。
@@ -489,11 +521,6 @@ impl SpikeRollingState {
                         None
                     };
                     if let Some((base, is_high)) = rv32_split {
-                        if base.starts_with("mhpmevent") {
-                            self.csrs.remove("mhpmevent");
-                            self.partial_csrs.remove("mhpmevent");
-                            self.invalidated_csrs.insert("mhpmevent".into());
-                        }
                         if is_high {
                             self.csrs.insert(name.clone(), *val & 0xffff_ffff);
                             self.invalidated_csrs.remove(name);
@@ -1396,6 +1423,12 @@ impl<'a> ConcreteEvaluator<'a> {
                                 stack.push(EvalFrame::ExtractSlice { exp: def, hi, lo });
                             }
                         } else {
+                            if let Some(&decl_w) = self.sym_lengths.and_then(|m| m.get(sym)) {
+                                if hi >= decl_w {
+                                    results.push(ConcreteEvalResult::Unsupported("oob_extract"));
+                                    continue;
+                                }
+                            }
                             if hi < 64 && lo <= hi {
                                 if let Some(&(known_mask, known_val)) = self.partial_sym_known.get(sym) {
                                     let out_w = hi - lo + 1;
@@ -3477,7 +3510,21 @@ impl<B: BV> CompiledResidentPath<B> {
         for _ in 0..max_rounds {
             let mut progressed = false;
             for assert_exp in &self.asserts {
-                match assert_exp {
+                // 展开顶层布尔 DefineConst 别名链（如 `ok = Eq(Extract(0,0,imm), #b0); Assert(Var(ok))`），
+                // 同时保留自由布尔符号 `Assert(Var(sc_ok))`。
+                let mut cur_assert = assert_exp;
+                let mut seen_assert = HashSet::new();
+                while let Exp::Var(s) = cur_assert {
+                    if !seen_assert.insert(*s) {
+                        break;
+                    }
+                    if let Some(def) = self.defs.get(s) {
+                        cur_assert = def;
+                    } else {
+                        break;
+                    }
+                }
+                match cur_assert {
                     Exp::Var(sym) if can_bind(*sym, evaluator) => {
                         // 默认数组内存模型以 `Assert(Var(sc_ok))` 表示独占写成功。
                         evaluator.bind(*sym, Exp::Bool(true));
@@ -3569,6 +3616,11 @@ impl<B: BV> CompiledResidentPath<B> {
                                     };
                                     if !can_bind(*sym, eval) || eff_hi >= 64 {
                                         return None;
+                                    }
+                                    if let Some(&decl_w) = self.sym_lengths.get(sym) {
+                                        if eff_hi >= decl_w {
+                                            return None;
+                                        }
                                     }
                                     let ConcreteEvalResult::Value(v) = eval.eval_exp(val_side) else {
                                         return None;
@@ -6183,5 +6235,27 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         let oob_nested = Exp::Extract(7, 0, Box::new(Exp::Extract(15, 0, Box::new(bits64(0xaa, 8)))));
         let mut eval_oob = ConcreteEvaluator::new(&defs_empty, HashMap::new());
         assert_eq!(eval_oob.eval_exp(&oob_nested), ConcreteEvalResult::Unsupported("oob_extract"));
+
+        // 13. r27 P1-1/P1-2/P2-3/P2-4: RV64 mhpmevent3 失效 mhpmevent；sstatus 失效 mstatus；
+        // DefineConst 包装的等式断言恢复 JAL/BTYPE 最低位 0；越界 Extract(8,8,x:8) 不写掩码并报 oob_extract。
+        let mut rv64_r27 = SpikeRollingState::new(64, BTreeMap::new());
+        rv64_r27.apply_commits(&[
+            SpikeCommit::Csr("mhpmevent3".into(), 1),
+            SpikeCommit::Csr("mstatus".into(), 0),
+            SpikeCommit::Csr("sstatus".into(), 2),
+        ]);
+        let pre_r27 = rv64_r27.prestate_for_line(&line);
+        assert_eq!(pre_r27.registers.get("mhpmevent"), Some(&ConcreteInputVal::Unknown));
+        assert_eq!(pre_r27.registers.get("mstatus"), Some(&ConcreteInputVal::Unknown));
+
+        let x8 = Sym::from_u32(1300);
+        let x8_lens = HashMap::from([(x8, 8u32)]);
+        let mut eval_x8 = ConcreteEvaluator::new(&defs_empty, HashMap::new());
+        eval_x8.set_sym_lengths(&x8_lens);
+        eval_x8.set_partial_sym_known(&HashMap::from([(x8, (0x1ffu64, 0x100u64))]));
+        assert_eq!(
+            eval_x8.eval_exp(&Exp::Extract(8, 8, Box::new(Exp::Var(x8)))),
+            ConcreteEvalResult::Unsupported("oob_extract")
+        );
     }
 }

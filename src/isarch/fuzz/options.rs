@@ -679,6 +679,9 @@ impl Options {
         if options.difftest.is_some() && !matches!(options.mode, Mode::Campaign) {
             return Err("--executor difftest 仅用于 campaign".into());
         }
+        if options.dag_cov_enabled && !matches!(options.mode, Mode::Campaign) {
+            return Err("--fuzz-dag-cov 仅用于 campaign 模式，不支持 judge-only 或 replay-log".into());
+        }
         if options.scenario.is_empty() {
             return Err("场景 id 不得为空".into());
         }
