@@ -957,8 +957,47 @@ pub fn aggregate_replay_timeseries(
     }
     indexed.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    /// 左闭右开 `[k * interval, (k + 1) * interval)` 精确桶索引（修正 IEEE-754 除法如 `0.29 / 0.01 = 28.999999999999996` 的边界舍入误差）。
+    /// 将非负有限浮点数的最短十进制表示解析为 `(mantissa, exp10)`（值 = `mantissa * 10^exp10`）。
+    fn parse_decimal_f64(val: f64) -> Option<(u128, i32)> {
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
+        let s = format!("{val}");
+        let (coeff, exp_part) = match s.split_once(['e', 'E']) {
+            Some((c, e)) => (c, e.parse::<i32>().ok()?),
+            None => (s.as_str(), 0),
+        };
+        let (int_part, frac_part) = match coeff.split_once('.') {
+            Some((i, f)) => (i, f),
+            None => (coeff, ""),
+        };
+        let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+        digits.push_str(int_part);
+        digits.push_str(frac_part);
+        let mantissa = digits.parse::<u128>().ok()?;
+        let exp10 = exp_part.checked_sub(i32::try_from(frac_part.len()).ok()?)?;
+        Some((mantissa, exp10))
+    }
+
+    /// 左闭右开 `[k * interval, (k + 1) * interval)` 十进制精确桶索引（彻底消除 `0.3 / 0.1`、`0.29 / 0.01` 等二进制浮点边界误差）。
     fn exact_bucket_index(ts: f64, interval_secs: f64, max_buckets: usize) -> f64 {
+        if let (Some((m_t, e_t)), Some((m_i, e_i))) = (parse_decimal_f64(ts), parse_decimal_f64(interval_secs)) {
+            if m_i > 0 {
+                let min_e = e_t.min(e_i);
+                let shift_t = e_t.saturating_sub(min_e);
+                let shift_i = e_i.saturating_sub(min_e);
+                if shift_t <= 38 && shift_i <= 38 {
+                    if let (Some(p_t), Some(p_i)) =
+                        (10u128.checked_pow(shift_t as u32), 10u128.checked_pow(shift_i as u32))
+                    {
+                        if let (Some(num), Some(den)) = (m_t.checked_mul(p_t), m_i.checked_mul(p_i)) {
+                            let q = num / den;
+                            return if q >= (max_buckets as u128) { max_buckets as f64 } else { q as f64 };
+                        }
+                    }
+                }
+            }
+        }
         let mut idx = (ts / interval_secs).floor();
         if !idx.is_finite() || idx < 0.0 || idx >= (max_buckets as f64) {
             return idx;

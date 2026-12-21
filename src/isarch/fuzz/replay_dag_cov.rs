@@ -382,6 +382,30 @@ impl SpikeRollingState {
                                 entry.1 = (entry.1 & !0xe0) | ((*val & 0x7) << 5);
                             }
                         }
+                        // 同步 RISC-V 向量定点控制状态 CSR 别名（vcsr[0]=vxsat, vcsr[2:1]=vxrm），对齐 extensions/V/vext_regs.sail。
+                        "vcsr" => {
+                            self.partial_csrs.remove("vcsr");
+                            self.csrs.insert("vxsat".into(), *val & 0x1);
+                            self.csrs.insert("vxrm".into(), (*val >> 1) & 0x3);
+                        }
+                        "vxsat" => {
+                            if let Some(old_vcsr) = self.csrs.get("vcsr").copied() {
+                                self.csrs.insert("vcsr".into(), (old_vcsr & !0x1) | (*val & 0x1));
+                            } else {
+                                let entry = self.partial_csrs.entry("vcsr".into()).or_insert((0, 0));
+                                entry.0 |= 0x1;
+                                entry.1 = (entry.1 & !0x1) | (*val & 0x1);
+                            }
+                        }
+                        "vxrm" => {
+                            if let Some(old_vcsr) = self.csrs.get("vcsr").copied() {
+                                self.csrs.insert("vcsr".into(), (old_vcsr & !0x6) | ((*val & 0x3) << 1));
+                            } else {
+                                let entry = self.partial_csrs.entry("vcsr".into()).or_insert((0, 0));
+                                entry.0 |= 0x6;
+                                entry.1 = (entry.1 & !0x6) | ((*val & 0x3) << 1);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1874,9 +1898,10 @@ impl<B: BV> CompiledResidentPath<B> {
             Err(Some(reason)) => return Err(ConcreteEvalResult::Unsupported(reason)),
         }
 
-        // 绑定并校验全部顶层前态寄存器（支持 Sail 单字段 bitfield 结构体、已证明 PC 无关重定位、共享符号冲突与派生定义校验）。
+        // 绑定并校验全部顶层前态寄存器（支持 Sail 单字段 bitfield 结构体、已证明 PC 无关重定位、共享符号冲突、派生定义与部分已知位域校验）。
         let mut derived_pre_checks: Vec<(Sym, Exp<Sym>)> = Vec::new();
         let mut derived_enum_checks: Vec<(Sym, String)> = Vec::new();
+        let mut partial_sym_checks: Vec<(Sym, u64, u64)> = Vec::new();
         for (name, val) in &self.pre {
             if name == "$encoding" || name == "$instruction" {
                 continue;
@@ -1902,6 +1927,55 @@ impl<B: BV> CompiledResidentPath<B> {
                     let mask = *known_mask & mask_u64(w);
                     if (expected_bv.lower_u64() & mask) != (*value & mask) {
                         return Ok(None);
+                    }
+                }
+                (Val::Symbolic(sym), ConcreteInputVal::PartialBits { known_mask, value, .. }) => {
+                    if *known_mask != 0 {
+                        partial_sym_checks.push((*sym, *known_mask, *value));
+                    }
+                }
+                (Val::MixedBits(segments), ConcreteInputVal::PartialBits { known_mask, value, width }) => {
+                    let mut seg_widths = Vec::with_capacity(segments.len());
+                    let mut total_w = 0u32;
+                    for seg in segments {
+                        let seg_w = match seg {
+                            BitsSegment::Concrete(bv) => bv.len(),
+                            BitsSegment::Symbolic(sym) => {
+                                match exp_width(&Exp::Var(*sym), &self.defs, &self.sym_lengths, 0) {
+                                    Some(w) => w,
+                                    None => {
+                                        return Err(ConcreteEvalResult::Unsupported("unknown_mixedbits_reg_sym_width"));
+                                    }
+                                }
+                            }
+                        };
+                        seg_widths.push(seg_w);
+                        total_w = total_w.saturating_add(seg_w);
+                    }
+                    if total_w != *width {
+                        return Ok(None);
+                    }
+                    let mut shift = total_w;
+                    for (seg, seg_w) in segments.iter().zip(seg_widths.into_iter()) {
+                        if seg_w == 0 || seg_w > shift {
+                            return Ok(None);
+                        }
+                        shift -= seg_w;
+                        let seg_mask = if shift >= 64 { 0 } else { (*known_mask >> shift) & mask_u64(seg_w) };
+                        if seg_mask == 0 {
+                            continue;
+                        }
+                        let seg_val = if shift >= 64 { 0 } else { (*value >> shift) & mask_u64(seg_w) };
+                        match seg {
+                            BitsSegment::Concrete(bv) => {
+                                if (bv.lower_u64() & seg_mask) != (seg_val & seg_mask) {
+                                    return Ok(None);
+                                }
+                            }
+                            BitsSegment::Symbolic(sym) => {
+                                partial_sym_checks.push((*sym, seg_mask, seg_val));
+                            }
+                        }
                     }
                 }
                 (Val::Enum(expected_enum), ConcreteInputVal::EnumName(obs_name)) => {
@@ -2149,6 +2223,18 @@ impl<B: BV> CompiledResidentPath<B> {
         }
 
         self.propagate_free_equalities(&mut evaluator, &mem_read_syms);
+
+        // 核对部分已知位域（PartialBits）与已求值符号寄存器前态的已知位一致性（冲突即拒绝，不猜测未知位）。
+        for &(sym, known_mask, known_val) in &partial_sym_checks {
+            if let ConcreteEvalResult::Value(actual) = evaluator.eval_sym(sym) {
+                if let Some((v, w)) = exp_to_u128(&actual) {
+                    let mask = known_mask & mask_u64(w);
+                    if ((v as u64) & mask) != (known_val & mask) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
 
         for assert_exp in &self.asserts {
             match evaluator.eval_bool(assert_exp) {
@@ -2870,6 +2956,22 @@ pub fn run_replay_dag_cov<B: BV>(
     let manifest_text = fs::read_to_string(&config.manifest_path)
         .map_err(|e| format!("读取重放清单 {} 失败：{e}", config.manifest_path.display()))?;
     let entries = parse_replay_manifest(&manifest_text)?;
+    if config.interval_secs.is_some() {
+        for entry in &entries {
+            match entry.ts {
+                Some(ts) if ts.is_finite() && ts >= 0.0 => {}
+                Some(ts) => {
+                    return Err(format!("启用 --interval 时清单条目 {} 的时间戳无效（{ts}）", entry.id));
+                }
+                None => {
+                    return Err(format!(
+                        "启用 --interval 时清单条目 {} 缺少时间戳（ts），请提供含时间戳的清单或省略 --interval",
+                        entry.id
+                    ));
+                }
+            }
+        }
+    }
     validate_output_not_colliding(
         &config.output_path,
         "--replay-output",

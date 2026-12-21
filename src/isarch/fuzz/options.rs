@@ -505,20 +505,27 @@ impl Options {
             },
             dag_cov_output: option("fuzz-dag-cov-output").map(PathBuf::from),
             dag_cov_protected_paths: if matches.opt_defined("fuzz-dag-cov") && matches.opt_present("fuzz-dag-cov") {
-                fn protect_cmd_token(cmd: &str, out: &mut Vec<PathBuf>) {
-                    if let Some(bin) = cmd.split_whitespace().next() {
-                        let bin_path = Path::new(bin);
-                        out.push(bin_path.to_path_buf());
-                        out.extend(super::replay_dag_cov::resolve_all_executables_in_path(bin_path));
-                        // 同步保护由 objdump / nm / gcc / cc 推导出的同前缀 objcopy（对齐 platform/runners/vexriscv.rs:23-33,98-108）。
+                fn protect_executable_path(bin_path: &Path, out: &mut Vec<PathBuf>) {
+                    out.push(bin_path.to_path_buf());
+                    out.extend(super::replay_dag_cov::resolve_all_executables_in_path(bin_path));
+                    // 同步保护由 objdump / nm / gcc / cc 推导出的同目录/同前缀 objcopy（对齐 platform/runners/vexriscv.rs:23-33,98-108，保留路径中的空格）。
+                    if let Some(file_name) = bin_path.file_name().and_then(|s| s.to_str()) {
                         for suffix in ["objdump", "nm", "gcc", "cc"] {
-                            if let Some(prefix) = bin.strip_suffix(suffix) {
-                                let objcopy = format!("{prefix}objcopy");
-                                let objcopy_path = Path::new(&objcopy);
-                                out.push(objcopy_path.to_path_buf());
-                                out.extend(super::replay_dag_cov::resolve_all_executables_in_path(objcopy_path));
+                            if let Some(prefix) = file_name.strip_suffix(suffix) {
+                                let objcopy_name = format!("{prefix}objcopy");
+                                let objcopy_path = match bin_path.parent() {
+                                    Some(parent) if !parent.as_os_str().is_empty() => parent.join(&objcopy_name),
+                                    _ => PathBuf::from(&objcopy_name),
+                                };
+                                out.push(objcopy_path.clone());
+                                out.extend(super::replay_dag_cov::resolve_all_executables_in_path(&objcopy_path));
                             }
                         }
+                    }
+                }
+                fn protect_cmd_token(cmd: &str, out: &mut Vec<PathBuf>) {
+                    if let Some(bin) = cmd.split_whitespace().next() {
+                        protect_executable_path(Path::new(bin), out);
                     }
                 }
                 let mut protected = Vec::new();
@@ -531,6 +538,10 @@ impl Options {
                     "difftest-observer",
                     "difftest-scheduler",
                     "difftest-scheduler-config",
+                    "itrace",
+                    "ftrace",
+                    "btrace",
+                    "trace-output",
                 ] {
                     if let Some(p) = option(flag) {
                         protected.push(PathBuf::from(p));
@@ -571,7 +582,7 @@ impl Options {
                     }
                 }
                 if let Some(p) = option("testcase-compiler") {
-                    protect_cmd_token(&p, &mut protected);
+                    protect_executable_path(Path::new(&p), &mut protected);
                 }
                 if matches.opt_defined("path-cache-read") {
                     for raw in matches.opt_strs("path-cache-read") {
