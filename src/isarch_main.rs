@@ -575,10 +575,18 @@ fn run_replay_dag_cov_cli(matches: &getopts::Matches, program_started: std::time
     let timeseries_output_path = matches.opt_str("replay-timeseries-output").map(Into::into);
     let spike_bin: std::path::PathBuf = matches.opt_str("spike").unwrap_or_else(|| "spike".into()).into();
 
-    let mut protected_paths: Vec<std::path::PathBuf> = Vec::new();
+    let mut protected_paths: Vec<std::path::PathBuf> = vec![spike_bin.clone()];
     for dir in &dirs {
         protected_paths.push(dir.clone());
-        for name in ["manifest.json", "paths.bin", "segments.bin"] {
+        for name in [
+            "manifest.json",
+            "paths.bin",
+            "paths.json",
+            "segments.bin",
+            "segments.json",
+            "provenance.json",
+            "path-cache-stages.jsonl",
+        ] {
             protected_paths.push(dir.join(name));
         }
         if let Ok(entries) = std::fs::read_dir(dir) {

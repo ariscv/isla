@@ -1796,14 +1796,23 @@ fn validate_dag_cov_output_path(output_dir: &Path, dag_cov_output: &Path) -> Res
         "feedback-observations.jsonl",
         "difftest-results.jsonl",
         "findings.jsonl",
+        "findings-summary.json",
+        "feedback-summary.json",
         "hardware-timing.jsonl",
         "schedule-scores.jsonl",
         "run-manifest.json",
+        "dag-manifest.json",
         "campaign-stop.json",
         "summary.json",
         "report.json",
+        "ledger.json",
+        "statistics.json",
+        "transitions.json",
+        "coverage.json",
+        "corpus-lineage.json",
+        "rejected-chained-sequence.json",
     ];
-    for name in RESERVED_FILES {
+    for name in RESERVED_FILES.iter().chain(super::report::STREAMS.iter()) {
         let reserved = output_dir.join(name);
         if super::replay_dag_cov::paths_collide(dag_cov_output, &reserved) {
             return Err(format!(
@@ -1814,6 +1823,18 @@ fn validate_dag_cov_output_path(output_dir: &Path, dag_cov_output: &Path) -> Res
         }
     }
     Ok(())
+}
+
+/// 在创建父目录前与创建父目录后、打开采样输出文件前均校验路径身份（防止通过新建子目录 + 符号链接 + `..` 污染 campaign 保留文件）。
+fn prepare_and_validate_dag_cov_output_path(output_dir: &Path, dag_cov_output: &Path) -> Result<(), String> {
+    validate_dag_cov_output_path(output_dir, dag_cov_output)?;
+    if let Some(parent) = dag_cov_output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建在线 DAG 覆盖率采样目录 {} 失败：{e}", parent.display()))?;
+        }
+    }
+    validate_dag_cov_output_path(output_dir, dag_cov_output)
 }
 
 pub(super) fn finish_empty<B: BV>(
@@ -1839,7 +1860,7 @@ pub(super) fn finish_empty<B: BV>(
     let tracker =
         super::dag_coverage::DagCoverageTracker::from_resident_paths(paths).expect("常驻路径 DAG 守卫结构非法");
     if options.dag_cov_enabled {
-        validate_dag_cov_output_path(&options.output, &options.dag_cov_output_path())?;
+        prepare_and_validate_dag_cov_output_path(&options.output, &options.dag_cov_output_path())?;
         let report = tracker.report();
         let sampler = super::dag_coverage::DagCovTimeseriesSampler::start(
             options.dag_cov_output_path(),
@@ -2173,7 +2194,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
         .then(|| Arc::new(Mutex::new((state.dag_coverage.report(), state.progress.completed as u64))));
     let dag_cov_sampler = if let Some(live) = &dag_cov_live {
         let dag_cov_out = options.dag_cov_output_path();
-        validate_dag_cov_output_path(&options.output, &dag_cov_out)?;
+        prepare_and_validate_dag_cov_output_path(&options.output, &dag_cov_out)?;
         writer.attach_dag_cov_live(Arc::clone(live));
         let active_cores = options
             .fuzz_core_budget

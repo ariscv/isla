@@ -1371,10 +1371,17 @@ fn verify_bound_encoding<B: BV>(
     }
 }
 
+/// 步内 `ReadMem` 的读取值：符号绑定或具体/混合位串期望校验。
+#[derive(Clone)]
+enum CompiledMemReadValue {
+    Symbolic(Sym),
+    Expected(Exp<Sym>),
+}
+
 /// 步内有序访存事件（支持写后读字节前递，对齐 `isla-lib` 样本判定语义）。
 #[derive(Clone)]
 enum CompiledMemEvent {
-    Read { val_sym: Sym, addr_exp: Exp<Sym>, guard_exp: Exp<Sym>, bytes: u32 },
+    Read { value: CompiledMemReadValue, addr_exp: Exp<Sym>, guard_exp: Exp<Sym>, bytes: u32 },
     Write { data_exp: Exp<Sym>, addr_exp: Exp<Sym>, guard_exp: Exp<Sym>, bytes: u32 },
 }
 
@@ -1534,9 +1541,15 @@ impl<B: BV> CompiledResidentPath<B> {
         for (idx, event) in path.path.memory.iter().enumerate() {
             let guard_exp = path.path.memory_guards.get(&idx).cloned().unwrap_or(Exp::Bool(true));
             match event {
-                Event::ReadMem { address, value: Val::Symbolic(sym), bytes, .. } if *bytes > 0 && *bytes <= 16 => {
+                Event::ReadMem { address, value, bytes, .. } if *bytes > 0 && *bytes <= 16 => {
                     if let Ok(addr_exp) = smt_value(address, SourceLoc::unknown()) {
-                        mem_events.push(CompiledMemEvent::Read { val_sym: *sym, addr_exp, guard_exp, bytes: *bytes });
+                        let compiled_val = match value {
+                            Val::Symbolic(sym) => Some(CompiledMemReadValue::Symbolic(*sym)),
+                            other => smt_value(other, SourceLoc::unknown()).ok().map(CompiledMemReadValue::Expected),
+                        };
+                        if let Some(value) = compiled_val {
+                            mem_events.push(CompiledMemEvent::Read { value, addr_exp, guard_exp, bytes: *bytes });
+                        }
                     }
                 }
                 Event::WriteMem { address, data, value, bytes, opts, .. } if *bytes > 0 && *bytes <= 16 => {
@@ -1765,6 +1778,54 @@ impl<B: BV> CompiledResidentPath<B> {
                         }
                     }
                 }
+                (Val::MixedBits(segments), ConcreteInputVal::Bits { value, width }) => {
+                    // 按 MSB-to-LSB 校验所有混凝土位段并绑定符号位段（或登记派生定义核对）。
+                    let mut total_w = 0u32;
+                    for seg in segments {
+                        let seg_w = match seg {
+                            BitsSegment::Concrete(bv) => bv.len(),
+                            BitsSegment::Symbolic(sym) => match self.sym_lengths.get(sym).copied() {
+                                Some(w) => w,
+                                None => return Err(ConcreteEvalResult::Unsupported("unknown_mixedbits_reg_sym_width")),
+                            },
+                        };
+                        total_w = total_w.saturating_add(seg_w);
+                    }
+                    if total_w != *width {
+                        return Ok(None);
+                    }
+                    let mut shift = total_w;
+                    for seg in segments {
+                        let seg_w = match seg {
+                            BitsSegment::Concrete(bv) => bv.len(),
+                            BitsSegment::Symbolic(sym) => self.sym_lengths[sym],
+                        };
+                        if seg_w == 0 || seg_w > shift {
+                            return Ok(None);
+                        }
+                        shift -= seg_w;
+                        let slice = if shift >= 64 { 0 } else { (*value >> shift) & mask_u64(seg_w) };
+                        match seg {
+                            BitsSegment::Concrete(bv) => {
+                                if (bv.lower_u64() & mask_u64(seg_w)) != slice {
+                                    return Ok(None);
+                                }
+                            }
+                            BitsSegment::Symbolic(sym) => {
+                                let bound = bits64(slice, seg_w);
+                                if self.defs.contains_key(sym) {
+                                    derived_pre_checks.push((*sym, bound));
+                                } else if let Some(existing) = env.get(sym) {
+                                    if concrete_eq(existing, &bound) != Some(true) {
+                                        return Ok(None);
+                                    }
+                                } else {
+                                    env.insert(*sym, bound);
+                                }
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1808,8 +1869,9 @@ impl<B: BV> CompiledResidentPath<B> {
             .mem_events
             .iter()
             .filter_map(|ev| match ev {
-                CompiledMemEvent::Read { val_sym, .. } => Some(*val_sym),
-                CompiledMemEvent::Write { .. } => None,
+                CompiledMemEvent::Read { value: CompiledMemReadValue::Symbolic(val_sym), .. } => Some(*val_sym),
+                CompiledMemEvent::Read { value: CompiledMemReadValue::Expected(_), .. }
+                | CompiledMemEvent::Write { .. } => None,
             })
             .collect();
         self.propagate_free_equalities(&mut evaluator, &mem_read_syms);
@@ -1841,9 +1903,11 @@ impl<B: BV> CompiledResidentPath<B> {
                         local_writes.insert(base.wrapping_add(u64::from(b)), ((data_u128 >> (b * 8)) & 0xff) as u8);
                     }
                 }
-                CompiledMemEvent::Read { val_sym, addr_exp, guard_exp, bytes } => {
-                    if evaluator.env.contains_key(val_sym) || self.defs.contains_key(val_sym) {
-                        continue;
+                CompiledMemEvent::Read { value, addr_exp, guard_exp, bytes } => {
+                    if let CompiledMemReadValue::Symbolic(val_sym) = value {
+                        if evaluator.env.contains_key(val_sym) || self.defs.contains_key(val_sym) {
+                            continue;
+                        }
                     }
                     match evaluator.eval_bool(guard_exp) {
                         Ok(false) => continue,
@@ -1870,10 +1934,29 @@ impl<B: BV> CompiledResidentPath<B> {
                             }
                         }
                     }
-                    if all_present {
-                        evaluator.bind(*val_sym, u128_to_exp(read_val, *bytes * 8));
-                        // 步内读取产生新绑定后立即传播依赖等式（如后续访存的守卫缩写引用本次 ReadMem 结果）。
-                        self.propagate_free_equalities(&mut evaluator, &mem_read_syms);
+                    match value {
+                        CompiledMemReadValue::Symbolic(val_sym) => {
+                            if all_present {
+                                evaluator.bind(*val_sym, u128_to_exp(read_val, *bytes * 8));
+                                // 步内读取产生新绑定后立即传播依赖等式（如后续访存的守卫缩写引用本次 ReadMem 结果）。
+                                self.propagate_free_equalities(&mut evaluator, &mem_read_syms);
+                            }
+                        }
+                        CompiledMemReadValue::Expected(expected_exp) => {
+                            if !all_present {
+                                return Err(ConcreteEvalResult::Unsupported("missing_concrete_mem_read_bytes"));
+                            }
+                            let actual_exp = u128_to_exp(read_val, *bytes * 8);
+                            let expected_val = match evaluator.eval_exp(expected_exp) {
+                                ConcreteEvalResult::Value(v) => v,
+                                other => return Err(other),
+                            };
+                            match concrete_eq(&actual_exp, &expected_val) {
+                                Some(true) => {}
+                                Some(false) => return Ok(None),
+                                None => return Err(ConcreteEvalResult::Unsupported("non_bv_concrete_mem_read")),
+                            }
+                        }
                     }
                 }
             }
@@ -1960,7 +2043,9 @@ impl<B: BV> CompiledResidentPath<B> {
                 Some((sym, u128_to_exp(val_bits, val_w)))
             };
 
-        for _ in 0..4 {
+        // 不动点收敛：每轮至少绑定一个新符号，上限为断言总数，确保任意长度的逆序依赖链完全收敛。
+        let max_rounds = self.asserts.len().max(1);
+        for _ in 0..max_rounds {
             let mut progressed = false;
             for assert_exp in &self.asserts {
                 match assert_exp {
@@ -2281,12 +2366,27 @@ pub(crate) fn paths_collide(a: &Path, b: &Path) -> bool {
     false
 }
 
+fn resolve_executable_in_path(bin: &Path) -> Option<PathBuf> {
+    if bin.components().count() > 1 {
+        return Some(bin.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn validate_output_not_colliding(
     output_path: &Path,
     label: &str,
     manifest_path: &Path,
     entries: &[ReplayManifestEntry],
     protected_paths: &[PathBuf],
+    spike_bin: &Path,
     other_output: Option<&Path>,
 ) -> Result<(), String> {
     if let Some(other) = other_output {
@@ -2296,6 +2396,11 @@ fn validate_output_not_colliding(
     }
     if paths_collide(manifest_path, output_path) {
         return Err(format!("{label} 不得覆盖输入清单 {}", manifest_path.display()));
+    }
+    if paths_collide(spike_bin, output_path)
+        || resolve_executable_in_path(spike_bin).is_some_and(|p| paths_collide(&p, output_path))
+    {
+        return Err(format!("{label} 不得覆盖 Spike 可执行文件 {}", spike_bin.display()));
     }
     for protected in protected_paths {
         if paths_collide(protected, output_path) {
@@ -2348,6 +2453,7 @@ pub fn run_replay_dag_cov<B: BV>(
         &config.manifest_path,
         &entries,
         &config.protected_paths,
+        &config.spike_bin,
         ts_path_opt.as_deref(),
     )?;
     if let Some(ts_path) = &ts_path_opt {
@@ -2357,6 +2463,7 @@ pub fn run_replay_dag_cov<B: BV>(
             &config.manifest_path,
             &entries,
             &config.protected_paths,
+            &config.spike_bin,
             Some(&config.output_path),
         )?;
     }
@@ -2379,6 +2486,7 @@ pub fn run_replay_dag_cov<B: BV>(
         &config.manifest_path,
         &entries,
         &config.protected_paths,
+        &config.spike_bin,
         ts_path_opt.as_deref(),
     )?;
     let mut out_file = File::create(&config.output_path)
@@ -2424,6 +2532,7 @@ pub fn run_replay_dag_cov<B: BV>(
             &config.manifest_path,
             &entries,
             &config.protected_paths,
+            &config.spike_bin,
             Some(&config.output_path),
         )?;
         let mut ts_file =
@@ -2752,7 +2861,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                     bytes: 1,
                 },
                 CompiledMemEvent::Read {
-                    val_sym: read_sym,
+                    value: CompiledMemReadValue::Symbolic(read_sym),
                     addr_exp: bits64(0x8000_1000, 64),
                     guard_exp: Exp::Bool(true),
                     bytes: 1,
@@ -3091,6 +3200,223 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         assert!(records.is_empty());
         assert_eq!(report.covered_guards(), 0);
         assert_eq!(report.total_guards(), 2, "空重放清单也必须返回真实 total_guards = 2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r7_fixes_cover_concrete_readmem_mixedbits_reg_long_chain_and_protected_spike() {
+        use isla_lib::executor::samples::SamplePath;
+        use isla_lib::ir::{BitsSegment, Symtab};
+        use isla_lib::smt::{checkpoint, smtlib::Ty, Config, Context, ReadOpts, Solver};
+
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let shared = SharedState::<B64>::empty(Symtab::new());
+        let context = Context::new(Config::new());
+        let loc = SourceLoc::unknown();
+
+        // 1. P1 #3: 具体 ReadMem（期望字节 0xAA），实际内存为 0x55 必须拒绝，0xAA 才接纳。
+        let mut solver1 = Solver::<B64>::new(&context);
+        let read_concrete = Event::ReadMem {
+            value: Val::Bits(B64::new(0xaa, 8)),
+            read_kind: Val::Unit,
+            address: Val::Bits(B64::new(0x1000, 64)),
+            bytes: 1,
+            tag_value: None,
+            opts: ReadOpts::default(),
+            region: "ram",
+        };
+        let res1 = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "LOAD_CONC".into(),
+            signature: 1,
+            checkpoint: checkpoint(&mut solver1),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Bits(B64::new(0x0050_0093, 32)))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: vec![read_concrete],
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c1 = CompiledResidentPath::from_resident(&res1, Some(&shared), true);
+        let mem_wrong = BTreeMap::from([(0x1000u64, 0x55u8)]);
+        let mem_right = BTreeMap::from([(0x1000u64, 0xaau8)]);
+        assert_eq!(
+            c1.evaluate_step(&ConcreteStepInput {
+                encoding: 0x0050_0093,
+                width: 32,
+                registers: BTreeMap::new(),
+                relocatable_regs: BTreeSet::new(),
+                memory: &mem_wrong,
+            }),
+            Ok(None),
+            "具体 ReadMem 字节不匹配（0x55 != 0xAA）必须拒绝"
+        );
+        assert_eq!(
+            c1.evaluate_step(&ConcreteStepInput {
+                encoding: 0x0050_0093,
+                width: 32,
+                registers: BTreeMap::new(),
+                relocatable_regs: BTreeSet::new(),
+                memory: &mem_right,
+            }),
+            Ok(Some(DagClassKey::new("LOAD_CONC", 1, "")))
+        );
+
+        // 2. P2 #3: 普通寄存器 MixedBits([Concrete(0xff:8), Symbolic(s:56)]) 高 8 位冲突必须拒绝，匹配时绑定低 56 位。
+        let mut solver2 = Solver::<B64>::new(&context);
+        let low_sym = solver2.declare_const(Ty::BitVec(56), loc);
+        solver2.assert(Exp::Eq(Box::new(Exp::Var(low_sym)), Box::new(bits64(0x1234, 56))));
+        let res2 = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "MIXED_REG".into(),
+            signature: 2,
+            checkpoint: checkpoint(&mut solver2),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0050_0093, 32))),
+                    (
+                        "x1".into(),
+                        Val::MixedBits(vec![BitsSegment::Concrete(B64::new(0xff, 8)), BitsSegment::Symbolic(low_sym)]),
+                    ),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c2 = CompiledResidentPath::from_resident(&res2, Some(&shared), true);
+        let empty_mem = BTreeMap::new();
+        assert_eq!(
+            c2.evaluate_step(&ConcreteStepInput {
+                encoding: 0x0050_0093,
+                width: 32,
+                registers: BTreeMap::from([(
+                    "x1".into(),
+                    ConcreteInputVal::Bits { value: 0x0000_0000_0000_1234, width: 64 }
+                )]),
+                relocatable_regs: BTreeSet::new(),
+                memory: &empty_mem,
+            }),
+            Ok(None),
+            "MixedBits 寄存器高 8 位混凝土位段不匹配必须拒绝"
+        );
+        assert_eq!(
+            c2.evaluate_step(&ConcreteStepInput {
+                encoding: 0x0050_0093,
+                width: 32,
+                registers: BTreeMap::from([(
+                    "x1".into(),
+                    ConcreteInputVal::Bits { value: 0xff00_0000_0000_1234, width: 64 }
+                )]),
+                relocatable_regs: BTreeSet::new(),
+                memory: &empty_mem,
+            }),
+            Ok(Some(DagClassKey::new("MIXED_REG", 2, "")))
+        );
+
+        // 3. P2 #4: 5 跳反向依赖链 g1=g2, g2=g3, g3=g4, g4=g5, g5=(r1==0xAA) 必须在 ReadMem 后完全收敛。
+        let mut solver3 = Solver::<B64>::new(&context);
+        let r1 = solver3.declare_const(Ty::BitVec(8), loc);
+        let r2 = solver3.declare_const(Ty::BitVec(8), loc);
+        let g1 = solver3.declare_const(Ty::Bool, loc);
+        let g2 = solver3.declare_const(Ty::Bool, loc);
+        let g3 = solver3.declare_const(Ty::Bool, loc);
+        let g4 = solver3.declare_const(Ty::Bool, loc);
+        let g5 = solver3.declare_const(Ty::Bool, loc);
+        solver3.assert(Exp::Eq(Box::new(Exp::Var(g1)), Box::new(Exp::Var(g2))));
+        solver3.assert(Exp::Eq(Box::new(Exp::Var(g2)), Box::new(Exp::Var(g3))));
+        solver3.assert(Exp::Eq(Box::new(Exp::Var(g3)), Box::new(Exp::Var(g4))));
+        solver3.assert(Exp::Eq(Box::new(Exp::Var(g4)), Box::new(Exp::Var(g5))));
+        solver3.assert(Exp::Eq(
+            Box::new(Exp::Var(g5)),
+            Box::new(Exp::Eq(Box::new(Exp::Var(r1)), Box::new(bits64(0xaa, 8)))),
+        ));
+        solver3.assert(Exp::Eq(Box::new(Exp::Var(r2)), Box::new(bits64(0xbb, 8))));
+        let res3 = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "LONG_CHAIN".into(),
+            signature: 3,
+            checkpoint: checkpoint(&mut solver3),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Bits(B64::new(0x0050_0093, 32)))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: vec![
+                    Event::ReadMem {
+                        value: Val::Symbolic(r1),
+                        read_kind: Val::Unit,
+                        address: Val::Bits(B64::new(0x1000, 64)),
+                        bytes: 1,
+                        tag_value: None,
+                        opts: ReadOpts::default(),
+                        region: "ram",
+                    },
+                    Event::ReadMem {
+                        value: Val::Symbolic(r2),
+                        read_kind: Val::Unit,
+                        address: Val::Bits(B64::new(0x1008, 64)),
+                        bytes: 1,
+                        tag_value: None,
+                        opts: ReadOpts::default(),
+                        region: "ram",
+                    },
+                ],
+                memory_guards: [(1, Exp::Var(g1))].into(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c3 = CompiledResidentPath::from_resident(&res3, Some(&shared), true);
+        let mem3 = BTreeMap::from([(0x1000u64, 0xaau8), (0x1008u64, 0xbbu8)]);
+        assert_eq!(
+            c3.evaluate_step(&ConcreteStepInput {
+                encoding: 0x0050_0093,
+                width: 32,
+                registers: BTreeMap::new(),
+                relocatable_regs: BTreeSet::new(),
+                memory: &mem3,
+            }),
+            Ok(Some(DagClassKey::new("LONG_CHAIN", 3, "")))
+        );
+
+        // 4. P1 #2: 离线输出不得覆盖 spike_bin 可执行文件。
+        let dir = std::env::temp_dir().join(format!(
+            "isla-replay-r7-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_spike = dir.join("spike");
+        fs::write(&fake_spike, b"#!/bin/sh\nexit 0\n").unwrap();
+        let empty_manifest = dir.join("empty.manifest");
+        fs::write(&empty_manifest, "").unwrap();
+        let cfg_spike_collision = ReplayDagCovConfig {
+            manifest_path: empty_manifest,
+            output_path: fake_spike.clone(),
+            interval_secs: None,
+            timeseries_output_path: None,
+            spike_bin: fake_spike.clone(),
+            spike_isa: "rv64gc".into(),
+            spike_timeout: Duration::from_secs(1),
+            max_steps_per_elf: 10,
+            protected_paths: Vec::new(),
+        };
+        let err = run_replay_dag_cov(&cfg_spike_collision, &[res1], &shared, 64, true).unwrap_err();
+        assert!(err.contains("Spike"), "覆盖 spike 可执行文件必须被拒绝：{err}");
+        assert_eq!(fs::read(&fake_spike).unwrap(), b"#!/bin/sh\nexit 0\n");
         let _ = fs::remove_dir_all(&dir);
     }
 }
