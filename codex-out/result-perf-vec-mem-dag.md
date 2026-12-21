@@ -1,30 +1,51 @@
 # pmp2 向量访存路径合并实测
 
-**未达到九条全部收口的目标。** 截至北京时间 2026-12-21 20:14，第六轮有 2/9 条结束，0/9 条通过验收。仅当进程成功退出、清单为 `complete`、未完成路径、错误和 SMT 超时均为零且有可用的二进制缓存时才计为通过。
+**未达到九条全部收口的目标。** 截至北京时间 2026-12-22 01:06，`public-4090server` 上的九项验证已有 0 项结束，1 项正在求解，0 项通过。只把退出成功、完整清单为 `complete` 且未完成路径、错误、SMT 超时均为零的二进制缓存计入通过。
+
+## 共享队列与远端实测
+
+| 指令 | 结果 | 秒 | 采样峰值 GiB | 正常 | 未完 | 错误 | SMT 超时 | 调度任务 ID |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| VLRETYPE | 运行中 | 286 | 4.72 | — | — | — | — | `a56338c67e5c41419cd2d28a70db5374` |
+| VSRETYPE | 排队 | — | — | — | — | — | — | `30ec935bfd9641b6bde4fac316b11100` |
+| VSSEGTYPE | 排队 | — | — | — | — | — | — | `712a80a8a8904c4097df91df1f8366e7` |
+| VLSEGTYPE | 排队 | — | — | — | — | — | — | `13793520013e4ac186d17e2861d3e820` |
+| VLSEGFFTYPE | 排队 | — | — | — | — | — | — | `03d67d66d4b04e9b91e82929bde0c112` |
+| VLSSEGTYPE | 排队 | — | — | — | — | — | — | `fcb83d095e7743c593179db11ee6a2f6` |
+| VLXSEGTYPE | 排队 | — | — | — | — | — | — | `f45272f025ea40a9af0b0ea12a066780` |
+| VSSSEGTYPE | 排队 | — | — | — | — | — | — | `08996755384a45c391b40dc3b49fc82d` |
+| VSXSEGTYPE | 排队 | — | — | — | — | — | — | `bd1841529b1448d2829889aa3f0650bc` |
+
+远端记录取自上层仓库的 `scheduler/runtime/daemon/run`，运行 ID 为 `68f62cfac5c54af4844844f1780e388f`。时间取调度器的执行时长，RSS 取调度器进度快照的最大值，采样可能错过实际峰值。破折号表示没有相应证据，不能读作零。完整缓存只放在 `codex-out/caches/<指令>/cache`。各实验目录和命令保存在 `codex-out/remote-4090/batch.json`，进度记录在同目录的 `snapshots.jsonl` 和 `measure.jsonl`。后者从首项第 256 秒起约每五秒采样一次，同时核对调度节点、运行参数及二进制、IR、配置的摘要。
+
+用户指定切换节点后，已对本工作树的 `VLRETYPE` 和 `VLSEGTYPE` 两个本机进程发送 SIGTERM，二者均已退出，未完成缓存已隔离。原本排队的 `VSSEGTYPE`、`VSRETYPE` 和本机独占复测已停用。此后不再在本机生成 DAG。旧共享目录 `shared-20261203` 的服务和驱动均已停止，尚有其他任务且部分目录缺失。为避免重启后误派旧任务，使用仓库默认共享目录 `scheduler/runtime/daemon`，用 `append_queue.py` 提交九项，用 `sched_ctl.py` 启动服务。所有条目均显式指定 `nodes: ["public-4090server"]`，服务也仅允许该节点。队列会话为 `t2`。节点首次预检及磁盘扫描超时后自动重试成功。保留既有 32 GiB 单任务内存保护和 16 GiB 引擎回收水位。调度器外限 15600 秒，给写缓存及清理留出时间，求解参数与下文一致。远端复用第六轮的二进制、IR 和配置，三份摘要已核对。
+
+## 优化效果与局限
+
 
 同口径 300 秒内，`VLRETYPE` 从基线的 568 次分叉、426 条未完成降至第四轮的 21 次和 16 条，排队峰值从 408 降至 0。峰值 RSS 从 8.00 降至 7.05 GiB，正常路径从 31 降至 5。第五轮 `VLSEGFFTYPE` 在 2400 秒附近的 RSS 从 75.2 降至 23.0 GiB。两项结果分别说明派发量和特定时点驻留内存下降，均不足以证明整条指令更快。
 
-## 四小时预算实测
+## 切换节点前的本机记录
 
 第六轮二进制的 SHA-256 为 `a34c07cccf79759c9a22971433041a70ec3dad2c325077d05e62116aa9c8e4e7`。每条预算 14400 秒，单路径限时 15000 秒。秒数取探索阶段计时，缺失时用最后一次进程采样。RSS 峰值取进程退出统计，缺失时用 5 秒采样的最大值。已记终态取标准错误中的终态进度，缺清单时不把进度当作最终正常路径。破折号表示没有可核验的值。
 
 | 指令 | 结果 | 秒 | 峰值 GiB | 正常 | 已记终态 | 未完 | 错误 | SMT 超时 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| VLRETYPE | 等待运行 | — | — | — | — | — | — | — |
-| VSRETYPE | 等待运行 | — | — | — | — | — | — | — |
-| VSSEGTYPE | 等待运行 | — | — | — | — | — | — | — |
-| VLSEGTYPE | 等待运行 | — | — | — | — | — | — | — |
+| VLRETYPE | partial / SIGTERM | 3600 | 22.12 | 43 | 43 | 39 | 0 | 0 |
+| VSRETYPE | 已撤销，未启动 | — | — | — | — | — | — | — |
+| VSSEGTYPE | 已撤销，未启动 | — | — | — | — | — | — | — |
+| VLSEGTYPE | partial / SIGTERM | 3485 | 34.78 | 48 | 48 | 152 | 0 | 0 |
 | VLSEGFFTYPE | partial / SIGTERM | 3076 | 26.98 | 67 | 67 | 320 | 0 | 0 |
 | VLSSEGTYPE | partial / SIGTERM | 4773 | 37.05 | 57 | 57 | 149 | 0 | 0 |
-| VLXSEGTYPE | 运行中 | 210 | 5.23 | — | 0 | — | — | — |
-| VSSSEGTYPE | 运行中 | 180 | 4.33 | — | 0 | — | — | — |
-| VSXSEGTYPE | 运行中 | 2044 | 35.76 | — | 0 | — | — | — |
+| VLXSEGTYPE | partial / SIGTERM | 2733 | 38.36 | 12 | 12 | 84 | 0 | 0 |
+| VSSSEGTYPE | 主机内存保护，未见清单 | 5278 | 47.68 | — | 26 | 158 | — | — |
+| VSXSEGTYPE | partial / program-timeout | 14445 | 133.78 | 4 | 4 | 92 | 0 | 0 |
 
-各目录均相对于本工作树的 `codex-out/`。按表序，原始记录在 `final/{VLRETYPE,VSRETYPE}`、`representatives/VSSEGTYPE`、`caches/VLSEGTYPE`、`series6/<指令>` 和 `caches/VSXSEGTYPE`。调度器记录的“启动”含等待时间，早期入队参数可能仍显示旧版本。以 `started`、`binary`、`promoted-executable`、清单中的命令和校验和为准。完整缓存归档目录为 `caches/<指令>/cache`，未完成清单仅供诊断。
+本机的各目录均相对于本工作树的 `codex-out/`。按表序，原始记录在 `final/VLRETYPE`、`final-pair.log`、`repr2.log`、`caches/VLSEGTYPE`、`series6/<指令>` 和 `caches/VSXSEGTYPE`。调度器记录的“启动”含等待时间，早期入队参数可能仍显示旧版本。以 `started`、`binary`、`promoted-executable`、清单中的命令和校验和为准。完整缓存归档目录为 `caches/<指令>/cache`，未完成清单仅供诊断。
 
 第五轮 `VLSEGFFTYPE` 为并行的第三个试验。整机可用内存降至 39.90 GiB 时，该试验触发预设的 40 GiB 主机保护。日志明确记录 SIGTERM、61 个终态和 309 条未完成路径。此时主机另有两项长跑，无法将提前停止归因于该指令单独耗尽内存。第六轮对九条指令重新排程，避免将不同版本的完成度混算。
 
-第四轮 `VLXSEGTYPE` 和 `VSSSEGTYPE` 分别在整机可用内存降到 15.79 和 15.33 GiB 时被调度器停止，二者均有清单。第六轮 `VLSEGFFTYPE` 和 `VLSSEGTYPE` 与第四轮的高内存写指令重叠，分别在整机可用 26.08 和 27.56 GiB 时触发该批次的 28 GiB 主机保护。两项均有部分清单，未出现前次的前缀认证超时。首次为 `VLSEGTYPE` 排队的脚本因运行期间脚本发生变化而在求解前退出 127，此次没有 `started` 记录，已移出样本并重新排队。
+第四轮 `VLXSEGTYPE` 和 `VSSSEGTYPE` 分别在整机可用内存降到 15.79 和 15.33 GiB 时被调度器停止，二者均有清单。第六轮 `VLSEGFFTYPE` 和 `VLSSEGTYPE` 与第四轮的高内存写指令重叠，分别在整机可用 26.08 和 27.56 GiB 时触发该批次的 28 GiB 主机保护。两项均有部分清单，未出现前次的前缀认证超时。第六轮 `VLXSEGTYPE` 和 `VSSSEGTYPE` 分别在整机可用 27.83 和 26.95 GiB 时触发同一保护。前者随后写出部分清单，后者仅有停止日志和采样。详见 `series6.log`。首次为 `VLSEGTYPE` 排队的脚本因运行期间脚本发生变化而在求解前退出 127，此次没有 `started` 记录，已移出样本并重新排队。
 
 ## 早期长跑与调整依据
 
@@ -108,7 +129,7 @@
 - 为保证上层入口使用本工作树，在 `.tmp/parent/isla` 链接本工作树，从 `.tmp/parent` 运行 `make -C isla test-path-merge PATH_MERGE_JOBS=6` 并单独指定输出目录，前几轮使用 12 个并发任务。基线与各轮均有 544 行通过，涵盖通用缺省、长跑配置、B64、B129 及关闭、递归、平坦合并。结果见 `pm-v6/scenarios.md`。另以指定 IR、配置和 32 线程执行 `make solve-MRET` 与 `make solve ACTIVE_ALL=MRET`，均成功。此处仅用 MRET 验收常规命令，九条向量访存另按简报直接运行。
 - 工作树内设置 `CARGO_TARGET_DIR=$PWD/target` 和 `TMPDIR=$PWD/.tmp`，使用简报指定的 Z3 和 Bitwuzla 前缀。构建命令为 `cargo build --locked --release --bin isarch --features smt-thread-interrupt -j12`。前几轮构建使用 24 个并发任务。首次缺少超时功能及复制尚未结束的试运行均未计入。二进制和输入的摘要保存在 `checksums`。
 - IR 为 `pmp-range-ir/rv64d.ir`，SHA-256 为 `a90b19ce262ef7d5e3822c8a95d52dc6943a22b5ad4e6261c1274fd7f4aa85dc`。统一配置为 `fuzz-kmhv2-pmp2-fullisa-b4560c6d/kmhv2-pmp2-unified.toml`，SHA-256 为 `f4b7e404983daa285f7d40ae11455031c376fc2405dd2244da1321775c63d235`。
-- 每条长跑在独立目录执行，启动前检查 `cache` 不存在。每 5 秒取样 RSS，清单、标准错误、时间和退出码分别见各目录。完整参数如下。
+- 本机各条长跑在独立目录执行，启动前检查 `cache` 不存在。每 5 秒取样 RSS，清单、标准错误、时间和退出码分别见各目录。完整参数如下。
 
 ```sh
 isarch -A "$IR" -C "$CONF" -T 32 --z3-backend bitwuzla --z3-memory-budget 16G \
@@ -117,4 +138,4 @@ isarch -A "$IR" -C "$CONF" -T 32 --z3-backend bitwuzla --z3-memory-budget 16G \
   --smt-timeout-action panic --smt-timeout-dump-dir dump solve-state --clause="z$clause"
 ```
 
-`codex-out/` 下的 `base300`、`v1300`、`v2300`、`v3300`、`v4300` 保存各轮短窗日志，`short` 汇总计数，`cpu-summary` 保存采样统计。运行产物只保留在本工作树，未提交二进制与缓存。
+`codex-out/` 下的 `base300`、`v1300`、`v2300`、`v3300`、`v4300` 保存各轮短窗日志，`short` 汇总计数，`cpu-summary` 保存采样统计。本机运行产物保留在本工作树，远端运行产物保留在指定节点，未提交二进制与缓存。
