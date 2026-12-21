@@ -98,13 +98,13 @@ impl Sym {
     }
 }
 
-/// 跨 Context 导入远端区域臂时使用的确定性 alpha 重命名。
+/// 跨 Context 导入符号时使用的确定性 alpha 重命名。
 ///
-/// 未列出的符号属于入口前缀，保持原编号；列出的符号必须只映射一次，重复或
-/// 目标冲突都是协议错误。
+/// 区域臂共享入口前缀，独立检查点没有共享符号。
 #[derive(Clone, Debug, Default)]
 pub struct SymRemap {
     symbols: HashMap<Sym, Sym>,
+    independent: bool,
 }
 
 impl SymRemap {
@@ -115,7 +115,7 @@ impl SymRemap {
             assert!(symbols.insert(from, to).is_none(), "同一远端符号不得重复重命名");
             assert!(targets.insert(to), "两个远端符号不得映射到同一目标符号");
         }
-        Self { symbols }
+        Self { symbols, independent: false }
     }
 
     pub fn for_region_arms<R: Ord, A: Ord>(first_target: Sym, mut arms: Vec<(R, A, Vec<Sym>)>) -> Self {
@@ -137,11 +137,15 @@ impl SymRemap {
 
     /// 仅供同一路径的值替换使用，允许多个合并值选择同一个原值。
     pub(crate) fn for_value_substitution(symbols: HashMap<Sym, Sym>) -> Self {
-        Self { symbols }
+        Self { symbols, independent: false }
     }
 
     pub fn get(&self, symbol: Sym) -> Sym {
-        self.symbols.get(&symbol).copied().unwrap_or(symbol)
+        match self.symbols.get(&symbol) {
+            Some(&target) => target,
+            None if self.independent => panic!("独立检查点引用未映射符号 {symbol}"),
+            None => symbol,
+        }
     }
 
     pub fn exp(&self, exp: &smtlib::Exp<Sym>) -> smtlib::Exp<Sym> {
