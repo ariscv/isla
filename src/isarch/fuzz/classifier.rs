@@ -809,7 +809,7 @@ pub fn run<B: BV>(
     paths.sort_by(|a, b| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
     options.target_scope.validate_against_paths(&paths)?;
     if paths.is_empty() {
-        return super::campaign::finish_empty(options, &cache.summary, "no-paths", std::time::Duration::ZERO);
+        return super::campaign::finish_empty(options, &cache.summary, &paths, "no-paths", std::time::Duration::ZERO);
     }
     let startup_watchdog =
         options.time_limit_seconds.map(|secs| StartupDeadlineWatchdog::start(Duration::from_secs(secs as u64)));
@@ -836,7 +836,13 @@ pub fn run<B: BV>(
         }
         lazy_seed_paths = order_lazy_seed_paths_in_scope(&paths, options.class_limit, &options.target_scope);
         if lazy_seed_paths.is_empty() {
-            return super::campaign::finish_empty(options, &cache.summary, "no-corpus", std::time::Duration::ZERO);
+            return super::campaign::finish_empty(
+                options,
+                &cache.summary,
+                &paths,
+                "no-corpus",
+                std::time::Duration::ZERO,
+            );
         }
         eprintln!(
             "[FUZZ_LAZY_PRESTATE] {}",
@@ -989,7 +995,7 @@ pub fn run<B: BV>(
             }) {
                 return Err("初始 corpus 枚举未正常完成".into());
             }
-            return super::campaign::finish_empty(options, &cache.summary, "no-corpus", started.elapsed());
+            return super::campaign::finish_empty(options, &cache.summary, &paths, "no-corpus", started.elapsed());
         }
         generated_initial_corpus = Some((temporary_path, path, enumerations, stopped_by_class_limit, started));
         generated
@@ -1316,23 +1322,33 @@ pub fn run<B: BV>(
         write_json(&output.join("input-audit.json"), &audit);
         let mut judged = classify(&mut executor, &samples, options.certify_all, MODEL_BATCH_SIZE);
         let judge_seconds = started.elapsed().as_secs_f64();
+        let mut dag_coverage =
+            super::dag_coverage::DagCoverageTracker::from_resident_paths(&paths).expect("常驻路径 DAG 守卫结构非法");
         for row in judged.iter_mut().flatten() {
             let identity = directory.identity(&options.scenario, row);
             row["sample"]["class_id"] = json!(directory.classes.get(&identity).map(|(class_id, _)| class_id));
+            let chain_steps = row
+                .get("chain_step_classes")
+                .and_then(|steps| serde_json::from_value::<Vec<super::dag_coverage::DagClassKey>>(steps.clone()).ok())
+                .unwrap_or_default();
+            let payload_classes = super::dag_coverage::collect_payload_classes(Some(&identity), &chain_steps);
+            dag_coverage.record_testcase(&payload_classes);
         }
+        let dag_coverage_json = dag_coverage.to_json();
+        write_json(&output.join("dag-coverage.json"), &dag_coverage_json);
         super::report::write(options, effective_isa, &directory, &samples, &records, &judged);
         write_json(
             &output.join("timing.json"),
-            &json!({"threads":threads,"exploration_seconds":exploration_seconds,"index_seconds":index_seconds,"restore_seconds":restore_seconds,"reconfirm_seconds":reconfirm_seconds,"judge_seconds":judge_seconds,"loop_seconds":started.elapsed().as_secs_f64()}),
+            &json!({"threads":threads,"exploration_seconds":exploration_seconds,"index_seconds":index_seconds,"restore_seconds":restore_seconds,"reconfirm_seconds":reconfirm_seconds,"judge_seconds":judge_seconds,"loop_seconds":started.elapsed().as_secs_f64(),"dag_coverage":dag_coverage_json}),
         );
         cache.stages.record(
             "campaign_end",
             started.elapsed().as_secs_f64(),
-            json!({"mutants":samples.len(),"corpus":corpus.len()}),
+            json!({"mutants":samples.len(),"corpus":corpus.len(),"dag_coverage":dag_coverage_json}),
         );
         eprintln!(
             "[FUZZ_COMPLETE] {}",
-            json!({"corpus":corpus.len(),"mutants":samples.len(),"judge_seconds":judge_seconds})
+            json!({"corpus":corpus.len(),"mutants":samples.len(),"judge_seconds":judge_seconds,"dag_coverage":dag_coverage_json})
         );
     });
     Ok(())

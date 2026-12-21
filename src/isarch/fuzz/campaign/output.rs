@@ -161,8 +161,8 @@ pub struct FeedbackRecord {
     pub points: Option<BTreeMap<String, u64>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     perf: BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    dag_payload_classes: Vec<crate::isarch::fuzz::dag_coverage::DagClassKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dag_payload_classes: Option<Vec<crate::isarch::fuzz::dag_coverage::DagClassKey>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     difftest: Option<RecordedFinding>,
 }
@@ -229,7 +229,39 @@ pub(super) struct CampaignOutput<'a> {
 }
 
 impl<'a> CampaignOutput<'a> {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open(
+        options: &'a Options,
+        isa: Option<&'a dyn Isa>,
+        directory: &'a Directory,
+        corpus: &[Sample],
+        classes: &[ClassIdentity],
+        feedback: FeedbackState,
+        selection: &FeedbackSelection,
+        history: (Option<&Path>, bool),
+        campaign_started: Instant,
+        shadow_enabled: bool,
+    ) -> (Self, Schedule, Option<u64>) {
+        let empty_chains = BTreeMap::new();
+        Self::open_with_dag_coverage(
+            options,
+            isa,
+            directory,
+            corpus,
+            classes,
+            feedback,
+            selection,
+            history,
+            campaign_started,
+            shadow_enabled,
+            crate::isarch::fuzz::dag_coverage::DagCoverageTracker::default(),
+            &empty_chains,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_with_dag_coverage(
         options: &'a Options,
         isa: Option<&'a dyn Isa>,
         directory: &'a Directory,
@@ -240,6 +272,8 @@ impl<'a> CampaignOutput<'a> {
         (source_dir, resume): (Option<&Path>, bool),
         campaign_started: Instant,
         shadow_enabled: bool,
+        mut dag_coverage: crate::isarch::fuzz::dag_coverage::DagCoverageTracker,
+        initial_chain_classes: &BTreeMap<u64, Vec<crate::isarch::fuzz::dag_coverage::DagClassKey>>,
     ) -> (Self, Schedule, Option<u64>) {
         let admissions = source_dir.map(|source| read_lines::<Value>(&source.join(ADMISSIONS)).collect::<Vec<_>>());
         let mut origins = BTreeMap::new();
@@ -293,6 +327,12 @@ impl<'a> CampaignOutput<'a> {
                 if shadow_enabled { ShadowSlots::inspect(sample, replay_isa) } else { ShadowSlots::Unreplayable };
             let smt_parent_eligible = !super::is_hardware_only_sample(sample);
             let mut entry = CorpusEntry::new(sample.clone(), input_id, origin, slots, smt_parent_eligible);
+            if let Some(chain_steps) = initial_chain_classes.get(&sample.sample_id) {
+                entry.chain_step_classes = chain_steps.clone();
+            }
+            let payload_classes =
+                crate::isarch::fuzz::dag_coverage::collect_payload_classes(Some(identity), &entry.chain_step_classes);
+            dag_coverage.record_testcase(&payload_classes);
             if sample.shadow.as_ref().is_some_and(|spec| spec.chain_is_certified()) {
                 entry.chain_credit = credit;
             }
@@ -325,6 +365,7 @@ impl<'a> CampaignOutput<'a> {
         state.class_priors = initial_class_priors;
         state.prior_tracker.set_enabled(options.effective_prior_table());
         state.init_classes(classes, directory);
+        state.dag_coverage = dag_coverage;
         #[cfg(feature = "fuzz-drvfuzz")]
         {
             state.drvfuzz_mode = options.drvfuzz_mode;
@@ -401,13 +442,6 @@ impl<'a> CampaignOutput<'a> {
                     .difftest
                     .as_ref()
                     .and_then(|saved| serde_json::from_value::<ClassIdentity>(saved.identity.clone()).ok());
-                if !record.dag_payload_classes.is_empty() {
-                    state.history_dag_classes.extend(record.dag_payload_classes.iter().cloned());
-                } else if let Some(id) = &saved_path {
-                    state
-                        .history_dag_classes
-                        .push(crate::isarch::fuzz::dag_coverage::DagClassKey::from_class_identity(id));
-                }
                 let saved_path_key = saved_path.as_ref().map(ClassIdentity::path_key);
                 state.feedback.record_observation_with_data(
                     record.model.as_ref(),
@@ -416,9 +450,11 @@ impl<'a> CampaignOutput<'a> {
                     points.as_ref(),
                     Some(&record.perf),
                 );
+                let mut restored_difftest_completed = false;
                 if let Some(saved) = &record.difftest {
                     journal_max = journal_max.max(Some(saved.index as u64));
                     let (observation, finding) = saved.restore();
+                    restored_difftest_completed = observation["status"]["kind"] == "completed";
                     let (_, finding, _) = output.hardware.group(observation, finding, &saved.identity, saved.index);
                     if !saved.identity.is_null() {
                         let identity = serde_json::from_value(saved.identity.clone()).unwrap();
@@ -426,6 +462,24 @@ impl<'a> CampaignOutput<'a> {
                             update_class_findings(&mut state.findings[index], finding.as_ref());
                         }
                     }
+                }
+                if let Some(payload_classes) = &record.dag_payload_classes {
+                    // 新版日志显式记录本次有效点亮的 payload 类（未完成执行记录为空列表），原地去重无额外缓存。
+                    state.dag_coverage.record_testcase(payload_classes);
+                } else if record.difftest.is_some() {
+                    // 旧版差分日志：仅对已完成观测恢复主指令类，绝不点亮超时/取消/不可重放条目。
+                    if restored_difftest_completed {
+                        if let Some(id) = &saved_path {
+                            state
+                                .dag_coverage
+                                .record_class(&crate::isarch::fuzz::dag_coverage::DagClassKey::from_class_identity(id));
+                        }
+                    }
+                } else if let Some(model_feat) = &record.model {
+                    // 旧版纯模型日志：复用模型观测中的主指令类身份。
+                    state.dag_coverage.record_class(
+                        &crate::isarch::fuzz::dag_coverage::DagClassKey::from_class_identity(&model_feat.identity),
+                    );
                 }
                 if !resume {
                     // 新目录导入语料和反馈状态，样本输出位置属于原目录。
@@ -792,6 +846,7 @@ impl<'a> CampaignOutput<'a> {
                         );
                         if sample.shadow.as_ref().is_some_and(|spec| spec.chain_is_certified()) {
                             new_entry.chain_credit = new_coverage;
+                            new_entry.chain_step_classes = input.payload_chain_classes.clone();
                         }
                         new_entry.configure_shadow(state.dead_enabled, state.chain_limit, self.replay_isa);
                         new_entry.born_from_near = input.record["operator"] == "near_jump";
@@ -953,7 +1008,7 @@ impl<'a> CampaignOutput<'a> {
             model,
             data_obs,
             perf,
-            dag_payload_classes,
+            dag_payload_classes: Some(dag_payload_classes),
             difftest: observed.map(|observation| RecordedFinding {
                 index,
                 observation,
@@ -1125,4 +1180,190 @@ fn restores_legacy_root_cause_and_run_status() {
     assert_eq!(results.root_cause_groups.len(), 1);
     assert_eq!(results.root_cause_groups.values().next().unwrap()["key"], json!({"cause":5}));
     assert_eq!((results.attempts, results.infrastructure, results.unreplayable, results.cancelled), (4, 1, 1, 1));
+}
+
+#[cfg(test)]
+#[test]
+fn dag_coverage_resume_and_import_never_lights_incomplete_difftest_and_restores_legacy_records() {
+    use crate::isarch::fuzz::dag_coverage::{DagClassKey, DagCoverageTracker, DagGuardNode, DagPathSpec};
+
+    let tmp_base = std::env::temp_dir().join(format!(
+        "isla-dag-cov-resume-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let dir_a = tmp_base.join("run_a");
+    let dir_b = tmp_base.join("run_b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    let id_seed = ClassIdentity {
+        scenario_config_id: "S".into(),
+        clause_id: "C0".into(),
+        path_signature: 10,
+        guard_vector: "0".into(),
+    };
+    let id_incomplete = ClassIdentity {
+        scenario_config_id: "S".into(),
+        clause_id: "C0".into(),
+        path_signature: 10,
+        guard_vector: "1".into(),
+    };
+    let id_completed = ClassIdentity {
+        scenario_config_id: "S".into(),
+        clause_id: "C1".into(),
+        path_signature: 20,
+        guard_vector: "0".into(),
+    };
+    let id_legacy_model = ClassIdentity {
+        scenario_config_id: "S".into(),
+        clause_id: "C1".into(),
+        path_signature: 20,
+        guard_vector: "1".into(),
+    };
+
+    let make_tracker = || {
+        DagCoverageTracker::new([
+            DagPathSpec::new("C0", 10, vec![DagGuardNode::root(0)]),
+            DagPathSpec::new("C1", 20, vec![DagGuardNode::root(0)]),
+        ])
+        .unwrap()
+    };
+
+    let mut sample = crate::isarch::fuzz::tests::example_sample();
+    sample.sample_id = 1;
+    sample.clause_id = "C0".into();
+    sample.path_signature = 10;
+    let directory = Directory {
+        classes: BTreeMap::from([
+            (id_seed.clone(), (0, 1)),
+            (id_incomplete.clone(), (1, 2)),
+            (id_completed.clone(), (2, 3)),
+            (id_legacy_model.clone(), (3, 4)),
+        ]),
+        entries: BTreeMap::from([(1, id_seed.clone())]),
+    };
+    let classes: Vec<_> = directory.classes.keys().cloned().collect();
+    let mut options_a = crate::isarch::fuzz::campaign::tests::test_options(&dir_a);
+    options_a.scenario = "S".into();
+    let selection = FeedbackSelection::None;
+
+    // 1. 写入新/旧混合日志：
+    //    - 初始语料点亮 (C0, 10, "0")；
+    //    - 新版未完成差分记录（超时，dag_payload_classes = Some([])，difftest.identity = id_incomplete）绝不可点亮；
+    //    - 旧版未完成差分记录（dag_payload_classes = None，status = infra_error，difftest.identity = id_incomplete）绝不可点亮；
+    //    - 旧版已完成差分记录（dag_payload_classes = None，status = completed，difftest.identity = id_completed）应点亮；
+    //    - 旧版纯模型记录（dag_payload_classes = None，difftest = None，model.identity = id_legacy_model）应点亮。
+    {
+        let (mut writer, _state, _) = CampaignOutput::open_with_dag_coverage(
+            &options_a,
+            None,
+            &directory,
+            std::slice::from_ref(&sample),
+            &classes,
+            FeedbackState::new(&selection),
+            &selection,
+            (None, false),
+            Instant::now(),
+            false,
+            make_tracker(),
+            &BTreeMap::new(),
+        );
+        let new_incomplete = FeedbackRecord {
+            sample_id: Some(2),
+            dag_payload_classes: Some(Vec::new()),
+            difftest: Some(RecordedFinding {
+                index: 2,
+                identity: json!(&id_incomplete),
+                observation: json!({"status": {"kind": "infra_error"}, "bucket": "timeout", "reason": "timeout"}),
+                finding: None,
+            }),
+            ..FeedbackRecord::default()
+        };
+        let legacy_incomplete = FeedbackRecord {
+            sample_id: Some(3),
+            dag_payload_classes: None,
+            difftest: Some(RecordedFinding {
+                index: 3,
+                identity: json!(&id_incomplete),
+                observation: json!({"status": {"kind": "cancelled"}, "bucket": "cancelled", "reason": "cancelled"}),
+                finding: None,
+            }),
+            ..FeedbackRecord::default()
+        };
+        let legacy_completed = FeedbackRecord {
+            sample_id: Some(4),
+            dag_payload_classes: None,
+            difftest: Some(RecordedFinding {
+                index: 4,
+                identity: json!(&id_completed),
+                observation: json!({"status": {"kind": "completed"}, "bucket": "agree", "reason": "agree"}),
+                finding: None,
+            }),
+            ..FeedbackRecord::default()
+        };
+        let legacy_model_only = FeedbackRecord {
+            sample_id: Some(5),
+            dag_payload_classes: None,
+            model: Some(Feature { identity: id_legacy_model.clone(), buckets: BTreeSet::new(), potential: 1 }),
+            ..FeedbackRecord::default()
+        };
+        for rec in [new_incomplete, legacy_incomplete, legacy_completed, legacy_model_only] {
+            writer.journal.import(rec, None);
+        }
+        writer.journal.sync();
+    }
+
+    // 2. 原地续跑（resume = true）：应精确恢复 3/4（seed + legacy_completed + legacy_model_only），绝不点亮 id_incomplete！
+    {
+        let (_writer, resumed, _) = CampaignOutput::open_with_dag_coverage(
+            &options_a,
+            None,
+            &directory,
+            std::slice::from_ref(&sample),
+            &classes,
+            FeedbackState::new(&selection),
+            &selection,
+            (Some(&dir_a), true),
+            Instant::now(),
+            false,
+            make_tracker(),
+            &BTreeMap::new(),
+        );
+        let report = resumed.dag_coverage.report();
+        assert_eq!(report.covered(), 3);
+        assert_eq!(report.total(), 4);
+        assert_eq!(report.fraction(), "3/4");
+        assert_eq!(report.percentage(), 75.0);
+        // 确认 id_incomplete 确实未被点亮（手动点亮应返回 true）
+        let mut check = resumed.dag_coverage;
+        assert!(check.record_class(&DagClassKey::from_class_identity(&id_incomplete)));
+    }
+
+    // 3. 跨目录导入（resume = false）：同样精确恢复 3/4！
+    {
+        let mut options_b = crate::isarch::fuzz::campaign::tests::test_options(&dir_b);
+        options_b.scenario = "S".into();
+        let (_writer, imported, _) = CampaignOutput::open_with_dag_coverage(
+            &options_b,
+            None,
+            &directory,
+            std::slice::from_ref(&sample),
+            &classes,
+            FeedbackState::new(&selection),
+            &selection,
+            (Some(&dir_a), false),
+            Instant::now(),
+            false,
+            make_tracker(),
+            &BTreeMap::new(),
+        );
+        let report = imported.dag_coverage.report();
+        assert_eq!(report.covered(), 3);
+        assert_eq!(report.total(), 4);
+        assert_eq!(report.fraction(), "3/4");
+        assert_eq!(report.percentage(), 75.0);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_base);
 }
