@@ -503,6 +503,7 @@ impl ChainState {
             if matches!(name.as_str(), "$instruction" | "$encoding")
                 || name == pc_name
                 || name == next_name
+                || self.nondeterministic_registers.contains(name)
                 || is_untraced_register(shared, name)
             {
                 continue;
@@ -739,6 +740,7 @@ fn solve_next_step<B: BV>(
                 if matches!(name.as_str(), "$instruction" | "$encoding")
                     || name == pc_name
                     || name == next_name
+                    || state.nondeterministic_registers.contains(name)
                     || is_untraced_register(shared, name)
                 {
                     continue;
@@ -991,7 +993,11 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
         let mut sample = row.sample;
         // 保留实际槽位入口，即使该路径没有读取某个锚点寄存器。
         for (name, value) in &step.pre_registers {
-            sample.pre_registers.entry(name.clone()).or_insert_with(|| value.clone());
+            if state.nondeterministic_registers.contains(name) {
+                sample.pre_registers.insert(name.clone(), value.clone());
+            } else {
+                sample.pre_registers.entry(name.clone()).or_insert_with(|| value.clone());
+            }
         }
         step_classes.push(super::super::DagClassKey::new(&sample.clause_id, sample.path_signature, row.guard_vector));
         match state.try_merge_step(input, &sample, bytes.clone(), pc_name, next_name, shared, isa) {

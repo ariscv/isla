@@ -833,6 +833,7 @@ pub(super) fn classify_step<B: BV>(
         }
         if !path.path.pre.iter().all(|(name, v)| {
             isa.is_some_and(|isa| isa.is_program_counter_register(name))
+                || forbidden.is_some_and(|names| names.contains(name))
                 || input.pre_registers.get(name).is_none_or(|i| val_may_match(v, i, shared))
         }) {
             continue;
@@ -866,6 +867,14 @@ pub(super) fn classify_step<B: BV>(
                 if translated.is_none() {
                     unknown = Some(UnknownReason::Relocation);
                     continue;
+                }
+            }
+        }
+        // 非确定写的具体见证不能筛掉读取另一取值的路径。未读的常量占位也不约束该见证。
+        if let Some(names) = forbidden {
+            for name in names {
+                if path.path.pre.get(name).is_some_and(Val::is_concrete) {
+                    local.to_mut().pre_registers.remove(name);
                 }
             }
         }

@@ -210,3 +210,40 @@ fn 旧标签证明恢复失败沿认证通道报告() {
     assert!(matches!(dag.query().certify(&sample("P",101,P),Classification::Fast),
         Err(CertifyFatal::Internal(ExecError::Type(message,_))) if message=="smt_value Unit"));
 }
+
+#[test]
+fn 非确定前态的任意见证不能排除带守卫的竞争读取() {
+    use isla_lib::smt::{
+        smtlib::{Exp, Ty},
+        Event,
+    };
+    for (write, read, conflict) in [(false, true, true), (true, true, false), (false, false, false)] {
+        let mut dag = Dag::new();
+        let name = dag.shared.symtab.lookup(&isla_lib::zencode::encode("x5"));
+        dag.add(vec![dag.path("P", 101, P, |s, p| {
+            put(p, "x5", Val::Symbolic(s.declare_bitvector(64, loc())));
+        })]);
+        dag.add(vec![dag.path("Q", 201, Q, |s, p| {
+            let guard = s.declare_const(Ty::Bool, loc());
+            s.assert_eq(Exp::Var(guard), Exp::Bool(write));
+            let active = s.declare_const(Ty::Bool, loc());
+            s.assert_eq(Exp::Var(active), Exp::Bool(read));
+            p.pre.insert("x5".into(), bv(73));
+            s.start_transaction_with_guard(Some(Exp::Var(guard)));
+            s.add_event(Event::WriteReg(name, vec![], bv(8)));
+            s.commit_transaction();
+            s.start_transaction_with_guard(Some(Exp::Var(active)));
+            s.add_event(Event::ReadReg(name, vec![], bv(if write { 8 } else { 73 })));
+            s.commit_transaction();
+            p.post.insert("x5".into(), bv(if write { 8 } else { 73 }));
+            p.register_write_guards.insert("x5".into(), Exp::Var(guard));
+        })]);
+        let result = dag.query().certify(&chain(1), Classification::Certified);
+        if conflict {
+            assert!(matches!(result, Ok(CertifyOutcome::Unknown(UnknownReason::StateConflict))));
+        } else {
+            let Ok(CertifyOutcome::Accepted(row)) = result else { panic!("未读取原值的路径应能连接") };
+            assert_eq!(row.sample.checks.nondeterministic_registers.contains("x5"), !write);
+        }
+    }
+}
