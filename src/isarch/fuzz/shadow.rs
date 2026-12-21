@@ -372,15 +372,20 @@ fn top_ctor_name<B: BV>(val: &Val<B>, decode_name: &impl Fn(Name) -> String) -> 
 }
 
 fn val_can_retire<B: BV>(val: &Val<B>, decode_name: &impl Fn(Name) -> String, isa: &dyn Isa) -> bool {
-    match val {
-        Val::Unit | Val::Bool(true) | Val::Symbolic(_) => true,
-        Val::Ctor(name, _) => isa.outcome_ctor_can_retire(&decode_name(*name)),
-        Val::Guarded(_, pair) => val_can_retire(&pair.0, decode_name, isa) || val_can_retire(&pair.1, decode_name, isa),
-        Val::SymbolicCtor(_, choices) => {
-            choices.iter().any(|(name, _)| isa.outcome_ctor_can_retire(&decode_name(*name)))
+    let mut pending = vec![val];
+    while let Some(value) = pending.pop() {
+        match value {
+            Val::Guarded(_, pair) => pending.extend([&pair.1, &pair.0]),
+            Val::Ctor(name, _) if !isa.outcome_ctor_can_retire(&decode_name(*name)) => (),
+            Val::SymbolicCtor(_, choices)
+                if !choices.keys().any(|name| isa.outcome_ctor_can_retire(&decode_name(*name))) =>
+            {
+                ()
+            }
+            _ => return true,
         }
-        _ => true,
     }
+    false
 }
 
 fn encoding_bit_width<B: BV>(val: Option<&Val<B>>, types: &HashMap<Sym, Ty>) -> Option<u32> {

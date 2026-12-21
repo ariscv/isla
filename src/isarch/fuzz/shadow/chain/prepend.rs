@@ -3,26 +3,57 @@ use super::*;
 use crate::isarch::resident::PathPositionSemantics;
 use isla_lib::executor::program_control;
 
-fn retirement<B: BV>(result: &Val<B>, shared: &SharedState<B>, isa: &dyn Isa, solver: &Solver<B>) -> Exp<Sym> {
+fn retirement<B: BV>(
+    result: &Val<B>,
+    shared: &SharedState<B>,
+    isa: &dyn Isa,
+    solver: &mut Solver<B>,
+) -> Result<Exp<Sym>, ExecError> {
     let accepts = |name| isa.outcome_ctor_can_retire(&zencode::decode(shared.symtab.to_str(name)));
-    match result {
-        Val::Unit => Exp::Bool(true),
-        Val::Bool(b) => Exp::Bool(*b),
-        Val::Symbolic(s) if solver.is_bool(*s) => Exp::Var(*s),
-        Val::Ctor(name, _) => Exp::Bool(accepts(*name)),
-        Val::Guarded(g, arms) => Exp::Ite(
-            Box::new(Exp::Var(*g)),
-            Box::new(retirement(&arms.0, shared, isa, solver)),
-            Box::new(retirement(&arms.1, shared, isa, solver)),
-        )
-        .eval(),
-        Val::SymbolicCtor(tag, choices) => {
-            choices.keys().filter(|&&name| accepts(name)).fold(Exp::Bool(false), |other, name| {
-                Exp::Or(Box::new(other), Box::new(Exp::Eq(Box::new(Exp::Var(*tag)), Box::new(name.to_smt())))).eval()
-            })
+    let mut pending = vec![(result, false)];
+    let mut values = Vec::new();
+    while let Some((value, finish)) = pending.pop() {
+        if program_control::stopping() {
+            return Err(ExecError::ProgramStopped);
         }
-        _ => Exp::Bool(false),
+        let condition = match value {
+            Val::Unit => Exp::Bool(true),
+            Val::Bool(b) => Exp::Bool(*b),
+            Val::Symbolic(s) if solver.is_bool(*s) => Exp::Var(*s),
+            Val::Ctor(name, _) => Exp::Bool(accepts(*name)),
+            Val::Guarded(_, arms) if !finish => {
+                pending.extend([(value, true), (&arms.1, false), (&arms.0, false)]);
+                continue;
+            }
+            Val::Guarded(g, _) => {
+                let no = values.pop().unwrap();
+                let yes = values.pop().unwrap();
+                let condition = Exp::Ite(Box::new(Exp::Var(*g)), Box::new(yes), Box::new(no)).eval();
+                match condition {
+                    Exp::Bool(_) | Exp::Var(_) => condition,
+                    _ => Exp::Var(solver.define_const(condition, SourceLoc::unknown())),
+                }
+            }
+            Val::SymbolicCtor(tag, choices) => {
+                let mut any = Exp::Bool(false);
+                for name in choices.keys() {
+                    if program_control::stopping() {
+                        return Err(ExecError::ProgramStopped);
+                    }
+                    if accepts(*name) {
+                        any = Exp::Or(
+                            Box::new(any),
+                            Box::new(Exp::Eq(Box::new(Exp::Var(*tag)), Box::new(name.to_smt()))),
+                        );
+                    }
+                }
+                any.eval()
+            }
+            _ => Exp::Bool(false),
+        };
+        values.push(condition);
     }
+    Ok(values.pop().unwrap())
 }
 
 impl<B: BV> ShadowCatalog<B> {
@@ -66,13 +97,18 @@ impl<B: BV> ShadowCatalog<B> {
         let indices = self.by_clause.get(clause).map(Vec::as_slice).unwrap_or_default();
         let mut unknown = (!view.complete_at(pc, pc_name)).then_some(UnknownReason::IncompleteCoverage);
         let mut checked_lengths = BTreeSet::new();
-        for (attempt, &index) in indices.iter().filter(|&&i| self.signatures[i].can_retire).enumerate() {
+        let mut attempt = 0;
+        for &index in indices {
             if program_control::stopping() {
                 return CancelledOrError(CertifyFatal::Stopped);
+            }
+            if !self.signatures[index].can_retire {
+                continue;
             }
             if budget.is_some_and(|n| attempt >= n) {
                 return BudgetExhausted { had_unknown: unknown.is_some() };
             }
+            attempt += 1;
             let path = &view.paths[index];
             if matches!(path.coverage.position,PathPositionSemantics::Fixed{pc:old} if old!=pc)
                 || matches!(path.path.pre.get(pc_name),Some(Val::Bits(v)) if v.lower_u64()!=pc)
@@ -115,13 +151,16 @@ impl<B: BV> ShadowCatalog<B> {
             }
             let candidate = ctx.with_solver(&path.checkpoint, |solver| -> Result<Option<Sample>, ExecError> {
                 let p = &path.path;
-                let retire = retirement(&p.result, shared, isa, solver);
+                let retire = retirement(&p.result, shared, isa, solver)?;
                 solver.assert(retire);
                 for (reg, address) in [(&p.pre[pc_name], pc), (&p.pre[next_name], next), (&p.post[next_name], next)] {
                     let condition = equal(reg, &u64_to_json_bits(address, width), shared, solver)?;
                     solver.assert(condition);
                 }
                 for (name, value) in &anchor.pre_registers {
+                    if program_control::stopping() {
+                        return Err(ExecError::ProgramStopped);
+                    }
                     if matches!(name.as_str(), "$encoding" | "$instruction") || isa.is_program_counter_register(name) {
                         continue;
                     }
@@ -148,6 +187,9 @@ impl<B: BV> ShadowCatalog<B> {
                 sample.clause_id = path.clause_id.clone();
                 // 前导未定义的后继输入来自整链初态。写后读不反向约束原值。
                 for (name, value) in &anchor.pre_registers {
+                    if program_control::stopping() {
+                        return Err(ExecError::ProgramStopped);
+                    }
                     if !matches!(name.as_str(), "$encoding" | "$instruction")
                         && !sample.checks.written_registers.contains(name)
                         && !isa.is_program_counter_register(name)
@@ -155,20 +197,30 @@ impl<B: BV> ShadowCatalog<B> {
                         sample.pre_registers.entry(name.clone()).or_insert_with(|| value.clone());
                     }
                 }
+                let mut pre = sample.pre_memory.into_iter().map(|c| (c.address, c)).collect::<BTreeMap<_, _>>();
                 for cell in &anchor.pre_memory {
-                    if !sample.pre_memory.iter().any(|c| c.address == cell.address) {
-                        sample.pre_memory.push(cell.clone());
+                    if program_control::stopping() {
+                        return Err(ExecError::ProgramStopped);
                     }
+                    pre.entry(cell.address).or_insert_with(|| cell.clone());
                 }
-                sample.pre_memory.sort_by_key(|c| c.address);
+                sample.pre_memory = pre.into_values().collect();
                 for (&a, &tag) in &anchor.pre_tags {
+                    if program_control::stopping() {
+                        return Err(ExecError::ProgramStopped);
+                    }
                     if !sample.post_tags.contains_key(&a) {
                         sample.pre_tags.entry(a).or_insert(tag);
                     }
                 }
                 sample.checks.written_memory.extend(&anchor.checks.written_memory);
                 let mut post = sample.post_memory.into_iter().map(|c| (c.address, c)).collect::<BTreeMap<_, _>>();
-                post.extend(anchor.post_memory.iter().map(|c| (c.address, c.clone())));
+                for cell in &anchor.post_memory {
+                    if program_control::stopping() {
+                        return Err(ExecError::ProgramStopped);
+                    }
+                    post.insert(cell.address, cell.clone());
+                }
                 sample.post_memory = post.into_values().collect();
                 sample.shadow = Some(ShadowSpec {
                     topology: "chained_sequence".into(),
@@ -197,7 +249,8 @@ impl<B: BV> ShadowCatalog<B> {
                         || anchor.pre_registers.iter().any(|(name, value)| {
                             !matches!(name.as_str(), "$encoding" | "$instruction")
                                 && !isa.is_program_counter_register(name)
-                                && proof.steps[1].pre_registers.get(name) != Some(value)
+                                && (proof.steps[0].checks.nondeterministic_registers.contains(name)
+                                    || proof.steps[1].pre_registers.get(name) != Some(value))
                         })
                     {
                         unknown = Some(UnknownReason::StateConflict);
@@ -221,5 +274,31 @@ impl<B: BV> ShadowCatalog<B> {
             }
         }
         unknown.map_or(ProvenUnsat, Unknown)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn 深层带守卫的退休判定保持分支语义() {
+    use isla_lib::{
+        ir::Symtab,
+        smt::{Config, Context},
+    };
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let g = solver.declare_const(Ty::Bool, info);
+    let mut result = Val::Unit;
+    for _ in 0..4096 {
+        result = Val::Guarded(g, Box::new((result, Val::Bool(false))));
+    }
+    assert!(val_can_retire(&result, &|_| unreachable!(), &isa));
+    let condition = retirement(&result, &shared, &isa, &mut solver).unwrap();
+    assert_eq!(solver.check_sat_with(&Exp::Neq(Box::new(condition), Box::new(Exp::Var(g))), info), SmtResult::Unsat);
+    while let Val::Guarded(_, pair) = result {
+        result = pair.0;
     }
 }
