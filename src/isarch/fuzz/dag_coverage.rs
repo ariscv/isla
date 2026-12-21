@@ -329,12 +329,16 @@ pub struct DagCovTimeseriesPoint {
 }
 
 /// 在线独立轻量计时线程采样器（`Condvar::wait_timeout` + 干净退出信号）。
+///
+/// 隐式退出契约（`Drop`）：若调用方未显式调用 `finish()` 即提前返回或释放采样器，
+/// `Drop` 必须同样发送退出信号、立即唤醒计时线程、刷出终帧并 `join` 回收线程，
+/// 确保释放完成后不再触发任何 `snapshot_fn` 回调。
 pub struct DagCovTimeseriesSampler {
     _private: (),
 }
 
 impl DagCovTimeseriesSampler {
-    /// 启动独立计时线程并立即同步写出 `t=0` 首帧。
+    /// 启动独立计时线程并立即同步写出 `t=0` 首帧（`elapsed_sec == 0.0`）。
     /// `interval` 必须大于 0，否则返回 `Err`。
     pub fn start<F>(_output_path: PathBuf, _interval: Duration, _snapshot_fn: F) -> Result<Self, String>
     where
@@ -349,6 +353,12 @@ impl DagCovTimeseriesSampler {
     }
 }
 
+impl Drop for DagCovTimeseriesSampler {
+    fn drop(&mut self) {
+        // Stage 3: 若尚未 finish，则通过 Condvar 立即唤醒后台线程、刷出终帧并 join。
+    }
+}
+
 /// 离线重放清单条目（宽松支持纯 ELF 列表与 `id [ts] elf_path` TSV）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReplayManifestEntry {
@@ -358,16 +368,19 @@ pub struct ReplayManifestEntry {
 }
 
 /// 宽松解析离线重放清单：
-/// - 忽略空行与 `#` 注释行；
-/// - 1 列：`<elf_path>` -> 自动生成确定性 1-based `id`（`"1"`, `"2"`, ...），`ts = None`；
-/// - 2 列：`<id>\t<elf_path>`（或空白分隔）-> `ts = None`；
-/// - 3 列：`<id>\t<ts>\t<elf_path>`（或空白分隔）-> `ts = Some(f64)`（校验有限非负 `f64`）；
-/// - 超过 3 列或 `ts` 非法时返回 `Err`。
+/// - 忽略空行与 `#` 注释行；空清单或纯注释清单返回 `Ok(vec![])`；
+/// - 解析优先级：若行内包含 `\t`，严格按 `\t` 分列（允许路径含空格）；否则按空白分列；
+/// - 1 列：`<elf_path>` -> 按有效条目顺序生成确定性 1-based `id`（`"1"`, `"2"`, ...），`ts = None`；
+/// - 2 列：`<id>` `<elf_path>` -> `ts = None`；
+/// - 3 列：`<id>` `<ts>` `<elf_path>` -> `ts = Some(f64)`（校验有限非负 `f64`，`0.0` 合法）；
+/// - 空 `id`、空 `elf_path`、超过 3 列或 `ts` 非法（负数/`NaN`/`inf`/非数字）时返回 `Err`。
 pub fn parse_replay_manifest(_content: &str) -> Result<Vec<ReplayManifestEntry>, String> {
     todo!("Stage 3: implement lenient replay manifest parser")
 }
 
 /// 离线逐 ELF 打标器输出的 JSONL 行。
+/// - `hit_paths`：按字符串字典序升序排序去重，格式 `"<clause_id>:<path_signature>"`；
+/// - `hit_guards`：按字符串字典序升序排序去重，格式 `"<clause_id>:<path_signature>:<record_id>:<then|else>"`。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OfflineElfTagRecord {
     pub id: String,
@@ -393,7 +406,10 @@ pub struct ReplayTimeseriesPoint {
     pub elf_count: usize,
 }
 
-/// 由排序去重后的 `hit_guards` 计算确定性 `class_hash`（顺序无关）。
+/// 由 `hit_guards` 计算确定性 `class_hash`（顺序无关、去重、返回 64 位小写十六进制 SHA-256）：
+/// - 将输入去重并按字符串字典序升序排序；
+/// - 依次喂入域分隔前缀 `b"dag-guard-arm-class-v1\0"` 及每个元素的 `(len as u64).to_le_bytes()` + UTF-8 字节；
+/// - 空集合亦返回确定性哈希且与任何非空集合不同。
 pub fn compute_guard_class_hash(_hit_guards: &[String]) -> String {
     todo!("Stage 3: implement deterministic SHA-256 class_hash over sorted deduped hit_guards")
 }
@@ -424,10 +440,13 @@ impl OfflineDagCovTagger {
     }
 }
 
-/// 当用户显式传入可选 `--interval <secs>` 时，按时间分桶聚合离线打标记录。
-/// - `interval_secs` 必须为有限正数（`> 0.0`）；
-/// - 所有记录均须携带合法非负有限 `ts`；
-/// - 即使输入记录 `ts` 乱序，仍按 `ts` 升序对 `hit_guards` 求单调累积并集。
+/// 当用户显式传入可选 `--interval <secs>` 时，按时间分桶聚合离线打标记录：
+/// - `interval_secs` 必须为有限正数（`> 0.0`），否则返回 `Err`；
+/// - 空记录列表返回 `Ok(vec![])`；
+/// - 所有记录均须携带合法非负有限 `ts`，否则返回 `Err`；
+/// - 桶区间采用左闭右开 `[k * I, (k + 1) * I)`（`k = floor(ts / I)`，输出 `elapsed_sec = (k + 1) * I`）；
+/// - 即使输入 `ts` 乱序，仍按 `ts` 升序对 `hit_guards` 求单调累积并集，且连续输出中间空桶（沿用累积值）；
+/// - `total_guards == 0` 时 `ratio` 安全为 `0.0`、`fraction` 为 `"0/0"`。
 pub fn aggregate_replay_timeseries(
     _records: &[OfflineElfTagRecord],
     _interval_secs: f64,

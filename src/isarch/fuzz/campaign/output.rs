@@ -1335,8 +1335,11 @@ fn dag_coverage_resume_and_import_never_lights_incomplete_difftest_and_restores_
         assert_eq!(report.total_guards(), 4);
         assert_eq!(report.fraction(), "3/4");
         assert_eq!(report.percentage(), 75.0);
-        // 确认 id_incomplete 确实未被点亮（手动点亮应返回 Some(1)）
+        // 逐项确认 3 个合法观测均已点亮（返回 Some(0)），且 id_incomplete 未点亮（返回 Some(1)）。
         let mut check = resumed.dag_coverage;
+        assert_eq!(check.record_class(&DagClassKey::from_class_identity(&id_seed)), Some(0));
+        assert_eq!(check.record_class(&DagClassKey::from_class_identity(&id_completed)), Some(0));
+        assert_eq!(check.record_class(&DagClassKey::from_class_identity(&id_legacy_model)), Some(0));
         assert_eq!(check.record_class(&DagClassKey::from_class_identity(&id_incomplete)), Some(1));
     }
 
@@ -1363,6 +1366,11 @@ fn dag_coverage_resume_and_import_never_lights_incomplete_difftest_and_restores_
         assert_eq!(report.total_guards(), 4);
         assert_eq!(report.fraction(), "3/4");
         assert_eq!(report.percentage(), 75.0);
+        let mut check = imported.dag_coverage;
+        assert_eq!(check.record_class(&DagClassKey::from_class_identity(&id_seed)), Some(0));
+        assert_eq!(check.record_class(&DagClassKey::from_class_identity(&id_completed)), Some(0));
+        assert_eq!(check.record_class(&DagClassKey::from_class_identity(&id_legacy_model)), Some(0));
+        assert_eq!(check.record_class(&DagClassKey::from_class_identity(&id_incomplete)), Some(1));
     }
 
     let _ = std::fs::remove_dir_all(&tmp_base);
