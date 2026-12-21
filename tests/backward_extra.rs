@@ -276,3 +276,28 @@ fn 历史空子句不能证明完整覆盖() {
         }
     }
 }
+
+#[test]
+fn 顺序地址见证不能证明非确定的下一地址唯一() {
+    use isla_lib::smt::smtlib::{bits64, Exp, Ty};
+    let mut dag = Dag::new();
+    dag.add(vec![dag.path("P", 101, P, |s, p| {
+        let jump = s.declare_const(Ty::Bool, loc());
+        let next = s.define_const(
+            Exp::Ite(Box::new(Exp::Var(jump)), Box::new(bits64(PC + 16, 64)), Box::new(bits64(PC + 4, 64))),
+            loc(),
+        );
+        put(p, "nextPC", Val::Symbolic(next));
+    })]);
+    dag.add(vec![dag.path("Q", 201, Q, |_, _| {})]);
+    let mut query = dag.query();
+    let Ok(CertifyOutcome::Accepted(row)) = query.certify(&sample("P", 101, P), Classification::Certified) else {
+        panic!("单步应允许非确定后态")
+    };
+    assert_eq!(row.sample.post_registers["nextPC"], bits(PC + 4));
+    assert!(row.sample.checks.nondeterministic_registers.contains("nextPC"));
+    assert!(matches!(
+        query.certify(&chain(1), Classification::Certified),
+        Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch))
+    ));
+}

@@ -327,17 +327,18 @@ fn apply_pc_translation(sample: &mut Sample, pc_name: &str, next_name: &str, mod
 
 fn sample_step_sequential_next(
     sample: &Sample,
-    pc_name: &str,
     next_name: &str,
     step_pc: u64,
     insn_len: u64,
     pc_width: u32,
     isa: &dyn Isa,
 ) -> Option<u64> {
-    if sample.terminal != Terminal::Normal || !result_is_retire(&sample.result, isa) {
+    if sample.terminal != Terminal::Normal
+        || !result_is_retire(&sample.result, isa)
+        || sample.checks.nondeterministic_registers.contains(next_name)
+    {
         return None;
     }
-    let _ = pc_name;
     let (post_next, w) = json_bits_u64(sample.post_registers.get(next_name)?)?;
     if w != pc_width {
         return None;
@@ -389,14 +390,7 @@ impl ChainState {
         let existing_suffix = parent.shadow.as_ref().map(|s| s.chained_suffix.clone()).unwrap_or_default();
         let existing_len: u64 = main_bytes.len() as u64 + existing_suffix.iter().map(|b| b.len() as u64).sum::<u64>();
         // 只有当前末态顺序退休（未 trap、未跳转）时才允许继续前向追加指令。
-        if parent.terminal != Terminal::Normal || !result_is_retire(&parent.result, isa) {
-            return None;
-        }
-        let (post_next, post_w) = json_bits_u64(parent.post_registers.get(next_name)?)?;
-        let current_pc = start_pc.checked_add(existing_len)?;
-        if post_w != pc_width || post_next != current_pc {
-            return None;
-        }
+        let current_pc = sample_step_sequential_next(parent, next_name, start_pc, existing_len, pc_width, isa)?;
 
         let mut initial_mem = BTreeMap::new();
         let mut current_mem = BTreeMap::new();
@@ -1017,7 +1011,6 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
         if index + 1 < spec.chained_suffix.len()
             && sample_step_sequential_next(
                 &sample,
-                pc_name,
                 next_name,
                 state.current_pc,
                 bytes.len() as u64,
@@ -1331,15 +1324,9 @@ impl<B: BV> ShadowCatalog<B> {
                         step_done = true;
 
                         // 判断是否顺序退休：若发生 trap 或重定向，自然收口。
-                        if let Some(next_pc) = sample_step_sequential_next(
-                            &step_sample,
-                            pc_name,
-                            next_name,
-                            step_pc,
-                            step_len,
-                            state.pc_width,
-                            isa,
-                        ) {
+                        if let Some(next_pc) =
+                            sample_step_sequential_next(&step_sample, next_name, step_pc, step_len, state.pc_width, isa)
+                        {
                             state.current_pc = next_pc;
                         } else {
                             if step_sample.terminal != Terminal::Normal || !result_is_retire(&step_sample.result, isa) {
