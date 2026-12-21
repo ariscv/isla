@@ -535,11 +535,34 @@ impl Options {
                     if let Some(p) = &cfg.rules.known_bugs_path {
                         protected.push(p.clone());
                     }
+                    if let Some(obs) = cfg.runner_config.get("observer").and_then(toml::Value::as_str) {
+                        protected.push(cfg.asset_dir.join(obs));
+                    }
+                    if let Some(toolchains) = cfg.architecture.get("toolchain").and_then(toml::Value::as_array) {
+                        for tc in toolchains {
+                            for key in ["assembler", "linker", "nm", "objdump", "gcc", "compiler"] {
+                                if let Some(cmd) = tc.get(key).and_then(toml::Value::as_str) {
+                                    if let Some(bin) = cmd.split_whitespace().next() {
+                                        let bin_path = Path::new(bin);
+                                        protected.push(bin_path.to_path_buf());
+                                        protected
+                                            .extend(super::replay_dag_cov::resolve_all_executables_in_path(bin_path));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(p) = option("testcase-compiler") {
+                    protected.extend(super::replay_dag_cov::resolve_all_executables_in_path(Path::new(&p)));
                 }
                 if matches.opt_defined("path-cache-read") {
                     for raw in matches.opt_strs("path-cache-read") {
                         super::replay_dag_cov::collect_cache_protected_paths(Path::new(&raw), &mut protected);
                     }
+                }
+                if let Some(raw) = option("path-cache-write") {
+                    super::replay_dag_cov::collect_cache_protected_paths(Path::new(&raw), &mut protected);
                 }
                 protected
             },

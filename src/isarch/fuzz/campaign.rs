@@ -1828,6 +1828,7 @@ fn validate_dag_cov_output_path(options: &Options, dag_cov_output: &Path) -> Res
         "judge-batches.json",
         "done.json",
         "samples.manifest.json",
+        "difftest",
     ];
     let mut dirs_to_protect: Vec<&Path> = vec![options.output.as_path()];
     if let Some(corpus_dir) = options.corpus.as_deref().and_then(Path::parent) {
@@ -1845,7 +1846,7 @@ fn validate_dag_cov_output_path(options: &Options, dag_cov_output: &Path) -> Res
                     || super::replay_dag_cov::paths_collide(cand, &tmp_reserved)
             }) {
                 return Err(format!(
-                    "--fuzz-dag-cov-output（{}）或其父目录不得与 campaign 保留文件或其临时文件 {} 冲突",
+                    "--fuzz-dag-cov-output（{}）或其父目录不得与 campaign 保留文件/目录或其临时文件 {} 冲突",
                     dag_cov_output.display(),
                     reserved.display()
                 ));
@@ -1859,9 +1860,9 @@ fn validate_dag_cov_output_path(options: &Options, dag_cov_output: &Path) -> Res
         ("--fuzz-control-file", options.fuzz_control_file.as_deref()),
     ] {
         if let Some(p) = input_path {
-            if super::replay_dag_cov::paths_collide(dag_cov_output, p) {
+            if candidate_ancestors.iter().any(|cand| super::replay_dag_cov::paths_collide(cand, p)) {
                 return Err(format!(
-                    "--fuzz-dag-cov-output（{}）不得与输入文件 {label}（{}）冲突",
+                    "--fuzz-dag-cov-output（{}）或其父目录不得与输入文件 {label}（{}）冲突",
                     dag_cov_output.display(),
                     p.display()
                 ));
@@ -1869,9 +1870,9 @@ fn validate_dag_cov_output_path(options: &Options, dag_cov_output: &Path) -> Res
         }
     }
     for protected in &options.dag_cov_protected_paths {
-        if super::replay_dag_cov::paths_collide(dag_cov_output, protected) {
+        if candidate_ancestors.iter().any(|cand| super::replay_dag_cov::paths_collide(cand, protected)) {
             return Err(format!(
-                "--fuzz-dag-cov-output（{}）不得与受保护的输入路径 {} 冲突",
+                "--fuzz-dag-cov-output（{}）或其父目录不得与受保护的输入/缓存路径 {} 冲突",
                 dag_cov_output.display(),
                 protected.display()
             ));
@@ -2239,6 +2240,14 @@ pub(super) fn run_with_chain_classes<B: BV>(
     } else {
         prepared_capacity(workers, producer_threads)
     };
+    // 先完成在线采样输出路径的目录准备与二次碰撞校验，避免文件校验消耗 campaign 执行预算或导致 t=0 核时漂移。
+    let dag_cov_out_opt = if options.dag_cov_enabled {
+        let dag_cov_out = options.dag_cov_output_path();
+        prepare_and_validate_dag_cov_output_path(options, &dag_cov_out)?;
+        Some(dag_cov_out)
+    } else {
+        None
+    };
     // Start the campaign timer right before the producer/consumer fuzzing loop so every arm
     // receives its full `--fuzz-time-limit` budget regardless of ShadowCatalog/corpus startup.
     let started = Instant::now();
@@ -2250,9 +2259,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
     let dag_cov_live = options
         .dag_cov_enabled
         .then(|| Arc::new(Mutex::new((state.dag_coverage.report(), state.progress.completed as u64))));
-    let dag_cov_sampler = if let Some(live) = &dag_cov_live {
-        let dag_cov_out = options.dag_cov_output_path();
-        prepare_and_validate_dag_cov_output_path(options, &dag_cov_out)?;
+    let dag_cov_sampler = if let (Some(live), Some(dag_cov_out)) = (&dag_cov_live, dag_cov_out_opt) {
         writer.attach_dag_cov_live(Arc::clone(live));
         let static_active_cores = options
             .fuzz_core_budget
@@ -2260,9 +2267,10 @@ pub(super) fn run_with_chain_classes<B: BV>(
             .max(1) as f64;
         let balancer_for_sampler = auto_balancer.clone();
         let live_reader = Arc::clone(live);
-        let sampler = super::dag_coverage::DagCovTimeseriesSampler::start(
+        let sampler = super::dag_coverage::DagCovTimeseriesSampler::start_with_origin(
             dag_cov_out,
             Duration::from_secs(options.dag_cov_interval_secs),
+            started,
             move || {
                 let (report, samples) = live_reader.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let core_hours = balancer_for_sampler.as_ref().map_or_else(

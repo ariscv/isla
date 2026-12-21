@@ -2410,6 +2410,10 @@ fn stream_spike_and_evaluate<B: BV>(
                     if !pending.is_empty() && step_count < config.max_steps_per_elf {
                         let line = String::from_utf8_lossy(&pending);
                         process_line(line.trim_end_matches('\r'), &mut step_count);
+                        if step_count >= config.max_steps_per_elf {
+                            stopped_by_limit = true;
+                            kill_process_group(&mut child);
+                        }
                     }
                     break;
                 }
@@ -2645,12 +2649,9 @@ pub fn collect_cache_protected_paths(root: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// 保护 TOML 配置文件及其通过 `includes = [...]` 递归引用的所有基础配置文件（沿用配置加载器的每链判环语义，按声明文件目录解析相对路径）。
+/// 保护 TOML 配置文件及其通过 `includes = [...]` 递归引用的所有基础配置文件（沿用配置加载器的每链判环语义，按声明文件目录解析相对路径，无人工深度截断）。
 pub fn collect_toml_with_includes(path: &Path, out: &mut Vec<PathBuf>) {
-    fn rec(cur: &Path, active_chain: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>, depth: usize) {
-        if depth > 64 {
-            return;
-        }
+    fn rec(cur: &Path, active_chain: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>) {
         let canon = cur.canonicalize().unwrap_or_else(|_| cur.to_path_buf());
         if !active_chain.insert(canon.clone()) {
             return;
@@ -2665,7 +2666,7 @@ pub fn collect_toml_with_includes(path: &Path, out: &mut Vec<PathBuf>) {
                             let inc_path = Path::new(rel);
                             let resolved =
                                 if inc_path.is_absolute() { inc_path.to_path_buf() } else { base_dir.join(inc_path) };
-                            rec(&resolved, active_chain, out, depth + 1);
+                            rec(&resolved, active_chain, out);
                         }
                     }
                 }
@@ -2674,10 +2675,10 @@ pub fn collect_toml_with_includes(path: &Path, out: &mut Vec<PathBuf>) {
         active_chain.remove(&canon);
     }
     let mut active_chain = HashSet::new();
-    rec(path, &mut active_chain, out, 0);
+    rec(path, &mut active_chain, out);
 }
 
-fn resolve_all_executables_in_path(bin: &Path) -> Vec<PathBuf> {
+pub(crate) fn resolve_all_executables_in_path(bin: &Path) -> Vec<PathBuf> {
     if bin.components().count() > 1 {
         return vec![bin.to_path_buf()];
     }

@@ -623,10 +623,22 @@ impl DagCovTimeseriesSampler {
     where
         F: Fn() -> DagCovLiveSnapshot + Send + 'static,
     {
+        Self::start_with_origin(output_path, interval, Instant::now(), snapshot_fn)
+    }
+
+    /// 使用调用方指定的统一计时起点 `started` 启动独立计时线程并同步写出 `t=0` 首帧（`elapsed_sec == 0.0`、`core_hours == 0.0`）。
+    pub(crate) fn start_with_origin<F>(
+        output_path: PathBuf,
+        interval: Duration,
+        started: Instant,
+        snapshot_fn: F,
+    ) -> Result<Self, String>
+    where
+        F: Fn() -> DagCovLiveSnapshot + Send + 'static,
+    {
         if interval.is_zero() {
             return Err("DAG 覆盖率采样间隔必须大于 0".into());
         }
-        let started = Instant::now();
         let first_tick = started
             .checked_add(interval)
             .ok_or_else(|| format!("DAG 覆盖率采样间隔过大（{interval:?}），超出时钟可表示范围"))?;
@@ -642,7 +654,9 @@ impl DagCovTimeseriesSampler {
             .open(&output_path)
             .map_err(|e| format!("打开 DAG 覆盖率输出文件 {} 失败：{e}", output_path.display()))?;
 
-        let initial = DagCovTimeseriesPoint::from_snapshot(snapshot_fn(), 0.0);
+        let mut init_snap = snapshot_fn();
+        init_snap.core_hours = 0.0;
+        let initial = DagCovTimeseriesPoint::from_snapshot(init_snap, 0.0);
         write_timeseries_point(&mut file, &initial)?;
 
         let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
