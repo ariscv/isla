@@ -115,6 +115,8 @@ pub enum SpikeCommit {
     Csr(String, u64),
     MemRead(u64),
     MemWrite(u64, u64, usize),
+    /// 超过 64 位宽的内存写入（如 128/256 位向量写），按小端字节序列保存。
+    MemWriteWide(u64, Vec<u8>),
 }
 
 /// 单行 Spike commitlog 指令条目。
@@ -208,10 +210,30 @@ pub fn parse_spike_commit_line(line: &str) -> Option<SpikeCommitLine> {
         if tok == "mem" {
             if let Some(addr) = rest.get(i + 1).and_then(|v| parse_hex_u64(v)) {
                 if let Some(val_tok) = rest.get(i + 2) {
-                    if let Some(val) = parse_hex_u64(val_tok) {
-                        let hex_digits = val_tok.trim_start_matches("0x").trim_start_matches("0X").len();
-                        let byte_len = (hex_digits / 2).clamp(1, 8);
-                        commits.push(SpikeCommit::MemWrite(addr, val, byte_len));
+                    if let Some(hex) = val_tok.strip_prefix("0x").or_else(|| val_tok.strip_prefix("0X")) {
+                        if let Some(val) = parse_hex_u64(val_tok) {
+                            let byte_len = (hex.len() / 2).clamp(1, 8);
+                            commits.push(SpikeCommit::MemWrite(addr, val, byte_len));
+                            i += 3;
+                            continue;
+                        }
+                        // 超宽十六进制内存写（如 >16 位十六进制数字）：按小端字节序列精确解析，绝不误判为 MemRead。
+                        if !hex.is_empty() && hex.len() <= 512 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            let padded = if hex.len() % 2 == 1 { format!("0{hex}") } else { hex.to_owned() };
+                            let mut le_bytes = Vec::with_capacity(padded.len() / 2);
+                            let mut pos = padded.len();
+                            while pos >= 2 {
+                                pos -= 2;
+                                if let Ok(byte) = u8::from_str_radix(&padded[pos..pos + 2], 16) {
+                                    le_bytes.push(byte);
+                                }
+                            }
+                            commits.push(SpikeCommit::MemWriteWide(addr, le_bytes));
+                            i += 3;
+                            continue;
+                        }
+                        // 非法 `0x...` 写值 token：记入 unparsed_commits，不回退为 MemRead。
+                        unparsed_commits += 1;
                         i += 3;
                         continue;
                     }
@@ -640,6 +662,11 @@ impl SpikeRollingState {
                 SpikeCommit::MemWrite(addr, val, byte_len) => {
                     for b in 0..*byte_len {
                         self.memory.insert(addr.wrapping_add(b as u64), ((val >> (b * 8)) & 0xff) as u8);
+                    }
+                }
+                SpikeCommit::MemWriteWide(addr, bytes) => {
+                    for (b, &byte) in bytes.iter().enumerate() {
+                        self.memory.insert(addr.wrapping_add(b as u64), byte);
                     }
                 }
             }
@@ -2269,7 +2296,7 @@ fn bind_exp_from_bits(
                         let lw = exp_width(lo, defs, sym_lengths, 0);
                         let hw = exp_width(hi, defs, sym_lengths, 0);
                         if let (Some(hw), Some(lw)) = (hw, lw) {
-                            if hw + lw == width {
+                            if hw.checked_add(lw) == Some(width) {
                                 stack.push(Task::Enter(hi, value >> lw, hw));
                                 stack.push(Task::Enter(lo, value & mask_u64(lw), lw));
                             }
@@ -2973,22 +3000,18 @@ impl<B: BV> CompiledResidentPath<B> {
             if name == "$encoding" || name == "$instruction" {
                 continue;
             }
+            static UNKNOWN_INPUT_VAL: ConcreteInputVal = ConcreteInputVal::Unknown;
             let Some(observed) = step.registers.get(name) else {
-                // 未观测架构寄存器前态引用的自由符号：禁止被路径断言反向推断，
-                // 且其直接自由符号若被其他观测寄存器绑定同样视为未经证实的共享前态并拒绝。
+                // 未观测架构寄存器前态：与显式 `Unknown` 对齐——
+                // 全部底层自由符号均禁止被路径断言反向推断；`Guarded` 交由守卫解析按 `Unknown` 校验；
+                // `Symbolic`/`MixedBits` 的全部自由依赖符号记入 `unknown_direct_syms` 阻断其他观测寄存器共享绑定。
                 let leaf_unobs = unwrap_single_field_struct(val);
-                self.collect_free_deps_from_val(leaf_unobs, &mut forbidden_free_syms);
+                let mut deps = HashSet::new();
+                self.collect_free_deps_from_val(leaf_unobs, &mut deps);
+                forbidden_free_syms.extend(deps.iter().copied());
                 match leaf_unobs {
-                    Val::Symbolic(sym) if !self.defs.contains_key(sym) => unknown_direct_syms.push(*sym),
-                    Val::MixedBits(segments) => {
-                        for seg in segments {
-                            if let BitsSegment::Symbolic(sym) = seg {
-                                if !self.defs.contains_key(sym) {
-                                    unknown_direct_syms.push(*sym);
-                                }
-                            }
-                        }
-                    }
+                    Val::Guarded(..) => guarded_pre_checks.push((leaf_unobs, &UNKNOWN_INPUT_VAL)),
+                    Val::Symbolic(_) | Val::MixedBits(_) => unknown_direct_syms.extend(deps),
                     _ => {}
                 }
                 continue;
@@ -3994,7 +4017,10 @@ impl<B: BV> CompiledResidentPath<B> {
                                     }
                                 }
                             };
-                            total_w += w;
+                            let Some(next_total) = total_w.checked_add(w) else {
+                                return Ok(false);
+                            };
+                            total_w = next_total;
                             seg_widths.push(w);
                         }
                         if total_w > *width {
@@ -4045,7 +4071,10 @@ impl<B: BV> CompiledResidentPath<B> {
                                     }
                                 }
                             };
-                            total_w += seg_w;
+                            let Some(next_total) = total_w.checked_add(seg_w) else {
+                                return Ok(false);
+                            };
+                            total_w = next_total;
                             seg_widths.push(seg_w);
                         }
                         if total_w > *width {
@@ -6463,5 +6492,87 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         let max_oob = Exp::Extract(0, 0, Box::new(Exp::Extract(u32::MAX, 0, Box::new(bits64(0xaa, 8)))));
         let mut eval_max_oob = ConcreteEvaluator::new(&defs_empty, HashMap::new());
         assert_eq!(eval_max_oob.eval_exp(&max_oob), ConcreteEvalResult::Unsupported("oob_extract"));
+
+        // 15. r30 回归：未观测寄存器经 DefineConst 派生别名或 Guarded 分支与已观测寄存器共享符号均须拒绝；
+        // 超宽 128 位内存写 `mem 0x1000 0x0000...0001` 精确解析为 MemWriteWide 并更新滚动内存（不误判为 MemRead）。
+        let mut s_shared = Solver::<B64>::new(&context);
+        let sh_s = s_shared.declare_const(Ty::BitVec(64), loc);
+        let sh_d = s_shared.define_const(Exp::Var(sh_s), loc);
+        let sh_g = s_shared.define_const(Exp::Bool(true), loc);
+        let res_sh_def = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "UNOBS_SHARED_DEF".into(),
+            signature: 110,
+            checkpoint: checkpoint(&mut s_shared),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0000_0013, 32))),
+                    ("x1".into(), Val::Symbolic(sh_s)),
+                    ("mstatus".into(), Val::Symbolic(sh_d)),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_sh_def = CompiledResidentPath::from_resident(&res_sh_def, None, true);
+        let step_x1_only = ConcreteStepInput {
+            encoding: 0x0000_0013,
+            width: 32,
+            registers: BTreeMap::from([("x1".into(), ConcreteInputVal::Bits { value: 5, width: 64 })]),
+            relocatable_regs: BTreeSet::new(),
+            memory: &empty_mem,
+        };
+        assert_eq!(
+            c_sh_def.evaluate_step(&step_x1_only),
+            Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"))
+        );
+
+        let res_sh_guard = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "UNOBS_SHARED_GUARD".into(),
+            signature: 111,
+            checkpoint: checkpoint(&mut s_shared),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0000_0013, 32))),
+                    ("x1".into(), Val::Symbolic(sh_s)),
+                    ("mstatus".into(), Val::Guarded(sh_g, Box::new((Val::Symbolic(sh_s), Val::Poison)))),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_sh_guard = CompiledResidentPath::from_resident(&res_sh_guard, None, true);
+        assert_eq!(
+            c_sh_guard.evaluate_step(&step_x1_only),
+            Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"))
+        );
+
+        let wide_line = parse_spike_commit_line(
+            "core   0: 3 0x0000000080000000 (0x00000027) mem 0x1000 0x00000000000000000000000000000001",
+        )
+        .unwrap();
+        assert_eq!(wide_line.unparsed_commits, 0);
+        assert!(
+            matches!(wide_line.commits.as_slice(), [SpikeCommit::MemWriteWide(0x1000, bytes)] if bytes.len() == 16 && bytes[0] == 1 && bytes[15] == 0)
+        );
+        let mut wide_rolling = SpikeRollingState::new(64, BTreeMap::from([(0x1000u64, 0xffu8), (0x100fu64, 0xeeu8)]));
+        wide_rolling.apply_commits(&wide_line.commits);
+        assert_eq!(wide_rolling.memory.get(&0x1000), Some(&0x01));
+        assert_eq!(wide_rolling.memory.get(&0x100f), Some(&0x00));
     }
 }

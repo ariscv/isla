@@ -921,7 +921,8 @@ fn isla_main() -> i32 {
     // 先纯 CLI 解析子命令位置参数（不初始化 Z3）：仅当子命令位置 `free[0] == "replay-dag-cov"` 时走零 Z3 离线路径。
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Ok(pre_matches) = opts.parse(&raw_args) {
-        if pre_matches.free.first().map(String::as_str) == Some("replay-dag-cov") {
+        if !pre_matches.opt_present("version") && pre_matches.free.first().map(String::as_str) == Some("replay-dag-cov")
+        {
             OFFLINE_NO_Z3_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
             if let Err(error) = parse_subcommand(&pre_matches) {
                 eprintln!("Error: {error}");
