@@ -2242,30 +2242,80 @@ pub fn load<B: BV>(
     load_inner(dir, encoding, crosscheck, Some((shared, Some(clause))), stages, false, read_manifest(dir))
 }
 
-/// 离线零 Z3 加载全部缓存目录的路径与符号表，并把只读引用交给回调（专供 `replay-dag-cov` 使用，绝不初始化 Z3）。
+/// 离线零 Z3 加载全部缓存目录的路径与符号表，校验多缓存跨目录一致性，并把只读引用交给回调（专供 `replay-dag-cov` 使用，绝不初始化 Z3）。
 pub fn with_offline_replay_cache<B: BV, R>(
     dirs: &[PathBuf],
     encoding: Encoding,
     crosscheck: bool,
     stages: &Stages,
-    f: impl FnOnce(&[ResidentPath<B>], &SharedState<'_, B>) -> Result<R, String>,
+    f: impl FnOnce(&[ResidentPath<B>], &SharedState<'_, B>, u32) -> Result<R, String>,
 ) -> Result<R, String> {
     if dirs.is_empty() {
         return Err("路径缓存目录为空，无法执行 replay-dag-cov".into());
     }
     let mut resident_paths = Vec::new();
-    let mut first_manifest = None;
+    let mut first_manifest: Option<Manifest<B>> = None;
+    let mut first_names_json: Option<String> = None;
+    let mut first_pre_state_json: Option<String> = None;
+    let mut layouts: Vec<(String, Option<ManifestMemoryLayout>)> = Vec::with_capacity(dirs.len());
+
     for dir in dirs {
         let raw = read_manifest(dir);
         let loaded = load_inner::<B>(dir, encoding, crosscheck, None, stages, true, raw);
-        resident_paths.extend(loaded.paths);
-        if first_manifest.is_none() {
+        let names_json = serde_json::to_string(&loaded.manifest.names)
+            .map_err(|e| format!("序列化缓存 {} 的符号环境失败：{e}", dir.display()))?;
+        let pre_state_json = serde_json::to_string(&loaded.manifest.pre_state)
+            .map_err(|e| format!("序列化缓存 {} 的前态环境失败：{e}", dir.display()))?;
+        layouts.push((dir.display().to_string(), loaded.manifest.memory_layout.clone()));
+
+        if let Some(first) = &first_manifest {
+            if loaded.manifest.bit_width != first.bit_width {
+                return Err(format!(
+                    "多缓存位宽不一致：{} 为 {}，首个缓存为 {}",
+                    dir.display(),
+                    loaded.manifest.bit_width,
+                    first.bit_width
+                ));
+            }
+            if first_names_json.as_deref() != Some(names_json.as_str()) {
+                return Err(format!("多缓存符号/枚举环境不一致：{} 与首个缓存不匹配", dir.display()));
+            }
+            if first_pre_state_json.as_deref() != Some(pre_state_json.as_str()) {
+                return Err(format!("多缓存前态环境不一致：{} 与首个缓存不匹配", dir.display()));
+            }
+        } else {
             first_manifest = Some(loaded.manifest);
+            first_names_json = Some(names_json);
+            first_pre_state_json = Some(pre_state_json);
+        }
+        resident_paths.extend(loaded.paths);
+    }
+
+    if layouts.len() > 1 {
+        let (first_label, first_layout) = &layouts[0];
+        for (other_label, other_layout) in &layouts[1..] {
+            validate_multi_cache_memory_layouts(
+                first_label.as_str(),
+                first_layout.as_ref(),
+                other_label.as_str(),
+                other_layout.as_ref(),
+            )?;
         }
     }
+
+    let detected_xlen = resident_paths
+        .iter()
+        .find_map(|p| {
+            p.path.pre.get("PC").or_else(|| p.path.pre.get("pc")).and_then(|v| match v {
+                isla_lib::ir::Val::Bits(bv) if bv.len() == 32 || bv.len() == 64 => Some(bv.len()),
+                _ => None,
+            })
+        })
+        .unwrap_or(64);
+
     let manifest = first_manifest.expect("非空缓存目录列表必须加载到至少一个清单");
     let shared = manifest.names.restore::<B>();
-    f(&resident_paths, &shared)
+    f(&resident_paths, &shared, detected_xlen)
 }
 
 /// 按缓存清单自身的 `clause` 字段加载已认证缓存（用于多子句合并 fuzz）。

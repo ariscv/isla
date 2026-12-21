@@ -24,9 +24,11 @@ use isla_lib::smt::{EnumMember, Event, Sym};
 use isla_lib::source_loc::SourceLoc;
 use isla_lib::zencode;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -83,6 +85,8 @@ pub struct ConcreteStepInput<'a> {
     pub encoding: u32,
     pub width: u32,
     pub registers: BTreeMap<String, ConcreteInputVal>,
+    /// 允许 PC 无关路径重定位的寄存器名集合（由架构适配层提供，核心求值器不硬编码具体寄存器名）。
+    pub relocatable_regs: BTreeSet<String>,
     pub memory: &'a BTreeMap<u64, u8>,
 }
 
@@ -225,27 +229,42 @@ pub fn parse_spike_commit_line(line: &str) -> Option<SpikeCommitLine> {
     Some(SpikeCommitLine { privilege, pc, encoding, width, commits, unparsed_commits })
 }
 
-/// 从 ELF 的 `PT_LOAD` 段加载初始内存镜像（用于具体求值访存前态）。
+/// 从 ELF 的 `PT_LOAD` 段加载初始内存镜像（校验 `p_filesz <= p_memsz`、地址不溢出与总容量上限）。
 pub fn load_elf_initial_memory(elf_path: &Path) -> Result<BTreeMap<u64, u8>, String> {
+    const MAX_ELF_LOAD_BYTES: usize = 64 * 1024 * 1024;
     let bytes = fs::read(elf_path).map_err(|e| format!("读取 ELF {} 失败：{e}", elf_path.display()))?;
     let elf = Elf::parse(&bytes).map_err(|e| format!("解析 ELF {} 失败：{e}", elf_path.display()))?;
     let mut mem = BTreeMap::new();
+    let mut total_loaded = 0usize;
     for phdr in &elf.program_headers {
         if phdr.p_type != ph::PT_LOAD {
             continue;
         }
-        let file_offset = phdr.p_offset as usize;
-        let file_size = phdr.p_filesz as usize;
-        let mem_size = phdr.p_memsz as usize;
-        let base_addr = phdr.p_vaddr;
-        if file_offset.saturating_add(file_size) > bytes.len() {
+        if phdr.p_filesz > phdr.p_memsz {
+            return Err(format!("ELF {} 的 PT_LOAD 段非法（p_filesz > p_memsz）", elf_path.display()));
+        }
+        let file_offset =
+            usize::try_from(phdr.p_offset).map_err(|_| format!("ELF {} 段偏移溢出", elf_path.display()))?;
+        let file_size =
+            usize::try_from(phdr.p_filesz).map_err(|_| format!("ELF {} 段文件长度溢出", elf_path.display()))?;
+        let mem_size =
+            usize::try_from(phdr.p_memsz).map_err(|_| format!("ELF {} 段内存长度溢出", elf_path.display()))?;
+        if file_offset.checked_add(file_size).is_none_or(|end| end > bytes.len()) {
             return Err(format!("ELF {} 的 PT_LOAD 段越界", elf_path.display()));
         }
+        total_loaded = total_loaded
+            .checked_add(mem_size)
+            .filter(|&n| n <= MAX_ELF_LOAD_BYTES)
+            .ok_or_else(|| format!("ELF {} 的 PT_LOAD 总内存超过安全上限（64 MiB）", elf_path.display()))?;
+        let base_addr = if phdr.p_paddr != 0 { phdr.p_paddr } else { phdr.p_vaddr };
+        if mem_size > 0 && base_addr.checked_add((mem_size - 1) as u64).is_none() {
+            return Err(format!("ELF {} 的 PT_LOAD 装载地址溢出", elf_path.display()));
+        }
         for (i, &b) in bytes[file_offset..file_offset + file_size].iter().enumerate() {
-            mem.insert(base_addr.wrapping_add(i as u64), b);
+            mem.insert(base_addr + (i as u64), b);
         }
         for i in file_size..mem_size {
-            mem.insert(base_addr.wrapping_add(i as u64), 0);
+            mem.insert(base_addr + (i as u64), 0);
         }
     }
     Ok(mem)
@@ -284,7 +303,14 @@ impl SpikeRollingState {
         for (name, &val) in &self.csrs {
             registers.insert(name.clone(), ConcreteInputVal::Bits { value: val, width: self.xlen });
         }
-        ConcreteStepInput { encoding: line.encoding, width: line.width, registers, memory: &self.memory }
+        let relocatable_regs = BTreeSet::from(["PC".into(), "pc".into(), "nextPC".into()]);
+        ConcreteStepInput {
+            encoding: line.encoding,
+            width: line.width,
+            registers,
+            relocatable_regs,
+            memory: &self.memory,
+        }
     }
 
     /// 原地应用单条指令的提交事件，推进到下一步前态。
@@ -509,18 +535,74 @@ enum EvalFrame<'a> {
 
 /// 纯具体常量代入求值器（零 Z3、显式堆栈迭代、记忆化缓存）：
 /// - 替换 `Exp::Var(sym)`（优先查具体输入绑定 `env`，再查 `DefineConst` 定义 `defs`）；
-/// - 完整实现 SMT-LIB 2 位向量与布尔精确语义；
-/// - 遇到浮点原语、未解释函数 `App` 或数组读写 `Select`/`Store` 时显式返回 `Unsupported`，绝不静默猜值。
+/// - 完整实现 SMT-LIB 2 位向量与布尔精确语义，以及基于具体内存镜像的数组 `Select`/`Store` 求值；
+/// - 遇到浮点原语或未解释函数 `App` 时显式返回 `Unsupported`，绝不静默猜值。
 pub struct ConcreteEvaluator<'a> {
     defs: &'a HashMap<Sym, Exp<Sym>>,
     env: HashMap<Sym, Exp<Sym>>,
+    memory: Option<&'a BTreeMap<u64, u8>>,
     cache: HashMap<Sym, ConcreteEvalResult>,
     visiting: HashSet<Sym>,
 }
 
 impl<'a> ConcreteEvaluator<'a> {
     pub fn new(defs: &'a HashMap<Sym, Exp<Sym>>, env: HashMap<Sym, Exp<Sym>>) -> Self {
-        Self { defs, env, cache: HashMap::new(), visiting: HashSet::new() }
+        Self { defs, env, memory: None, cache: HashMap::new(), visiting: HashSet::new() }
+    }
+
+    pub fn with_memory(
+        defs: &'a HashMap<Sym, Exp<Sym>>,
+        env: HashMap<Sym, Exp<Sym>>,
+        memory: &'a BTreeMap<u64, u8>,
+    ) -> Self {
+        Self { defs, env, memory: Some(memory), cache: HashMap::new(), visiting: HashSet::new() }
+    }
+
+    /// 求值默认数组内存模型中的 `Select(arr, idx)`：
+    /// 沿 `Store(prev, waddr, wval)` 链逆序匹配写入地址，回退到底层数组时从具体内存镜像按字节读取。
+    fn eval_array_select<'b>(&mut self, mut array_exp: &'b Exp<Sym>, idx_exp: &'b Exp<Sym>) -> ConcreteEvalResult
+    where
+        'a: 'b,
+    {
+        let idx_val = match self.eval_exp(idx_exp) {
+            ConcreteEvalResult::Value(v) => v,
+            other => return other,
+        };
+        let Some((addr_u128, _)) = exp_to_u128(&idx_val) else {
+            return ConcreteEvalResult::Unsupported("non_bv_select_index");
+        };
+        let target_addr = addr_u128 as u64;
+        for _ in 0..256 {
+            match array_exp {
+                Exp::Store(prev, waddr_exp, wval_exp) => {
+                    let waddr_val = match self.eval_exp(waddr_exp) {
+                        ConcreteEvalResult::Value(v) => v,
+                        other => return other,
+                    };
+                    let Some((wa, _)) = exp_to_u128(&waddr_val) else {
+                        return ConcreteEvalResult::Unsupported("non_bv_store_index");
+                    };
+                    if (wa as u64) == target_addr {
+                        return self.eval_exp(wval_exp);
+                    }
+                    array_exp = prev;
+                }
+                Exp::Var(sym) => {
+                    if let Some(def) = self.defs.get(sym) {
+                        array_exp = def;
+                    } else if let Some(mem) = self.memory {
+                        return match mem.get(&target_addr) {
+                            Some(&byte) => ConcreteEvalResult::Value(bits64(u64::from(byte), 8)),
+                            None => ConcreteEvalResult::Unbound(*sym),
+                        };
+                    } else {
+                        return ConcreteEvalResult::Unsupported("smt_array_op");
+                    }
+                }
+                _ => return ConcreteEvalResult::Unsupported("smt_array_op"),
+            }
+        }
+        ConcreteEvalResult::Unsupported("deep_store_chain")
     }
 
     pub fn bind(&mut self, sym: Sym, val: Exp<Sym>) {
@@ -633,7 +715,8 @@ impl<'a> ConcreteEvaluator<'a> {
                         }
                     }
                     Exp::App(..) => results.push(ConcreteEvalResult::Unsupported("uninterpreted_app")),
-                    Exp::Select(..) | Exp::Store(..) => results.push(ConcreteEvalResult::Unsupported("smt_array_op")),
+                    Exp::Select(arr, idx) => results.push(self.eval_array_select(arr, idx)),
+                    Exp::Store(..) => results.push(ConcreteEvalResult::Unsupported("smt_array_op")),
                     Exp::FPConstant(..)
                     | Exp::FPRoundingMode(..)
                     | Exp::FPUnary(..)
@@ -1396,7 +1479,8 @@ impl<B: BV> CompiledResidentPath<B> {
             return Ok(None);
         }
 
-        // 绑定并校验全部顶层前态寄存器（支持 Sail 单字段 bitfield 结构体，具体前态冲突直接拒绝）。
+        // 绑定并校验全部顶层前态寄存器（支持 Sail 单字段 bitfield 结构体、PC 无关重定位、共享符号冲突与派生定义校验）。
+        let mut derived_pre_checks: Vec<(Sym, Exp<Sym>)> = Vec::new();
         for (name, val) in &self.pre {
             if name == "$encoding" || name == "$instruction" {
                 continue;
@@ -1406,9 +1490,14 @@ impl<B: BV> CompiledResidentPath<B> {
             };
             let leaf_val = unwrap_single_field_struct(val);
             match (leaf_val, observed) {
-                (Val::Bits(expected_bv), ConcreteInputVal::Bits { value, .. }) => {
+                (Val::Bits(expected_bv), ConcreteInputVal::Bits { value, width }) => {
                     let w = expected_bv.len();
-                    if (expected_bv.lower_u64() & mask_u64(w)) != (*value & mask_u64(w)) {
+                    if step.relocatable_regs.contains(name) {
+                        // 允许 PC 无关路径在相同位宽下重定位（对齐在线 chain.rs 的 resolve_pc_mode 语义）。
+                        if w != *width {
+                            return Ok(None);
+                        }
+                    } else if (expected_bv.lower_u64() & mask_u64(w)) != (*value & mask_u64(w)) {
                         return Ok(None);
                     }
                 }
@@ -1420,16 +1509,30 @@ impl<B: BV> CompiledResidentPath<B> {
                     }
                 }
                 (Val::Symbolic(sym), ConcreteInputVal::Bits { value, width }) => {
-                    if !self.defs.contains_key(sym) {
-                        let w = self.sym_lengths.get(sym).copied().unwrap_or(*width);
-                        env.insert(*sym, bits64(*value & mask_u64(w), w));
+                    let w = self.sym_lengths.get(sym).copied().unwrap_or(*width);
+                    let bound = bits64(*value & mask_u64(w), w);
+                    if self.defs.contains_key(sym) {
+                        derived_pre_checks.push((*sym, bound));
+                    } else if let Some(existing) = env.get(sym) {
+                        if concrete_eq(existing, &bound) != Some(true) {
+                            return Ok(None);
+                        }
+                    } else {
+                        env.insert(*sym, bound);
                     }
                 }
                 (Val::Symbolic(sym), ConcreteInputVal::EnumName(obs_name)) => {
-                    if !self.defs.contains_key(sym) {
-                        if let Some(&enum_id) = self.sym_enums.get(sym) {
-                            if let Some(&member) = self.enum_members_by_name.get(&(enum_id, obs_name.clone())) {
-                                env.insert(*sym, Exp::Enum(member));
+                    if let Some(&enum_id) = self.sym_enums.get(sym) {
+                        if let Some(&member) = self.enum_members_by_name.get(&(enum_id, obs_name.clone())) {
+                            let bound = Exp::Enum(member);
+                            if self.defs.contains_key(sym) {
+                                derived_pre_checks.push((*sym, bound));
+                            } else if let Some(existing) = env.get(sym) {
+                                if concrete_eq(existing, &bound) != Some(true) {
+                                    return Ok(None);
+                                }
+                            } else {
+                                env.insert(*sym, bound);
                             }
                         }
                     }
@@ -1438,7 +1541,19 @@ impl<B: BV> CompiledResidentPath<B> {
             }
         }
 
-        let mut evaluator = ConcreteEvaluator::new(&self.defs, env);
+        let mut evaluator = ConcreteEvaluator::with_memory(&self.defs, env, step.memory);
+
+        // 校验派生寄存器前态（已有 DefineConst 的寄存器符号必须与实际观测值一致）。
+        for (sym, expected) in &derived_pre_checks {
+            match evaluator.eval_sym(*sym) {
+                ConcreteEvalResult::Value(actual) => {
+                    if concrete_eq(&actual, expected) != Some(true) {
+                        return Ok(None);
+                    }
+                }
+                other => return Err(other),
+            }
+        }
 
         // 验证绑定后的完整 `$encoding`（涵盖 Val::Symbolic 与 Val::MixedBits 所有位段）确实等于实际机器码。
         match verify_bound_encoding(enc_val, step.encoding, step.width, &self.defs, &self.sym_lengths, &mut evaluator) {
@@ -1447,34 +1562,8 @@ impl<B: BV> CompiledResidentPath<B> {
             Err(err) => return Err(err),
         }
 
-        // 仅对真正无定义且未绑定的声明符号做轻量等式传播（绝不覆盖 `defs` 中已有定义！）。
-        for _ in 0..2 {
-            let mut progressed = false;
-            for assert_exp in &self.asserts {
-                if let Exp::Eq(lhs, rhs) = assert_exp {
-                    match (lhs.as_ref(), rhs.as_ref()) {
-                        (Exp::Var(sym), other) if !evaluator.env.contains_key(sym) && !self.defs.contains_key(sym) => {
-                            if let ConcreteEvalResult::Value(v) = evaluator.eval_exp(other) {
-                                evaluator.bind(*sym, v);
-                                progressed = true;
-                            }
-                        }
-                        (other, Exp::Var(sym)) if !evaluator.env.contains_key(sym) && !self.defs.contains_key(sym) => {
-                            if let ConcreteEvalResult::Value(v) = evaluator.eval_exp(other) {
-                                evaluator.bind(*sym, v);
-                                progressed = true;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if !progressed {
-                break;
-            }
-        }
-
-        // 绑定已激活访存读取的字节值（小端序）；若访存守卫或地址求值遇不支持/未绑定，显式返回错误。
+        // 收集全部访存读取符号：先从真实内存绑定，且严禁等式传播覆盖访存读取符号（防止断言绕过真实内存前态）。
+        let mem_read_syms: HashSet<Sym> = self.mem_reads.iter().map(|(sym, ..)| *sym).collect();
         for (val_sym, addr_exp, guard_exp, bytes) in &self.mem_reads {
             if evaluator.env.contains_key(val_sym) || self.defs.contains_key(val_sym) {
                 continue;
@@ -1505,6 +1594,41 @@ impl<B: BV> CompiledResidentPath<B> {
             }
             if all_present {
                 evaluator.bind(*val_sym, u128_to_exp(read_val, *bytes * 8));
+            }
+        }
+
+        // 仅对真正无定义、非访存读取且未绑定的自由声明符号做轻量等式传播（绝不覆盖 `defs` 或访存符号！）。
+        for _ in 0..2 {
+            let mut progressed = false;
+            for assert_exp in &self.asserts {
+                if let Exp::Eq(lhs, rhs) = assert_exp {
+                    match (lhs.as_ref(), rhs.as_ref()) {
+                        (Exp::Var(sym), other)
+                            if !evaluator.env.contains_key(sym)
+                                && !self.defs.contains_key(sym)
+                                && !mem_read_syms.contains(sym) =>
+                        {
+                            if let ConcreteEvalResult::Value(v) = evaluator.eval_exp(other) {
+                                evaluator.bind(*sym, v);
+                                progressed = true;
+                            }
+                        }
+                        (other, Exp::Var(sym))
+                            if !evaluator.env.contains_key(sym)
+                                && !self.defs.contains_key(sym)
+                                && !mem_read_syms.contains(sym) =>
+                        {
+                            if let ConcreteEvalResult::Value(v) = evaluator.eval_exp(other) {
+                                evaluator.bind(*sym, v);
+                                progressed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !progressed {
+                break;
             }
         }
 
@@ -1636,8 +1760,19 @@ impl<B: BV> OfflineReplayEvaluator<B> {
     }
 }
 
-/// 流式调用 `spike --isa=<isa> --log-commits <elf>`，逐行消费 stderr，
-/// 并发排空防管道阻塞，到达 `max_steps` 或超时立即回收子进程并严格核验退出状态。
+fn kill_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    unsafe {
+        let pgid = child.id() as libc::pid_t;
+        if pgid > 0 {
+            let _ = libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+}
+
+/// 流式调用 `spike --isa=<isa> --log-commits <elf>`，放入独立进程组，
+/// 逐行消费 stderr 并在超时或达到 `max_steps` 时终止整个进程组（含继承 stderr 的后代进程）。
 fn stream_spike_and_evaluate<B: BV>(
     config: &ReplayDagCovConfig,
     elf_path: &Path,
@@ -1645,14 +1780,15 @@ fn stream_spike_and_evaluate<B: BV>(
     rolling: &mut SpikeRollingState,
     diag: &mut ReplayEvalDiagnostics,
 ) -> Result<Vec<DagClassKey>, String> {
-    let mut child = Command::new(&config.spike_bin)
-        .arg(format!("--isa={}", config.spike_isa))
+    let mut cmd = Command::new(&config.spike_bin);
+    cmd.arg(format!("--isa={}", config.spike_isa))
         .arg("--log-commits")
         .arg(elf_path)
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("启动 Spike ({}) 失败：{e}", config.spike_bin.display()))?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().map_err(|e| format!("启动 Spike ({}) 失败：{e}", config.spike_bin.display()))?;
 
     let stderr = child.stderr.take().ok_or_else(|| "无法接管 Spike stderr 管道".to_owned())?;
     let (tx, rx) = mpsc::sync_channel::<Result<String, String>>(256);
@@ -1675,12 +1811,12 @@ fn stream_spike_and_evaluate<B: BV>(
     loop {
         if step_count >= config.max_steps_per_elf {
             stopped_by_limit = true;
-            let _ = child.kill();
+            kill_process_group(&mut child);
             break;
         }
         let remaining = config.spike_timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
-            let _ = child.kill();
+            kill_process_group(&mut child);
             let _ = child.wait();
             drop(rx);
             let _ = reader_thread.join();
@@ -1700,7 +1836,7 @@ fn stream_spike_and_evaluate<B: BV>(
             }
             Ok(Err(err)) => {
                 read_error = Some(err);
-                let _ = child.kill();
+                kill_process_group(&mut child);
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1719,7 +1855,7 @@ fn stream_spike_and_evaluate<B: BV>(
                 Ok(Some(status)) => break status,
                 Ok(None) => {
                     if started.elapsed() >= config.spike_timeout {
-                        let _ = child.kill();
+                        kill_process_group(&mut child);
                         let _ = child.wait();
                         return Err(format!("Spike 执行 {} 超时（{:?}）", elf_path.display(), config.spike_timeout));
                     }
@@ -1738,6 +1874,16 @@ fn stream_spike_and_evaluate<B: BV>(
     Ok(observations)
 }
 
+fn paths_collide(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 /// `isarch replay-dag-cov` 主入口（全程零 Z3）：加载清单 -> 逐 ELF 流式运行 Spike & 具体求值 -> 写出 JSONL（可选 `--interval` 分桶）。
 pub fn run_replay_dag_cov<B: BV>(
     config: &ReplayDagCovConfig,
@@ -1749,6 +1895,19 @@ pub fn run_replay_dag_cov<B: BV>(
         if !interval.is_finite() || interval <= 0.0 {
             return Err(format!("--interval 必须为有限正数，收到 {interval}"));
         }
+        let ts_path = config.resolved_timeseries_output();
+        if paths_collide(&config.output_path, &ts_path) {
+            return Err(format!(
+                "--replay-output 与时间序列输出路径冲突（{}），请指定不同路径",
+                config.output_path.display()
+            ));
+        }
+        if paths_collide(&config.manifest_path, &ts_path) {
+            return Err(format!("时间序列输出路径不得覆盖输入清单 {}", config.manifest_path.display()));
+        }
+    }
+    if paths_collide(&config.manifest_path, &config.output_path) {
+        return Err(format!("--replay-output 不得覆盖输入清单 {}", config.manifest_path.display()));
     }
     let manifest_text = fs::read_to_string(&config.manifest_path)
         .map_err(|e| format!("读取重放清单 {} 失败：{e}", config.manifest_path.display()))?;
@@ -1955,6 +2114,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             encoding: 0x0050_0093,
             width: 32,
             registers: BTreeMap::from([("x1".into(), ConcreteInputVal::Bits { value: 1, width: 64 })]),
+            relocatable_regs: BTreeSet::new(),
             memory: &empty_mem,
         };
         assert_eq!(compiled_conflict.evaluate_step(&step), Ok(None));
@@ -1979,6 +2139,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             encoding: 0x0050_0093,
             width: 32,
             registers: BTreeMap::from([("x1".into(), ConcreteInputVal::Bits { value: 7, width: 64 })]),
+            relocatable_regs: BTreeSet::new(),
             memory: &empty_mem,
         };
         assert_eq!(compiled_concrete_pre.evaluate_step(&step_mismatch), Ok(None));
@@ -2066,5 +2227,62 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         assert!(res.is_err(), "提前关闭 stderr 但超时的子进程必须返回超时错误");
         assert!(started.elapsed() < Duration::from_millis(800), "超时控制不得等满子进程的 2s 睡眠");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn array_select_memory_read_and_pc_relocation_work_without_z3() {
+        let mem_arr = Sym::from_u32(10);
+        let read_sym = Sym::from_u32(11);
+        let defs = HashMap::new();
+        let mem = BTreeMap::from([(0x8000_1000u64, 0x42u8)]);
+        // 1. Concrete Select + Store evaluation against real memory bytes.
+        let mut eval = ConcreteEvaluator::with_memory(&defs, HashMap::new(), &mem);
+        let sel_base = Exp::Select(Box::new(Exp::Var(mem_arr)), Box::new(bits64(0x8000_1000, 64)));
+        assert_eq!(eval.eval_exp(&sel_base), ConcreteEvalResult::Value(bits64(0x42, 8)));
+        let sel_stored = Exp::Select(
+            Box::new(Exp::Store(
+                Box::new(Exp::Var(mem_arr)),
+                Box::new(bits64(0x8000_1000, 64)),
+                Box::new(bits64(0x99, 8)),
+            )),
+            Box::new(bits64(0x8000_1000, 64)),
+        );
+        assert_eq!(eval.eval_exp(&sel_stored), ConcreteEvalResult::Value(bits64(0x99, 8)));
+
+        // 2. ReadMem bound BEFORE equality propagation: Assert(read_sym == 1) with actual mem=0x42 MUST reject!
+        let enc_fixed: Val<B64> = Val::Bits(B64::new(0x0050_0093, 32));
+        let path_mem_reject = CompiledResidentPath::<B64> {
+            clause_id: "LOAD".into(),
+            signature: 1,
+            is_execution_error: false,
+            encoding_mask: Some(StaticEncodingMask { width: 32, fixed_mask: 0x7f, fixed_value: 0x13 }),
+            defs: HashMap::new(),
+            sym_lengths: HashMap::from([(read_sym, 8)]),
+            sym_enums: HashMap::new(),
+            enum_members_by_name: HashMap::new(),
+            enum_names_by_member: HashMap::new(),
+            asserts: vec![Exp::Eq(Box::new(Exp::Var(read_sym)), Box::new(bits64(1, 8)))],
+            pre: BTreeMap::from([
+                ("$encoding".into(), enc_fixed.clone()),
+                ("PC".into(), Val::Bits(B64::new(0x8000_0000, 64))),
+            ]),
+            mem_reads: vec![(read_sym, bits64(0x8000_1000, 64), Exp::Bool(true), 1)],
+            preorder_guards: Vec::new(),
+        };
+        let step_reloc = ConcreteStepInput {
+            encoding: 0x0050_0093,
+            width: 32,
+            registers: BTreeMap::from([("PC".into(), ConcreteInputVal::Bits { value: 0x8000_0040, width: 64 })]),
+            relocatable_regs: BTreeSet::from(["PC".into()]),
+            memory: &mem,
+        };
+        assert_eq!(path_mem_reject.evaluate_step(&step_reloc), Ok(None));
+
+        // 3. Same path with matching Select assertion & relocated PC (0x8000_0040 != 0x8000_0000) MUST succeed!
+        let path_mem_accept = CompiledResidentPath::<B64> {
+            asserts: vec![Exp::Eq(Box::new(Exp::Var(read_sym)), Box::new(sel_base))],
+            ..path_mem_reject
+        };
+        assert_eq!(path_mem_accept.evaluate_step(&step_reloc), Ok(Some(DagClassKey::new("LOAD", 1, ""))));
     }
 }

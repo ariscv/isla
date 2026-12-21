@@ -142,7 +142,9 @@ fn main() {
         }
     }));
     let code = isla_main();
-    unsafe { isla_lib::smt::finalize_solver() };
+    if !std::env::args().any(|arg| arg == "replay-dag-cov") {
+        unsafe { isla_lib::smt::finalize_solver() };
+    }
     exit(code)
 }
 
@@ -524,6 +526,98 @@ fn program_timeout(cli: Option<String>, config: Option<&toml::Value>) -> Result<
     Ok(parse_duration_arg("--program-timeout", cli.or(configured).as_deref(), true)?.unwrap_or_default())
 }
 
+fn run_replay_dag_cov_cli(matches: &getopts::Matches, program_started: std::time::Instant) -> i32 {
+    let cache_opts = isarch::path_cache::Options::parse(matches);
+    let encoding = cache_opts.encoding.unwrap_or(isarch::path_cache::Encoding::Bin);
+    let dirs = match isarch::path_cache::discover_cache_dirs(&cache_opts.read_roots(), encoding) {
+        Ok(dirs) => dirs,
+        Err(error) => {
+            eprintln!("路径缓存发现失败：{error}");
+            return 1;
+        }
+    };
+    let stages = isarch::path_cache::Stages::new(None, program_started);
+    let interval_secs = match matches.opt_str("interval") {
+        None => None,
+        Some(raw) => match raw.parse::<f64>() {
+            Ok(v) if v.is_finite() && v > 0.0 => Some(v),
+            _ => {
+                eprintln!("--interval 必须为有限正数秒，收到 {raw:?}");
+                return 1;
+            }
+        },
+    };
+    let spike_timeout_secs = match matches.opt_str("spike-timeout") {
+        None => 30u64,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(v) if v > 0 => v,
+            _ => {
+                eprintln!("--spike-timeout 必须为正整数秒，收到 {raw:?}");
+                return 1;
+            }
+        },
+    };
+    let max_steps_per_elf = match matches.opt_str("replay-max-steps") {
+        None => 100_000usize,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(v) if v > 0 => v,
+            _ => {
+                eprintln!("--replay-max-steps 必须为正整数，收到 {raw:?}");
+                return 1;
+            }
+        },
+    };
+    let cli_spike_isa = matches.opt_str("spike-isa");
+    let manifest_path: std::path::PathBuf = matches.opt_str("replay-manifest").unwrap().into();
+    let output_path: std::path::PathBuf = matches.opt_str("replay-output").unwrap().into();
+    let timeseries_output_path = matches.opt_str("replay-timeseries-output").map(Into::into);
+    let spike_bin: std::path::PathBuf = matches.opt_str("spike").unwrap_or_else(|| "spike".into()).into();
+
+    match isarch::path_cache::with_offline_replay_cache::<B129, _>(
+        &dirs,
+        encoding,
+        cache_opts.crosscheck,
+        &stages,
+        |resident_paths, shared, detected_xlen| {
+            let (spike_isa, xlen) = match &cli_spike_isa {
+                Some(isa) => (isa.clone(), if isa.starts_with("rv32") { 32 } else { detected_xlen }),
+                None => {
+                    let default_isa = if detected_xlen == 32 { "rv32imac" } else { "rv64gc" };
+                    (default_isa.to_owned(), detected_xlen)
+                }
+            };
+            let config = isarch::fuzz::replay_dag_cov::ReplayDagCovConfig {
+                manifest_path: manifest_path.clone(),
+                output_path: output_path.clone(),
+                interval_secs,
+                timeseries_output_path: timeseries_output_path.clone(),
+                spike_bin: spike_bin.clone(),
+                spike_isa,
+                spike_timeout: Duration::from_secs(spike_timeout_secs),
+                max_steps_per_elf,
+            };
+            isarch::fuzz::replay_dag_cov::run_replay_dag_cov(&config, resident_paths, shared, xlen)
+        },
+    ) {
+        Ok((records, diag)) => {
+            eprintln!(
+                "[REPLAY_DAG_COV_SUMMARY] {}",
+                serde_json::json!({
+                    "elves": records.len(),
+                    "cum_covered": records.last().map_or(0, |r| r.cum_covered),
+                    "total_guards": records.last().map_or(0, |r| r.total_guards),
+                    "diagnostics": diag,
+                })
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!("replay-dag-cov 执行失败：{error}");
+            1
+        }
+    }
+}
+
 fn isla_main() -> i32 {
     use isla_lib::executor::program_control::{self, ProgramControl};
     let program_started = std::time::Instant::now();
@@ -725,6 +819,22 @@ fn isla_main() -> i32 {
     if std::env::args().any(|arg| arg == "--help" || arg == "-h") {
         print_usage(&opts, 0);
     }
+    // `replay-dag-cov` 必须全程零 Z3：跳过会调用 `configure_solver` 的 `opts::parse_matches`。
+    if std::env::args().skip(1).any(|arg| arg == "replay-dag-cov") {
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        let matches = match opts.parse(&raw_args) {
+            Ok(m) => m,
+            Err(error) => {
+                eprintln!("参数解析失败：{error}");
+                return 1;
+            }
+        };
+        if let Err(error) = parse_subcommand(&matches) {
+            eprintln!("Error: {error}");
+            return 1;
+        }
+        return run_replay_dag_cov_cli(&matches, program_started);
+    }
     let mut hasher = Sha256::new();
     let matches = opts::parse_matches(&opts);
     if let Err(error) = isla_lib::executor::stats::merge_diagnostics::configure(
@@ -784,84 +894,7 @@ fn isla_main() -> i32 {
         return 0;
     }
     if matches!(subcommand, Subcommand::ReplayDagCov) {
-        let cache_opts = isarch::path_cache::Options::parse(&matches);
-        let encoding = cache_opts.encoding.unwrap_or(isarch::path_cache::Encoding::Bin);
-        let dirs = match isarch::path_cache::discover_cache_dirs(&cache_opts.read_roots(), encoding) {
-            Ok(dirs) => dirs,
-            Err(error) => {
-                eprintln!("路径缓存发现失败：{error}");
-                return 1;
-            }
-        };
-        let stages = isarch::path_cache::Stages::new(None, program_started);
-        let interval_secs = match matches.opt_str("interval") {
-            None => None,
-            Some(raw) => match raw.parse::<f64>() {
-                Ok(v) if v.is_finite() && v > 0.0 => Some(v),
-                _ => {
-                    eprintln!("--interval 必须为有限正数秒，收到 {raw:?}");
-                    return 1;
-                }
-            },
-        };
-        let spike_timeout_secs = match matches.opt_str("spike-timeout") {
-            None => 30u64,
-            Some(raw) => match raw.parse::<u64>() {
-                Ok(v) if v > 0 => v,
-                _ => {
-                    eprintln!("--spike-timeout 必须为正整数秒，收到 {raw:?}");
-                    return 1;
-                }
-            },
-        };
-        let max_steps_per_elf = match matches.opt_str("replay-max-steps") {
-            None => 100_000usize,
-            Some(raw) => match raw.parse::<usize>() {
-                Ok(v) if v > 0 => v,
-                _ => {
-                    eprintln!("--replay-max-steps 必须为正整数，收到 {raw:?}");
-                    return 1;
-                }
-            },
-        };
-        let spike_isa = matches.opt_str("spike-isa").unwrap_or_else(|| "rv64gc".into());
-        let xlen = if spike_isa.starts_with("rv32") { 32 } else { 64 };
-        let config = isarch::fuzz::replay_dag_cov::ReplayDagCovConfig {
-            manifest_path: matches.opt_str("replay-manifest").unwrap().into(),
-            output_path: matches.opt_str("replay-output").unwrap().into(),
-            interval_secs,
-            timeseries_output_path: matches.opt_str("replay-timeseries-output").map(Into::into),
-            spike_bin: matches.opt_str("spike").unwrap_or_else(|| "spike".into()).into(),
-            spike_isa,
-            spike_timeout: Duration::from_secs(spike_timeout_secs),
-            max_steps_per_elf,
-        };
-        return match isarch::path_cache::with_offline_replay_cache::<B129, _>(
-            &dirs,
-            encoding,
-            cache_opts.crosscheck,
-            &stages,
-            |resident_paths, shared| {
-                isarch::fuzz::replay_dag_cov::run_replay_dag_cov(&config, resident_paths, shared, xlen)
-            },
-        ) {
-            Ok((records, diag)) => {
-                eprintln!(
-                    "[REPLAY_DAG_COV_SUMMARY] {}",
-                    serde_json::json!({
-                        "elves": records.len(),
-                        "cum_covered": records.last().map_or(0, |r| r.cum_covered),
-                        "total_guards": records.last().map_or(0, |r| r.total_guards),
-                        "diagnostics": diag,
-                    })
-                );
-                0
-            }
-            Err(error) => {
-                eprintln!("replay-dag-cov 执行失败：{error}");
-                1
-            }
-        };
+        return run_replay_dag_cov_cli(&matches, program_started);
     }
 
     if matches.opt_present("witness-randomization")
