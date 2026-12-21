@@ -9,7 +9,8 @@ use crate::isarch::target::Target;
 use isla_lib::bitvector::BV;
 use isla_lib::error::{ExecError, SmtError};
 use isla_lib::executor::samples::{
-    fast::FastFacts, CertifyFatal, CertifyOutcome, CertifyResult, JudgeReject, JudgedSample, Sample,
+    fast::FastFacts, CertifyFatal, CertifyOutcome, CertifyResult, JudgeReject, JudgedSample, MemoryCell, Sample,
+    UnknownReason,
 };
 use isla_lib::ir::{BitsSegment, SharedState, Val};
 use isla_lib::smt::{Config, ManagedContext, Solver};
@@ -357,6 +358,43 @@ pub(super) struct ResidentView<'a, B: BV> {
     pub clauses: &'a BTreeMap<String, ClausePositionCoverage<B>>,
 }
 
+impl<B: BV> ClausePositionCoverage<B> {
+    pub(super) fn position_matches(
+        &self,
+        position: crate::isarch::resident::PathPositionSemantics,
+        pc: u64,
+        name: &str,
+        entry: Option<u64>,
+    ) -> bool {
+        use crate::isarch::resident::PathPositionSemantics::*;
+        match position {
+            Independent => true,
+            Fixed { pc: original } => original == pc,
+            EntryOnly => match self.entry.get(name) {
+                Some(Val::Bits(value)) => value.lower_u64() == pc,
+                _ => entry == Some(pc),
+            },
+        }
+    }
+}
+
+impl<B: BV> ResidentView<'_, B> {
+    pub(super) fn complete_at(&self, pc: u64, name: &str, entry: Option<u64>) -> bool {
+        let mut counts = BTreeMap::new();
+        for path in self.paths {
+            *counts.entry(path.clause_id.as_str()).or_insert(0usize) += 1;
+        }
+        self.clauses.iter().all(|(id, clause)| {
+            let c = clause.coverage;
+            c.complete
+                && !c.filtered
+                && c.source_matches
+                && c.path_count == counts.get(id.as_str()).copied().unwrap_or(0)
+                && clause.position_matches(c.position, pc, name, entry)
+        })
+    }
+}
+
 /// 现场探索的入口来自当前目标。读缓存时必须直接使用加载器保留的完整目录。
 pub(super) fn live_clauses<B: BV>(
     paths: &[ResidentPath<B>],
@@ -371,7 +409,15 @@ pub(super) fn live_clauses<B: BV>(
                 .iter()
                 .map(|(name, value)| (zencode::decode(shared.symtab.to_str(*name)), value.clone()))
                 .collect();
-            clauses.insert(path.clause_id.clone(), ClausePositionCoverage { coverage: path.coverage, entry });
+            let mut coverage = path.coverage;
+            if target.pre_state().len() == 0
+                && coverage.position == crate::isarch::resident::PathPositionSemantics::EntryOnly
+            {
+                // 现场独立构造的路径没有共享的固定入口。路径本身仍需证明可平移。
+                coverage.position = crate::isarch::resident::PathPositionSemantics::Independent;
+                coverage.path_count = paths.iter().filter(|p| p.clause_id == path.clause_id).count();
+            }
+            clauses.insert(path.clause_id.clone(), ClausePositionCoverage { coverage, entry });
         }
     }
     clauses
@@ -408,7 +454,7 @@ pub(super) fn with_resident_classifier<B: BV, R>(
     }
 }
 
-enum Solvers<'a, 'ctx, B: BV> {
+pub(super) enum Solvers<'a, 'ctx, B: BV> {
     Single(&'a mut Solver<'ctx, B>),
     Scan(&'a mut ManagedContext),
 }
@@ -600,8 +646,13 @@ fn classify_with<B: BV>(
     target: &dyn Target<B>,
     replay: Option<&dyn Isa>,
 ) -> Result<Option<Value>, ExecError> {
-    Ok(classify_paths(input, mode, view, solvers, shared, target, replay)?
-        .map(|(row, clause, steps)| classification_row(&row, &clause, &steps)))
+    match classify_paths(input, mode, view, solvers, shared, target, replay)? {
+        CertifyOutcome::Accepted((row, clause, steps)) => Ok(Some(classification_row(&row, &clause, &steps))),
+        CertifyOutcome::Rejected(JudgeReject::AmbiguousCrossPath) => {
+            Err(ExecError::Type(format!("输入 {} 被多条路径接纳", input.sample_id), SourceLoc::unknown()))
+        }
+        CertifyOutcome::Rejected(_) | CertifyOutcome::Unknown(_) => Ok(None),
+    }
 }
 
 /// 语料导入和倒接重验共用同一分类、校验及错误边界。
@@ -626,10 +677,16 @@ fn certify_input<B: BV, T>(
         }
     }
     let (row, clause, steps) = match classify_paths(input, mode, view, Solvers::Scan(context), shared, target, replay) {
-        Ok(Some(result)) => result,
-        Ok(None) => return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch)),
+        Ok(CertifyOutcome::Accepted(result)) => result,
+        Ok(CertifyOutcome::Rejected(reason)) => return Ok(CertifyOutcome::Rejected(reason)),
+        Ok(CertifyOutcome::Unknown(reason)) => return Ok(CertifyOutcome::Unknown(reason)),
         Err(error) => return CertifyOutcome::from_error(error),
     };
+    if mode == Classification::ExternalCorpus
+        && (input.pre_tags != row.sample.pre_tags || input.post_tags != row.sample.post_tags)
+    {
+        return Ok(CertifyOutcome::Rejected(JudgeReject::PostStateMismatch));
+    }
     let value = Some(classification_row(&row, &clause, &steps));
     if let Some(scenario) = check_identity {
         if let Err(error) = Directory::checked_identity(scenario, input, &value, isa) {
@@ -676,22 +733,21 @@ fn classify_paths<B: BV>(
     shared: &SharedState<B>,
     target: &dyn Target<B>,
     replay: Option<&dyn Isa>,
-) -> Result<Option<(JudgedSample, String, Vec<super::DagClassKey>)>, ExecError> {
-    let ResidentView { paths, facts, .. } = view;
+) -> Result<CertifyOutcome<(JudgedSample, String, Vec<super::DagClassKey>)>, ExecError> {
     let chained = input.shadow.as_ref().is_some_and(|s| s.is_chained());
     let isa = replay.or_else(|| target.sample_isa());
     if chained {
         if super::corpus::validate_sample_prelude(input, isa, true).is_err() {
-            return Ok(None);
+            return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch));
         }
         #[cfg(not(feature = "fuzz-shadow"))]
         {
             let _ = (view.clauses, &mut solvers, shared, target, replay, mode);
-            return Ok(None);
+            return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch));
         }
         #[cfg(feature = "fuzz-shadow")]
         {
-            let Some(isa) = isa else { return Ok(None) };
+            let Some(isa) = isa else { return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch)) };
             let proved = match &mut solvers {
                 Solvers::Scan(context) => super::shadow::prove_chain_with_steps_and_context(
                     input,
@@ -717,78 +773,193 @@ fn classify_paths<B: BV>(
                     )?
                 }
             };
-            return Ok(proved);
+            return Ok(match proved {
+                CertifyOutcome::Accepted(proof) => {
+                    let clause = proof.judged.sample.clause_id.clone();
+                    CertifyOutcome::Accepted((proof.judged, clause, proof.chain_step_classes))
+                }
+                CertifyOutcome::Rejected(r) => CertifyOutcome::Rejected(r),
+                CertifyOutcome::Unknown(r) => CertifyOutcome::Unknown(r),
+            });
         }
     } else {
         super::corpus::validate_sample_prelude(input, isa, true)
             .map_err(|error| ExecError::Type(error, SourceLoc::unknown()))?;
     }
-    let mut accepted = None;
+    let entry = isa.and_then(|isa| isa.chain_start_pc(input));
+    let expanded = installed_input(input, isa);
+    Ok(match classify_step(&expanded, mode, view, solvers, shared, target, isa, entry, None)? {
+        CertifyOutcome::Accepted((_, row)) => {
+            if isa.is_some_and(|isa| !isa.layout_allowed(&row.sample)) {
+                return Ok(CertifyOutcome::Rejected(JudgeReject::UninstallableLayout));
+            }
+            let clause = row.sample.clause_id.clone();
+            CertifyOutcome::Accepted((row, clause, vec![]))
+        }
+        CertifyOutcome::Rejected(r) => CertifyOutcome::Rejected(r),
+        CertifyOutcome::Unknown(r) => CertifyOutcome::Unknown(r),
+    })
+}
+
+pub(super) fn installed_input(input: &Sample, isa: Option<&dyn Isa>) -> Sample {
+    let mut expanded = input.clone();
+    if let Some(platform) = isa.and_then(|isa| isa.installation()) {
+        expanded.pre_memory = platform
+            .installed_bytes(input)
+            .into_iter()
+            .map(|(address, b)| MemoryCell { address, bytes: 1, value: Some(b) })
+            .collect();
+    }
+    expanded
+}
+
+/// 入口绑定与后缀重验共用完整路径池。先检查子句覆盖，再逐路径核对位置和输入。
+pub(super) fn classify_step<B: BV>(
+    input: &Sample,
+    mode: Classification,
+    view: ResidentView<'_, B>,
+    mut solvers: Solvers<'_, '_, B>,
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+    isa: Option<&dyn Isa>,
+    entry: Option<u64>,
+    forbidden: Option<&std::collections::BTreeSet<String>>,
+) -> Result<CertifyOutcome<(usize, JudgedSample)>, ExecError> {
+    use crate::isarch::resident::PathPositionSemantics as Position;
+    use CertifyOutcome::*;
+    let ResidentView { paths, facts, clauses } = view;
     assert_eq!(paths.len(), facts.len());
-    for (path, fact) in paths.iter().zip(facts) {
-        if !input.clause_id.is_empty() && input.clause_id != path.clause_id {
+    let slot = isa.and_then(|isa| Some((isa.chain_start_pc(input)?, isa.chain_entry_registers()?.0)));
+    if slot.is_some_and(|(pc, name)| !view.complete_at(pc, name, entry)) {
+        return Ok(Unknown(UnknownReason::IncompleteCoverage));
+    }
+    let mut accepted = None;
+    let mut unknown = None;
+    let mut rejection = None;
+    for (index, (path, fact)) in paths.iter().zip(facts).enumerate() {
+        if isla_lib::executor::program_control::stopping() {
+            return Err(ExecError::ProgramStopped);
+        }
+        if !path.path.pre.iter().all(|(name, v)| {
+            isa.is_some_and(|isa| isa.is_program_counter_register(name))
+                || input.pre_registers.get(name).is_none_or(|i| val_may_match(v, i, shared))
+        }) {
             continue;
         }
-        if !pre_state_may_match(path, input, shared) {
-            continue;
-        }
-        let mut candidate: Option<isla_lib::executor::samples::JudgedSample> = None;
-        let mut visit =
-            |solver: &mut Solver<B>| {
-                let consume = |sample: &mut Sample, model: &mut isla_lib::smt::Model<B>| {
-                    sample.clause_id.clone_from(&path.clause_id);
-                    sample.shadow.clone_from(&input.shadow);
-                    sample.isa_state = crate::isarch::samples::isa_state(target, sample, model, shared)?;
-                    Ok(())
-                };
-                let row = if mode != Classification::Fast {
-                    path.path.judge(solver, shared, input, &path.records, path.signature, consume)
-                } else {
-                    path.path.classify(solver, shared, input, &path.records, path.signature, fact, consume)
-                }?;
-                if let Some(mut row) = row {
-                    if accepted.is_some() {
-                        return Err(ExecError::Type(
-                            format!("输入 {} 被多条路径接纳", input.sample_id),
-                            SourceLoc::unknown(),
-                        ));
+        let clause = &clauses[&path.clause_id];
+        let mut local = std::borrow::Cow::Borrowed(input);
+        let mut translated = None;
+        if slot.is_some_and(|(pc, name)| !clause.position_matches(path.coverage.position, pc, name, entry)) {
+            if let (Some((_, name)), Some(isa)) = (slot, isa) {
+                let (_, next) = isa.chain_entry_registers().unwrap();
+                if path.coverage.position == Position::EntryOnly
+                    && clause.coverage.position == Position::Independent
+                    && path.pc_independent(shared, isa)
+                {
+                    if let (Some(Val::Bits(old)), Some(Val::Bits(old_next))) =
+                        (path.path.pre.get(name), path.path.pre.get(next))
+                    {
+                        let len = input.pre_registers["$encoding"]["bits"].as_str().unwrap().len() / 8;
+                        if old.lower_u64().checked_add(len as u64) != Some(old_next.lower_u64()) {
+                            continue;
+                        }
+                        for (reg, v) in [(name, old), (next, old_next)] {
+                            local.to_mut().pre_registers.insert(
+                                reg.into(),
+                                json!({"bits":format!("{:0width$b}",v.lower_u64(),width=v.len() as usize)}),
+                            );
+                        }
+                        translated = Some((name, next));
                     }
-                    if mode == Classification::ExternalCorpus {
-                        let names = &input.checks.nondeterministic_registers;
-                        if *names != row.sample.checks.nondeterministic_registers {
-                            return Err(ExecError::Type("非确定寄存器集合改变".into(), SourceLoc::unknown()));
-                        }
-                        for name in names {
-                            if !input.post_registers.get(name).is_some_and(|value| {
-                                super::corpus::value_shape(value, path.path.post.get(name), shared)
-                            }) {
-                                return Err(ExecError::Type(
-                                    format!("非确定寄存器 {name} 缺少合法后态"),
-                                    SourceLoc::unknown(),
-                                ));
-                            }
-                        }
-                        if !path.path.check_register_witness(solver, shared, input)? {
-                            return Err(ExecError::Type("非确定寄存器的联合见证不可达".into(), SourceLoc::unknown()));
-                        }
-                        // 原见证已联合验证。保留它供目录严格比较，写守卫等字段仍取自独立认证。
-                        for name in names {
-                            row.sample.post_registers.get_mut(name).unwrap().clone_from(&input.post_registers[name]);
-                        }
-                    }
-                    candidate = Some(row);
                 }
-                Ok::<_, ExecError>(())
+                if translated.is_none() {
+                    unknown = Some(UnknownReason::Relocation);
+                    continue;
+                }
+            }
+        }
+        if !pre_state_may_match(path, &local, shared) {
+            continue;
+        }
+        if forbidden.is_some_and(|set| path.path.pre.keys().any(|name| set.contains(name))) {
+            unknown = Some(UnknownReason::StateConflict);
+            continue;
+        }
+        let visit = |solver: &mut Solver<B>| {
+            let mut tag_writes_allowed = true;
+            let consume = |sample: &mut Sample, model: &mut isla_lib::smt::Model<B>| {
+                if let Some(platform) = isa.and_then(|isa| isa.installation()) {
+                    tag_writes_allowed = path.path.tag_writes_allowed(model, |a| platform.slot_allowed(a, true))?;
+                }
+                sample.clause_id.clone_from(&path.clause_id);
+                sample.shadow.clone_from(&input.shadow);
+                sample.isa_state = crate::isarch::samples::isa_state(target, sample, model, shared)?;
+                Ok(())
             };
-        match &mut solvers {
+            let mut outcome = path.path.judge_typed(
+                solver,
+                shared,
+                &local,
+                &path.records,
+                path.signature,
+                (mode == Classification::Fast).then_some(fact),
+                consume,
+            )?;
+            if let Accepted(row) = &mut outcome {
+                if !tag_writes_allowed {
+                    return Ok(Rejected(JudgeReject::UninstallableLayout));
+                }
+                if let Some((name, next)) = translated {
+                    for reg in [name, next] {
+                        row.sample.pre_registers.insert(reg.into(), input.pre_registers[reg].clone());
+                        row.sample.post_registers.insert(reg.into(), input.pre_registers[reg].clone());
+                    }
+                }
+                if mode == Classification::ExternalCorpus {
+                    let names = &input.checks.nondeterministic_registers;
+                    if *names != row.sample.checks.nondeterministic_registers
+                        || names.iter().any(|name| {
+                            !input.post_registers.get(name).is_some_and(|value| {
+                                super::corpus::value_shape(value, path.path.post.get(name), shared)
+                            })
+                        })
+                        || !path.path.check_register_witness(solver, shared, &local)?
+                    {
+                        return Ok(Rejected(JudgeReject::PostStateMismatch));
+                    }
+                    for name in names {
+                        row.sample.post_registers.get_mut(name).unwrap().clone_from(&input.post_registers[name]);
+                    }
+                }
+            }
+            Ok::<_, ExecError>(outcome)
+        };
+        let outcome = match &mut solvers {
             Solvers::Single(solver) => visit(solver),
             Solvers::Scan(context) => with_path_solver(context, path, visit),
         }?;
-        if let Some(row) = candidate {
-            accepted = Some((row, path.clause_id.clone(), Vec::new()));
+        match outcome {
+            Accepted(row) => {
+                if accepted.is_some() {
+                    return Ok(Rejected(JudgeReject::AmbiguousCrossPath));
+                }
+                accepted = Some((index, row));
+            }
+            Unknown(reason) => unknown = Some(reason),
+            Rejected(JudgeReject::NoMatch) => (),
+            Rejected(reason) => rejection = Some(reason),
         }
     }
-    Ok(accepted)
+    if let Some(reason) = unknown {
+        return Ok(Unknown(reason));
+    }
+    if let Some(reason) = rejection {
+        return Ok(if accepted.is_some() { Unknown(UnknownReason::StateConflict) } else { Rejected(reason) });
+    }
+    Ok(match accepted {
+        Some(row) => Accepted(row),
+        None => Rejected(JudgeReject::NoMatch),
+    })
 }
 
 /// 只在当前分类器已返回完整证明后调用。跨 JSON 边界不复制任何认证位。
@@ -811,17 +982,21 @@ fn certify_corpus_with<T>(
     use BackwardChainOutcome::*;
     let checks = isla_lib::executor::program_control::CheckScope::enter(true);
     let mut rows = Vec::with_capacity(corpus.len());
+    let mut updates = rejected.clone();
     let mut skipped = 0;
     for batch in corpus.chunks(MODEL_BATCH_SIZE) {
         for input in batch {
             let row = certify(input);
+            if let Err(error @ CertifyFatal::Internal(_)) = row {
+                return CancelledOrError(error);
+            }
             if isla_lib::executor::program_control::stopping() {
                 return CancelledOrError(CertifyFatal::Stopped);
             }
             match row {
                 Ok(CertifyOutcome::Accepted(value)) => {
                     rows.push(value);
-                    rejected.remove(&input.sample_id);
+                    updates.remove(&input.sample_id);
                 }
                 Ok(CertifyOutcome::Rejected(reason)) => {
                     let error = match reason {
@@ -832,7 +1007,7 @@ fn certify_corpus_with<T>(
                         return CancelledOrError(CertifyFatal::InvalidCorpus(error));
                     }
                     skipped += 1;
-                    rejected.insert(input.sample_id, json!({"sample_id":input.sample_id,"reason":error}));
+                    updates.insert(input.sample_id, json!({"sample_id":input.sample_id,"reason":error}));
                 }
                 Ok(CertifyOutcome::Unknown(reason)) => return Unknown(reason),
                 Err(error) => return CancelledOrError(error),
@@ -841,6 +1016,7 @@ fn certify_corpus_with<T>(
         eprintln!("[FUZZ_PROGRESS] {}", json!({"certified":true,"completed":rows.len()+skipped,"total":corpus.len()}));
     }
     drop(checks);
+    *rejected = updates;
     if skipped > 0 {
         corpus.retain(|s| !rejected.contains_key(&s.sample_id));
     }
@@ -923,7 +1099,13 @@ where
             });
         }
     });
-    let mut outcomes = outcomes.into_inner().unwrap().into_iter();
+    let mut outcomes = outcomes.into_inner().unwrap();
+    for result in &mut outcomes {
+        if matches!(result, Some(Err(CertifyFatal::Internal(_)))) {
+            return BackwardChainOutcome::CancelledOrError(result.take().unwrap().err().unwrap());
+        }
+    }
+    let mut outcomes = outcomes.into_iter();
     certify_corpus_with(corpus, isolate_chained, rejected, |_| {
         outcomes.next().expect("认证结果与语料行数不一致").unwrap_or(Err(CertifyFatal::Stopped))
     })
@@ -1156,7 +1338,7 @@ pub fn run<B: BV>(
         if cache.options.recompute_facts {
             crate::isarch::path_cache::recompute_facts(&paths, &loaded.facts, &mut cache_timing)
         } else {
-            loaded.facts.iter().cloned().map(Into::into).collect::<Vec<FastFacts>>()
+            crate::isarch::path_cache::restored_facts(&paths, &loaded.facts)
         }
     } else {
         crate::isarch::path_cache::analyze(&paths, &mut cache_timing)
