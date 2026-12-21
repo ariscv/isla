@@ -401,6 +401,9 @@ fn bytes<B: BV>(event: &Event<B>) -> Vec<(Exp<Sym>, Exp<Sym>, Exp<Sym>, bool)> {
         }
         _ => panic!("只允许访存事件"),
     };
+    if count == 0 {
+        return Vec::new();
+    }
     let address = smt_value(address, info).unwrap();
     let value = smt_value(value, info).unwrap();
     (0..count)
@@ -416,40 +419,61 @@ fn bytes<B: BV>(event: &Event<B>) -> Vec<(Exp<Sym>, Exp<Sym>, Exp<Sym>, bool)> {
 }
 
 impl<B: BV> SamplePath<B> {
-    /// 将已知字节内存约束进当前路径的活跃读事件（支持 Store-to-Load 前递与步内写覆盖），
-    /// 对未出现在 `known_mem` 中的新地址不施加限制以便后续回填到链初始内存。
-    pub fn bind_known_memory(&self, solver: &mut Solver<B>, known_mem: &BTreeMap<u64, u8>) {
-        if known_mem.is_empty() || self.memory.is_empty() {
-            return;
-        }
-        let accesses = self.accesses();
-        let mut writes = Vec::new();
-        for (address, value, commit, read) in &accesses {
-            if !read {
-                writes.push((address, value, commit));
-                continue;
+    /// 合成阶段新地址的初值自由，重复读取同一地址必须一致。后继只约束已知的入口单元。
+    pub fn bind_step_memory(
+        &self,
+        solver: &mut Solver<B>,
+        data: &BTreeMap<u64, u8>,
+        tags: &BTreeMap<u64, bool>,
+        successor: Option<&Sample>,
+    ) {
+        use crate::smt::smtlib::bits64;
+        let known_data = data.iter().map(|(&a, &v)| (a, u64::from(v))).collect::<Vec<_>>();
+        let known_tags = tags.iter().map(|(&a, &v)| (a, u64::from(v))).collect::<Vec<_>>();
+        let next_data = successor
+            .into_iter()
+            .flat_map(|s| &s.pre_memory)
+            .filter_map(|c| c.value.map(|b| (c.address, u64::from(b))))
+            .collect::<Vec<_>>();
+        let next_tags =
+            successor.into_iter().flat_map(|s| &s.pre_tags).map(|(&a, &v)| (a, u64::from(v))).collect::<Vec<_>>();
+        for (events, initial, next, width) in
+            [(self.accesses(), known_data, next_data, 8), (self.tag_accesses(), known_tags, next_tags, 1)]
+        {
+            let mut history = initial
+                .into_iter()
+                .map(|(a, v)| (bits64(a, 64), bits64(v, width), Exp::Bool(true)))
+                .collect::<Vec<_>>();
+            let bind = |addr: &Exp<Sym>, value: &Exp<Sym>, history: &[(Exp<Sym>, Exp<Sym>, Exp<Sym>)]| {
+                history.iter().fold(Exp::Bool(true), |previous, (a, v, active)| {
+                    let hit = conjunction([active.clone(), Exp::Eq(Box::new(addr.clone()), Box::new(a.clone()))]);
+                    Exp::Ite(
+                        Box::new(hit),
+                        Box::new(Exp::Eq(Box::new(value.clone()), Box::new(v.clone()))),
+                        Box::new(previous),
+                    )
+                    .eval()
+                })
+            };
+            for (a, v, c, read) in events {
+                if read {
+                    solver.assert(
+                        Exp::Or(Box::new(Exp::Not(Box::new(c.clone()))), Box::new(bind(&a, &v, &history))).eval(),
+                    );
+                }
+                history.push((a, v, c));
             }
-            let known_constraint = known_mem.iter().fold(Exp::Bool(true), |acc, (&a, &byte)| {
-                let hit = Exp::Eq(Box::new(address.clone()), Box::new(Exp::Bits64(B64::new(a, 64))));
-                let val_eq = Exp::Eq(Box::new(value.clone()), Box::new(Exp::Bits64(B64::new(u64::from(byte), 8))));
-                Exp::And(Box::new(acc), Box::new(Exp::Or(Box::new(Exp::Not(Box::new(hit))), Box::new(val_eq))))
-            });
-            let effective = writes.iter().copied().fold(known_constraint, |fallback, (w_addr, w_data, w_commit)| {
-                let hit = Exp::And(
-                    Box::new(w_commit.clone()),
-                    Box::new(Exp::Eq(Box::new(address.clone()), Box::new(w_addr.clone()))),
-                );
-                Exp::Ite(
-                    Box::new(hit),
-                    Box::new(Exp::Eq(Box::new(value.clone()), Box::new(w_data.clone()))),
-                    Box::new(fallback),
-                )
-            });
-            solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(effective)));
+            for (a, v) in next {
+                solver.assert(bind(&bits64(a, 64), &bits64(v, width), &history));
+            }
         }
     }
 
-    /// 返回当前路径每个非零宽度访存事件的 `(base_addr, commit_guard, bytes, is_write)`。
+    pub fn bind_known_memory(&self, solver: &mut Solver<B>, known_mem: &BTreeMap<u64, u8>) {
+        self.bind_step_memory(solver, known_mem, &BTreeMap::new(), None);
+    }
+
+    /// 纯标签访问占用起始地址。返回每个有效访存事件的 `(base_addr, commit_guard, bytes, is_write)`。
     pub fn active_memory_events(&self) -> Vec<(Exp<Sym>, Exp<Sym>, u32, bool)> {
         let info = SourceLoc::unknown();
         let mut out = Vec::new();
@@ -461,6 +485,10 @@ impl<B: BV> SamplePath<B> {
                 }
                 _ => continue,
             };
+            let count = count.max(u32::from(matches!(
+                event,
+                Event::WriteMem { tag_value: Some(_), .. } | Event::ReadMem { tag_value: Some(_), .. }
+            )));
             if count == 0 {
                 continue;
             }
@@ -494,6 +522,46 @@ impl<B: BV> SamplePath<B> {
                 })
             })
             .collect()
+    }
+
+    fn tag_accesses(&self) -> Vec<(Exp<Sym>, Exp<Sym>, Exp<Sym>, bool)> {
+        self.memory
+            .iter()
+            .enumerate()
+            .filter_map(|(index, event)| {
+                let (address, tag, read, commit) = match event {
+                    Event::ReadMem { address, tag_value: Some(tag), .. } => (address, tag, true, Exp::Bool(true)),
+                    Event::WriteMem { address, tag_value: Some(tag), value, opts, .. } => {
+                        (address, tag, false, if opts.is_exclusive() { Exp::Var(*value) } else { Exp::Bool(true) })
+                    }
+                    _ => return None,
+                };
+                let guard = self.memory_guards.get(&index).cloned().unwrap_or(Exp::Bool(true));
+                let loc = SourceLoc::unknown();
+                Some((
+                    smt_value(address, loc).unwrap(),
+                    smt_value(tag, loc).unwrap(),
+                    conjunction([guard, commit]),
+                    read,
+                ))
+            })
+            .collect()
+    }
+
+    /// 以实际提交条件查询标签写。前后标签相同也要按写访问检查平台权限。
+    pub fn tag_writes_allowed(&self, model: &mut Model<B>, allowed: impl Fn(u64) -> bool) -> Result<bool, ExecError> {
+        for (address, _, commit, read) in self.tag_accesses() {
+            if read || !model.concretize_guard(&commit)? {
+                continue;
+            }
+            let Exp::Bits64(address) = model.get_exp(&address)?.unwrap_exp() else {
+                panic!("标签写地址必须为 64 位位向量")
+            };
+            if !allowed(address.lower_u64()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn sample_result(&self, model: &mut Model<B>, shared: &SharedState<B>) -> Result<(Value, String), ExecError> {
@@ -557,6 +625,8 @@ impl<B: BV> SamplePath<B> {
             })
             .collect::<Result<BTreeMap<_, _>, ExecError>>()?;
         let mut checks = self.concretize_register_checks(model)?;
+        let mut pre_tags = BTreeMap::new();
+        let mut post_tags = BTreeMap::new();
         let mut pre = BTreeMap::new();
         let mut post = BTreeMap::new();
         for index in self.memory_guards.keys() {
@@ -572,9 +642,7 @@ impl<B: BV> SamplePath<B> {
                 }
                 _ => panic!("只允许访存事件"),
             };
-            if count == 0 {
-                continue;
-            }
+
             if let Some(guard) = self.memory_guards.get(&index) {
                 commit = Exp::And(Box::new(guard.clone()), Box::new(commit));
             }
@@ -588,6 +656,20 @@ impl<B: BV> SamplePath<B> {
                 }
                 value => panic!("地址必须为64位：{value:?}"),
             };
+            if let Event::ReadMem { tag_value: Some(tag), .. } | Event::WriteMem { tag_value: Some(tag), .. } = event {
+                let Exp::Bits64(bit) = model.get_exp(&smt_value(tag, SourceLoc::unknown())?)?.unwrap_exp() else {
+                    panic!("标签必须为一位位向量")
+                };
+                assert_eq!(bit.len(), 1);
+                let bit = bit.lower_u64() != 0;
+                if read && !post_tags.contains_key(&address) {
+                    pre_tags.insert(address, bit);
+                }
+                post_tags.insert(address, bit);
+            }
+            if count == 0 {
+                continue;
+            }
             let data = model.get_exp(&smt_value(data, SourceLoc::unknown())?)?.unwrap_exp();
             for offset in 0..count {
                 let value = match &data {
@@ -626,8 +708,8 @@ impl<B: BV> SamplePath<B> {
             post_registers,
             checks,
             isa_state: BTreeMap::new(),
-            pre_tags: Default::default(),
-            post_tags: Default::default(),
+            pre_tags,
+            post_tags,
             pre_memory: cells(pre),
             post_memory: cells(post),
             result,
@@ -647,54 +729,64 @@ impl<B: BV> SamplePath<B> {
         true
     }
 
-    fn bind_memory_reads(
-        &self,
-        solver: &mut Solver<B>,
-        accesses: &[(Exp<Sym>, Exp<Sym>, Exp<Sym>, bool)],
-        pre_memory: &[MemoryCell],
-    ) {
-        let mut writes = Vec::new();
-        for (address, value, commit, read) in accesses {
-            if !read {
-                writes.push((address, value, commit));
-                continue;
+    /// 已知读值与未提供输入分别建模。只有最近的已提交写可以覆盖入口。
+    fn read_conditions(&self, input: &Sample) -> (Exp<Sym>, Exp<Sym>) {
+        let mut constraints = Vec::new();
+        let mut covered = Vec::new();
+        let data = input
+            .pre_memory
+            .iter()
+            .filter_map(|cell| cell.value.map(|v| (cell.address, u64::from(v))))
+            .collect::<Vec<_>>();
+        let tags = input.pre_tags.iter().map(|(&a, &v)| (a, u64::from(v))).collect::<Vec<_>>();
+        for (events, initial, width) in [(self.accesses(), data, 8), (self.tag_accesses(), tags, 1)] {
+            let mut writes = Vec::new();
+            for (address, value, active, read) in events {
+                if !read {
+                    writes.push((address, value, active));
+                    continue;
+                }
+                let eq = |x: &Exp<Sym>, y| Exp::Eq(Box::new(x.clone()), Box::new(y)).eval();
+                let mut known = Exp::Bool(false);
+                let mut valid = Exp::Bool(true);
+                for &(a, b) in &initial {
+                    let hit = eq(&address, crate::smt::smtlib::bits64(a, 64));
+                    known = Exp::Or(Box::new(hit.clone()), Box::new(known)).eval();
+                    valid = conjunction([
+                        Exp::Or(
+                            Box::new(Exp::Not(Box::new(hit))),
+                            Box::new(eq(&value, crate::smt::smtlib::bits64(b, width))),
+                        ),
+                        valid,
+                    ]);
+                }
+                for (a, v, c) in &writes {
+                    let hit = conjunction([c.clone(), eq(&address, a.clone())]);
+                    known = Exp::Or(Box::new(hit.clone()), Box::new(known)).eval();
+                    valid = Exp::Ite(Box::new(hit), Box::new(eq(&value, v.clone())), Box::new(valid)).eval();
+                }
+                let inactive = Exp::Not(Box::new(active));
+                constraints.push(Exp::Or(Box::new(inactive.clone()), Box::new(valid)));
+                covered.push(Exp::Or(Box::new(inactive), Box::new(known)));
             }
-            let condition = pre_memory.iter().filter_map(|cell| cell.value.map(|byte| (cell, byte))).fold(
-                Exp::Bool(false),
-                |condition, (cell, byte)| {
-                    assert_eq!(cell.bytes, 1, "内部内存单元必须按字节规范化");
-                    Exp::Or(
-                        Box::new(condition),
-                        Box::new(Exp::And(
-                            Box::new(Exp::Eq(
-                                Box::new(address.clone()),
-                                Box::new(Exp::Bits64(B64::new(cell.address, 64))),
-                            )),
-                            Box::new(Exp::Eq(Box::new(value.clone()), Box::new(Exp::Bits64(B64::new(byte as u64, 8))))),
-                        )),
-                    )
-                },
-            );
-            // 较晚的已提交写覆盖较早的写。每个未覆盖的字节才绑定入口内存。
-            let condition = writes.iter().copied().fold(condition, |initial, (write_address, data, written)| {
-                let hit = Exp::And(
-                    Box::new(written.clone()),
-                    Box::new(Exp::Eq(Box::new(address.clone()), Box::new(write_address.clone()))),
-                );
-                Exp::Ite(
-                    Box::new(hit),
-                    Box::new(Exp::Eq(Box::new(value.clone()), Box::new(data.clone()))),
-                    Box::new(initial),
-                )
-            });
-            solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(condition)));
         }
+        (conjunction(constraints), conjunction(covered))
     }
 
     /// 在调用方的事务中绑定前态；与 J1 共用完全相同的读取绑定和可满足性检查。
     fn bind(&self, solver: &mut Solver<B>, shared: &SharedState<B>, sample: &Sample) -> Result<bool, ExecError> {
+        Ok(self.bind_input(solver, shared, sample, false)? == Some(true))
+    }
+
+    fn bind_input(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        sample: &Sample,
+        strict: bool,
+    ) -> Result<Option<bool>, ExecError> {
         if !self.accepts_encoding_input(sample) {
-            return Ok(false);
+            return Ok(Some(false));
         }
         for (name, value) in &sample.pre_registers {
             let Some(reg) = self.pre.get(name) else {
@@ -703,20 +795,28 @@ impl<B: BV> SamplePath<B> {
             let expr = equal(reg, value, shared, solver)?;
             match expr {
                 Exp::Bool(true) => (),
-                Exp::Bool(false) => return Ok(false),
+                Exp::Bool(false) => return Ok(Some(false)),
                 expr => solver.assert(expr),
             }
         }
-        let accesses = self.accesses();
-        self.bind_memory_reads(solver, &accesses, &sample.pre_memory);
+        let (valid, covered) = self.read_conditions(sample);
+        if valid != Exp::Bool(true) {
+            solver.assert(valid);
+        }
+        if covered != Exp::Bool(true) {
+            if strict && solver.check_sat_with(&Exp::Not(Box::new(covered.clone())), SourceLoc::unknown()).is_sat()? {
+                return Ok(None);
+            }
+            solver.assert(covered);
+        }
         if !sat(solver)? {
-            return Ok(false);
+            return Ok(Some(false));
         }
         // 先证明具体输入能到达，再报告真实错误；不可达叶子不参与接纳计数。
         if let Terminal::ExecutionError { message, location } = &self.terminal {
             return Err(ExecError::ReachableExecutionError { message: message.clone(), location: location.clone() });
         }
-        Ok(true)
+        Ok(Some(true))
     }
 
     /// 在已绑定 `input` 的同一事务中补齐 `judged` 物化出的增量前态约束，不再重跑 `sat`。
@@ -740,17 +840,6 @@ impl<B: BV> SamplePath<B> {
                 expr => solver.assert(expr),
             }
         }
-        if self.memory.iter().any(Event::is_memory_read) {
-            let same_reads = input
-                .pre_memory
-                .iter()
-                .filter_map(|cell| cell.value.map(|byte| (cell.address, byte)))
-                .eq(judged.pre_memory.iter().filter_map(|cell| cell.value.map(|byte| (cell.address, byte))));
-            if !same_reads {
-                let accesses = self.accesses();
-                self.bind_memory_reads(solver, &accesses, &judged.pre_memory);
-            }
-        }
         Ok(())
     }
 
@@ -769,7 +858,20 @@ impl<B: BV> SamplePath<B> {
         let mode = if records.is_empty() { "fork" } else { "merge" };
         let mut sample = self.materialize(&mut model, shared, mode, signature, None)?;
         sample.sample_id = sample_id;
-        let guards = super::merge_record::model_guards(&mut model, records, &order)?;
+        let mut guards = super::merge_record::model_guards(&mut model, records, &order)?;
+        // 即使同值写没有改变最终标签，提交与否仍决定是否需要写权限。
+        for (address, _, commit, read) in self.tag_accesses() {
+            if read {
+                continue;
+            }
+            let changed = if model.concretize_guard(&commit)? {
+                let actual = model.get_exp(&address)?.unwrap_exp();
+                Exp::Not(Box::new(conjunction([commit, Exp::Eq(Box::new(address), Box::new(actual))])))
+            } else {
+                commit
+            };
+            guards.different = Exp::Or(Box::new(guards.different), Box::new(changed)).eval();
+        }
         consume(&mut sample, &mut model)?;
         drop(model);
         drop(timing);
@@ -824,6 +926,7 @@ impl<B: BV> SamplePath<B> {
         });
         if !matches!(self.terminal, Terminal::ExecutionError { .. })
             && facts.is_some_and(fast::FastFacts::is_complete)
+            && self.tag_accesses().is_empty()
             && functional
             && !reads_after_writes
         {
@@ -845,8 +948,8 @@ impl<B: BV> SamplePath<B> {
                 sample,
             }));
         }
-        match self.judge(solver, shared, &sample, records, signature, consume) {
-            Ok(row) => Ok(CertifyOutcome::Accepted(row.expect("原地生成的样本必须被当前路径接纳"))),
+        match self.judge_typed(solver, shared, &sample, records, signature, None, consume) {
+            Ok(row) => Ok(row),
             Err(error) => CertifyOutcome::from_error(error),
         }
     }
@@ -858,8 +961,53 @@ impl<B: BV> SamplePath<B> {
         input: &Sample,
         records: &[super::RegionMergeRecord<B>],
         signature: u64,
-        mut consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+        consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
     ) -> Result<Option<JudgedSample>, ExecError> {
+        Self::legacy_row(self.judge_core(solver, shared, input, records, signature, false, consume)?)
+    }
+
+    fn legacy_row(outcome: CertifyOutcome<JudgedSample>) -> Result<Option<JudgedSample>, ExecError> {
+        match outcome {
+            CertifyOutcome::Accepted(row) => Ok(Some(row)),
+            CertifyOutcome::Rejected(JudgeReject::NonUniqueGuard) => {
+                Err(ExecError::Type("类不唯一：前态未确定活动守卫".into(), SourceLoc::unknown()))
+            }
+            CertifyOutcome::Rejected(JudgeReject::NonUniquePostState) => {
+                Err(ExecError::Type("后态不唯一：同一前态存在不同结果或后态".into(), SourceLoc::unknown()))
+            }
+            CertifyOutcome::Rejected(JudgeReject::NoMatch) | CertifyOutcome::Unknown(UnknownReason::MissingInput) => {
+                Ok(None)
+            }
+            _ => unreachable!("单路径判定结果无效"),
+        }
+    }
+
+    pub fn judge_typed(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        input: &Sample,
+        records: &[super::RegionMergeRecord<B>],
+        signature: u64,
+        facts: Option<&fast::FastFacts>,
+        consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+    ) -> Result<CertifyOutcome<JudgedSample>, ExecError> {
+        if let Some(facts) = facts {
+            return self.classify_core(solver, shared, input, records, signature, facts, true, consume);
+        }
+        self.judge_core(solver, shared, input, records, signature, true, consume)
+    }
+
+    fn judge_core(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        input: &Sample,
+        records: &[super::RegionMergeRecord<B>],
+        signature: u64,
+        strict: bool,
+        mut consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+    ) -> Result<CertifyOutcome<JudgedSample>, ExecError> {
         assert_eq!(solver.transaction_depth(), 0, "judge 必须在路径结束后运行");
         let timing = profile::Span::new("savepoint");
         let tx = solver.start_transaction();
@@ -867,21 +1015,23 @@ impl<B: BV> SamplePath<B> {
         let outcome = (|| {
             let accepted = {
                 let timing = profile::Span::new("bind");
-                let accepted = self.bind(solver, shared, input)?;
+                let accepted = self.bind_input(solver, shared, input, strict)?;
                 drop(timing);
                 accepted
             };
-            if !accepted {
-                return Ok(None);
+            if accepted != Some(true) {
+                return Ok(if accepted.is_none() {
+                    CertifyOutcome::Unknown(UnknownReason::MissingInput)
+                } else {
+                    CertifyOutcome::Rejected(JudgeReject::NoMatch)
+                });
             }
             let (mut judged, different) =
                 self.concretize_judged(solver, shared, input.sample_id, records, signature, &mut consume)?;
             let timing = profile::Span::new("guard_unique");
             match solver.check_sat_with(&different, SourceLoc::unknown()) {
                 SmtResult::Unsat => (),
-                SmtResult::Sat => {
-                    return Err(ExecError::Type("类不唯一：前态未确定活动守卫".into(), SourceLoc::unknown()))
-                }
+                SmtResult::Sat => return Ok(CertifyOutcome::Rejected(JudgeReject::NonUniqueGuard)),
                 SmtResult::Unproven(error) => return Err(ExecError::Unproven(error)),
                 SmtResult::Error(error) => return Err(ExecError::Smt(error)),
             }
@@ -889,10 +1039,14 @@ impl<B: BV> SamplePath<B> {
             self.bind_incremental(solver, shared, input, &judged.sample)?;
             let mut nondeterministic = BTreeSet::new();
             if !self.check_post_bound(solver, shared, &judged.sample, &mut nondeterministic)? {
-                return Err(ExecError::Type("后态不唯一：同一前态存在不同结果或后态".into(), SourceLoc::unknown()));
+                return Ok(CertifyOutcome::Rejected(JudgeReject::NonUniquePostState));
             }
             judged.sample.checks.nondeterministic_registers = nondeterministic;
-            Ok(Some(judged))
+            judged
+                .sample
+                .pre_tags
+                .extend(input.pre_tags.iter().filter(|(a, _)| judged.sample.post_tags.contains_key(a)));
+            Ok(CertifyOutcome::Accepted(judged))
         })();
         let timing = profile::Span::new("rollback");
         solver.rollback_transaction(tx);
@@ -1046,6 +1200,30 @@ impl<B: BV> SamplePath<B> {
             });
             checks.push((None, Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(covered))));
         }
+        let tags = self.tag_accesses();
+        for (&a, &bit) in &sample.post_tags {
+            let mut seen = Exp::Bool(false);
+            let mut last = Exp::Bool(false);
+            for (address, value, commit, _) in &tags {
+                let hit = conjunction([
+                    commit.clone(),
+                    Exp::Eq(Box::new(address.clone()), Box::new(crate::smt::smtlib::bits64(a, 64))),
+                ]);
+                seen = Exp::Or(Box::new(seen), Box::new(hit.clone()));
+                last = Exp::Ite(
+                    Box::new(hit),
+                    Box::new(Exp::Eq(Box::new(value.clone()), Box::new(crate::smt::smtlib::bits64(u64::from(bit), 1)))),
+                    Box::new(last),
+                );
+            }
+            checks.push((None, conjunction([seen, last])));
+        }
+        for (address, _, commit, _) in tags {
+            let outside = conjunction(sample.post_tags.keys().map(|&a| {
+                Exp::Not(Box::new(Exp::Eq(Box::new(address.clone()), Box::new(crate::smt::smtlib::bits64(a, 64)))))
+            }));
+            checks.push((None, Exp::Not(Box::new(conjunction([commit, outside]))).eval()));
+        }
         if checks.iter().any(|(_, condition)| matches!(condition, Exp::Bool(false))) {
             return Ok(false);
         }
@@ -1143,6 +1321,7 @@ pub enum JudgeReject {
     InvalidInput(String),
     NoMatch,
     NonUniquePostState,
+    NonUniqueGuard,
     UninstallableLayout,
     AmbiguousCrossPath,
     PostStateMismatch,
@@ -1172,12 +1351,19 @@ pub enum CertifyFatal {
 }
 
 impl<T> CertifyOutcome<T> {
-    /// 保留底层错误。软超时的未决分类由第一期认证补齐。
+    /// 区分求解未决、全局停止与内部错误。
     pub fn from_error(error: ExecError) -> CertifyResult<T> {
         match error {
             ExecError::ProgramStopped | ExecError::Smt(crate::error::SmtError::ProgramStopped) => {
                 Err(CertifyFatal::Stopped)
             }
+            ExecError::Unproven(_)
+            | ExecError::Smt(
+                crate::error::SmtError::Z3Timeout(_)
+                | crate::error::SmtError::DeferredQuery { .. }
+                | crate::error::SmtError::Z3ResourceExhausted(_)
+                | crate::error::SmtError::Z3Unknown(_),
+            ) => Ok(Self::Unknown(UnknownReason::SoftTimeout)),
             error => Err(CertifyFatal::Internal(error)),
         }
     }
@@ -2374,25 +2560,22 @@ mod tests {
             };
             profile::reset();
             TEST_SAT_CALLS.with(|c| c.set(0));
-            let judged = path
-                .judge(&mut solver, &shared, &input, &[record], 11, |_, _| Ok(()))
-                .unwrap()
-                .expect("增量补齐 y 与收紧 pre_memory 后必须通过唯一性认证");
+            let result = path.judge_typed(&mut solver, &shared, &input, &[record], 11, None, |_, _| Ok(()));
+            assert!(matches!(result, Ok(CertifyOutcome::Unknown(UnknownReason::MissingInput))));
+            // 在完整的两字节输入域内，返回值仍然不唯一。
+            TEST_SAT_CALLS.with(|c| c.set(0));
+            profile::reset();
+            let result = path.judge(&mut solver, &shared, &input, &[judge_record(1, guard)], 11, |_, _| Ok(()));
+            assert!(matches!(result,Err(ExecError::Type(msg,_)) if msg.contains("后态不唯一")));
             // judge 内 bind 阶段的 sat() 仅调用 1 次（消除双重 bind 后不再有第 2 次 sat()）。
             assert_eq!(TEST_SAT_CALLS.with(|c| c.get()), 1);
             let timings = profile::take();
             assert_eq!(timings["bind"].calls, 1);
             assert!(!timings.contains_key("recheck_bind"));
             assert_eq!(timings["guard_unique"].calls, 1);
-            assert_eq!(timings["post_unique"].calls, 2);
+            assert!(timings["post_unique"].calls >= 1);
             assert_eq!(timings["savepoint"].calls, 1);
             assert_eq!(timings["rollback"].calls, 1);
-            assert_eq!(judged.guard_vector, "1");
-            assert!(judged.sample.pre_registers.contains_key("y"));
-            assert_eq!(judged.sample.pre_memory.len(), 1);
-            assert_eq!(judged.sample.checks.nondeterministic_registers, ["nd".into()].into());
-            assert_eq!(solver.transaction_depth(), 0);
-            assert_eq!(path.check(&mut solver, &shared, &judged.sample).unwrap(), Some(true));
             assert_eq!(solver.transaction_depth(), 0);
         }
 

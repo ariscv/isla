@@ -127,10 +127,10 @@ fn simple<B: BV>(value: &Val<B>) -> bool {
 }
 
 impl FastFacts {
-    /// 版本 2 要求证明标签唯一性，当前分析器仍只产生无版本的旧证明。
+    /// 版本 2 同时证明已提交的数据、标签和访问足迹唯一。
     pub const PROOF_VERSION: u32 = 2;
     pub fn is_complete(&self) -> bool {
-        self.guard_unique && self.post_unique && self.simple_pre
+        self.proof_version == Some(Self::PROOF_VERSION) && self.guard_unique && self.post_unique && self.simple_pre
     }
 
     pub fn analyze<B: BV>(
@@ -162,6 +162,14 @@ impl FastFacts {
             }
         }
         for (index, event) in path.memory.iter().enumerate() {
+            if let Event::ReadMem { address, tag_value: Some(Val::Symbolic(symbol)), .. } = event {
+                if dependencies.solver.length(*symbol) == Some(1) {
+                    dependencies.reads.entry(*symbol).or_default().push((
+                        smt_value(address, SourceLoc::unknown())?,
+                        path.memory_guards.get(&index).cloned().unwrap_or(Exp::Bool(true)),
+                    ));
+                }
+            }
             if let Event::ReadMem { address, value: Val::Symbolic(symbol), bytes, .. } = event {
                 // 只有整个读取值都被绑定时，才能把整个符号作为已知量。
                 if dependencies.solver.length(*symbol) == Some(8 * bytes) && *bytes > 0 {
@@ -189,7 +197,7 @@ impl FastFacts {
             post_condition = and(post_condition, dependencies.exp(guard));
         }
         // 地址、活动条件、数据全部确定，便确定完整触碰范围与按事件顺序覆盖后的内存。
-        for (address, data, commit, _) in path.accesses() {
+        for (address, data, commit, _) in path.accesses().into_iter().chain(path.tag_accesses()) {
             let active = and(dependencies.exp(&address), dependencies.exp(&data));
             post_condition = and(post_condition, and(dependencies.exp(&commit), implies(commit, active)));
         }
@@ -205,7 +213,12 @@ impl FastFacts {
             }
         };
         let result = prove(guard_condition).and_then(|guard_unique| {
-            prove(post_condition).map(|post_unique| Self { proof_version: None, guard_unique, post_unique, simple_pre })
+            prove(post_condition).map(|post_unique| Self {
+                proof_version: (guard_unique && post_unique && simple_pre).then_some(Self::PROOF_VERSION),
+                guard_unique,
+                post_unique,
+                simple_pre,
+            })
         });
         solver.rollback_transaction(transaction);
         result
@@ -275,8 +288,22 @@ impl<B: BV> SamplePath<B> {
         facts: &FastFacts,
         consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
     ) -> Result<Option<JudgedSample>, ExecError> {
+        Self::legacy_row(self.classify_core(solver, shared, input, records, signature, facts, false, consume)?)
+    }
+
+    pub(super) fn classify_core(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        input: &Sample,
+        records: &[super::super::RegionMergeRecord<B>],
+        signature: u64,
+        facts: &FastFacts,
+        strict: bool,
+        consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+    ) -> Result<CertifyOutcome<JudgedSample>, ExecError> {
         if matches!(self.terminal, super::Terminal::ExecutionError { .. }) {
-            return self.judge(solver, shared, input, records, signature, consume);
+            return self.judge_core(solver, shared, input, records, signature, strict, consume);
         }
         let mut memory = BTreeMap::new();
         let mut functional = true;
@@ -296,10 +323,10 @@ impl<B: BV> SamplePath<B> {
             writes && event.is_memory_read()
         });
         if !facts.is_complete() || !functional || reads_after_writes {
-            return self.judge(solver, shared, input, records, signature, consume);
+            return self.judge_core(solver, shared, input, records, signature, strict, consume);
         }
         if !self.accepts_encoding_input(input) {
-            return Ok(None);
+            return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch));
         }
         assert_eq!(solver.transaction_depth(), 0, "快档必须在路径结束后运行");
         let timing = profile::Span::new("fast_bind");
@@ -308,50 +335,31 @@ impl<B: BV> SamplePath<B> {
             if let Some(reg) = self.pre.get(name) {
                 let eq = input_equal(reg, value, shared, solver)?;
                 if eq == Exp::Bool(false) {
-                    return Ok(None);
+                    return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch));
                 }
                 condition = and(condition, eq);
             }
         }
-        // 一次绑定整次读取，等价于原来的逐字节析取；候选基址必须覆盖全部字节。
-        for (index, event) in self.memory.iter().enumerate() {
-            let Event::ReadMem { address, value, bytes, .. } = event else {
-                continue;
-            };
-            if *bytes == 0 {
-                continue;
-            }
-            let mut candidates = Exp::Bool(false);
-            for base in memory.keys() {
-                let data = (0..*bytes)
-                    .map(|offset| memory.get(&base.wrapping_add(u64::from(offset))).copied())
-                    .collect::<Option<Vec<_>>>();
-                if let Some(data) = data {
-                    let bits =
-                        data.into_iter().flat_map(|byte| (0..8).map(move |bit| byte & (1 << bit) != 0)).collect();
-                    let hit = and(
-                        Exp::Eq(
-                            Box::new(smt_value(address, SourceLoc::unknown())?),
-                            Box::new(Exp::Bits64(B64::new(*base, 64))),
-                        ),
-                        Exp::Eq(
-                            Box::new(Exp::Extract(8 * bytes - 1, 0, Box::new(smt_value(value, SourceLoc::unknown())?))),
-                            Box::new(Exp::Bits(bits)),
-                        ),
-                    );
-                    candidates = Exp::Or(Box::new(candidates), Box::new(hit)).eval();
-                }
-            }
-            condition =
-                and(condition, implies(self.memory_guards.get(&index).cloned().unwrap_or(Exp::Bool(true)), candidates));
+        let (valid, covered) = self.read_conditions(input);
+        condition = and(condition, valid);
+        if strict
+            && covered != Exp::Bool(true)
+            && solver
+                .check_sat_with(&and(condition.clone(), Exp::Not(Box::new(covered.clone()))), SourceLoc::unknown())
+                .is_sat()?
+        {
+            return Ok(CertifyOutcome::Unknown(UnknownReason::MissingInput));
         }
+        condition = and(condition, covered);
         let result = solver.check_sat_with(&condition, SourceLoc::unknown());
         drop(timing);
         match result {
             SmtResult::Sat => {
-                Ok(Some(self.concretize_judged(solver, shared, input.sample_id, records, signature, consume)?.0))
+                let mut row = self.concretize_judged(solver, shared, input.sample_id, records, signature, consume)?.0;
+                row.sample.pre_tags.extend(input.pre_tags.iter().filter(|(a, _)| row.sample.post_tags.contains_key(a)));
+                Ok(CertifyOutcome::Accepted(row))
             }
-            SmtResult::Unsat => Ok(None),
+            SmtResult::Unsat => Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch)),
             SmtResult::Unproven(error) => Err(ExecError::Unproven(error)),
             SmtResult::Error(error) => Err(ExecError::Smt(error)),
         }
