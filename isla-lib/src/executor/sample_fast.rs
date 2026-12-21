@@ -1,4 +1,5 @@
 //! 快档只使用当前路径的静态充分条件，不读取历史证明或输入期望。
+use super::super::program_control;
 use super::*;
 use crate::smt::smtlib::Def;
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -30,10 +31,13 @@ fn implies(a: Exp<Sym>, b: Exp<Sym>) -> Exp<Sym> {
 }
 
 impl<B: BV> Dependencies<'_, '_, B> {
-    fn symbol(&mut self, root: Sym) -> Exp<Sym> {
+    fn symbol(&mut self, root: Sym) -> Result<Exp<Sym>, ExecError> {
         // 定义按后序处理。回边在当前证明中按未确定处理，不沿定义链递归。
         let mut pending = vec![(root, false)];
         while let Some((symbol, finish)) = pending.pop() {
+            if program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
             if self.inputs.contains(&symbol) || self.cache.contains_key(&symbol) {
                 continue;
             }
@@ -52,9 +56,10 @@ impl<B: BV> Dependencies<'_, '_, B> {
                 }
                 continue;
             }
-            let mut proof = self.definitions.get(&symbol).map(|e| self.resolved(e)).unwrap_or(Exp::Bool(false));
+            let mut proof =
+                self.definitions.get(&symbol).map(|e| self.resolved(e)).transpose()?.unwrap_or(Exp::Bool(false));
             for (addr, commit) in self.reads.get(&symbol).into_iter().flatten() {
-                let condition = and(self.resolved(commit), and(commit.clone(), self.resolved(addr)));
+                let condition = and(self.resolved(commit)?, and(commit.clone(), self.resolved(addr)?));
                 proof = Exp::Or(Box::new(proof), Box::new(condition)).eval();
             }
             self.visiting.remove(&symbol);
@@ -64,7 +69,7 @@ impl<B: BV> Dependencies<'_, '_, B> {
             };
             self.cache.insert(symbol, proof);
         }
-        self.known(root)
+        Ok(self.known(root))
     }
 
     fn known(&self, symbol: Sym) -> Exp<Sym> {
@@ -75,9 +80,12 @@ impl<B: BV> Dependencies<'_, '_, B> {
         }
     }
 
-    fn resolved(&self, exp: &Exp<Sym>) -> Exp<Sym> {
+    fn resolved(&self, exp: &Exp<Sym>) -> Result<Exp<Sym>, ExecError> {
         exp.try_fold(|node, mut args| {
-            Ok::<_, std::convert::Infallible>(match node {
+            if program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
+            Ok(match node {
                 Exp::Var(symbol) => self.known(*symbol),
                 Exp::Ite(condition, ..) => {
                     let known = args.next().unwrap();
@@ -97,47 +105,58 @@ impl<B: BV> Dependencies<'_, '_, B> {
                 _ => conjunction(args),
             })
         })
-        .unwrap()
     }
 
-    fn exp(&mut self, exp: &Exp<Sym>) -> Exp<Sym> {
+    fn exp(&mut self, exp: &Exp<Sym>) -> Result<Exp<Sym>, ExecError> {
         for symbol in exp.variables() {
-            self.symbol(symbol);
+            self.symbol(symbol)?;
         }
         self.resolved(exp)
     }
 
-    fn value(&mut self, value: &Val<B>) -> Exp<Sym> {
-        match value {
-            Val::Struct(fields) => fields.values().fold(Exp::Bool(true), |a, v| and(a, self.value(v))),
-            Val::Ctor(_, value) => self.value(value),
-            Val::Vector(values) | Val::List(values) => {
-                values.iter().fold(Exp::Bool(true), |a, v| and(a, self.value(v)))
-            }
-            Val::Guarded(guard, values) => {
-                let active = Exp::Ite(
-                    Box::new(Exp::Var(*guard)),
-                    Box::new(self.value(&values.0)),
-                    Box::new(self.value(&values.1)),
-                )
-                .eval();
-                and(self.symbol(*guard), active)
-            }
-            Val::SymbolicCtor(..) | Val::Poison => Exp::Bool(false),
-            _ => value.symbolic_variables().into_iter().fold(Exp::Bool(true), |a, symbol| and(a, self.symbol(symbol))),
-        }
-    }
-}
-
-fn simple<B: BV>(value: &Val<B>) -> bool {
-    match value {
-        Val::Guarded(..) | Val::SymBits { .. } | Val::VectorPrefix { .. } | Val::SymbolicCtor(..) | Val::Poison => {
-            false
-        }
-        Val::Struct(fields) => fields.values().all(simple),
-        Val::Ctor(_, value) => simple(value),
-        Val::Vector(values) | Val::List(values) => values.iter().all(simple),
-        _ => true,
+    fn value(&mut self, value: &Val<B>) -> Result<Exp<Sym>, ExecError> {
+        crate::smt::smtlib::tree::try_fold(
+            value,
+            |v| v,
+            |v, pending| match v {
+                Val::Struct(fields) => fields.values().for_each(|v| pending.push(v)),
+                Val::Ctor(_, v) => pending.push(v),
+                Val::Vector(values) | Val::List(values) => values.iter().for_each(|v| pending.push(v)),
+                Val::Guarded(_, arms) | Val::StringConcat(arms) => {
+                    pending.push(&arms.1);
+                    pending.push(&arms.0);
+                }
+                _ => (),
+            },
+            |v, mut children| {
+                if program_control::stopping() {
+                    return Err(ExecError::ProgramStopped);
+                }
+                Ok(match v {
+                    Val::Struct(_) | Val::Ctor(..) | Val::Vector(_) | Val::List(_) | Val::StringConcat(_) => {
+                        conjunction(children)
+                    }
+                    Val::Guarded(g, _) => {
+                        let active = Exp::Ite(
+                            Box::new(Exp::Var(*g)),
+                            Box::new(children.next().unwrap()),
+                            Box::new(children.next().unwrap()),
+                        )
+                        .eval();
+                        let proof = and(self.symbol(*g)?, active);
+                        match proof {
+                            Exp::Bool(_) | Exp::Var(_) => proof,
+                            _ => Exp::Var(self.solver.define_const(proof, SourceLoc::unknown())),
+                        }
+                    }
+                    Val::SymbolicCtor(..) | Val::Poison => Exp::Bool(false),
+                    _ => v
+                        .symbolic_variables()
+                        .into_iter()
+                        .try_fold(Exp::Bool(true), |a, symbol| Ok::<_, ExecError>(and(a, self.symbol(symbol)?)))?,
+                })
+            },
+        )
     }
 }
 
@@ -154,10 +173,13 @@ impl FastFacts {
         records: &[super::super::RegionMergeRecord<B>],
     ) -> Result<Self, ExecError> {
         assert_eq!(solver.transaction_depth(), 0);
+        if program_control::stopping() {
+            return Err(ExecError::ProgramStopped);
+        }
         if matches!(path.terminal, super::Terminal::ExecutionError { .. }) {
             return Ok(Self { proof_version: None, guard_unique: false, post_unique: false, simple_pre: false });
         }
-        let simple_pre = path.pre.values().all(simple);
+
         let mut dependencies = Dependencies {
             solver,
             definitions: HashMap::new(),
@@ -167,16 +189,40 @@ impl FastFacts {
             visiting: HashSet::new(),
         };
         for event in dependencies.solver.trace().to_vec().into_iter().rev() {
+            if program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
             if let Event::Smt(Def::DefineConst(symbol, exp), ..) = event {
                 dependencies.definitions.insert(*symbol, exp.clone());
             }
         }
-        if simple_pre {
-            for value in path.pre.values() {
-                dependencies.inputs.extend(value.symbolic_variables());
+        let mut simple_pre = true;
+        let mut pending = path.pre.values().collect::<Vec<_>>();
+        while let Some(value) = pending.pop() {
+            if program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
+            match value {
+                Val::Guarded(..)
+                | Val::SymBits { .. }
+                | Val::VectorPrefix { .. }
+                | Val::SymbolicCtor(..)
+                | Val::Poison => {
+                    simple_pre = false;
+                    dependencies.inputs.clear();
+                    break;
+                }
+                Val::Struct(fields) => pending.extend(fields.values()),
+                Val::Ctor(_, value) => pending.push(value),
+                Val::Vector(values) | Val::List(values) => pending.extend(values),
+                Val::StringConcat(parts) => pending.extend([&parts.0, &parts.1]),
+                _ => value.collect_symbolic_variables(&mut dependencies.inputs),
             }
         }
         for (index, event) in path.memory.iter().enumerate() {
+            if program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
             if let Event::ReadMem { address, tag_value: Some(Val::Symbolic(symbol)), .. } = event {
                 if dependencies.solver.length(*symbol) == Some(1) {
                     dependencies.reads.entry(*symbol).or_default().push((
@@ -196,46 +242,51 @@ impl FastFacts {
             }
         }
         let transaction = dependencies.solver.start_transaction();
-        let by_id = records.iter().map(|record| (record.record_id, record)).collect();
-        let mut contexts = std::collections::HashMap::new();
-        let mut visiting = std::collections::HashSet::new();
-        let mut guard_condition = Exp::Bool(true);
-        for record in records {
-            let context = super::super::merge_record::context(record, &by_id, &mut visiting, &mut contexts);
-            guard_condition = and(guard_condition, dependencies.exp(&and(context, Exp::Var(record.condition))));
-        }
-        let mut post_condition = dependencies.value(&path.result);
-        for value in path.post.values() {
-            post_condition = and(post_condition, dependencies.value(value));
-        }
-        for guard in path.register_write_guards.values() {
-            post_condition = and(post_condition, dependencies.exp(guard));
-        }
-        // 地址、活动条件、数据全部确定，便确定完整触碰范围与按事件顺序覆盖后的内存。
-        for (address, data, commit, _) in path.accesses().into_iter().chain(path.tag_accesses()) {
-            let active = and(dependencies.exp(&address), dependencies.exp(&data));
-            post_condition = and(post_condition, and(dependencies.exp(&commit), implies(commit, active)));
-        }
-        let solver = dependencies.solver;
-        let mut prove = |condition: Exp<Sym>| -> Result<bool, ExecError> {
-            match condition.eval() {
-                Exp::Bool(value) => Ok(value),
-                condition => match solver.check_sat_with(&Exp::Not(Box::new(condition)), SourceLoc::unknown()) {
-                    SmtResult::Unsat => Ok(true),
-                    SmtResult::Sat | SmtResult::Unproven(_) => Ok(false),
-                    SmtResult::Error(error) => Err(ExecError::Smt(error)),
-                },
+        let result = (|| {
+            let by_id = records.iter().map(|record| (record.record_id, record)).collect();
+            let mut contexts = std::collections::HashMap::new();
+            let mut visiting = std::collections::HashSet::new();
+            let mut guard_condition = Exp::Bool(true);
+            for record in records {
+                let context = super::super::merge_record::context(record, &by_id, &mut visiting, &mut contexts);
+                guard_condition = and(guard_condition, dependencies.exp(&and(context, Exp::Var(record.condition)))?);
             }
-        };
-        let result = prove(guard_condition).and_then(|guard_unique| {
-            prove(post_condition).map(|post_unique| Self {
-                proof_version: (guard_unique && post_unique && simple_pre).then_some(Self::PROOF_VERSION),
-                guard_unique,
-                post_unique,
-                simple_pre,
+            let mut post_condition = dependencies.value(&path.result)?;
+            for value in path.post.values() {
+                post_condition = and(post_condition, dependencies.value(value)?);
+            }
+            for guard in path.register_write_guards.values() {
+                post_condition = and(post_condition, dependencies.exp(guard)?);
+            }
+            // 地址、活动条件、数据全部确定，便确定完整触碰范围与按事件顺序覆盖后的内存。
+            for (address, data, commit, _) in path.accesses().into_iter().chain(path.tag_accesses()) {
+                let active = and(dependencies.exp(&address)?, dependencies.exp(&data)?);
+                post_condition = and(post_condition, and(dependencies.exp(&commit)?, implies(commit, active)));
+            }
+            let solver = &mut *dependencies.solver;
+            let mut prove = |condition: Exp<Sym>| -> Result<bool, ExecError> {
+                if program_control::stopping() {
+                    return Err(ExecError::ProgramStopped);
+                }
+                match condition.eval() {
+                    Exp::Bool(value) => Ok(value),
+                    condition => match solver.check_sat_with(&Exp::Not(Box::new(condition)), SourceLoc::unknown()) {
+                        SmtResult::Unsat => Ok(true),
+                        SmtResult::Sat | SmtResult::Unproven(_) => Ok(false),
+                        SmtResult::Error(error) => Err(ExecError::Smt(error)),
+                    },
+                }
+            };
+            prove(guard_condition).and_then(|guard_unique| {
+                prove(post_condition).map(|post_unique| Self {
+                    proof_version: (guard_unique && post_unique && simple_pre).then_some(Self::PROOF_VERSION),
+                    guard_unique,
+                    post_unique,
+                    simple_pre,
+                })
             })
-        });
-        solver.rollback_transaction(transaction);
+        })();
+        dependencies.solver.rollback_transaction(transaction);
         result
     }
 }
@@ -434,12 +485,45 @@ mod sample_fast_dependency_tests {
             previous = dependencies.solver.define_const(expr.clone(), info);
             dependencies.definitions.insert(previous, expr);
         }
-        let mut proof = dependencies.symbol(previous);
+        let mut proof = dependencies.symbol(previous).unwrap();
         let mut nodes = 0;
         proof.modify(&mut |_| nodes += 1);
         assert!(nodes < 100, "条件依赖展开为 {nodes} 个节点");
         let different = Exp::Neq(Box::new(proof), Box::new(Exp::Var(input)));
         assert_eq!(solver.check_sat_with(&different, info), SmtResult::Unsat);
+    }
+
+    #[test]
+    fn 深嵌套守卫表达式按后序求证() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut guard = Exp::Bool(true);
+        for _ in 0..4096 {
+            guard = Exp::Not(Box::new(guard));
+        }
+        let flag = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        let mut result = Val::Unit;
+        for _ in 0..4096 {
+            result = Val::Guarded(flag, Box::new((result, Val::Bool(false))));
+        }
+        let mut path = SamplePath {
+            terminal: Default::default(),
+            pre: BTreeMap::from([("flag".into(), Val::Symbolic(flag))]),
+            post: Default::default(),
+            result,
+            memory: vec![],
+            memory_guards: Default::default(),
+            register_write_guards: BTreeMap::from([("r".into(), guard)]),
+        };
+        assert!(FastFacts::analyze(&path, &mut solver, &[]).unwrap().is_complete());
+        let stopped =
+            crate::executor::program_control::stop_after_checks(32, || FastFacts::analyze(&path, &mut solver, &[]));
+        assert!(matches!(stopped, Err(ExecError::ProgramStopped)));
+        while let Val::Guarded(_, pair) = path.result {
+            path.result = pair.0;
+        }
+        assert_eq!(solver.transaction_depth(), 0);
     }
 
     #[test]
@@ -467,6 +551,10 @@ mod sample_fast_dependency_tests {
             );
             previous = next;
         }
-        assert_eq!(dependencies.symbol(previous), Exp::Bool(true), "完整输入已确定的纯计算不应展开成指数证明树");
+        assert_eq!(
+            dependencies.symbol(previous).unwrap(),
+            Exp::Bool(true),
+            "完整输入已确定的纯计算不应展开成指数证明树"
+        );
     }
 }

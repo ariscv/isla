@@ -2647,7 +2647,9 @@ mod tests {
             let y = solver.declare_bitvector(8, SourceLoc::unknown());
             let out =
                 solver.define_const(Exp::Bvadd(Box::new(Exp::Var(x)), Box::new(Exp::Var(y))), SourceLoc::unknown());
+            // 固定无关输出，唯一反例只能来自两个不同的读取结果。
             let nondet = solver.declare_bitvector(8, SourceLoc::unknown());
+            solver.assert_eq(Exp::Var(nondet), crate::smt::smtlib::bits64(0, 8));
             let addr = solver.declare_bitvector(64, SourceLoc::unknown());
             let mem_val = solver.declare_bitvector(8, SourceLoc::unknown());
             let guard = solver.declare_const(crate::smt::smtlib::Ty::Bool, SourceLoc::unknown());
@@ -2710,6 +2712,11 @@ mod tests {
             TEST_SAT_CALLS.with(|c| c.set(0));
             let result = path.judge_typed(&mut solver, &shared, &input, &[record], 11, None, |_, _| Ok(()));
             assert!(matches!(result, Ok(CertifyOutcome::Unknown(UnknownReason::MissingInput))));
+            assert_eq!(solver.transaction_depth(), 0);
+            let timings = profile::take();
+            assert_eq!(timings["bind"].calls, 1);
+            assert_eq!(timings["rollback"].calls, 1);
+            assert!(!timings.contains_key("post_unique"));
             // 在完整的两字节输入域内，返回值仍然不唯一。
             TEST_SAT_CALLS.with(|c| c.set(0));
             profile::reset();
