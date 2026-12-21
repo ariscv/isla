@@ -535,7 +535,7 @@ pub enum ConcreteEvalResult {
     Unbound(Sym),
 }
 
-/// 显式栈迭代求值帧（彻底防深层无环 `DefineConst` 链栈溢出）。
+/// 显式栈迭代求值帧（彻底防深层无环 `DefineConst` / 嵌套 `Select` 链栈溢出）。
 enum EvalFrame<'a> {
     Enter(&'a Exp<Sym>),
     FinishSym(Sym),
@@ -546,6 +546,9 @@ enum EvalFrame<'a> {
     FinishBinLhs(&'a Exp<Sym>, &'a Exp<Sym>),
     FinishBinRhs(&'a Exp<Sym>, Exp<Sym>),
     FinishDistinct { remaining: &'a [Exp<Sym>], collected: Vec<Exp<Sym>> },
+    SelectIdx { array: &'a Exp<Sym> },
+    SelectStep { array: &'a Exp<Sym>, target_idx: u128, target_w: u32, hops: usize },
+    SelectCheckStore { prev: &'a Exp<Sym>, wval: &'a Exp<Sym>, target_idx: u128, target_w: u32, hops: usize },
 }
 
 /// 纯具体常量代入求值器（零 Z3、显式堆栈迭代、记忆化缓存）：
@@ -582,73 +585,7 @@ impl<'a> ConcreteEvaluator<'a> {
         }
     }
 
-    /// 求值默认数组内存模型中的 `Select(arr, idx)`：
-    /// - 沿 `Store(prev, waddr, wval)` 链逆序匹配写入索引；
-    /// - 回退到底层声明数组时，依据 `DeclareConst(sym, Array(BitVec(_), BitVec(val_bits)))` 的元素位宽确定步长
-    ///   （如 `sequential.rs` 的 64 位字数组步长为 8 字节、`byte_base = idx * 8`；8 位字节数组步长为 1 字节），
-    ///   对 1 位 tag 等不支持数组类型显式返回 `Unsupported`。
-    fn eval_array_select<'b>(&mut self, mut array_exp: &'b Exp<Sym>, idx_exp: &'b Exp<Sym>) -> ConcreteEvalResult
-    where
-        'a: 'b,
-    {
-        let idx_val = match self.eval_exp(idx_exp) {
-            ConcreteEvalResult::Value(v) => v,
-            other => return other,
-        };
-        let Some((idx_u128, _)) = exp_to_u128(&idx_val) else {
-            return ConcreteEvalResult::Unsupported("non_bv_select_index");
-        };
-        let target_idx = idx_u128 as u64;
-        for _ in 0..256 {
-            match array_exp {
-                Exp::Store(prev, waddr_exp, wval_exp) => {
-                    let waddr_val = match self.eval_exp(waddr_exp) {
-                        ConcreteEvalResult::Value(v) => v,
-                        other => return other,
-                    };
-                    let Some((wa, _)) = exp_to_u128(&waddr_val) else {
-                        return ConcreteEvalResult::Unsupported("non_bv_store_index");
-                    };
-                    if (wa as u64) == target_idx {
-                        return self.eval_exp(wval_exp);
-                    }
-                    array_exp = prev;
-                }
-                Exp::Var(sym) => {
-                    if let Some(def) = self.defs.get(sym) {
-                        array_exp = def;
-                    } else if let (Some(mem), Some(arr_bits_map)) = (self.memory, self.array_val_bits) {
-                        let Some(&val_bits) = arr_bits_map.get(sym) else {
-                            return ConcreteEvalResult::Unsupported("undeclared_array_select");
-                        };
-                        if !matches!(val_bits, 8 | 16 | 32 | 64) {
-                            return ConcreteEvalResult::Unsupported("unsupported_array_val_width");
-                        }
-                        let stride = u64::from(val_bits / 8);
-                        let Some(byte_base) = target_idx.checked_mul(stride) else {
-                            return ConcreteEvalResult::Unsupported("array_addr_overflow");
-                        };
-                        let mut word = 0u64;
-                        for b in 0..stride {
-                            let Some(addr) = byte_base.checked_add(b) else {
-                                return ConcreteEvalResult::Unsupported("array_addr_overflow");
-                            };
-                            match mem.get(&addr) {
-                                Some(&byte) => word |= u64::from(byte) << (b * 8),
-                                None => return ConcreteEvalResult::Unbound(*sym),
-                            }
-                        }
-                        return ConcreteEvalResult::Value(bits64(word, val_bits));
-                    } else {
-                        return ConcreteEvalResult::Unsupported("smt_array_op");
-                    }
-                }
-                _ => return ConcreteEvalResult::Unsupported("smt_array_op"),
-            }
-        }
-        ConcreteEvalResult::Unsupported("deep_store_chain")
-    }
-
+    /// 绑定一个具体符号值并失效求值缓存。
     pub fn bind(&mut self, sym: Sym, val: Exp<Sym>) {
         self.env.insert(sym, val);
         self.cache.clear();
@@ -759,7 +696,10 @@ impl<'a> ConcreteEvaluator<'a> {
                         }
                     }
                     Exp::App(..) => results.push(ConcreteEvalResult::Unsupported("uninterpreted_app")),
-                    Exp::Select(arr, idx) => results.push(self.eval_array_select(arr, idx)),
+                    Exp::Select(arr, idx) => {
+                        stack.push(EvalFrame::SelectIdx { array: arr });
+                        stack.push(EvalFrame::Enter(idx));
+                    }
                     Exp::Store(..) => results.push(ConcreteEvalResult::Unsupported("smt_array_op")),
                     Exp::FPConstant(..)
                     | Exp::FPRoundingMode(..)
@@ -868,6 +808,109 @@ impl<'a> ConcreteEvaluator<'a> {
                                     }
                                 }
                                 results.push(verdict);
+                            }
+                        }
+                        other => results.push(other),
+                    }
+                }
+                EvalFrame::SelectIdx { array } => {
+                    let res = results.pop().expect("SelectIdx 缺少索引求值结果");
+                    match res {
+                        ConcreteEvalResult::Value(idx_val) => {
+                            if let Some((idx_u128, idx_w)) = exp_to_u128(&idx_val) {
+                                stack.push(EvalFrame::SelectStep {
+                                    array,
+                                    target_idx: idx_u128,
+                                    target_w: idx_w,
+                                    hops: 0,
+                                });
+                            } else {
+                                results.push(ConcreteEvalResult::Unsupported("non_bv_select_index"));
+                            }
+                        }
+                        other => results.push(other),
+                    }
+                }
+                EvalFrame::SelectStep { array, target_idx, target_w, hops } => {
+                    if hops >= 256 {
+                        results.push(ConcreteEvalResult::Unsupported("deep_store_chain"));
+                        continue;
+                    }
+                    match array {
+                        Exp::Store(prev, waddr_exp, wval_exp) => {
+                            stack.push(EvalFrame::SelectCheckStore {
+                                prev,
+                                wval: wval_exp,
+                                target_idx,
+                                target_w,
+                                hops: hops + 1,
+                            });
+                            stack.push(EvalFrame::Enter(waddr_exp));
+                        }
+                        Exp::Var(sym) => {
+                            if let Some(def) = self.defs.get(sym) {
+                                stack.push(EvalFrame::SelectStep { array: def, target_idx, target_w, hops: hops + 1 });
+                            } else if let (Some(mem), Some(arr_bits_map)) = (self.memory, self.array_val_bits) {
+                                let Some(&val_bits) = arr_bits_map.get(sym) else {
+                                    results.push(ConcreteEvalResult::Unsupported("undeclared_array_select"));
+                                    continue;
+                                };
+                                if !matches!(val_bits, 8 | 16 | 32 | 64) {
+                                    results.push(ConcreteEvalResult::Unsupported("unsupported_array_val_width"));
+                                    continue;
+                                }
+                                let Ok(target_u64) = u64::try_from(target_idx) else {
+                                    results.push(ConcreteEvalResult::Unsupported("array_addr_out_of_u64_range"));
+                                    continue;
+                                };
+                                let stride = u64::from(val_bits / 8);
+                                let Some(byte_base) = target_u64.checked_mul(stride) else {
+                                    results.push(ConcreteEvalResult::Unsupported("array_addr_overflow"));
+                                    continue;
+                                };
+                                let mut word = 0u64;
+                                let mut missing = false;
+                                let mut overflow = false;
+                                for b in 0..stride {
+                                    let Some(addr) = byte_base.checked_add(b) else {
+                                        overflow = true;
+                                        break;
+                                    };
+                                    match mem.get(&addr) {
+                                        Some(&byte) => word |= u64::from(byte) << (b * 8),
+                                        None => {
+                                            missing = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if overflow {
+                                    results.push(ConcreteEvalResult::Unsupported("array_addr_overflow"));
+                                } else if missing {
+                                    results.push(ConcreteEvalResult::Unbound(*sym));
+                                } else {
+                                    results.push(ConcreteEvalResult::Value(bits64(word, val_bits)));
+                                }
+                            } else {
+                                results.push(ConcreteEvalResult::Unsupported("smt_array_op"));
+                            }
+                        }
+                        _ => results.push(ConcreteEvalResult::Unsupported("smt_array_op")),
+                    }
+                }
+                EvalFrame::SelectCheckStore { prev, wval, target_idx, target_w, hops } => {
+                    let res = results.pop().expect("SelectCheckStore 缺少写入索引结果");
+                    match res {
+                        ConcreteEvalResult::Value(waddr_val) => {
+                            let Some((wa_u128, wa_w)) = exp_to_u128(&waddr_val) else {
+                                results.push(ConcreteEvalResult::Unsupported("non_bv_store_index"));
+                                continue;
+                            };
+                            // 完整 128 位索引与位宽比对，绝不截断为 u64。
+                            if wa_u128 == target_idx && wa_w == target_w {
+                                stack.push(EvalFrame::Enter(wval));
+                            } else {
+                                stack.push(EvalFrame::SelectStep { array: prev, target_idx, target_w, hops });
                             }
                         }
                         other => results.push(other),
@@ -1146,6 +1189,7 @@ fn concrete_eq(a: &Exp<Sym>, b: &Exp<Sym>) -> Option<bool> {
 }
 
 /// 将具体机器码位段绑定到 `$encoding` 表达式中真正的自由声明符号（绝不覆盖 `defs` 中的 `DefineConst`）。
+/// 返回 `Err(None)` 表示机器码与具体位段不匹配，`Err(Some(reason))` 表示位段宽度无法静态推断。
 fn bind_encoding_bits<B: BV>(
     val: &Val<B>,
     encoding: u32,
@@ -1153,17 +1197,17 @@ fn bind_encoding_bits<B: BV>(
     defs: &HashMap<Sym, Exp<Sym>>,
     sym_lengths: &HashMap<Sym, u32>,
     env: &mut HashMap<Sym, Exp<Sym>>,
-) -> Result<(), bool> {
+) -> Result<(), Option<&'static str>> {
     match val {
         Val::Bits(bv) => {
             if bv.len() != width || (bv.lower_u64() as u32 & (mask_u64(width) as u32)) != encoding {
-                return Err(false);
+                return Err(None);
             }
             Ok(())
         }
         Val::Symbolic(sym) => {
             if let Some(def) = defs.get(sym) {
-                bind_exp_from_bits(def, u64::from(encoding), width, defs, sym_lengths, env, 0)?;
+                bind_exp_from_bits(def, u64::from(encoding), width, defs, sym_lengths, env, 0).map_err(|_| None)?;
             } else {
                 env.insert(*sym, bits64(u64::from(encoding), width));
             }
@@ -1174,26 +1218,25 @@ fn bind_encoding_bits<B: BV>(
             for seg in segments {
                 let seg_w = match seg {
                     BitsSegment::Concrete(bv) => bv.len(),
-                    BitsSegment::Symbolic(sym) => sym_lengths
-                        .get(sym)
-                        .copied()
-                        .or_else(|| exp_encoding_mask(&Exp::Var(*sym), defs, sym_lengths, 0).map(|(w, _, _)| w))
-                        .unwrap_or(0),
+                    BitsSegment::Symbolic(sym) => match exp_width(&Exp::Var(*sym), defs, sym_lengths, 0) {
+                        Some(w) if w > 0 => w,
+                        _ => return Err(Some("unknown_encoding_sym_width")),
+                    },
                 };
                 if seg_w == 0 || seg_w > shift {
-                    return Err(false);
+                    return Err(None);
                 }
                 shift -= seg_w;
                 let slice = (u64::from(encoding) >> shift) & mask_u64(seg_w);
                 match seg {
                     BitsSegment::Concrete(bv) => {
                         if (bv.lower_u64() & mask_u64(seg_w)) != slice {
-                            return Err(false);
+                            return Err(None);
                         }
                     }
                     BitsSegment::Symbolic(sym) => {
                         if let Some(def) = defs.get(sym) {
-                            bind_exp_from_bits(def, slice, seg_w, defs, sym_lengths, env, 0)?;
+                            bind_exp_from_bits(def, slice, seg_w, defs, sym_lengths, env, 0).map_err(|_| None)?;
                         } else {
                             env.insert(*sym, bits64(slice, seg_w));
                         }
@@ -1201,7 +1244,7 @@ fn bind_encoding_bits<B: BV>(
                 }
             }
             if shift != 0 {
-                return Err(false);
+                return Err(None);
             }
             Ok(())
         }
@@ -1355,11 +1398,10 @@ fn verify_bound_encoding<B: BV>(
             for seg in segments {
                 let seg_w = match seg {
                     BitsSegment::Concrete(bv) => bv.len(),
-                    BitsSegment::Symbolic(sym) => sym_lengths
-                        .get(sym)
-                        .copied()
-                        .or_else(|| exp_encoding_mask(&Exp::Var(*sym), defs, sym_lengths, 0).map(|(w, _, _)| w))
-                        .unwrap_or(0),
+                    BitsSegment::Symbolic(sym) => match exp_width(&Exp::Var(*sym), defs, sym_lengths, 0) {
+                        Some(w) if w > 0 => w,
+                        _ => return Err(ConcreteEvalResult::Unsupported("unknown_encoding_sym_width")),
+                    },
                 };
                 if seg_w == 0 || seg_w > shift {
                     return Ok(false);
@@ -1775,8 +1817,10 @@ impl<B: BV> CompiledResidentPath<B> {
             return Err(ConcreteEvalResult::Unsupported("missing_encoding_prestate"));
         };
         let mut env = HashMap::new();
-        if bind_encoding_bits(enc_val, step.encoding, step.width, &self.defs, &self.sym_lengths, &mut env).is_err() {
-            return Ok(None);
+        match bind_encoding_bits(enc_val, step.encoding, step.width, &self.defs, &self.sym_lengths, &mut env) {
+            Ok(()) => {}
+            Err(None) => return Ok(None),
+            Err(Some(reason)) => return Err(ConcreteEvalResult::Unsupported(reason)),
         }
 
         // 绑定并校验全部顶层前态寄存器（支持 Sail 单字段 bitfield 结构体、已证明 PC 无关重定位、共享符号冲突与派生定义校验）。
@@ -2326,8 +2370,9 @@ fn stream_spike_and_evaluate<B: BV>(
         if remaining.is_zero() {
             kill_process_group(&mut child);
             let _ = child.wait();
+            // 主动释放接收端，不无限期阻塞在 reader_thread.join()（防止 setsid 脱离进程组的子进程持有 stderr 导致超时挂死）。
             drop(rx);
-            let _ = reader_thread.join();
+            drop(reader_thread);
             return Err(format!("Spike 执行 {} 超时（{:?}）", elf_path.display(), config.spike_timeout));
         }
         match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
@@ -2353,7 +2398,11 @@ fn stream_spike_and_evaluate<B: BV>(
     }
 
     drop(rx);
-    let _ = reader_thread.join();
+    if !stopped_by_limit && read_error.is_none() {
+        let _ = reader_thread.join();
+    } else {
+        drop(reader_thread);
+    }
     let status = if stopped_by_limit || read_error.is_some() {
         child.wait().map_err(|e| format!("等待 Spike 进程退出失败：{e}"))?
     } else {
@@ -2500,18 +2549,85 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn resolve_executable_in_path(bin: &Path) -> Option<PathBuf> {
-    if bin.components().count() > 1 {
-        return Some(bin.to_path_buf());
+/// 递归收集路径缓存根目录及全部嵌套叶子缓存目录中的受保护文件（涵盖二进制与 JSON 缓存格式）。
+pub fn collect_cache_protected_paths(root: &Path, out: &mut Vec<PathBuf>) {
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = HashSet::new();
+    while let Some(dir) = stack.pop() {
+        let canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        if !visited.insert(canon) {
+            continue;
+        }
+        out.push(dir.clone());
+        for name in [
+            "manifest.json",
+            "paths.bin",
+            "paths.json",
+            "segments.bin",
+            "segments.json",
+            "provenance.json",
+            "path-cache-stages.jsonl",
+        ] {
+            out.push(dir.join(name));
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
     }
-    let path_var = std::env::var_os("PATH")?;
+}
+
+/// 保护 TOML 配置文件及其通过 `includes = [...]` 递归引用的所有基础配置文件。
+pub fn collect_toml_with_includes(path: &Path, out: &mut Vec<PathBuf>) {
+    let mut stack = vec![path.to_path_buf()];
+    let mut visited = HashSet::new();
+    while let Some(cur) = stack.pop() {
+        let canon = cur.canonicalize().unwrap_or_else(|_| cur.clone());
+        if !visited.insert(canon) {
+            continue;
+        }
+        out.push(cur.clone());
+        let Ok(text) = fs::read_to_string(&cur) else {
+            continue;
+        };
+        let Ok(val) = text.parse::<toml::Value>() else {
+            continue;
+        };
+        if let Some(includes) = val.get("includes").and_then(|v| v.as_array()) {
+            let base_dir = cur.parent().unwrap_or_else(|| Path::new("."));
+            for inc in includes {
+                if let Some(rel) = inc.as_str() {
+                    let inc_path = Path::new(rel);
+                    let resolved =
+                        if inc_path.is_absolute() { inc_path.to_path_buf() } else { base_dir.join(inc_path) };
+                    stack.push(resolved);
+                }
+            }
+        }
+    }
+}
+
+fn resolve_all_executables_in_path(bin: &Path) -> Vec<PathBuf> {
+    if bin.components().count() > 1 {
+        return vec![bin.to_path_buf()];
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(bin);
         if is_executable_file(&candidate) {
-            return Some(candidate);
+            found.push(candidate);
         }
     }
-    None
+    found
 }
 
 fn validate_output_not_colliding(
@@ -2532,7 +2648,7 @@ fn validate_output_not_colliding(
         return Err(format!("{label} 不得覆盖输入清单 {}", manifest_path.display()));
     }
     if paths_collide(spike_bin, output_path)
-        || resolve_executable_in_path(spike_bin).is_some_and(|p| paths_collide(&p, output_path))
+        || resolve_all_executables_in_path(spike_bin).iter().any(|p| paths_collide(p, output_path))
     {
         return Err(format!("{label} 不得覆盖 Spike 可执行文件 {}", spike_bin.display()));
     }

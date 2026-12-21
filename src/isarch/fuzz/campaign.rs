@@ -1826,6 +1826,8 @@ fn validate_dag_cov_output_path(options: &Options, dag_cov_output: &Path) -> Res
         "control-input-audit.json",
         "input-audit.json",
         "judge-batches.json",
+        "done.json",
+        "samples.manifest.json",
     ];
     let mut dirs_to_protect: Vec<&Path> = vec![options.output.as_path()];
     if let Some(corpus_dir) = options.corpus.as_deref().and_then(Path::parent) {
@@ -1836,9 +1838,12 @@ fn validate_dag_cov_output_path(options: &Options, dag_cov_output: &Path) -> Res
     for dir in dirs_to_protect {
         for name in RESERVED_FILES.iter().chain(super::report::STREAMS.iter()) {
             let reserved = dir.join(name);
-            if super::replay_dag_cov::paths_collide(dag_cov_output, &reserved) {
+            let tmp_reserved = super::io::temporary_path(&reserved);
+            if super::replay_dag_cov::paths_collide(dag_cov_output, &reserved)
+                || super::replay_dag_cov::paths_collide(dag_cov_output, &tmp_reserved)
+            {
                 return Err(format!(
-                    "--fuzz-dag-cov-output（{}）不得与 campaign 保留文件 {} 冲突",
+                    "--fuzz-dag-cov-output（{}）不得与 campaign 保留文件或其临时文件 {} 冲突",
                     dag_cov_output.display(),
                     reserved.display()
                 ));

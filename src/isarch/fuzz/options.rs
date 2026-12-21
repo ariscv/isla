@@ -508,10 +508,7 @@ impl Options {
                 let mut protected = Vec::new();
                 for flag in [
                     "A",
-                    "C",
                     "S",
-                    "path-merge-config",
-                    "execution-limits-config",
                     "difftest-known-bugs",
                     "difftest-allowed-mismatches",
                     "testcase-compiler",
@@ -523,26 +520,14 @@ impl Options {
                         protected.push(PathBuf::from(p));
                     }
                 }
+                for flag in ["C", "path-merge-config", "execution-limits-config", "encoding-slices-config"] {
+                    if let Some(p) = option(flag) {
+                        super::replay_dag_cov::collect_toml_with_includes(Path::new(&p), &mut protected);
+                    }
+                }
                 if matches.opt_defined("path-cache-read") {
                     for raw in matches.opt_strs("path-cache-read") {
-                        let dir = PathBuf::from(raw);
-                        protected.push(dir.clone());
-                        for name in [
-                            "manifest.json",
-                            "paths.bin",
-                            "paths.json",
-                            "segments.bin",
-                            "segments.json",
-                            "provenance.json",
-                            "path-cache-stages.jsonl",
-                        ] {
-                            protected.push(dir.join(name));
-                        }
-                        if let Ok(entries) = std::fs::read_dir(&dir) {
-                            for entry in entries.flatten() {
-                                protected.push(entry.path());
-                            }
-                        }
+                        super::replay_dag_cov::collect_cache_protected_paths(Path::new(&raw), &mut protected);
                     }
                 }
                 protected

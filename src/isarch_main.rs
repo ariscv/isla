@@ -576,30 +576,19 @@ fn run_replay_dag_cov_cli(matches: &getopts::Matches, program_started: std::time
     let spike_bin: std::path::PathBuf = matches.opt_str("spike").unwrap_or_else(|| "spike".into()).into();
 
     let mut protected_paths: Vec<std::path::PathBuf> = vec![spike_bin.clone()];
-    // 保护命令行传入的 IR/配置/源目录等全部输入路径（防止 --replay-output / 时间序列输出截断）。
-    for flag in ["A", "C", "S", "path-merge-config", "execution-limits-config"] {
+    // 保护命令行传入的 IR/配置（含 TOML includes）/源目录等全部输入路径。
+    for flag in ["A", "S"] {
         if let Some(p) = matches.opt_str(flag) {
             protected_paths.push(p.into());
         }
     }
+    for flag in ["C", "path-merge-config", "execution-limits-config", "encoding-slices-config"] {
+        if let Some(p) = matches.opt_str(flag) {
+            isarch::fuzz::replay_dag_cov::collect_toml_with_includes(std::path::Path::new(&p), &mut protected_paths);
+        }
+    }
     for dir in &dirs {
-        protected_paths.push(dir.clone());
-        for name in [
-            "manifest.json",
-            "paths.bin",
-            "paths.json",
-            "segments.bin",
-            "segments.json",
-            "provenance.json",
-            "path-cache-stages.jsonl",
-        ] {
-            protected_paths.push(dir.join(name));
-        }
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                protected_paths.push(entry.path());
-            }
-        }
+        isarch::fuzz::replay_dag_cov::collect_cache_protected_paths(dir, &mut protected_paths);
     }
 
     match isarch::path_cache::with_offline_replay_cache::<B129, _>(
