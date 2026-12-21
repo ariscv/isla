@@ -620,7 +620,14 @@ fn run_replay_dag_cov_cli(matches: &getopts::Matches, program_started: std::time
                             ));
                         }
                     }
-                    let xlen = detected_xlen.or(isa_xlen).unwrap_or(64);
+                    let xlen = match detected_xlen.or(isa_xlen) {
+                        Some(w) => w,
+                        None => {
+                            return Err(format!(
+                                "无法从 --spike-isa={isa} 或路径缓存判定目标 XLEN（仅支持 rv32* / rv64*）"
+                            ));
+                        }
+                    };
                     Ok((isa.clone(), xlen))
                 }
                 None => match detected_xlen {
