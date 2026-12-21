@@ -28,6 +28,7 @@ use isla_lib::executor::samples::{fast::FastFacts, CertifyFatal, CertifyOutcome,
 pub struct ChainQuery<'a, 'ir, B: BV> {
     pub paths: Vec<ResidentPath<B>>,
     pub facts: Vec<FastFacts>,
+    pub(in crate::isarch::fuzz) facts_error: Option<ExecError>,
     pub clauses: BTreeMap<String, ClausePositionCoverage<B>>,
     pub catalog: ShadowCatalog<B>,
     pub(in crate::isarch::fuzz) shared: &'a SharedState<'ir, B>,
@@ -49,10 +50,15 @@ impl<'a, 'ir, B: BV> ChainQuery<'a, 'ir, B> {
     ) -> Self {
         let ResidentCache { paths, facts, clauses } = cache;
         let catalog = ShadowCatalog::from_paths(&paths, shared, 1, isa);
-        let facts = crate::isarch::path_cache::restored_facts(&paths, &facts);
+        // 构造接口不返回求解结果。保留恢复错误，由每个类型化查询在使用路径池前报告。
+        let (facts, facts_error) = match crate::isarch::path_cache::restored_facts(&paths, &facts) {
+            Ok(facts) => (facts, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
         Self {
             paths,
             facts,
+            facts_error,
             clauses,
             catalog,
             shared,
@@ -72,6 +78,13 @@ impl<'a, 'ir, B: BV> ChainQuery<'a, 'ir, B> {
         anchor: &Sample,
         budget: Option<usize>,
     ) -> BackwardChainOutcome<ChainProof> {
+        if let Some(error) = &self.facts_error {
+            return match CertifyOutcome::<()>::from_error(error.clone()) {
+                Err(error) => BackwardChainOutcome::CancelledOrError(error),
+                Ok(CertifyOutcome::Unknown(reason)) => BackwardChainOutcome::Unknown(reason),
+                _ => unreachable!(),
+            };
+        }
         self.catalog.prepend(
             clause,
             anchor,
@@ -88,6 +101,12 @@ impl<'a, 'ir, B: BV> ChainQuery<'a, 'ir, B> {
 
     /// 按槽位检查路径重定位和所有编码相容子句的覆盖，包括零路径子句。
     pub fn bind_slot(&mut self, input: &Sample, pc: u64) -> Result<SlotOutcome, CertifyFatal> {
+        if let Some(error) = &self.facts_error {
+            return match CertifyOutcome::<()>::from_error(error.clone())? {
+                CertifyOutcome::Unknown(reason) => Ok(SlotOutcome::Unknown(reason)),
+                _ => unreachable!(),
+            };
+        }
         let Some((name, next)) = self.isa.chain_entry_registers() else {
             return Ok(SlotOutcome::Unknown(UnknownReason::Relocation));
         };
@@ -1095,7 +1114,7 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
     ctx: &mut ManagedContext,
 ) -> Result<Option<(JudgedSample, String)>, ExecError> {
     let clauses = super::super::classifier::live_clauses(paths, shared, target);
-    let facts = crate::isarch::path_cache::analyze(paths, &mut Default::default());
+    let facts = crate::isarch::path_cache::analyze(paths, &mut Default::default())?;
     let view = ResidentView { paths, facts: &facts, clauses: &clauses };
     match prove_chain_with_steps_and_context(input, external_corpus, view, shared, target, isa, replay, ctx)? {
         CertifyOutcome::Accepted(proof) => {

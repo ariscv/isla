@@ -195,3 +195,18 @@ fn 并行停止优先于早先未决且不提交隔离() {
     assert_eq!(corpus.iter().map(|c| c.sample_id).collect::<Vec<_>>(), [1, 2, 3]);
     assert_eq!(rejected.len(), 0);
 }
+
+#[test]
+fn 旧标签证明恢复失败沿认证通道报告() {
+    use isla_lib::{error::ExecError, executor::samples::CertifyFatal, smt::Event};
+    let mut dag = Dag::new();
+    dag.add(vec![dag.path("P", 101, P, |solver, path| {
+        let tag = solver.declare_bitvector(1, loc());
+        read(solver, path, bv(A), 1, Some(tag));
+    })]);
+    dag.caches[0].facts[0].proof_version = None;
+    let Event::ReadMem { address, .. } = &mut dag.caches[0].paths[0].path.memory[0] else { unreachable!() };
+    *address = Val::Unit;
+    assert!(matches!(dag.query().certify(&sample("P",101,P),Classification::Fast),
+        Err(CertifyFatal::Internal(ExecError::Type(message,_))) if message=="smt_value Unit"));
+}

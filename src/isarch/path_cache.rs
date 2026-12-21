@@ -1641,6 +1641,7 @@ use super::{
 };
 use isla_lib::{
     bitvector::BV,
+    error::ExecError,
     executor::{
         path_cache::{
             self as dto, CachedPath, Facts, LegacyLinkedSegment, LegacyPathData, LinkedSegment, NameEnvironment,
@@ -3051,7 +3052,7 @@ fn capture_path<B: BV>(path: &ResidentPath<B>, checkpoint: dto::CheckpointData, 
     }
 }
 
-pub(super) fn restored_facts<B: BV>(paths: &[ResidentPath<B>], saved: &[Facts]) -> Vec<FastFacts> {
+pub(super) fn restored_facts<B: BV>(paths: &[ResidentPath<B>], saved: &[Facts]) -> Result<Vec<FastFacts>, ExecError> {
     assert_eq!(paths.len(), saved.len());
     let mut context = ManagedContext::new(Config::for_model());
     paths
@@ -3067,17 +3068,15 @@ pub(super) fn restored_facts<B: BV>(paths: &[ResidentPath<B>], saved: &[Facts]) 
                     )
                 })
             {
-                context.with_solver(&path.checkpoint, |solver| {
-                    FastFacts::analyze(&path.path, solver, &path.records).expect("缓存标签证明重新分析失败")
-                })
+                context.with_solver(&path.checkpoint, |solver| FastFacts::analyze(&path.path, solver, &path.records))
             } else {
-                fact.clone().into()
+                Ok(fact.clone().into())
             }
         })
         .collect()
 }
 
-pub fn analyze<B: BV>(paths: &[ResidentPath<B>], timing: &mut Timing) -> Vec<FastFacts> {
+pub fn analyze<B: BV>(paths: &[ResidentPath<B>], timing: &mut Timing) -> Result<Vec<FastFacts>, ExecError> {
     let mut context = ManagedContext::new(Config::for_model());
     paths
         .iter()
@@ -3086,7 +3085,7 @@ pub fn analyze<B: BV>(paths: &[ResidentPath<B>], timing: &mut Timing) -> Vec<Fas
             context.with_solver(&path.checkpoint, |solver| {
                 timing.facts_replay_seconds += started.elapsed().as_secs_f64();
                 let started = Instant::now();
-                let facts = FastFacts::analyze(&path.path, solver, &path.records).expect("路径静态事实分析失败");
+                let facts = FastFacts::analyze(&path.path, solver, &path.records);
                 timing.facts_seconds += started.elapsed().as_secs_f64();
                 facts
             })
@@ -3098,8 +3097,8 @@ pub(super) fn recompute_facts<B: BV>(
     paths: &[ResidentPath<B>],
     saved_facts: &[isla_lib::executor::path_cache::Facts],
     timing: &mut Timing,
-) -> Vec<FastFacts> {
-    let recomputed = analyze(paths, timing);
+) -> Result<Vec<FastFacts>, ExecError> {
+    let recomputed = analyze(paths, timing)?;
     let verified = recomputed.iter().cloned().map(Into::into).collect::<Vec<isla_lib::executor::path_cache::Facts>>();
     // false 表示未证明，允许读回后取得更强证明；缓存声称已证明的条件仍须逐项核对。
     assert_eq!(saved_facts.len(), verified.len(), "缓存静态事实条目数变化");
@@ -3111,7 +3110,7 @@ pub(super) fn recompute_facts<B: BV>(
         assert!(!saved.post_unique || current.post_unique, "缓存后态唯一性证明重新分析不一致");
         assert!(!saved.simple_pre || current.simple_pre, "缓存前态形状证明重新分析不一致");
     }
-    recomputed
+    Ok(recomputed)
 }
 
 pub fn write_provenance<B>(output: &Path, manifest: Option<&Manifest<B>>, source: &Value, options: &Options) {

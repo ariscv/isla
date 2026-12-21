@@ -1919,7 +1919,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             && isla_lib::executor::program_control::reason().is_none()
         {
             let started = std::time::Instant::now();
-            super::path_cache::recompute_facts(&loaded.paths, &loaded.facts, &mut loaded.timing);
+            super::path_cache::recompute_facts(&loaded.paths, &loaded.facts, &mut loaded.timing)?;
             cache.stages.record(
                 "fast_facts",
                 started.elapsed().as_secs_f64(),
@@ -3605,7 +3605,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                 })
                 .collect()
         } else {
-            super::path_cache::analyze(&paths, &mut timing)
+            super::path_cache::analyze(&paths, &mut timing)?
         };
         cache.stages.record("fast_facts", facts_started.elapsed().as_secs_f64(), serde_json::json!({"z3_replay_seconds":timing.facts_replay_seconds,"analysis_seconds":timing.facts_seconds}));
         super::path_cache::save(

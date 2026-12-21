@@ -3603,7 +3603,7 @@ fn campaign_lazy_prestate_zero_startup_smt_concurrent_producers_admit_corpus_and
         })
         .collect()
     });
-    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
+    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
 
     // 1. 启动阶段空 corpus + 空 directory 零 SMT 认证。
     super::super::classifier::TEST_SCAN.set((0, 0, 0));
@@ -3802,7 +3802,7 @@ fn campaign_lazy_prestate_with_control_percent_terminates_without_deadlock() {
             })
             .collect()
     });
-    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
+    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
     let lazy_seed_paths = super::super::classifier::order_lazy_seed_paths(&paths, None);
     assert_eq!(lazy_seed_paths, vec![0, 1]);
 
@@ -3962,7 +3962,7 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
             })
             .collect()
     });
-    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
+    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
     let lazy_seed_paths = super::super::classifier::order_lazy_seed_paths(&paths, None);
     assert_eq!(lazy_seed_paths, vec![0, 1, 2]);
 
@@ -4085,7 +4085,7 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
             })
             .collect()
     });
-    let jump_facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&jump_paths, &mut Default::default());
+    let jump_facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&jump_paths, &mut Default::default()).unwrap();
     let jump_seeds = super::super::classifier::order_lazy_seed_paths(&jump_paths, None);
     assert_eq!(jump_seeds, vec![0, 1]);
     let jump_directory = Directory::reconfirm("lazy-unsat-jump", &[], &[], &jump_dir, None).unwrap();
@@ -4307,7 +4307,7 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
             pure_definitions: Vec::new(),
         }]
     });
-    let sat_facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&sat_paths, &mut Default::default());
+    let sat_facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&sat_paths, &mut Default::default()).unwrap();
     let sat_seeds = super::super::classifier::order_lazy_seed_paths(&sat_paths, None);
     assert_eq!(sat_seeds, vec![0]);
 
@@ -4411,7 +4411,8 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
             })
             .collect()
     });
-    let unsat_facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&unsat_paths, &mut Default::default());
+    let unsat_facts: Vec<FastFacts> =
+        crate::isarch::path_cache::analyze(&unsat_paths, &mut Default::default()).unwrap();
     let unsat_seeds = super::super::classifier::order_lazy_seed_paths(&unsat_paths, None);
     assert_eq!(unsat_seeds, vec![0, 1]);
 
@@ -4512,7 +4513,7 @@ fn campaign_lazy_prestate_retries_deferred_once_and_stops_without_loop() {
             })
             .collect()
     });
-    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
+    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
     let lazy_seed_paths = super::super::classifier::order_lazy_seed_paths(&paths, None);
     assert_eq!(lazy_seed_paths, vec![0, 1]);
 

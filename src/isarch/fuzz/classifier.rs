@@ -686,6 +686,9 @@ impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
         input: &Sample,
         mode: Classification,
     ) -> CertifyResult<(JudgedSample, Vec<super::DagClassKey>)> {
+        if let Some(error) = &self.facts_error {
+            return CertifyOutcome::from_error(error.clone());
+        }
         certify_input(
             input,
             mode,
@@ -1355,7 +1358,8 @@ pub fn run<B: BV>(
         }
     } else {
         crate::isarch::path_cache::analyze(&paths, &mut cache_timing)
-    };
+    }
+    .map_err(|e| e.to_string())?;
     let live;
     let clauses = if let Some(loaded) = &cache.loaded {
         &loaded.clauses
