@@ -863,7 +863,7 @@ fn passive_cycle_delta_refreshes_min_baseline_and_tiers() {
     //  80 -> 刷新更低基线 min=80, novelty=0
     // 100 -> excess=(100-80)/8=2 -> tier=1 新档位, novelty=1
     // 102 -> excess=(102-80)/8=2 -> tier=1 重复档位, novelty=0
-    // 140 -> excess=(140-80)/8=7 -> tier=2 新档位, novelty=1
+    // 140 -> excess=(140-80)/8=7 -> tier=floor(log2(1+7))=3 新档位, novelty=1
     let mut actual_novelties = Vec::new();
     for cycles in [100u64, 80, 100, 102, 140] {
         let perf = BTreeMap::from([("hardware_cycles".into(), cycles)]);

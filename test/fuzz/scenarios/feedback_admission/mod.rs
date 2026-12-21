@@ -156,10 +156,11 @@ pub fn test_feedback_mode_isolation_and_corpus_admission() {
         let artifacts = CampaignArtifacts::load(&output);
         let initial_fp = artifacts.feedback_summary["initial"]["data_diversity"]["unique_state_fingerprints"]
             .as_u64()
-            .unwrap_or(0);
+            .expect("initial snapshot 必须包含 data_diversity.unique_state_fingerprints");
         let final_fp = artifacts.feedback_summary["final"]["data_diversity"]["unique_state_fingerprints"]
             .as_u64()
-            .unwrap_or(0);
+            .expect("final snapshot 必须包含 data_diversity.unique_state_fingerprints");
+        result.assert_eq("data_diversity::initial_seed_fingerprint_exact_one", &initial_fp, &1u64);
         result.record(
             "data_diversity::mutations_add_new_fingerprints_beyond_initial_seed",
             final_fp > initial_fp,

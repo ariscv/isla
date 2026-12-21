@@ -13,9 +13,11 @@ use crate::support::{
         build_replayable_path_from_seed, build_shadow_capable_rtype_add_path, build_symbolic_path,
         make_replayable_riscv_seed, make_shared_state, make_symbolic_seed,
     },
-    observations::{read_required_jsonl, write_jsonl, CampaignArtifacts},
+    observations::{write_jsonl, CampaignArtifacts},
     registry::{discover_domain_fixtures, load_fixture, ScenarioResult},
 };
+#[cfg(feature = "fuzz-shadow")]
+use crate::support::observations::read_required_jsonl;
 use isla::isarch::fuzz::{
     platform::runners::ExecutionResult, PathJumpMode, Selection, TargetScope,
 };
@@ -25,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ScopeFixtureFile {
+pub struct ScopeFixtureFile {
     name: String,
     variants: Vec<ScopeVariant>,
 }
@@ -166,14 +168,33 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
 
             let artifacts = CampaignArtifacts::load(&output);
 
-            // 1. P1-3：显式断言样本 1（范围内空 clause_id）经认证后确实保留，样本 2/3（范围外）被彻底剔除！
+            // 1. P1-3：显式断言样本 1（范围内空 clause_id）保留原始输入特征（selector/flags/x1）且不属于 mutations.jsonl 新增样本，
+            //    同时确认范围外样本 100/101 被彻底剔除！
             let corpus_by_id: BTreeMap<u64, &Sample> =
                 artifacts.corpus.iter().map(|s| (s.sample_id, s)).collect();
+            let mutation_sample_ids: BTreeSet<u64> =
+                artifacts.mutations.iter().map(|row| row["sample_id"].as_u64().unwrap()).collect();
+            let s1 = corpus_by_id.get(&1);
+            let expected_selector = format!("{:08b}", first_target.selector);
+            let expected_flags = format!("{:0width$b}", 0u64, width = first_target.num_guards.max(1));
+            let expected_x1 = format!("{:06b}", 2u64);
+            let s1_preserved_original = s1.is_some_and(|s| {
+                s.clause_id == first_target.clause_id
+                    && s.pre_registers.get("selector").and_then(|v| v["bits"].as_str()) == Some(expected_selector.as_str())
+                    && s.pre_registers.get("flags").and_then(|v| v["bits"].as_str()) == Some(expected_flags.as_str())
+                    && s.pre_registers.get("x1").and_then(|v| v["bits"].as_str()) == Some(expected_x1.as_str())
+            });
             result.record(
-                format!("{}::in_scope_empty_clause_sample_1_retained", variant.id),
-                corpus_by_id.get(&1).is_some_and(|s| s.clause_id == first_target.clause_id),
-                format!("sample 1 retained with clause_id={}", first_target.clause_id),
-                format!("{:?}", corpus_by_id.get(&1).map(|s| &s.clause_id)),
+                format!("{}::in_scope_empty_clause_sample_1_retained_with_original_inputs", variant.id),
+                s1_preserved_original && !mutation_sample_ids.contains(&1),
+                format!(
+                    "sample 1 retained with clause={}, selector={}, flags={}, x1={} and not in mutations",
+                    first_target.clause_id, expected_selector, expected_flags, expected_x1
+                ),
+                format!(
+                    "preserved={s1_preserved_original}, in_mutations={}",
+                    mutation_sample_ids.contains(&1)
+                ),
             );
             if has_out_of_scope.is_some() {
                 result.record(
@@ -233,14 +254,34 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
             );
             result.assert_eq(format!("{}::ledger_clause_sig_pairs", variant.id), &ledger_pairs, &expected_pairs);
 
-            // 3. 动态类注册核对：所有动态准入的类必须严格位于目标范围内
+            // 3. 动态类注册核对：核对每条动态准入样本的实际 (clause_id, path_signature) 身份均在目标范围内，
+            //    且 dynamically_admitted_classes 与实际动态准入条目数完全一致！
             let dynamic_admitted =
-                artifacts.feedback_summary["path_jump"]["dynamically_admitted_classes"].as_u64().unwrap_or(0);
+                artifacts.feedback_summary["path_jump"]["dynamically_admitted_classes"].as_u64().unwrap();
+            let admitted_pairs: BTreeSet<(String, u64)> = artifacts
+                .corpus_added
+                .iter()
+                .map(|row| {
+                    let sid = row["sample_id"].as_u64().unwrap();
+                    let sample = corpus_by_id
+                        .get(&sid)
+                        .unwrap_or_else(|| panic!("corpus-added sample_id={sid} 缺失于 corpus.jsonl"));
+                    (sample.clause_id.clone(), sample.path_signature)
+                })
+                .collect();
             result.record(
-                format!("{}::dynamic_classes_admitted_in_scope", variant.id),
-                dynamic_admitted >= 1,
-                "dynamically_admitted_classes >= 1",
-                format!("{dynamic_admitted}"),
+                format!("{}::dynamic_admissions_exact_count_and_in_scope", variant.id),
+                dynamic_admitted >= 1
+                    && dynamic_admitted == artifacts.corpus_added.len() as u64
+                    && !admitted_pairs.is_empty()
+                    && admitted_pairs.is_subset(&expected_pairs),
+                format!(
+                    "dynamic_admitted == corpus_added.len() >= 1 and pairs subset of {expected_pairs:?}"
+                ),
+                format!(
+                    "dynamic_admitted={dynamic_admitted}, corpus_added_len={}, admitted_pairs={admitted_pairs:?}",
+                    artifacts.corpus_added.len()
+                ),
             );
         }
 

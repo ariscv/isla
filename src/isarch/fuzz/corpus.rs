@@ -392,7 +392,9 @@ mod tests {
 
     #[test]
     fn input_key_on_path_invariance_and_sensitivity() {
-        let base = super::super::tests::example_sample();
+        let mut base = super::super::tests::example_sample();
+        base.pre_registers.insert("x1".into(), json!({"bits": format!("{:064b}", 0x0000_0001u64)}));
+        base.pre_memory.push(MemoryCell { address: 0x8000_0008, bytes: 1, value: Some(0x55) });
         let k_base = input_key_on_path(&base, 777);
 
         // 1. 元数据（sample_id / class_id / ret_val / mode）变化绝不改变输入键
@@ -409,14 +411,18 @@ mod tests {
         post_changed.post_memory.push(MemoryCell { address: 0x8000_0000, bytes: 1, value: Some(0xaa) });
         assert_eq!(input_key_on_path(&post_changed, 777), k_base);
 
-        // 3. 前态寄存器变化必须改变输入键
+        // 3. 前态寄存器保持键集结构不变、仅修改已有值，必须改变输入键
         let mut pre_reg_changed = base.clone();
-        pre_reg_changed.pre_registers.insert("x1".into(), json!({"bits": format!("{:064b}", 0x1234_5678u64)}));
+        pre_reg_changed
+            .pre_registers
+            .insert("x1".into(), json!({"bits": format!("{:064b}", 0x1234_5678u64)}));
+        assert_eq!(pre_reg_changed.pre_registers.len(), base.pre_registers.len());
         assert_ne!(input_key_on_path(&pre_reg_changed, 777), k_base);
 
-        // 4. 前态内存变化必须改变输入键
+        // 4. 前态内存保持长度与地址结构不变、仅修改已有字节值，必须改变输入键
         let mut pre_mem_changed = base.clone();
-        pre_mem_changed.pre_memory.push(MemoryCell { address: 0x8000_0008, bytes: 1, value: Some(0x55) });
+        pre_mem_changed.pre_memory[0].value = Some(0x56);
+        assert_eq!(pre_mem_changed.pre_memory.len(), base.pre_memory.len());
         assert_ne!(input_key_on_path(&pre_mem_changed, 777), k_base);
 
         // 5. 路径签名不同必须改变输入键

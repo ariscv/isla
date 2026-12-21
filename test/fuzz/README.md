@@ -8,7 +8,7 @@
 - **内部单元测试（`src/isarch/fuzz/**`）**：覆盖纯算法、打分公式、`FeedbackScheduler` / `RoundProgress` / `StopProgress` / `ReplayScheduler` 不变量、`DagCatalog` 候选排序与 `128/129` 守卫临界值、`SemanticPriorTracker` 滑窗、`DataDiversityTracker` 边界掩码、`BalancerCore` / `DynamicConcurrencyGate` 并发门控、`input_key_on_path` 输入键不变性，以及 `Journal` / `PointTable` 内部快照恢复。
 - **禁止伪造反例**：不保留靠覆写/反转生产输出制造失败的 `--simulate-broken` 分支；所有负向测试均修改真实输入、文件或配置（已提交日志篡改、崩溃尾部截断、含不存在子句的目标范围、全范围外外部语料、非法热重载控制 TOML、`Selection::new(..., 0)`）。
 - **不污染生产二进制**：仅注册为 Cargo 集成测试 `[[test]] name = "fuzz_behavioral"`，不作为默认 `[[bin]]` 构建。
-- **构建依赖**：difftest 路径测试会通过真实 `Platform::run_case` 汇编并链接最小 `_start: nop` ELF，需要本机已安装 RISC-V 汇编与链接工具链（`riscv64-unknown-elf-as`、`riscv64-unknown-elf-ld`）。
+- **构建依赖**：difftest 路径测试会通过真实 `Platform::run_case` 汇编并链接最小 `_start: nop` ELF，需要本机已安装 RISC-V 汇编与链接工具链（`riscv64-linux-gnu-as`、`riscv64-linux-gnu-ld`）。
 
 ## 目录结构（6 大外部行为领域）
 

@@ -26,14 +26,6 @@ pub fn read_required_jsonl<T: DeserializeOwned>(path: &Path) -> Vec<T> {
     parse_jsonl_reader(file, path)
 }
 
-pub fn read_optional_jsonl<T: DeserializeOwned>(path: &Path) -> Vec<T> {
-    match File::open(path) {
-        Ok(file) => parse_jsonl_reader(file, path),
-        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
-        Err(e) => panic!("打开可选产物 {} 失败（非 NotFound）：{e}", path.display()),
-    }
-}
-
 pub fn read_json(path: &Path) -> Value {
     let file = File::open(path).unwrap_or_else(|e| panic!("打开 {} 失败：{e}", path.display()));
     serde_json::from_reader(file).unwrap_or_else(|e| panic!("解析 {} JSON 失败：{e}", path.display()))
@@ -78,11 +70,11 @@ impl CampaignArtifacts {
     pub fn load(output: &Path) -> Self {
         Self {
             corpus: read_required_jsonl(&output.join("corpus.jsonl")),
-            corpus_added: read_optional_jsonl(&output.join("corpus-added.jsonl")),
+            corpus_added: read_required_jsonl(&output.join("corpus-added.jsonl")),
             ledger: read_required_jsonl(&output.join("ledger.jsonl")),
             mutations: read_required_jsonl(&output.join("mutations.jsonl")),
-            feedback_observations: read_optional_jsonl(&output.join("feedback-observations.jsonl")),
-            schedule_scores: read_optional_jsonl(&output.join("schedule-scores.jsonl")),
+            feedback_observations: read_required_jsonl(&output.join("feedback-observations.jsonl")),
+            schedule_scores: read_required_jsonl(&output.join("schedule-scores.jsonl")),
             feedback_summary: read_json(&output.join("feedback-summary.json")),
             findings_summary: read_optional_json(&output.join("findings-summary.json")),
             statistics: read_json(&output.join("statistics.json")),

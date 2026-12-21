@@ -629,24 +629,24 @@ mod tests {
         let paths = vec![
             // 0: 父路径 zLOAD Normal (sig=101, 4 guards)
             make_path("zLOAD", 101, Terminal::Normal, 4),
-            // 1: 同子句近邻兄弟 zLOAD Normal (sig=102, 5 guards -> |5-4|=1)
-            make_path("zLOAD", 102, Terminal::Normal, 5),
-            // 2: 同子句远邻兄弟 zLOAD Normal (sig=103, 12 guards -> |12-4|=8)
+            // 1: 同子句异终态近邻兄弟 zLOAD SailException (sig=102, 5 guards -> |5-4|=1，异终态在同子句远跳中应击败守卫差更大的 Normal)
+            make_path("zLOAD", 102, Terminal::SailException { throw_location: "trap:1".into() }, 5),
+            // 2: 同子句同终态远邻兄弟 zLOAD Normal (sig=103, 12 guards -> |12-4|=8)
             make_path("zLOAD", 103, Terminal::Normal, 12),
-            // 3: 同家族 zLOADW Normal (sig=200, 4 guards) — 验证末尾 W 家族归一
+            // 3: 同子句同终态中邻兄弟 zLOAD Normal (sig=104, 6 guards -> |6-4|=2)
+            make_path("zLOAD", 104, Terminal::Normal, 6),
+            // 4: 同家族 zLOADW Normal (sig=200, 4 guards) — 验证末尾 W 家族归一
             make_path("zLOADW", 200, Terminal::Normal, 4),
-            // 4: 异家族重路径 zMUL Normal (sig=300, 129 guards -> heavy > 128)
+            // 5: 异家族重路径 zMUL Normal (sig=300, 129 guards -> heavy > 128)
             make_path("zMUL", 300, Terminal::Normal, 129),
-            // 5: 异家族轻路径 zDIV Normal (sig=301, 128 guards -> light <= 128)
+            // 6: 异家族轻路径 zDIV Normal (sig=301, 128 guards -> light <= 128)
             make_path("zDIV", 301, Terminal::Normal, 128),
-            // 6: 异终态异家族轻路径 zSTORE SailException (sig=400, 16 guards -> 异终态优先于同终态)
-            make_path("zSTORE", 400, Terminal::SailException { throw_location: "trap:1".into() }, 16),
         ];
         let catalog = DagCatalog::from_paths_with_scope(&paths, &TargetScope::default());
         assert_eq!(catalog.paths[0].family, "LOAD");
-        assert_eq!(catalog.paths[3].family, "LOAD", "末尾 W 必须归入同一家族 LOAD");
-        assert_eq!(catalog.paths[4].num_guards, 129);
-        assert_eq!(catalog.paths[5].num_guards, 128);
+        assert_eq!(catalog.paths[4].family, "LOAD", "末尾 W 必须归入同一家族 LOAD");
+        assert_eq!(catalog.paths[5].num_guards, 129);
+        assert_eq!(catalog.paths[6].num_guards, 128);
 
         let parent = ClassIdentity {
             scenario_config_id: "s".into(),
@@ -661,60 +661,57 @@ mod tests {
 
         // Near jump:
         // Tier 1: 同路径翻守卫 (idx=0)
-        // Tier 2: 同子句兄弟路径按守卫差升序 -> idx=1 (|5-4|=1) 严格优先于 idx=2 (|12-4|=8)
+        // Tier 2 (Top2): 同子句未访问兄弟优先同终态 (Normal) 且按守卫差升序 ->
+        //                idx=3 (Normal, |6-4|=2) 排在 idx=2 (Normal, |12-4|=8) 之前，两者均在计划中并优于异终态 idx=1。
         let near = catalog.plan_near_jump(&parent, &path_hits, &path_exhausted, &empty, &empty, &mut rng);
         assert!(matches!(near[0], PathJumpStep::SamePathGuardFlip { path_index: 0, only_unvisited: true, .. }));
         assert!(
-            matches!(near[1], PathJumpStep::CrossResidentPath { path_index: 1, .. }),
-            "近跳同子句兄弟应优先选守卫差更小的 idx=1，实际：{near:?}"
+            matches!(near[1], PathJumpStep::CrossResidentPath { path_index: 3, .. }),
+            "近跳同子句兄弟 Top1 应为同终态且守卫差更小的 idx=3，实际：{near:?}"
+        );
+        assert!(
+            matches!(near[2], PathJumpStep::CrossResidentPath { path_index: 2, .. }),
+            "近跳同子句兄弟 Top2 应包含同终态次近兄弟 idx=2，实际：{near:?}"
         );
 
         // Far jump:
-        // Tier 1 (Top2): 同子句未访问远端路径 -> 守卫差更大的 idx=2 (|12-4|=8) 严格排在 idx=1 (|5-4|=1) 之前
+        // Tier 1 (Top2): 同子句未访问远端路径 — 异终态 SailException (idx=1, 守卫差仅 1) 必须严格击败
+        //                同终态但守卫差更大的 Normal (idx=2, 守卫差 8) 与 (idx=3, 守卫差 2)！
+        //                且 Top2 为守卫差更大的同终态 idx=2。
         // Tier 2: 同路径 >=3 守卫远端翻转 (idx=0)
         let far = catalog.plan_far_jump(&parent, &path_hits, &path_exhausted, &empty, &mut rng);
         assert!(
-            matches!(far[0], PathJumpStep::CrossResidentPath { path_index: 2, .. }),
-            "远跳同子句兄弟 Top1 应为守卫差更大的 idx=2，实际：{far:?}"
+            matches!(far[0], PathJumpStep::CrossResidentPath { path_index: 1, .. }),
+            "同子句异终态兄弟 idx=1 (SailException, |5-4|=1) 必须严格优先于同终态 idx=2 (Normal, |12-4|=8)：{far:?}"
         );
         assert!(
-            matches!(far[1], PathJumpStep::CrossResidentPath { path_index: 1, .. }),
-            "远跳同子句兄弟 Top2 应为守卫差较小的 idx=1，实际：{far:?}"
+            matches!(far[1], PathJumpStep::CrossResidentPath { path_index: 2, .. }),
+            "同子句同终态兄弟中守卫差更大的 idx=2 (|12-4|=8) 必须排在 idx=3 (|6-4|=2) 之前：{far:?}"
         );
         assert!(
             matches!(far[2], PathJumpStep::SamePathGuardFlip { path_index: 0, min_dist: 3, .. }),
             "Tier 2 应为同路径 >=3 守卫远端翻转：{far:?}"
         );
 
-        // 异终态远跳优先级：跨子句轻路径中，异终态 SailException (idx=6) 严格优先于同终态 Normal (idx=5)
-        let mut cross_light_only = vec![true; paths.len()];
-        cross_light_only[5] = false;
-        cross_light_only[6] = false;
-        let far_diff_term = catalog.plan_far_jump(&parent, &path_hits, &cross_light_only, &empty, &mut rng);
-        assert!(
-            matches!(far_diff_term[0], PathJumpStep::CrossResidentPath { path_index: 6, .. }),
-            "异终态远跳 (idx=6) 必须严格优先于同终态 (idx=5)：{far_diff_term:?}"
-        );
-
-        // 128 vs 129 守卫轻重临界值：仅剩 idx=4 (129) 与 idx=5 (128) 可跨子句选择时，必须优先选中 128 守卫轻路径。
+        // 128 vs 129 守卫轻重临界值：仅剩 idx=5 (129) 与 idx=6 (128) 可跨子句选择时，必须优先选中 128 守卫轻路径。
         let mut only_128_129_exhausted = vec![true; paths.len()];
-        only_128_129_exhausted[4] = false;
         only_128_129_exhausted[5] = false;
+        only_128_129_exhausted[6] = false;
         let far_boundary =
             catalog.plan_far_jump(&parent, &path_hits, &only_128_129_exhausted, &empty, &mut rng);
         assert!(
-            matches!(far_boundary[0], PathJumpStep::CrossResidentPath { path_index: 5, .. }),
-            "128 守卫轻路径 (idx=5) 必须严格优先于 129 守卫重路径 (idx=4)：{far_boundary:?}"
+            matches!(far_boundary[0], PathJumpStep::CrossResidentPath { path_index: 6, .. }),
+            "128 守卫轻路径 (idx=6) 必须严格优先于 129 守卫重路径 (idx=5)：{far_boundary:?}"
         );
 
-        // 耗尽过滤：标记 idx=1 耗尽且 unvisited_near_exhausted 含 (0, "0000")，两者均不得出现在计划中。
-        path_exhausted[1] = true;
+        // 耗尽过滤：标记 idx=3 耗尽且 unvisited_near_exhausted 含 (0, "0000")，两者均不得出现在计划中。
+        path_exhausted[3] = true;
         let unvisited_exhausted = BTreeSet::from([(0usize, "0000".to_owned())]);
         let near_filtered =
             catalog.plan_near_jump(&parent, &path_hits, &path_exhausted, &unvisited_exhausted, &empty, &mut rng);
         assert!(!near_filtered
             .iter()
             .any(|s| matches!(s, PathJumpStep::SamePathGuardFlip { path_index: 0, only_unvisited: true, .. })));
-        assert!(!near_filtered.iter().any(|s| matches!(s, PathJumpStep::CrossResidentPath { path_index: 1, .. })));
+        assert!(!near_filtered.iter().any(|s| matches!(s, PathJumpStep::CrossResidentPath { path_index: 3, .. })));
     }
 }

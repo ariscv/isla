@@ -143,12 +143,18 @@ pub fn test_known_bug_policy_filter_guide_seed_end_to_end() {
             &policy_str.to_owned(),
         );
 
-        // 2. 核对 findings-summary.json（已知缺陷数、新分歧数与过滤总数）
+        // 2. 核对 findings-summary.json（已知缺陷数、新分歧数、允许失配数与过滤总数：Filter=2, Guide=0, Seed=0）
         let findings = artifacts.findings_summary.as_ref().expect("必须生成 findings-summary.json");
+        let expect_filtered_total = if expect_filtered { 2u64 } else { 0u64 };
         result.assert_eq(
             format!("{policy_str}::findings_known_bugs"),
             &findings["known_bugs"].as_u64().unwrap(),
             &2u64,
+        );
+        result.assert_eq(
+            format!("{policy_str}::findings_filtered_total"),
+            &findings["filtered"].as_u64().unwrap(),
+            &expect_filtered_total,
         );
         result.assert_eq(
             format!("{policy_str}::findings_new_disagreements"),
@@ -161,11 +167,21 @@ pub fn test_known_bug_policy_filter_guide_seed_end_to_end() {
             &0u64,
         );
 
-        // 3. 精确核对 Filter vs Guide/Seed 在模型与覆盖反馈上的实际差异（P1-1）
+        // 3. 精确核对 Filter vs Guide/Seed 在模型与覆盖反馈上的实际差异以及反馈记录中的策略字段（P1-1）
         result.assert_eq(
             format!("{policy_str}::feedback_obs_count"),
             &artifacts.feedback_observations.len(),
             &2usize,
+        );
+        let obs_policies: Vec<String> = artifacts
+            .feedback_observations
+            .iter()
+            .map(|o| o["finding"]["known_bug_policy"].as_str().unwrap().to_owned())
+            .collect();
+        result.assert_eq(
+            format!("{policy_str}::feedback_obs_known_bug_policy"),
+            &obs_policies,
+            &vec![policy_str.to_owned(), policy_str.to_owned()],
         );
         let obs_new_cov: Vec<u64> = artifacts
             .feedback_observations

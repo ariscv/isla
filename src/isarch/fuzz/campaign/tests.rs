@@ -5340,3 +5340,62 @@ fn round_progress_stop_progress_and_replay_scheduler_exact_boundaries() {
     rr.grow_round_robin(3);
     assert_eq!(rr.next_batch(3), vec![1, 2, 0]);
 }
+
+#[test]
+fn inflight_uncompleted_class_preserves_unit_decay_across_advanced_rounds_until_completion() {
+    use super::super::feedback::FeedbackState;
+    use crate::isarch::fuzz::FeedbackMode;
+
+    let c0 = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "zADD".into(),
+        path_signature: 1,
+        guard_vector: "0".into(),
+    };
+    let c1 = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "zSTORE".into(),
+        path_signature: 2,
+        guard_vector: "0".into(),
+    };
+    let mk_entry = |id: &str| {
+        CorpusEntry::new(
+            super::super::tests::example_sample(),
+            id.into(),
+            "initial",
+            ShadowSlots::Unreplayable,
+            true,
+        )
+    };
+    let fb = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
+    let mut state = Schedule::new(vec![vec![mk_entry("seed:0")], vec![mk_entry("seed:1")]], fb, true, Instant::now());
+    let directory = Directory {
+        classes: BTreeMap::from([(c0.clone(), (0, 0)), (c1.clone(), (1, 1))]),
+        entries: BTreeMap::new(),
+    };
+    state.init_classes(&[c0.clone(), c1.clone()], &directory);
+
+    // 锁定 ffcc23e8 核心不变量：
+    // 即使全局已完成 >= 7 轮且 c0 已被派发在途（selections > 0, scheduled(0) 已调用, in_flight = 1），
+    // 只要 class_completed_attempts[0] == 0（首次结果尚未完成回传），其 decay 必须精确保持 1.0。
+    state.rounds.completed = 7;
+    state.entries[0][0].selections += 1;
+    state.weighted.as_mut().unwrap().scheduled(0);
+    state.rounds.in_flight[0] = 1;
+    assert_eq!(state.class_completed_attempts[0], 0);
+    assert_eq!(state.compute_class_score(0, &c0), 1.0);
+
+    state.rounds.completed = 12;
+    assert_eq!(state.compute_class_score(0, &c0), 1.0, "在途未完成类在 completed_rounds=12 时仍不得提前衰减");
+
+    // 首次零增益完成回传后，锚定 last_vector_gain_round = 12；再推进 1 轮即精确按 exp(-0.25) 衰减。
+    state.rounds.in_flight[0] = 0;
+    state.record_class_attempt_completed(0);
+    assert_eq!(state.class_completed_attempts[0], 1);
+    assert_eq!(state.last_vector_gain_round[0], 12);
+    assert_eq!(state.compute_class_score(0, &c0), 1.0);
+
+    state.rounds.completed = 13;
+    let decayed = state.compute_class_score(0, &c0);
+    assert!((decayed - (-0.25_f64).exp()).abs() < 1e-12, "首次零增益完成并推进 1 轮后应精确衰减至 exp(-0.25)，实际={decayed}");
+}

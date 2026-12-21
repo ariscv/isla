@@ -64,16 +64,17 @@ fn registry_rejects_empty_checks_unknown_fields_and_zero_workers() {
     // 2. 不存在的领域目录必须返回错误
     assert!(discover_domain_fixtures("nonexistent_domain").is_err());
 
-    // 3. 含未知字段的严格 JSON 夹具必须被 #[serde(deny_unknown_fields)] 拒绝
-    #[derive(Debug, serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct StrictProbe {
-        _name: String,
-    }
-    let bad_json = r#"{"_name": "ok", "typo_field": 123}"#;
-    let err = serde_json::from_str::<StrictProbe>(bad_json)
-        .expect_err("未知字段必须被 deny_unknown_fields 拒绝");
-    assert!(err.to_string().contains("unknown field"));
+    // 3. 使用真实 ScopeFixtureFile 与 load_fixture 验证 #[serde(deny_unknown_fields)] 拒绝未知字段
+    let tmp = support::campaign::TempDirGuard::new("registry-unknown-field");
+    let bad_path = tmp.child("bad_scope.json");
+    std::fs::write(
+        &bad_path,
+        r#"{"name": "bad", "variants": [], "typo_field": 123}"#,
+    )
+    .unwrap();
+    let err = support::registry::load_fixture::<scenarios::target_scope::ScopeFixtureFile>(&bad_path)
+        .expect_err("真实 ScopeFixtureFile 必须通过 deny_unknown_fields 拒绝未知字段");
+    assert!(err.contains("unknown field"), "unexpected error: {err}");
 
     // 4. Selection::new 必须拒绝 workers == 0，防止绕过校验触发内部断言
     let platform = build_mock_platform(
