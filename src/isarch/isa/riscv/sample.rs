@@ -920,6 +920,9 @@ pub(super) fn generate_case(
     if sample.schema_version != 1 || sample.truncated {
         return Err("要求返回完整执行结果的 samples v1 样本".into());
     }
+    if !sample.pre_tags.is_empty() || !sample.post_tags.is_empty() {
+        return Err(CaseGenerationError::UnobservableState("内存标签".into()));
+    }
     let pre = &sample.pre_registers;
     let instruction_bytes = instruction_encoding(sample)?;
     let xlen = platform.xlen;

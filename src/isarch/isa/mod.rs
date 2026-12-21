@@ -117,6 +117,34 @@ pub trait Installation {
     fn fill_byte(&self) -> u8;
     fn initial_write_byte(&self, post_byte: u8) -> u8;
     fn slot_allowed(&self, address: u64, written: bool) -> bool;
+
+    /// 仅扩展求解输入。样本仍保存实际访问足迹，未提供的槽或标签保持未知。
+    fn installed_bytes(&self, sample: &Sample) -> BTreeMap<u64, u8> {
+        let width = self.slot_bytes();
+        assert!(width.is_power_of_two());
+        let post: BTreeMap<_, _> = sample.post_memory.iter().map(|c| (c.address, c.value)).collect();
+        let mut bytes = BTreeMap::new();
+        for cell in &sample.pre_memory {
+            let base = cell.address & !(width - 1);
+            for offset in 0..width {
+                bytes.entry(base + offset).or_insert_with(|| self.fill_byte());
+            }
+        }
+        for cell in &sample.pre_memory {
+            let initial = cell.value.or_else(|| {
+                if !sample.checks.written_memory.contains(&cell.address) {
+                    return None;
+                }
+                post.get(&cell.address).copied().flatten().map(|b| self.initial_write_byte(b))
+            });
+            if let Some(byte) = initial {
+                bytes.insert(cell.address, byte);
+            } else {
+                bytes.remove(&cell.address);
+            }
+        }
+        bytes
+    }
     /// 包含可执行权限和载荷之后的测试桩空间。
     fn payload_allowed(&self, pc: u64, payload_len: u64) -> bool;
 }
@@ -132,6 +160,46 @@ pub trait FuzzIsa {
     }
     fn can_observe_tags(&self) -> bool {
         false
+    }
+
+    fn layout_allowed(&self, sample: &Sample) -> bool {
+        if (!sample.pre_tags.is_empty() && !self.can_install_tags())
+            || (!sample.post_tags.is_empty() && !self.can_observe_tags())
+        {
+            return false;
+        }
+        let Some(platform) = self.installation() else {
+            return true;
+        };
+        let Some(pc) = self.chain_start_pc(sample) else {
+            return false;
+        };
+        let Some(bits) = sample.pre_registers.get("$encoding").and_then(|v| v["bits"].as_str()) else {
+            return false;
+        };
+        let len = bits.len() / 8 + sample.shadow.iter().flat_map(|s| &s.chained_suffix).map(Vec::len).sum::<usize>();
+        if !platform.payload_allowed(pc, len as u64) {
+            return false;
+        }
+        let Some(end) = pc.checked_add(len as u64) else {
+            return false;
+        };
+        let width = platform.slot_bytes();
+        let allowed = |addr: u64, written| {
+            let slot = addr & !(width - 1);
+            (slot >= end || slot.checked_add(width).is_some_and(|limit| limit <= pc))
+                && platform.slot_allowed(addr, written)
+        };
+        sample
+            .pre_memory
+            .iter()
+            .chain(&sample.post_memory)
+            .all(|c| allowed(c.address, sample.checks.written_memory.contains(&c.address)))
+            && sample
+                .pre_tags
+                .keys()
+                .chain(sample.post_tags.keys())
+                .all(|&addr| allowed(addr, sample.pre_tags.get(&addr) != sample.post_tags.get(&addr)))
     }
 
     fn classify_register(&self, _name: &str) -> Option<(RegBank, u8)> {
