@@ -387,6 +387,40 @@ pub(super) fn is_hardware_only_sample(sample: &Sample) -> bool {
 
 #[cfg(feature = "fuzz-shadow")]
 impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
+    /// 从已认证的单指令父样本前向追加，保留主指令判定，直接提交合成后态。
+    pub fn synthesize_chained_sequence(
+        &mut self,
+        mut parent: isla_lib::executor::samples::JudgedSample,
+        rng: &mut impl RngCore,
+        smt_timeout: Duration,
+    ) -> Result<
+        (isla_lib::executor::samples::JudgedSample, Vec<super::DagClassKey>),
+        super::shadow::ShadowSynthesizeOutcome,
+    > {
+        assert!(parent.sample.shadow.is_none() && parent.guard_unique && parent.post_unique);
+        let outcome = self.catalog.synthesize_chained_sequence(
+            &parent.sample,
+            0,
+            Default::default(),
+            self.shared,
+            self.isa,
+            rng,
+            &self.paths,
+            &mut self.context,
+            &mut Default::default(),
+            smt_timeout,
+        );
+        let super::shadow::ShadowSynthesizeOutcome::Synthesized(mut candidate, spec, false, window) = outcome else {
+            return Err(outcome);
+        };
+        let steps = super::dag_coverage::assemble_chained_payload_classes(&[], &window, spec.chained_suffix.len());
+        candidate.shadow = Some(spec);
+        let installed = self.isa.chain_installable(&candidate);
+        super::classifier::record_chain_proof(&mut candidate, installed);
+        parent.sample = candidate;
+        Ok((parent, steps))
+    }
+
     /// 与提交线程共用已认证样本的类号绑定、后缀解析与语料条目构造。
     pub fn corpus_entry(
         &self,
@@ -409,6 +443,7 @@ pub struct ChainSubmission {
     pub payload_chain_classes: Vec<super::DagClassKey>,
 }
 
+#[cfg(feature = "fuzz-shadow")]
 impl ChainSubmission {
     pub fn payload_classes(&self) -> Vec<super::DagClassKey> {
         super::dag_coverage::collect_payload_classes(Some(&self.identity), &self.payload_chain_classes)

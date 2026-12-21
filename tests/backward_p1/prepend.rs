@@ -14,8 +14,13 @@ use isla_lib::{
         Solver,
     },
 };
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 #[test]
 fn a01_同子句第二条路径满足具体前态() {
@@ -279,6 +284,64 @@ fn a06_独立三步外部链验证提交身份和覆盖归属() {
     assert_eq!(q.sample.post_registers, qr.post_registers);
     assert_eq!(suffix, [DagClassKey::new("R", 301, "1")]);
     check_external(&dag, &pqr);
+}
+
+#[test]
+fn a06_前向合成的提交样本保留主编码并通过外部重验() {
+    let mut dag = Dag::new();
+    dag.add(vec![dag.path("P", 101, P, |solver, path| {
+        put(path, "x5", bv(0x11));
+        write(solver, path, A, 1, 0x11, None);
+    })]);
+    dag.add(vec![dag.path("Q", 201, Q, |solver, path| {
+        preserve(path, "x5", 0x11);
+        put(path, "x6", bv(0x31));
+        write(solver, path, A + 1, 1, 0x31, None);
+    })]);
+    dag.register("P", 101, "", 7);
+    dag.register("Q", 201, "", 9);
+    let mut query = dag.query();
+    let CertifyOutcome::Accepted(parent) = query.certify(&sample("P", 101, P), Classification::Certified).unwrap()
+    else {
+        panic!("单指令父样本应通过认证")
+    };
+    assert!(parent.sample.shadow.is_none());
+    assert!(!parent.sample.post_registers.contains_key("$encoding"));
+    let mut rng = ChaCha8Rng::seed_from_u64(42);
+    let Ok((judged, steps)) = query.synthesize_chained_sequence(parent, &mut rng, Duration::from_secs(5)) else {
+        panic!("应从单指令父样本合成 P → Q")
+    };
+    let submitted = prepare_chain_submission(&dag.directory, "test", &judged, &steps, |_, _| true).unwrap();
+    let chain = &submitted.sample;
+    assert_eq!(chain.shadow.as_ref().unwrap().chained_suffix, [Q.to_le_bytes()]);
+    assert_eq!(submitted.payload_chain_classes, [DagClassKey::new("Q", 201, "")]);
+    assert_eq!(chain.pre_registers["$encoding"], json!({"bits": format!("{P:032b}")}));
+    assert_eq!(chain.post_registers.get("$encoding"), Some(&chain.pre_registers["$encoding"]), "提交后态应保留主编码");
+
+    // 直接导出提交样本，跨进程重验不能借用合成时的认证位。
+    let external: Sample = serde_json::from_slice(&serde_json::to_vec(chain).unwrap()).unwrap();
+    assert!(!external.shadow.as_ref().unwrap().chain_is_certified());
+    let CertifyOutcome::Accepted((row, suffix)) =
+        query.certify_with_steps(&external, Classification::ExternalCorpus).unwrap()
+    else {
+        panic!("前向链的实际提交样本应通过外部重验")
+    };
+    assert_eq!(suffix, submitted.payload_chain_classes);
+    assert_eq!(row.sample.post_registers, chain.post_registers);
+    assert_eq!(
+        row.sample.post_registers,
+        BTreeMap::from([
+            ("$encoding".into(), json!({"bits": format!("{P:032b}")})),
+            ("PC".into(), bits(PC + 4)),
+            ("nextPC".into(), bits(PC + 8)),
+            ("x5".into(), bits(0x11)),
+            ("x6".into(), bits(0x31)),
+        ])
+    );
+    assert_eq!(memory(&row.sample.post_memory), memory(&chain.post_memory));
+    assert_eq!(memory(&row.sample.post_memory), [(A, 1, Some(0x11)), (A + 1, 1, Some(0x31))]);
+    assert_eq!(row.sample.post_tags, chain.post_tags);
+    assert_eq!(row.sample.checks, chain.checks);
 }
 
 #[test]
