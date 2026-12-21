@@ -1296,6 +1296,26 @@ fn exp_width(
         Exp::ZeroExtend(ext, a) | Exp::SignExtend(ext, a) => {
             exp_width(a, defs, sym_lengths, depth + 1)?.checked_add(*ext)
         }
+        Exp::Bvnot(a)
+        | Exp::Bvneg(a)
+        | Exp::Bvand(a, _)
+        | Exp::Bvor(a, _)
+        | Exp::Bvxor(a, _)
+        | Exp::Bvnand(a, _)
+        | Exp::Bvnor(a, _)
+        | Exp::Bvxnor(a, _)
+        | Exp::Bvadd(a, _)
+        | Exp::Bvsub(a, _)
+        | Exp::Bvmul(a, _)
+        | Exp::Bvudiv(a, _)
+        | Exp::Bvsdiv(a, _)
+        | Exp::Bvurem(a, _)
+        | Exp::Bvsrem(a, _)
+        | Exp::Bvsmod(a, _)
+        | Exp::Bvshl(a, _)
+        | Exp::Bvlshr(a, _)
+        | Exp::Bvashr(a, _)
+        | Exp::Ite(_, a, _) => exp_width(a, defs, sym_lengths, depth + 1),
         _ => None,
     }
 }
@@ -1381,8 +1401,23 @@ enum CompiledMemReadValue {
 /// 步内有序访存事件（支持写后读字节前递，对齐 `isla-lib` 样本判定语义）。
 #[derive(Clone)]
 enum CompiledMemEvent {
-    Read { value: CompiledMemReadValue, addr_exp: Exp<Sym>, guard_exp: Exp<Sym>, bytes: u32 },
-    Write { data_exp: Exp<Sym>, addr_exp: Exp<Sym>, guard_exp: Exp<Sym>, bytes: u32 },
+    Read {
+        value: CompiledMemReadValue,
+        addr_exp: Exp<Sym>,
+        guard_exp: Exp<Sym>,
+        bytes: u32,
+    },
+    Write {
+        data_exp: Exp<Sym>,
+        addr_exp: Exp<Sym>,
+        guard_exp: Exp<Sym>,
+        bytes: u32,
+    },
+    /// 超宽（>16 字节）或无法转换地址/数据表达式的活跃访存事件：绝不静默忽略，活跃时返回 Unsupported。
+    Unsupported {
+        guard_exp: Exp<Sym>,
+        reason: &'static str,
+    },
 }
 
 /// 迭代检查 `Exp<Sym>` 是否包含指定字面量集合中的任意常量（用于保守证明路径 PC 无关性）。
@@ -1541,25 +1576,45 @@ impl<B: BV> CompiledResidentPath<B> {
         for (idx, event) in path.path.memory.iter().enumerate() {
             let guard_exp = path.path.memory_guards.get(&idx).cloned().unwrap_or(Exp::Bool(true));
             match event {
-                Event::ReadMem { address, value, bytes, .. } if *bytes > 0 && *bytes <= 16 => {
-                    if let Ok(addr_exp) = smt_value(address, SourceLoc::unknown()) {
+                Event::ReadMem { address, value, bytes, .. } if *bytes > 0 => {
+                    if *bytes > 16 {
+                        mem_events.push(CompiledMemEvent::Unsupported {
+                            guard_exp,
+                            reason: "unsupported_mem_read_width_gt_16",
+                        });
+                    } else if let Ok(addr_exp) = smt_value(address, SourceLoc::unknown()) {
                         let compiled_val = match value {
                             Val::Symbolic(sym) => Some(CompiledMemReadValue::Symbolic(*sym)),
                             other => smt_value(other, SourceLoc::unknown()).ok().map(CompiledMemReadValue::Expected),
                         };
                         if let Some(value) = compiled_val {
                             mem_events.push(CompiledMemEvent::Read { value, addr_exp, guard_exp, bytes: *bytes });
+                        } else {
+                            mem_events.push(CompiledMemEvent::Unsupported {
+                                guard_exp,
+                                reason: "unsupported_mem_read_value_expr",
+                            });
                         }
+                    } else {
+                        mem_events.push(CompiledMemEvent::Unsupported {
+                            guard_exp,
+                            reason: "unsupported_mem_read_addr_expr",
+                        });
                     }
                 }
-                Event::WriteMem { address, data, value, bytes, opts, .. } if *bytes > 0 && *bytes <= 16 => {
+                Event::WriteMem { address, data, value, bytes, opts, .. } if *bytes > 0 => {
                     // 与 isla-lib/src/executor/samples.rs:454-467 保持一致：独占写（SC）仅当 value == true 时提交。
                     let commit_guard = if opts.is_exclusive() {
                         Exp::And(Box::new(guard_exp), Box::new(Exp::Var(*value)))
                     } else {
                         guard_exp
                     };
-                    if let (Ok(addr_exp), Ok(data_exp)) =
+                    if *bytes > 16 {
+                        mem_events.push(CompiledMemEvent::Unsupported {
+                            guard_exp: commit_guard,
+                            reason: "unsupported_mem_write_width_gt_16",
+                        });
+                    } else if let (Ok(addr_exp), Ok(data_exp)) =
                         (smt_value(address, SourceLoc::unknown()), smt_value(data, SourceLoc::unknown()))
                     {
                         mem_events.push(CompiledMemEvent::Write {
@@ -1567,6 +1622,11 @@ impl<B: BV> CompiledResidentPath<B> {
                             addr_exp,
                             guard_exp: commit_guard,
                             bytes: *bytes,
+                        });
+                    } else {
+                        mem_events.push(CompiledMemEvent::Unsupported {
+                            guard_exp: commit_guard,
+                            reason: "unsupported_mem_write_expr",
                         });
                     }
                 }
@@ -1633,6 +1693,7 @@ impl<B: BV> CompiledResidentPath<B> {
                                 || exp_mentions_literal(data_exp, &targets)
                                 || exp_mentions_literal(guard_exp, &targets)
                         }
+                        CompiledMemEvent::Unsupported { guard_exp, .. } => exp_mentions_literal(guard_exp, &targets),
                     });
                     !used_in_defs && !used_in_asserts && !used_in_mem
                 } else {
@@ -1779,27 +1840,29 @@ impl<B: BV> CompiledResidentPath<B> {
                     }
                 }
                 (Val::MixedBits(segments), ConcreteInputVal::Bits { value, width }) => {
-                    // 按 MSB-to-LSB 校验所有混凝土位段并绑定符号位段（或登记派生定义核对）。
+                    // 按 MSB-to-LSB 校验所有混凝土位段并绑定符号位段（含 DefineConst 派生位段宽度推断与核对）。
+                    let mut seg_widths = Vec::with_capacity(segments.len());
                     let mut total_w = 0u32;
                     for seg in segments {
                         let seg_w = match seg {
                             BitsSegment::Concrete(bv) => bv.len(),
-                            BitsSegment::Symbolic(sym) => match self.sym_lengths.get(sym).copied() {
-                                Some(w) => w,
-                                None => return Err(ConcreteEvalResult::Unsupported("unknown_mixedbits_reg_sym_width")),
-                            },
+                            BitsSegment::Symbolic(sym) => {
+                                match exp_width(&Exp::Var(*sym), &self.defs, &self.sym_lengths, 0) {
+                                    Some(w) => w,
+                                    None => {
+                                        return Err(ConcreteEvalResult::Unsupported("unknown_mixedbits_reg_sym_width"));
+                                    }
+                                }
+                            }
                         };
+                        seg_widths.push(seg_w);
                         total_w = total_w.saturating_add(seg_w);
                     }
                     if total_w != *width {
                         return Ok(None);
                     }
                     let mut shift = total_w;
-                    for seg in segments {
-                        let seg_w = match seg {
-                            BitsSegment::Concrete(bv) => bv.len(),
-                            BitsSegment::Symbolic(sym) => self.sym_lengths[sym],
-                        };
+                    for (seg, seg_w) in segments.iter().zip(seg_widths.into_iter()) {
                         if seg_w == 0 || seg_w > shift {
                             return Ok(None);
                         }
@@ -1871,7 +1934,8 @@ impl<B: BV> CompiledResidentPath<B> {
             .filter_map(|ev| match ev {
                 CompiledMemEvent::Read { value: CompiledMemReadValue::Symbolic(val_sym), .. } => Some(*val_sym),
                 CompiledMemEvent::Read { value: CompiledMemReadValue::Expected(_), .. }
-                | CompiledMemEvent::Write { .. } => None,
+                | CompiledMemEvent::Write { .. }
+                | CompiledMemEvent::Unsupported { .. } => None,
             })
             .collect();
         self.propagate_free_equalities(&mut evaluator, &mem_read_syms);
@@ -1903,12 +1967,12 @@ impl<B: BV> CompiledResidentPath<B> {
                         local_writes.insert(base.wrapping_add(u64::from(b)), ((data_u128 >> (b * 8)) & 0xff) as u8);
                     }
                 }
+                CompiledMemEvent::Unsupported { guard_exp, reason } => match evaluator.eval_bool(guard_exp) {
+                    Ok(false) => continue,
+                    Ok(true) => return Err(ConcreteEvalResult::Unsupported(reason)),
+                    Err(err) => return Err(err),
+                },
                 CompiledMemEvent::Read { value, addr_exp, guard_exp, bytes } => {
-                    if let CompiledMemReadValue::Symbolic(val_sym) = value {
-                        if evaluator.env.contains_key(val_sym) || self.defs.contains_key(val_sym) {
-                            continue;
-                        }
-                    }
                     match evaluator.eval_bool(guard_exp) {
                         Ok(false) => continue,
                         Ok(true) => {}
@@ -1936,7 +2000,22 @@ impl<B: BV> CompiledResidentPath<B> {
                     }
                     match value {
                         CompiledMemReadValue::Symbolic(val_sym) => {
-                            if all_present {
+                            let already_known = evaluator.env.contains_key(val_sym) || self.defs.contains_key(val_sym);
+                            if already_known {
+                                if !all_present {
+                                    return Err(ConcreteEvalResult::Unsupported("missing_bound_mem_read_bytes"));
+                                }
+                                let actual_exp = u128_to_exp(read_val, *bytes * 8);
+                                let expected_val = match evaluator.eval_sym(*val_sym) {
+                                    ConcreteEvalResult::Value(v) => v,
+                                    other => return Err(other),
+                                };
+                                match concrete_eq(&actual_exp, &expected_val) {
+                                    Some(true) => {}
+                                    Some(false) => return Ok(None),
+                                    None => return Err(ConcreteEvalResult::Unsupported("non_bv_bound_mem_read")),
+                                }
+                            } else if all_present {
                                 evaluator.bind(*val_sym, u128_to_exp(read_val, *bytes * 8));
                                 // 步内读取产生新绑定后立即传播依赖等式（如后续访存的守卫缩写引用本次 ReadMem 结果）。
                                 self.propagate_free_equalities(&mut evaluator, &mem_read_syms);
@@ -2306,48 +2385,64 @@ fn stream_spike_and_evaluate<B: BV>(
     Ok(observations)
 }
 
-/// 将可能尚不存在的路径规范化（先词法消解 `.` 与 `..`，再规范化最近已存在祖先目录并拼接剩余分量），
-/// 用于识别含 `new/../input.elf` 或相对/绝对别名冲突的路径。
+/// 将可能尚不存在的路径规范化（迭代展开悬空符号链接、词法消解 `.` / `..`，再规范化最近已存在祖先目录并拼接剩余分量），
+/// 用于识别含 `new/../input.elf`、悬空符号链接或相对/绝对别名冲突的路径。
 fn normalize_path_for_collision(path: &Path) -> PathBuf {
-    if let Ok(canon) = path.canonicalize() {
-        return canon;
-    }
-    let abs = if path.is_absolute() {
+    let mut current = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(path)
     };
-    let mut lexical = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                lexical.pop();
+    for _ in 0..40 {
+        if let Ok(canon) = current.canonicalize() {
+            return canon;
+        }
+        let mut lexical = PathBuf::new();
+        for comp in current.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    lexical.pop();
+                }
+                other => lexical.push(other.as_os_str()),
             }
-            other => lexical.push(other.as_os_str()),
         }
-    }
-    if let Ok(canon) = lexical.canonicalize() {
-        return canon;
-    }
-    let mut existing = lexical.as_path();
-    let mut tail = Vec::new();
-    while !existing.exists() {
-        if let Some(name) = existing.file_name() {
-            tail.push(name.to_os_string());
-        } else {
-            break;
+        if let Ok(canon) = lexical.canonicalize() {
+            return canon;
         }
-        match existing.parent() {
-            Some(p) => existing = p,
-            None => break,
+        // 即使目标文件尚不存在，若路径本身是悬空符号链接，仍须展开其目标继续规范化。
+        if let Ok(meta) = fs::symlink_metadata(&lexical) {
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = fs::read_link(&lexical) {
+                    current = if target.is_absolute() {
+                        target
+                    } else {
+                        lexical.parent().unwrap_or_else(|| Path::new("/")).join(target)
+                    };
+                    continue;
+                }
+            }
         }
+        let mut existing = lexical.as_path();
+        let mut tail = Vec::new();
+        while !existing.exists() {
+            if let Some(name) = existing.file_name() {
+                tail.push(name.to_os_string());
+            } else {
+                break;
+            }
+            match existing.parent() {
+                Some(p) => existing = p,
+                None => break,
+            }
+        }
+        let mut base = existing.canonicalize().unwrap_or_else(|_| existing.to_path_buf());
+        for part in tail.into_iter().rev() {
+            base.push(part);
+        }
+        return base;
     }
-    let mut base = existing.canonicalize().unwrap_or_else(|_| existing.to_path_buf());
-    for part in tail.into_iter().rev() {
-        base.push(part);
-    }
-    base
+    current
 }
 
 pub(crate) fn paths_collide(a: &Path, b: &Path) -> bool {
@@ -2366,6 +2461,24 @@ pub(crate) fn paths_collide(a: &Path, b: &Path) -> bool {
     false
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn resolve_executable_in_path(bin: &Path) -> Option<PathBuf> {
     if bin.components().count() > 1 {
         return Some(bin.to_path_buf());
@@ -2373,7 +2486,7 @@ fn resolve_executable_in_path(bin: &Path) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(bin);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -3417,6 +3530,155 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         let err = run_replay_dag_cov(&cfg_spike_collision, &[res1], &shared, 64, true).unwrap_err();
         assert!(err.contains("Spike"), "覆盖 spike 可执行文件必须被拒绝：{err}");
         assert_eq!(fs::read(&fake_spike).unwrap(), b"#!/bin/sh\nexit 0\n");
+
+        // 5. r8 P2 #2: 悬空符号链接指向尚不存在的目标文件时必须识别碰撞。
+        #[cfg(unix)]
+        {
+            let non_existent_target = dir.join("campaign-stop.json");
+            let dangling_link = dir.join("series-link");
+            std::os::unix::fs::symlink(&non_existent_target, &dangling_link).unwrap();
+            assert!(
+                paths_collide(&dangling_link, &non_existent_target),
+                "悬空符号链接必须被识别为与尚未创建的目标文件碰撞"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
+
+        // 6. r8 P1 #3: DefineConst 已定义的 ReadMem 符号必须仍与实际内存比对 + >16 字节访存返回 Unsupported。
+        let mut solver_def_read = Solver::<B64>::new(&context);
+        let r_def = solver_def_read.define_const(bits64(0xaa, 8), loc);
+        let res_def_read = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "DEF_READ".into(),
+            signature: 4,
+            checkpoint: checkpoint(&mut solver_def_read),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Bits(B64::new(0x0050_0093, 32)))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: vec![Event::ReadMem {
+                    value: Val::Symbolic(r_def),
+                    read_kind: Val::Unit,
+                    address: Val::Bits(B64::new(0x1000, 64)),
+                    bytes: 1,
+                    tag_value: None,
+                    opts: ReadOpts::default(),
+                    region: "ram",
+                }],
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_def_read = CompiledResidentPath::from_resident(&res_def_read, Some(&shared), true);
+        assert_eq!(
+            c_def_read.evaluate_step(&ConcreteStepInput {
+                encoding: 0x0050_0093,
+                width: 32,
+                registers: BTreeMap::new(),
+                relocatable_regs: BTreeSet::new(),
+                memory: &mem_wrong,
+            }),
+            Ok(None),
+            "DefineConst 约束为 0xAA 的 ReadMem 在实际内存为 0x55 时必须拒绝"
+        );
+        assert_eq!(
+            c_def_read.evaluate_step(&ConcreteStepInput {
+                encoding: 0x0050_0093,
+                width: 32,
+                registers: BTreeMap::new(),
+                relocatable_regs: BTreeSet::new(),
+                memory: &mem_right,
+            }),
+            Ok(Some(DagClassKey::new("DEF_READ", 4, "")))
+        );
+
+        let mut solver_wide = Solver::<B64>::new(&context);
+        let r_wide = solver_wide.declare_const(Ty::BitVec(256), loc);
+        let res_wide = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "WIDE_READ".into(),
+            signature: 5,
+            checkpoint: checkpoint(&mut solver_wide),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Bits(B64::new(0x0050_0093, 32)))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: vec![Event::ReadMem {
+                    value: Val::Symbolic(r_wide),
+                    read_kind: Val::Unit,
+                    address: Val::Bits(B64::new(0x1000, 64)),
+                    bytes: 32,
+                    tag_value: None,
+                    opts: ReadOpts::default(),
+                    region: "ram",
+                }],
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_wide = CompiledResidentPath::from_resident(&res_wide, Some(&shared), true);
+        assert!(matches!(
+            c_wide.evaluate_step(&ConcreteStepInput {
+                encoding: 0x0050_0093,
+                width: 32,
+                registers: BTreeMap::new(),
+                relocatable_regs: BTreeSet::new(),
+                memory: &mem_right,
+            }),
+            Err(ConcreteEvalResult::Unsupported("unsupported_mem_read_width_gt_16"))
+        ));
+
+        // 7. r8 P2 #3: MixedBits 含 DefineConst 派生位段（Extract(55, 0, x2)）必须推断位宽并完成派生前态校验。
+        let mut solver_mb_def = Solver::<B64>::new(&context);
+        let x2_sym = solver_mb_def.declare_const(Ty::BitVec(64), loc);
+        let derived_low = solver_mb_def.define_const(Exp::Extract(55, 0, Box::new(Exp::Var(x2_sym))), loc);
+        let res_mb_def = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "MIXED_DEF".into(),
+            signature: 6,
+            checkpoint: checkpoint(&mut solver_mb_def),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0050_0093, 32))),
+                    ("x2".into(), Val::Symbolic(x2_sym)),
+                    (
+                        "x1".into(),
+                        Val::MixedBits(vec![
+                            BitsSegment::Concrete(B64::new(0xff, 8)),
+                            BitsSegment::Symbolic(derived_low),
+                        ]),
+                    ),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_mb_def = CompiledResidentPath::from_resident(&res_mb_def, Some(&shared), true);
+        assert_eq!(
+            c_mb_def.evaluate_step(&ConcreteStepInput {
+                encoding: 0x0050_0093,
+                width: 32,
+                registers: BTreeMap::from([
+                    ("x1".into(), ConcreteInputVal::Bits { value: 0xff00_0000_0000_1234, width: 64 }),
+                    ("x2".into(), ConcreteInputVal::Bits { value: 0xaa00_0000_0000_1234, width: 64 }),
+                ]),
+                relocatable_regs: BTreeSet::new(),
+                memory: &empty_mem,
+            }),
+            Ok(Some(DagClassKey::new("MIXED_DEF", 6, "")))
+        );
     }
 }

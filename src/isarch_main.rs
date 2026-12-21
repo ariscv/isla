@@ -576,6 +576,12 @@ fn run_replay_dag_cov_cli(matches: &getopts::Matches, program_started: std::time
     let spike_bin: std::path::PathBuf = matches.opt_str("spike").unwrap_or_else(|| "spike".into()).into();
 
     let mut protected_paths: Vec<std::path::PathBuf> = vec![spike_bin.clone()];
+    // 保护命令行传入的 IR/配置/源目录等全部输入路径（防止 --replay-output / 时间序列输出截断）。
+    for flag in ["A", "C", "S", "path-merge-config", "execution-limits-config"] {
+        if let Some(p) = matches.opt_str(flag) {
+            protected_paths.push(p.into());
+        }
+    }
     for dir in &dirs {
         protected_paths.push(dir.clone());
         for name in [
