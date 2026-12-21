@@ -504,7 +504,21 @@ impl Options {
                 }
             },
             dag_cov_output: option("fuzz-dag-cov-output").map(PathBuf::from),
-            dag_cov_protected_paths: {
+            dag_cov_protected_paths: if matches.opt_defined("fuzz-dag-cov") && matches.opt_present("fuzz-dag-cov") {
+                fn protect_cmd_token(cmd: &str, out: &mut Vec<PathBuf>) {
+                    if let Some(bin) = cmd.split_whitespace().next() {
+                        let bin_path = Path::new(bin);
+                        out.push(bin_path.to_path_buf());
+                        out.extend(super::replay_dag_cov::resolve_all_executables_in_path(bin_path));
+                        // 同步保护由 objdump 推导出的同前缀 objcopy（对齐 platform/runners/vexriscv.rs:23-33）。
+                        if bin.ends_with("objdump") {
+                            let objcopy = format!("{}objcopy", &bin[..bin.len() - "objdump".len()]);
+                            let objcopy_path = Path::new(&objcopy);
+                            out.push(objcopy_path.to_path_buf());
+                            out.extend(super::replay_dag_cov::resolve_all_executables_in_path(objcopy_path));
+                        }
+                    }
+                }
                 let mut protected = Vec::new();
                 for flag in [
                     "A",
@@ -538,16 +552,17 @@ impl Options {
                     if let Some(obs) = cfg.runner_config.get("observer").and_then(toml::Value::as_str) {
                         protected.push(cfg.asset_dir.join(obs));
                     }
+                    // 同时保护顶层工具链键与 [[toolchain]] 数组键（对齐 isla-lib/src/config.rs:821-828）。
+                    for key in ["assembler", "linker", "nm", "objdump", "objcopy", "gcc", "compiler"] {
+                        if let Some(cmd) = cfg.architecture.get(key).and_then(toml::Value::as_str) {
+                            protect_cmd_token(cmd, &mut protected);
+                        }
+                    }
                     if let Some(toolchains) = cfg.architecture.get("toolchain").and_then(toml::Value::as_array) {
                         for tc in toolchains {
-                            for key in ["assembler", "linker", "nm", "objdump", "gcc", "compiler"] {
+                            for key in ["assembler", "linker", "nm", "objdump", "objcopy", "gcc", "compiler"] {
                                 if let Some(cmd) = tc.get(key).and_then(toml::Value::as_str) {
-                                    if let Some(bin) = cmd.split_whitespace().next() {
-                                        let bin_path = Path::new(bin);
-                                        protected.push(bin_path.to_path_buf());
-                                        protected
-                                            .extend(super::replay_dag_cov::resolve_all_executables_in_path(bin_path));
-                                    }
+                                    protect_cmd_token(cmd, &mut protected);
                                 }
                             }
                         }
@@ -565,6 +580,8 @@ impl Options {
                     super::replay_dag_cov::collect_cache_protected_paths(Path::new(&raw), &mut protected);
                 }
                 protected
+            } else {
+                Vec::new()
             },
             difftest: match (executor.as_deref(), unified) {
                 (None | Some("difftest"), Some(config)) => {

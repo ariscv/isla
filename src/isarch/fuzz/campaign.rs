@@ -1829,6 +1829,7 @@ fn validate_dag_cov_output_path(options: &Options, dag_cov_output: &Path) -> Res
         "done.json",
         "samples.manifest.json",
         "difftest",
+        "dag",
     ];
     let mut dirs_to_protect: Vec<&Path> = vec![options.output.as_path()];
     if let Some(corpus_dir) = options.corpus.as_deref().and_then(Path::parent) {
@@ -1836,17 +1837,15 @@ fn validate_dag_cov_output_path(options: &Options, dag_cov_output: &Path) -> Res
             dirs_to_protect.push(corpus_dir);
         }
     }
-    let candidate_ancestors: Vec<&Path> = dag_cov_output.ancestors().filter(|p| !p.as_os_str().is_empty()).collect();
     for dir in dirs_to_protect {
         for name in RESERVED_FILES.iter().chain(super::report::STREAMS.iter()) {
             let reserved = dir.join(name);
             let tmp_reserved = super::io::temporary_path(&reserved);
-            if candidate_ancestors.iter().any(|cand| {
-                super::replay_dag_cov::paths_collide(cand, &reserved)
-                    || super::replay_dag_cov::paths_collide(cand, &tmp_reserved)
-            }) {
+            if super::replay_dag_cov::path_collides_or_descends(dag_cov_output, &reserved)
+                || super::replay_dag_cov::path_collides_or_descends(dag_cov_output, &tmp_reserved)
+            {
                 return Err(format!(
-                    "--fuzz-dag-cov-output（{}）或其父目录不得与 campaign 保留文件/目录或其临时文件 {} 冲突",
+                    "--fuzz-dag-cov-output（{}）不得与 campaign 保留文件/目录或其临时文件 {} 冲突",
                     dag_cov_output.display(),
                     reserved.display()
                 ));
@@ -1860,9 +1859,9 @@ fn validate_dag_cov_output_path(options: &Options, dag_cov_output: &Path) -> Res
         ("--fuzz-control-file", options.fuzz_control_file.as_deref()),
     ] {
         if let Some(p) = input_path {
-            if candidate_ancestors.iter().any(|cand| super::replay_dag_cov::paths_collide(cand, p)) {
+            if super::replay_dag_cov::path_collides_or_descends(dag_cov_output, p) {
                 return Err(format!(
-                    "--fuzz-dag-cov-output（{}）或其父目录不得与输入文件 {label}（{}）冲突",
+                    "--fuzz-dag-cov-output（{}）不得与输入文件 {label}（{}）冲突",
                     dag_cov_output.display(),
                     p.display()
                 ));
@@ -1870,9 +1869,9 @@ fn validate_dag_cov_output_path(options: &Options, dag_cov_output: &Path) -> Res
         }
     }
     for protected in &options.dag_cov_protected_paths {
-        if candidate_ancestors.iter().any(|cand| super::replay_dag_cov::paths_collide(cand, protected)) {
+        if super::replay_dag_cov::path_collides_or_descends(dag_cov_output, protected) {
             return Err(format!(
-                "--fuzz-dag-cov-output（{}）或其父目录不得与受保护的输入/缓存路径 {} 冲突",
+                "--fuzz-dag-cov-output（{}）不得与受保护的输入/缓存路径 {} 冲突",
                 dag_cov_output.display(),
                 protected.display()
             ));

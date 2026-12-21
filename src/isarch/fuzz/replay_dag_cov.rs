@@ -334,6 +334,28 @@ impl SpikeRollingState {
                 }
                 SpikeCommit::Csr(name, val) => {
                     self.csrs.insert(name.clone(), *val);
+                    // 同步 RISC-V 浮点控制状态 CSR 别名（fcsr[4:0]=fflags, fcsr[7:5]=frm），对齐 isa/riscv/coverage.rs:152-155。
+                    match name.as_str() {
+                        "fcsr" => {
+                            self.csrs.insert("fflags".into(), *val & 0x1f);
+                            self.csrs.insert("frm".into(), (*val >> 5) & 0x7);
+                        }
+                        "fflags" => {
+                            if let Some(old_fcsr) = self.csrs.get("fcsr").copied() {
+                                self.csrs.insert("fcsr".into(), (old_fcsr & !0x1f) | (*val & 0x1f));
+                            } else if let Some(frm) = self.csrs.get("frm").copied() {
+                                self.csrs.insert("fcsr".into(), ((frm & 0x7) << 5) | (*val & 0x1f));
+                            }
+                        }
+                        "frm" => {
+                            if let Some(old_fcsr) = self.csrs.get("fcsr").copied() {
+                                self.csrs.insert("fcsr".into(), (old_fcsr & !0xe0) | ((*val & 0x7) << 5));
+                            } else if let Some(fflags) = self.csrs.get("fflags").copied() {
+                                self.csrs.insert("fcsr".into(), ((*val & 0x7) << 5) | (fflags & 0x1f));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 SpikeCommit::MemRead(_) => {}
                 SpikeCommit::MemWrite(addr, val, byte_len) => {
@@ -2615,7 +2637,18 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// 递归收集路径缓存根目录及全部嵌套叶子缓存目录中的受保护文件（涵盖二进制与 JSON 缓存格式）。
+/// 判断 `candidate` 是否与 `protected` 碰撞，或规范化后位于 `protected` 子树之下（拦截符号链接指向受保护子树及 `-S` 源码目录内文件），
+/// 或 `protected` 位于 `candidate` 子树之下（拦截将受保护路径建为父目录）。
+pub(crate) fn path_collides_or_descends(candidate: &Path, protected: &Path) -> bool {
+    if paths_collide(candidate, protected) {
+        return true;
+    }
+    let norm_cand = normalize_path_for_collision(candidate);
+    let norm_prot = normalize_path_for_collision(protected);
+    norm_cand == norm_prot || norm_cand.starts_with(&norm_prot) || norm_prot.starts_with(&norm_cand)
+}
+
+/// 递归收集路径缓存根目录及全部嵌套叶子缓存目录中的受保护文件（遇到含 `manifest.json` 的叶子缓存目录即停止向下递归，对齐 `path_cache.rs:2096-2105`，不跟随叶子内部目录符号链接）。
 pub fn collect_cache_protected_paths(root: &Path, out: &mut Vec<PathBuf>) {
     let mut stack = vec![root.to_path_buf()];
     let mut visited = HashSet::new();
@@ -2635,6 +2668,10 @@ pub fn collect_cache_protected_paths(root: &Path, out: &mut Vec<PathBuf>) {
             "path-cache-stages.jsonl",
         ] {
             out.push(dir.join(name));
+        }
+        if dir.join("manifest.json").is_file() {
+            // 已到达叶子缓存目录：保护目录本身（配合 `path_collides_or_descends` 拦截其下全部文件）后停止向下递归。
+            continue;
         }
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
@@ -2718,7 +2755,7 @@ fn validate_output_not_colliding(
         return Err(format!("{label} 不得覆盖 Spike 可执行文件 {}", spike_bin.display()));
     }
     for protected in protected_paths {
-        if paths_collide(protected, output_path) {
+        if path_collides_or_descends(output_path, protected) {
             return Err(format!("{label} 不得覆盖受保护的输入路径 {}", protected.display()));
         }
     }
