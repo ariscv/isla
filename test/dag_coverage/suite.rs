@@ -428,9 +428,9 @@ fn online_timer_sampler_writes_t0_ticks_while_main_blocked_and_recovers_on_finis
     assert!(bad.is_err());
     let _ = std::fs::remove_dir_all(bad_path.parent().unwrap());
 
-    // 正常启动：50ms 周期，记录每次回调 Instant 并通过 Condvar 同步确认定频节拍在主线程等待期间按期触发。
+    // 正常启动：50ms 周期，记录每次回调 (Instant, samples) 并通过 Condvar 同步确认定频节拍与更新快照均已采集。
     let out_path = temp_test_file("periodic");
-    let tick_sync = Arc::new((Mutex::new(Vec::<Instant>::new()), Condvar::new()));
+    let tick_sync = Arc::new((Mutex::new(Vec::<(Instant, u64)>::new()), Condvar::new()));
     let sampler = DagCovTimeseriesSampler::start(out_path.clone(), Duration::from_millis(50), {
         let tracker = Arc::clone(&tracker);
         let samples = Arc::clone(&samples);
@@ -444,7 +444,7 @@ fn online_timer_sampler_writes_t0_ticks_while_main_blocked_and_recovers_on_finis
             };
             let (lock, cvar) = &*tick_sync;
             let mut stamps = lock.lock().unwrap();
-            stamps.push(Instant::now());
+            stamps.push((Instant::now(), s));
             cvar.notify_all();
             snap
         }
@@ -478,18 +478,18 @@ fn online_timer_sampler_writes_t0_ticks_while_main_blocked_and_recovers_on_finis
     assert_eq!(t0_point.samples, 0);
     assert_eq!(t0_point.core_hours, 0.0);
 
-    // 更新状态并模拟主线程阻塞：50ms 周期下 3 次周期节拍应在 450ms 内完成（排除 250ms 等慢速假实现）。
+    // 更新状态并模拟主线程阻塞：同时等待至少 3 次周期节拍且更新后的 samples=5 已被周期帧实际采集（避免调度竞态）。
     tracker.lock().unwrap().record_class(&class_key("C0", 1, "10"));
     samples.store(5, Ordering::Relaxed);
     let recorded_stamps = {
         let (lock, cvar) = &*tick_sync;
-        let deadline = Instant::now() + Duration::from_millis(450);
+        let deadline = Instant::now() + Duration::from_millis(500);
         let mut stamps = lock.lock().unwrap();
-        while stamps.len() < 4 {
+        while stamps.len() < 4 || !stamps.iter().skip(1).any(|&(_, s)| s == 5) {
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
                 !remaining.is_zero(),
-                "50ms 周期采样器在 450ms 内未能触发 3 次周期节拍（仅 {} 次回调）",
+                "50ms 周期采样器在 500ms 内未能触发 3 次周期节拍并采集到更新快照（仅 {} 次回调）",
                 stamps.len()
             );
             let (guard, _) = cvar.wait_timeout(stamps, remaining).unwrap();
@@ -497,7 +497,7 @@ fn online_timer_sampler_writes_t0_ticks_while_main_blocked_and_recovers_on_finis
         }
         stamps.clone()
     };
-    let span_3_ticks = recorded_stamps[3].saturating_duration_since(recorded_stamps[0]);
+    let span_3_ticks = recorded_stamps[3].0.saturating_duration_since(recorded_stamps[0].0);
     assert!(
         span_3_ticks >= Duration::from_millis(120) && span_3_ticks <= Duration::from_millis(450),
         "3 次 50ms 周期节拍跨度应落在合理频率窗口 [120ms, 450ms]，实际 {:?}",
@@ -646,12 +646,14 @@ fn offline_tagger_literal_hit_guards_non_circular_class_hash_and_online_parity()
     let mut online = DagCoverageTracker::new(specs.clone()).unwrap();
     let mut offline = OfflineDagCovTagger::new(DagCoverageTracker::new(specs).unwrap());
 
+    // 独立仅含非法观测的 ELF（零点亮前置状态），彻底验证非法观测绝不污染 hit_paths / hit_guards / cum_covered。
+    let obs_elf_invalid_only = vec![class_key("LOAD", 10, "01"), class_key("UNKNOWN", 99, "0")];
+
     // 同一 ELF 内同时命中 LOAD:10:10 的 then 与 else 两条臂，以及多位 record_id "10" vs "2"。
     let obs_elf1 = vec![
         class_key("LOAD", 10, "11"),  // 10:then, 2:then
         class_key("LOAD", 10, "00"),  // 10:else (同节点双臂!)
         class_key("STORE", 20, "01"), // 10:else, 2:then
-        class_key("LOAD", 10, "01"),  // 非法非激活观测，必须拒绝不入 hit_guards
     ];
     let obs_elf2_reordered_dup = vec![
         class_key("STORE", 20, "01"),
@@ -664,11 +666,23 @@ fn offline_tagger_literal_hit_guards_non_circular_class_hash_and_online_parity()
     let obs_elf4_set_b = vec![class_key("LOAD", 10, "10")]; // LOAD:10:10:then, LOAD:10:2:else
     let obs_elf5_linear = vec![class_key("NOP", 30, "")]; // 0 守卫线性路径，hit_guards 为空
 
-    for obs in [&obs_elf1, &obs_elf2_reordered_dup, &obs_elf3_set_a, &obs_elf4_set_b, &obs_elf5_linear] {
+    for obs in
+        [&obs_elf_invalid_only, &obs_elf1, &obs_elf2_reordered_dup, &obs_elf3_set_a, &obs_elf4_set_b, &obs_elf5_linear]
+    {
         online.record_testcase(obs);
     }
 
+    let expected_empty_hash = "f50af8bb8aa2240495a04bf83560672b6318659ddf527870e6667217369769bf";
+
     // 不传 --interval 时，无时间戳（ts = None）输入直接完成逐 ELF 打标。
+    let r_bad: OfflineElfTagRecord = offline.tag_elf("elf_bad", None, "/tmp/bad.elf", &obs_elf_invalid_only);
+    assert!(r_bad.hit_paths.is_empty(), "仅含非法观测的 ELF 不得产生任何 hit_paths");
+    assert!(r_bad.hit_guards.is_empty(), "仅含非法观测的 ELF 不得产生任何 hit_guards");
+    assert_eq!(r_bad.new_guards, 0);
+    assert_eq!(r_bad.cum_covered, 0);
+    assert_eq!(r_bad.total_guards, 8);
+    assert_eq!(r_bad.class_hash, expected_empty_hash);
+
     let r1: OfflineElfTagRecord = offline.tag_elf("elf1", None, "/tmp/e1.elf", &obs_elf1);
     let r2: OfflineElfTagRecord = offline.tag_elf("elf2", Some(15.0), "/tmp/e2.elf", &obs_elf2_reordered_dup);
     let r3: OfflineElfTagRecord = offline.tag_elf("elf3", None, "/tmp/e3.elf", &obs_elf3_set_a);
@@ -707,7 +721,6 @@ fn offline_tagger_literal_hit_guards_non_circular_class_hash_and_online_parity()
     assert_eq!(r4.new_guards, 1);
 
     // 空 hit_guards（0 守卫线性路径）应严格匹配空集合独立 SHA-256 期望值，且与非空集合不同。
-    let expected_empty_hash = "f50af8bb8aa2240495a04bf83560672b6318659ddf527870e6667217369769bf";
     assert_eq!(r5.hit_paths, vec!["NOP:30"]);
     assert!(r5.hit_guards.is_empty());
     assert_eq!(r5.class_hash, expected_empty_hash);
@@ -729,7 +742,7 @@ fn offline_tagger_literal_hit_guards_non_circular_class_hash_and_online_parity()
     assert_eq!(online.report().total_guards(), 8);
     assert_eq!(online.report().covered_paths(), 3);
     assert_eq!(online.report().total_paths(), 3);
-    assert_eq!(online.report().rejected_observations(), 1);
+    assert_eq!(online.report().rejected_observations(), 2);
 }
 
 #[test]
