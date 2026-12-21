@@ -190,10 +190,7 @@ pub fn build_symbolic_path(
     let mut recs = Vec::with_capacity(num_guards);
     for b in 0..num_guards {
         let g = solver.define_const(
-            Exp::Eq(
-                Box::new(Exp::Extract(b as u32, b as u32, Box::new(Exp::Var(flags)))),
-                Box::new(bits64(1, 1)),
-            ),
+            Exp::Eq(Box::new(Exp::Extract(b as u32, b as u32, Box::new(Exp::Var(flags)))), Box::new(bits64(1, 1))),
             SourceLoc::unknown(),
         );
         recs.push(mk_record(b, g));
@@ -364,10 +361,7 @@ pub fn build_replayable_path_from_seed(
     let mut recs = Vec::with_capacity(num_guards);
     for b in 0..num_guards {
         let g = solver.define_const(
-            Exp::Eq(
-                Box::new(Exp::Extract(b as u32, b as u32, Box::new(Exp::Var(flags)))),
-                Box::new(bits64(1, 1)),
-            ),
+            Exp::Eq(Box::new(Exp::Extract(b as u32, b as u32, Box::new(Exp::Var(flags)))), Box::new(bits64(1, 1))),
             SourceLoc::unknown(),
         );
         recs.push(mk_record(b, g));

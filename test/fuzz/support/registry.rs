@@ -24,13 +24,14 @@ impl ScenarioResult {
         Self { name: name.into(), checks: Vec::new() }
     }
 
-    pub fn record(&mut self, id: impl Into<String>, passed: bool, expected: impl Into<String>, actual: impl Into<String>) {
-        self.checks.push(CheckRecord {
-            id: id.into(),
-            passed,
-            expected: expected.into(),
-            actual: actual.into(),
-        });
+    pub fn record(
+        &mut self,
+        id: impl Into<String>,
+        passed: bool,
+        expected: impl Into<String>,
+        actual: impl Into<String>,
+    ) {
+        self.checks.push(CheckRecord { id: id.into(), passed, expected: expected.into(), actual: actual.into() });
     }
 
     pub fn assert_eq<T: PartialEq + std::fmt::Debug>(&mut self, id: impl Into<String>, actual: &T, expected: &T) {
@@ -73,8 +74,8 @@ pub fn scenarios_root() -> PathBuf {
 /// 统一发现指定领域目录下的全部 `.json` 夹具文件；任何 IO 错误或空目录均直接返回 `Err`。
 pub fn discover_domain_fixtures(domain: &str) -> Result<Vec<PathBuf>, String> {
     let dir = scenarios_root().join(domain);
-    let entries = std::fs::read_dir(&dir)
-        .map_err(|e| format!("failed to read scenario directory {}: {e}", dir.display()))?;
+    let entries =
+        std::fs::read_dir(&dir).map_err(|e| format!("failed to read scenario directory {}: {e}", dir.display()))?;
     let mut files = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
@@ -91,8 +92,6 @@ pub fn discover_domain_fixtures(domain: &str) -> Result<Vec<PathBuf>, String> {
 }
 
 pub fn load_fixture<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read fixture {}: {e}", path.display()))?;
-    serde_json::from_str(&text)
-        .map_err(|e| format!("failed to parse fixture {}: {e}", path.display()))
+    let text = std::fs::read_to_string(path).map_err(|e| format!("failed to read fixture {}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("failed to parse fixture {}: {e}", path.display()))
 }

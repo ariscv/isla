@@ -129,7 +129,9 @@ impl TargetScope {
         for raw in raw_values {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                return Err("--fuzz-target-scope 不能为空，请指定有效的子句名（例如 LOAD,STORE 或 zLOAD,zSTORE）".into());
+                return Err(
+                    "--fuzz-target-scope 不能为空，请指定有效的子句名（例如 LOAD,STORE 或 zLOAD,zSTORE）".into()
+                );
             }
             for part in trimmed.split(',') {
                 let item = part.trim();

@@ -106,11 +106,8 @@ pub fn test_known_bug_policy_filter_guide_seed_end_to_end() {
             }),
         );
 
-        let mut options = default_campaign_options(
-            output.clone(),
-            Some(corpus_path),
-            Some(Selection::new(platform, 1).unwrap()),
-        );
+        let mut options =
+            default_campaign_options(output.clone(), Some(corpus_path), Some(Selection::new(platform, 1).unwrap()));
         options.known_bug_policy = policy;
         options.feedback = FeedbackSelection::All;
         options.budget = Some(2);
@@ -168,11 +165,7 @@ pub fn test_known_bug_policy_filter_guide_seed_end_to_end() {
         );
 
         // 3. 精确核对 Filter vs Guide/Seed 在模型与覆盖反馈上的实际差异以及反馈记录中的策略字段（P1-1）
-        result.assert_eq(
-            format!("{policy_str}::feedback_obs_count"),
-            &artifacts.feedback_observations.len(),
-            &2usize,
-        );
+        result.assert_eq(format!("{policy_str}::feedback_obs_count"), &artifacts.feedback_observations.len(), &2usize);
         let obs_policies: Vec<String> = artifacts
             .feedback_observations
             .iter()
@@ -183,16 +176,10 @@ pub fn test_known_bug_policy_filter_guide_seed_end_to_end() {
             &obs_policies,
             &vec![policy_str.to_owned(), policy_str.to_owned()],
         );
-        let obs_new_cov: Vec<u64> = artifacts
-            .feedback_observations
-            .iter()
-            .map(|o| o["new_coverage"].as_u64().unwrap())
-            .collect();
-        let obs_feature_present: Vec<bool> = artifacts
-            .feedback_observations
-            .iter()
-            .map(|o| !o["feature"].is_null())
-            .collect();
+        let obs_new_cov: Vec<u64> =
+            artifacts.feedback_observations.iter().map(|o| o["new_coverage"].as_u64().unwrap()).collect();
+        let obs_feature_present: Vec<bool> =
+            artifacts.feedback_observations.iter().map(|o| !o["feature"].is_null()).collect();
         if expect_cov_preserved {
             // Guide / Seed 保留模型语义反馈（第 1 条额外贡献 2 个模型桶 -> new_coverage=[3, 1]，feature=[true, false]）
             result.assert_eq(
@@ -225,20 +212,12 @@ pub fn test_known_bug_policy_filter_guide_seed_end_to_end() {
             .iter()
             .map(|row| (row["sample_id"].as_u64().unwrap(), row["origin"].as_str().unwrap().to_owned()))
             .collect();
-        result.assert_eq(
-            format!("{policy_str}::exact_all_corpus_admissions"),
-            &actual_admissions,
-            &expect_admissions,
-        );
+        result.assert_eq(format!("{policy_str}::exact_all_corpus_admissions"), &actual_admissions, &expect_admissions);
     }
 
     // 5. P1-2：传入真实 ExpectedOutcome::SyncTrap，构造 source_priv 一致（agree=true）与失配（agree=false）对照！
     let oracle = ThreeWayOracle;
-    let expected_trap = ExpectedOutcome::SyncTrap {
-        cause: 13,
-        tval: Some(0x1000),
-        partial_checks: Default::default(),
-    };
+    let expected_trap = ExpectedOutcome::SyncTrap { cause: 13, tval: Some(0x1000), partial_checks: Default::default() };
 
     let obs_priv_match = DifftestObservation::from_sides(
         10,

@@ -16,9 +16,7 @@ use crate::support::{
     observations::{write_jsonl, CampaignArtifacts},
     registry::ScenarioResult,
 };
-use isla::isarch::fuzz::{
-    platform::runners::ExecutionResult, FeedbackMode, Selection, Session, TargetScope,
-};
+use isla::isarch::fuzz::{platform::runners::ExecutionResult, FeedbackMode, Selection, Session, TargetScope};
 use isla_lib::executor::samples::Terminal;
 use serde_json::json;
 use std::{
@@ -65,48 +63,28 @@ pub fn test_narrow_scope_resume_unique_disk_max_sample_id() {
 
     // 1. 跨目录导入（target_scope = LOAD，内存中过滤后仅剩 sample_id=0）
     {
-        let mut options = default_campaign_options(
-            import_dir.clone(),
-            Some(source_dir.join("corpus.jsonl")),
-            None,
-        );
+        let mut options = default_campaign_options(import_dir.clone(), Some(source_dir.join("corpus.jsonl")), None);
         options.target_scope = TargetScope::parse_raw(&["LOAD".into()]).unwrap();
         options.budget = Some(2);
         run_real_campaign(&options, paths_for(), &shared, 1).expect("跨目录窄范围导入必须成功");
 
         let imported = CampaignArtifacts::load(&import_dir);
-        let added_ids: Vec<u64> = imported
-            .corpus_added
-            .iter()
-            .map(|row| row["sample_id"].as_u64().unwrap())
-            .collect();
+        let added_ids: Vec<u64> = imported.corpus_added.iter().map(|row| row["sample_id"].as_u64().unwrap()).collect();
         result.assert_eq("cross_dir_import::filtered_corpus_added_ids", &added_ids, &vec![0u64]);
 
-        let new_mut_ids: Vec<u64> = imported
-            .mutations
-            .iter()
-            .map(|row| row["sample_id"].as_u64().unwrap())
-            .collect();
+        let new_mut_ids: Vec<u64> = imported.mutations.iter().map(|row| row["sample_id"].as_u64().unwrap()).collect();
         result.assert_eq("cross_dir_import::new_sample_ids_start_at_43", &new_mut_ids, &vec![43u64, 44u64]);
     }
 
     // 2. 原地续跑（in-place resume + target_scope = LOAD）
     {
-        let mut options = default_campaign_options(
-            source_dir.clone(),
-            Some(source_dir.join("corpus.jsonl")),
-            None,
-        );
+        let mut options = default_campaign_options(source_dir.clone(), Some(source_dir.join("corpus.jsonl")), None);
         options.target_scope = TargetScope::parse_raw(&["LOAD".into()]).unwrap();
         options.budget = Some(2);
         run_real_campaign(&options, paths_for(), &shared, 1).expect("原地窄范围续跑必须成功");
 
         let resumed = CampaignArtifacts::load(&source_dir);
-        let new_mut_ids: Vec<u64> = resumed
-            .mutations
-            .iter()
-            .map(|row| row["sample_id"].as_u64().unwrap())
-            .collect();
+        let new_mut_ids: Vec<u64> = resumed.mutations.iter().map(|row| row["sample_id"].as_u64().unwrap()).collect();
         result.assert_eq("in_place_resume::new_sample_ids_start_at_43", &new_mut_ids, &vec![43u64, 44u64]);
     }
 
@@ -160,11 +138,8 @@ pub fn test_full_journal_recovery_resume_and_tamper_rejection() {
     ]);
     {
         let platform = build_mock_platform(|_| {}, make_runner(cov_phase1.clone()));
-        let mut options = default_campaign_options(
-            output.clone(),
-            Some(initial_corpus),
-            Some(Selection::new(platform, 1).unwrap()),
-        );
+        let mut options =
+            default_campaign_options(output.clone(), Some(initial_corpus), Some(Selection::new(platform, 1).unwrap()));
         options.feedback = "verilator_cov".parse().unwrap();
         options.feedback_mode = FeedbackMode::VectorUarch;
         options.budget = Some(2);

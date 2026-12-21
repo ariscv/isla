@@ -32,10 +32,7 @@ pub fn test_campaign_stop_conditions_and_hot_reload_control_file() {
         ];
         write_jsonl(
             &corpus_path,
-            &[
-                make_symbolic_seed(0, "zLOAD", 10, 1, 1, 0, 1),
-                make_symbolic_seed(1, "zSTORE", 20, 2, 1, 0, 2),
-            ],
+            &[make_symbolic_seed(0, "zLOAD", 10, 1, 1, 0, 1), make_symbolic_seed(1, "zSTORE", 20, 2, 1, 0, 2)],
         );
         let mut options = default_campaign_options(output.clone(), Some(corpus_path), None);
         options.budget = Some(50);
@@ -69,11 +66,8 @@ pub fn test_campaign_stop_conditions_and_hot_reload_control_file() {
                 res
             }),
         );
-        let mut options = default_campaign_options(
-            output.clone(),
-            Some(corpus_path),
-            Some(Selection::new(platform, 1).unwrap()),
-        );
+        let mut options =
+            default_campaign_options(output.clone(), Some(corpus_path), Some(Selection::new(platform, 1).unwrap()));
         options.feedback = "verilator_cov".parse().unwrap();
         options.budget = Some(50);
         options.stall_samples = Some(3);
@@ -114,11 +108,8 @@ pub fn test_campaign_stop_conditions_and_hot_reload_control_file() {
                 ExecutionResult::new(req.submit_index, obs)
             }),
         );
-        let mut options = default_campaign_options(
-            output.clone(),
-            Some(corpus_path),
-            Some(Selection::new(platform, 1).unwrap()),
-        );
+        let mut options =
+            default_campaign_options(output.clone(), Some(corpus_path), Some(Selection::new(platform, 1).unwrap()));
         options.feedback = FeedbackSelection::All;
         options.budget = Some(50);
         options.stop_on_bugs = Some(1);
@@ -151,11 +142,8 @@ pub fn test_campaign_stop_conditions_and_hot_reload_control_file() {
                 ExecutionResult::new(req.submit_index, agreeing_observation(sample, case))
             }),
         );
-        let mut options = default_campaign_options(
-            output.clone(),
-            Some(corpus_path),
-            Some(Selection::new(platform, 1).unwrap()),
-        );
+        let mut options =
+            default_campaign_options(output.clone(), Some(corpus_path), Some(Selection::new(platform, 1).unwrap()));
         options.fuzz_core_budget = Some(4);
         options.fuzz_control_file = Some(control_path);
         options.budget = Some(4);
@@ -194,11 +182,8 @@ pub fn test_campaign_stop_conditions_and_hot_reload_control_file() {
                 ExecutionResult::new(req.submit_index, agreeing_observation(sample, case))
             }),
         );
-        let mut options = default_campaign_options(
-            output.clone(),
-            Some(corpus_path),
-            Some(Selection::new(platform, 1).unwrap()),
-        );
+        let mut options =
+            default_campaign_options(output.clone(), Some(corpus_path), Some(Selection::new(platform, 1).unwrap()));
         options.fuzz_core_budget = Some(4);
         options.fuzz_control_file = Some(control_path);
         options.budget = Some(4);
