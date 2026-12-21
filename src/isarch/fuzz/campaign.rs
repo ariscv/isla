@@ -1,4 +1,6 @@
 //! 生产者并行制备，消费线程按提交记录单次入账。
+#[cfg(test)]
+use super::mutator::solve_attempt;
 use super::{
     balance::{AutoBalancer, DutCpuParallelismGuard, DynamicConcurrencyGate, GatePermit},
     corpus::{self, ClassIdentity, Directory},
@@ -6,7 +8,7 @@ use super::{
     difftest::{self, DifftestExecutor, ExecutionResult, Selection},
     feedback::{Feature, FeedbackSelection, FeedbackState, CORE_SUBSPACE_COUNT},
     generation::Job,
-    mutator::{solve_attempt, Attempt},
+    mutator::{solve_mutation, Attempt, MutationMiss},
     prior::{SemanticPriorClass, SemanticPriorTracker},
     random_stream,
     shadow::ShadowCatalog,
@@ -62,7 +64,8 @@ pub(super) fn certify_rematerialized_on_path<'a, 'ctx, 'ir, B: BV>(
         return RematerializeCertifyOutcome::Unknown;
     }
     // 与 prove_chain / solve_next_step 一致：以重求解后的 $encoding 为准，去掉 $instruction 由 judge 重新物化。
-    let mut judge_input = candidate.clone();
+    use isla_lib::executor::samples::CertifyOutcome;
+    let mut judge_input = super::classifier::installed_input(candidate, mutators.isa.or_else(|| target.sample_isa()));
     judge_input.pre_registers.remove("$instruction");
     let query = mutators.with_path_solver(resident, facts, context, shared, target, |solver| {
         isla_lib::smt::with_interruptible_query(smt_timeout, || {
@@ -72,24 +75,28 @@ pub(super) fn certify_rematerialized_on_path<'a, 'ctx, 'ir, B: BV>(
                 sample.isa_state = crate::isarch::samples::isa_state(target, sample, model, shared)?;
                 Ok(())
             };
-            resident.path.judge(solver, shared, &judge_input, &resident.records, resident.signature, consume).map(Some)
+            resident
+                .path
+                .judge_typed(solver, shared, &judge_input, &resident.records, resident.signature, facts, consume)
+                .map(Some)
         })
     });
     match query {
-        Ok(Some(Some(row))) if row.guard_unique && row.post_unique => {
+        Ok(Some(CertifyOutcome::Accepted(row))) => {
             let sample = row.sample.clone();
             let mut row_json = serde_json::to_value(row).unwrap();
             row_json["clause_id"] = json!(resident.clause_id);
             super::io::canonical_coordinates(&mut row_json);
             RematerializeCertifyOutcome::Certified(row_json, sample)
         }
-        Ok(Some(Some(_))) => RematerializeCertifyOutcome::Rejected("non_unique"),
-        Ok(Some(None)) => RematerializeCertifyOutcome::Rejected("path_unsat"),
-        Ok(None) => RematerializeCertifyOutcome::Unknown,
+        Ok(Some(CertifyOutcome::Rejected(isla_lib::executor::samples::JudgeReject::NoMatch))) => {
+            RematerializeCertifyOutcome::Rejected("path_unsat")
+        }
+        Ok(Some(CertifyOutcome::Rejected(_))) => RematerializeCertifyOutcome::Rejected("path_rejected"),
+        Ok(Some(CertifyOutcome::Unknown(_))) | Ok(None) => RematerializeCertifyOutcome::Unknown,
         Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
             RematerializeCertifyOutcome::Cancelled
         }
-        Err(ExecError::Type(..)) => RematerializeCertifyOutcome::Rejected("type_or_uniqueness"),
         Err(err) => panic!("早陷入重求解原地单路径认证失败：{err}"),
     }
 }
@@ -390,7 +397,7 @@ impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
     /// 从已认证的单指令父样本前向追加，保留主指令判定，直接提交合成后态。
     pub fn synthesize_chained_sequence(
         &mut self,
-        mut parent: isla_lib::executor::samples::JudgedSample,
+        parent: isla_lib::executor::samples::JudgedSample,
         rng: &mut impl RngCore,
         smt_timeout: Duration,
     ) -> Result<
@@ -410,15 +417,19 @@ impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
             &mut Default::default(),
             smt_timeout,
         );
-        let super::shadow::ShadowSynthesizeOutcome::Synthesized(mut candidate, spec, false, window) = outcome else {
+        let super::shadow::ShadowSynthesizeOutcome::Synthesized(mut candidate, spec, false, _) = outcome else {
             return Err(outcome);
         };
-        let steps = super::dag_coverage::assemble_chained_payload_classes(&[], &window, spec.chained_suffix.len());
         candidate.shadow = Some(spec);
-        let installed = self.isa.chain_installable(&candidate);
-        super::classifier::record_chain_proof(&mut candidate, installed);
-        parent.sample = candidate;
-        Ok((parent, steps))
+        use super::shadow::ShadowSynthesizeOutcome;
+        use isla_lib::executor::samples::{CertifyFatal, CertifyOutcome};
+        match self.certify_with_steps(&candidate, super::Classification::Certified) {
+            Ok(CertifyOutcome::Accepted(row)) => Ok(row),
+            Ok(CertifyOutcome::Rejected(_)) => Err(ShadowSynthesizeOutcome::NoCandidate),
+            Ok(CertifyOutcome::Unknown(_)) => Err(ShadowSynthesizeOutcome::Unknown),
+            Err(CertifyFatal::Stopped) => Err(ShadowSynthesizeOutcome::Cancelled),
+            Err(error) => Err(ShadowSynthesizeOutcome::SolverError(format!("{error:?}"))),
+        }
     }
 
     /// 与提交线程共用已认证样本的类号绑定、后缀解析与语料条目构造。
@@ -2058,6 +2069,16 @@ pub(super) fn run_with_chain_classes<B: BV>(
         if want_shadow && !shadow_catalog.chain_candidates.is_empty() { shadow_growth.max_chain_len } else { 0 };
     #[cfg(not(feature = "fuzz-shadow"))]
     let chain_limit = 0;
+    #[cfg(feature = "fuzz-shadow")]
+    let leading_clauses = shadow_catalog
+        .by_clause
+        .iter()
+        .filter_map(|(name, indices)| {
+            (options.target_scope.matches_clause(name)
+                && indices.iter().any(|&index| shadow_catalog.signatures[index].can_retire))
+            .then_some(name.as_str())
+        })
+        .collect::<Vec<_>>();
     let shadow_enabled = want_shadow && (shadow_catalog.has_candidates() || chain_limit > 0);
 
     let mut supported = options.difftest.as_ref().map_or_else(Vec::new, Selection::supported_feedback);
@@ -2271,6 +2292,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
         let facts_by_key = &facts_by_key;
         let schemas = &schemas;
         let shadow_catalog = &shadow_catalog;
+        #[cfg(feature = "fuzz-shadow")]
+        let leading_clauses = leading_clauses.as_slice();
         let selection = &selection;
         let schedule = &schedule;
         let controls = &controls;
@@ -2397,6 +2420,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         true
                     };
                     let mut mutators = super::mutator::HotMutators::new(histories, schemas);
+                    mutators.isa = isa;
                     #[cfg(feature = "fuzz-ablation")]
                     mutators.set_structured_bitvec(options.ablation.structured_mut);
                     let mut completed_job = false;
@@ -3152,7 +3176,72 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             let mut claimed = None;
                             let mut synth_unknown = false;
                             let mut synth_cancelled = false;
+                            // 每项链任务独立选择方向。倒接未命中时直接结束本项任务。
+                            #[cfg(feature = "fuzz-shadow")]
+                            let prepend = matches!(slots, ShadowAttempt::Chained)
+                                && !leading_clauses.is_empty()
+                                && job.rng.next_u64() % 2 == 0;
                             for _ in 0..4 {
+                                #[cfg(feature = "fuzz-shadow")]
+                                if prepend {
+                                    use super::backward::BackwardChainOutcome::*;
+                                    use isla_lib::executor::samples::CertifyFatal;
+                                    let clause = leading_clauses[job.rng.next_u64() as usize % leading_clauses.len()];
+                                    preparation.chain_metrics.attempts += 1;
+                                    let outcome = isla_lib::smt::with_interruptible_timeout(smt_timeout, || {
+                                        shadow_catalog.prepend(
+                                            clause,
+                                            &job.parent,
+                                            None,
+                                            view,
+                                            shared,
+                                            target,
+                                            isa.unwrap(),
+                                            directory,
+                                            &options.scenario,
+                                            &mut context,
+                                        )
+                                    });
+                                    match outcome {
+                                        Sat(proof) => {
+                                            let spec = proof.judged.sample.shadow.clone().unwrap();
+                                            if isa.unwrap().generate_case(&proof.judged.sample).is_err() {
+                                                preparation.shadow_uninstallable += 1;
+                                                continue;
+                                            }
+                                            let Some(submission) = prepare_chain_submission(
+                                                directory,
+                                                &options.scenario,
+                                                &proof.judged,
+                                                &proof.chain_step_classes,
+                                                |sample, sig| schedule.claim_candidate(sample, sig),
+                                            ) else {
+                                                continue;
+                                            };
+                                            preparation.chain_metrics.synthesized += 1;
+                                            *preparation
+                                                .chain_metrics
+                                                .length_hist
+                                                .entry(proof.steps.len())
+                                                .or_default() += 1;
+                                            job.record["target_identity"] = json!(&submission.identity);
+                                            job.record["form"] = json!("chain_prepend");
+                                            let window = json!({"direction":"prepend","chain_len":proof.steps.len(),"steps":proof.chain_step_classes});
+                                            claimed = Some((submission, spec, false, window));
+                                        }
+                                        Unknown(_) | BudgetExhausted { .. } => synth_unknown = true,
+                                        CancelledOrError(CertifyFatal::Stopped) => {
+                                            if program_control::stopping() {
+                                                synth_cancelled = true;
+                                            } else {
+                                                synth_unknown = true;
+                                            }
+                                        }
+                                        CancelledOrError(error) => panic!("倒接求解失败 {error:?}"),
+                                        ProvenUnsat => (),
+                                    }
+                                    break;
+                                }
                                 let synthesized = match slots {
                                     ShadowAttempt::Chained => {
                                         #[cfg(feature = "fuzz-shadow")]
@@ -3237,11 +3326,65 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     }
                                 };
                                 candidate.shadow = Some(spec.clone());
-                                // 链式序列每一步已在 synthesize_chained_sequence 内完成原地步级认证；
-                                // 改写主指令的早陷入候选仅在所属 ResidentPath 上做原地单路径认证，绝不扫描全路径池。
+                                // 前向生成的局部见证必须在包含空子句的完整目录上重验。
                                 let proof = if matches!(slots, ShadowAttempt::Chained) {
-                                    super::classifier::record_chain_proof(&mut candidate, true);
-                                    None
+                                    #[cfg(feature = "fuzz-shadow")]
+                                    {
+                                        use isla_lib::executor::samples::{CertifyFatal, CertifyOutcome};
+                                        let result = isla_lib::smt::with_interruptible_timeout(smt_timeout, || {
+                                            super::shadow::prove_chain_with_steps_and_context(
+                                                &candidate,
+                                                false,
+                                                view,
+                                                shared,
+                                                target,
+                                                isa.unwrap(),
+                                                replay_isa,
+                                                &mut context,
+                                            )
+                                        });
+                                        let result = match result {
+                                            Ok(r) => Ok(r),
+                                            Err(e) => CertifyOutcome::from_error(e),
+                                        };
+                                        let chain = match result {
+                                            Ok(CertifyOutcome::Accepted(chain)) => chain,
+                                            Ok(CertifyOutcome::Rejected(_)) => {
+                                                preparation.chain_certify_rejected += 1;
+                                                continue;
+                                            }
+                                            Ok(CertifyOutcome::Unknown(_)) => {
+                                                synth_unknown = true;
+                                                break;
+                                            }
+                                            Err(CertifyFatal::Stopped) => {
+                                                if program_control::stopping() {
+                                                    synth_cancelled = true;
+                                                } else {
+                                                    synth_unknown = true;
+                                                }
+                                                break;
+                                            }
+                                            Err(error) => panic!("整链认证失败 {error:?}"),
+                                        };
+                                        if isa.unwrap().generate_case(&chain.judged.sample).is_err() {
+                                            preparation.shadow_uninstallable += 1;
+                                            continue;
+                                        }
+                                        let Some(submission) = prepare_chain_submission(
+                                            directory,
+                                            &options.scenario,
+                                            &chain.judged,
+                                            &chain.chain_step_classes,
+                                            |sample, sig| schedule.claim_candidate(sample, sig),
+                                        ) else {
+                                            continue;
+                                        };
+                                        claimed = Some((submission, spec, rematerialized, window));
+                                        break;
+                                    }
+                                    #[cfg(not(feature = "fuzz-shadow"))]
+                                    unreachable!("未启用链式序列")
                                 } else if rematerialized {
                                     let started = Instant::now();
                                     let key = (identity.clause_id.as_str(), identity.path_signature);
@@ -3297,39 +3440,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     );
                                     continue;
                                 }
-                                let submission = if matches!(slots, ShadowAttempt::Chained) {
-                                    // 前向追加保留已认证主指令，窗口仅记录本次新增的步。
-                                    let inherited = {
-                                        let state = schedule.state.lock().unwrap();
-                                        state.entries[parent_entry.0][parent_entry.1].chain_step_classes.clone()
-                                    };
-                                    let steps = super::dag_coverage::assemble_chained_payload_classes(
-                                        &inherited,
-                                        &window,
-                                        spec.chained_suffix.len(),
-                                    );
-                                    let judged = isla_lib::executor::samples::JudgedSample {
-                                        schema_version: 1,
-                                        sample_id: candidate.sample_id,
-                                        path_signature: candidate.path_signature,
-                                        guard_order: Vec::new(),
-                                        guard_vector: identity.guard_vector.clone(),
-                                        guard_assignment: BTreeMap::new(),
-                                        guard_unique: true,
-                                        post_unique: true,
-                                        sample: candidate,
-                                    };
-                                    let Some(submission) = prepare_chain_submission(
-                                        directory,
-                                        &options.scenario,
-                                        &judged,
-                                        &steps,
-                                        |sample, signature| schedule.claim_candidate(sample, signature),
-                                    ) else {
-                                        continue;
-                                    };
-                                    submission
-                                } else {
+                                let submission = {
                                     if !schedule.claim_candidate(&candidate, identity.path_signature) {
                                         continue;
                                     }
@@ -3745,14 +3856,15 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     Attempt::Deferred
                                 } else {
                                     context.with_ephemeral_context(|isolated| {
-                                        solve_attempt(smt_timeout, || {
+                                        solve_mutation(smt_timeout, || {
                                             let mut solver = isla_lib::smt::Solver::from_randomized_witness_checkpoint(
                                                 isolated,
                                                 resident.checkpoint.clone(),
                                                 witness_seed,
                                             );
+                                            crate::isarch::samples::bind_payload(&resident.path, target, &mut solver);
                                             if !solver.check_sat(isla_lib::source_loc::SourceLoc::unknown()).is_sat()? {
-                                                return Ok(Err(()));
+                                                return Ok(Err(MutationMiss::Exhausted(())));
                                             }
                                             let sample = {
                                                 let mut model = isla_lib::smt::Model::new(&solver);
@@ -3772,7 +3884,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 sample.path_signature = 0;
                                                 sample.class_id = None;
                                                 sample.post_registers.clear();
-                                                sample.post_memory.clear();
+                                                sample.post_tags.clear();
                                                 sample.result = Value::Null;
                                                 sample.ret_val.clear();
                                                 sample.sample_id = sample_id_hint;
@@ -3787,15 +3899,25 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                         crate::isarch::samples::isa_state(target, s, model, shared)?;
                                                     Ok(())
                                                 };
-                                                let row = resident.path.judge(
+                                                use isla_lib::executor::samples::CertifyOutcome;
+                                                let input = super::classifier::installed_input(&sample, isa);
+                                                match resident.path.judge_typed(
                                                     &mut solver,
                                                     shared,
-                                                    &sample,
+                                                    &input,
                                                     &resident.records,
                                                     resident.signature,
+                                                    None,
                                                     consume,
-                                                )?;
-                                                Some(row.expect("刚由本路径求解出的前态必须被本路径认证接纳"))
+                                                )? {
+                                                    CertifyOutcome::Accepted(row) => Some(row),
+                                                    CertifyOutcome::Rejected(reason) => {
+                                                        return Ok(Err(MutationMiss::Rejected(reason)))
+                                                    }
+                                                    CertifyOutcome::Unknown(reason) => {
+                                                        return Ok(Err(MutationMiss::Unknown(reason)))
+                                                    }
+                                                }
                                             } else {
                                                 None
                                             };
@@ -4086,7 +4208,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         "operator": "A",
                                         "target_identity": &within_id,
                                     });
-                                    let candidate = solve_attempt(smt_timeout, || {
+                                    let candidate = solve_mutation(smt_timeout, || {
                                         mutator.generate_with_reason(&job.parent, &within_record, &mut job.rng)
                                     });
                                     preparation.mutate.record(generate_started.elapsed());
@@ -4182,7 +4304,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     !is_hardware_only_sample(&job.parent),
                                     "非 SMT 认证样本不得进入 Isla SMT 路径变异"
                                 );
-                                let attempt = solve_attempt(
+                                let attempt = solve_mutation(
                                     Duration::from_secs(options.mut_smt_timeout_secs.unwrap_or(3)),
                                     || mutator.generate_with_reason(&job.parent, &job.record, &mut job.rng),
                                 );

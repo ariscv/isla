@@ -1623,6 +1623,7 @@ pub struct ShadowCatalog<B: BV = B64> {
     pub(super) chain_candidates: Vec<usize>,
     chain_profiles: Vec<chain::ChainStepProfile>,
     encoding_masks: Vec<Option<chain::EncodingMask>>,
+    pub(super) by_clause: BTreeMap<String, Vec<usize>>,
     by_key: BTreeMap<(String, u64), usize>,
     cluster_index: BTreeMap<SemanticClusterKey, BTreeMap<String, Vec<usize>>>,
     encoding_checkpoints: Vec<Option<Checkpoint<B>>>,
@@ -1647,6 +1648,7 @@ impl<B: BV> ShadowCatalog<B> {
             chain_profiles: Vec::new(),
             encoding_masks: Vec::new(),
             by_key: BTreeMap::new(),
+            by_clause: BTreeMap::new(),
             cluster_index: BTreeMap::new(),
             encoding_checkpoints: Vec::new(),
             encoding_cache: Mutex::new(HashMap::new()),
@@ -1658,10 +1660,12 @@ impl<B: BV> ShadowCatalog<B> {
         let signatures = analyze_paths(paths, shared, threads, isa);
         let analyze_ms = t_start.elapsed().as_millis();
         let mut by_key = BTreeMap::new();
+        let mut by_clause = BTreeMap::<String, Vec<usize>>::new();
         let mut cluster_index = BTreeMap::<SemanticClusterKey, BTreeMap<String, Vec<usize>>>::new();
         let mut candidates = 0;
         let mut needs_encoding = vec![false; signatures.len()];
         for (index, sig) in signatures.iter().enumerate() {
+            by_clause.entry(sig.clause_id.clone()).or_default().push(sig.path_index);
             by_key.insert((sig.clause_id.clone(), sig.path_signature), index);
             if sig.is_normal_terminal && sig.encoding_bits.is_some_and(|w| isa.is_valid_shadow_encoding_width(w)) {
                 needs_encoding[index] = true;
@@ -1761,6 +1765,7 @@ impl<B: BV> ShadowCatalog<B> {
             chain_profiles,
             encoding_masks,
             by_key,
+            by_clause,
             cluster_index,
             encoding_checkpoints,
             encoding_cache: Mutex::new(HashMap::new()),
