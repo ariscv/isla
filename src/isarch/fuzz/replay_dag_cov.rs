@@ -347,9 +347,8 @@ impl SpikeRollingState {
         }
         fn csr_bit_width(name: &str, xlen: u32) -> u32 {
             match name {
-                "mstatus" => 64,
-                "mstatush" => 32,
-                "fcsr" => 32,
+                "mstatus" | "menvcfg" | "mseccfg" | "henvcfg" => 64,
+                "mstatush" | "menvcfgh" | "mseccfgh" | "henvcfgh" | "fcsr" => 32,
                 "fflags" => 5,
                 "frm" => 3,
                 "vcsr" => 3,
@@ -405,46 +404,77 @@ impl SpikeRollingState {
                     }
                 }
                 SpikeCommit::Csr(name, val) => {
-                    // RV32 下 Sail 的 `mstatus` 为 64 位寄存器，而 Spike 分别通过 `mstatus`（低 32 位）与 `mstatush`（高 32 位）提交；
-                    // 因此 RV32 的 `mstatus` 不可直接作为完整 64 位值写入，需按高低半部累计已知位。
-                    if !(self.xlen == 32 && name == "mstatus") {
-                        self.csrs.insert(name.clone(), *val);
-                        self.invalidated_csrs.remove(name);
+                    // 硬件计数类 CSR（mcycle/minstret/time/mhpmcounter* 等）在每条指令执行时隐式递增而 Spike 不逐拍记录 commitlog；
+                    // 一旦观测到显式写入，立即标记为 Unknown 避免后续指令沿用过期计数值。
+                    fn is_volatile_counter_csr(csr: &str) -> bool {
+                        matches!(
+                            csr,
+                            "mcycle"
+                                | "mcycleh"
+                                | "cycle"
+                                | "cycleh"
+                                | "minstret"
+                                | "minstreth"
+                                | "instret"
+                                | "instreth"
+                                | "time"
+                                | "timeh"
+                        ) || csr.starts_with("mhpmcounter")
+                            || csr.starts_with("hpmcounter")
                     }
-                    // 同步 RISC-V 浮点/向量/RV32 mstatush 等 CSR 别名。
+                    if is_volatile_counter_csr(name) {
+                        self.csrs.remove(name);
+                        self.partial_csrs.remove(name);
+                        self.invalidated_csrs.insert(name.clone());
+                        continue;
+                    }
+                    // RV32 下 Sail 的 64 位 CSR（mstatus/menvcfg/mseccfg/henvcfg）在 Spike 中按低/高 32 位成对提交，
+                    // 须按高低半部累计已知位，全 64 位均观测后才提升为完整值。
+                    let rv32_split = if self.xlen == 32 {
+                        match name.as_str() {
+                            "mstatus" => Some(("mstatus", false)),
+                            "mstatush" => Some(("mstatus", true)),
+                            "menvcfg" => Some(("menvcfg", false)),
+                            "menvcfgh" => Some(("menvcfg", true)),
+                            "mseccfg" => Some(("mseccfg", false)),
+                            "mseccfgh" => Some(("mseccfg", true)),
+                            "henvcfg" => Some(("henvcfg", false)),
+                            "henvcfgh" => Some(("henvcfg", true)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((base, is_high)) = rv32_split {
+                        if is_high {
+                            // 高 32 位独立名（如 mstatush/menvcfgh）本身仍可直接记录完整 32 位值。
+                            self.csrs.insert(name.clone(), *val & 0xffff_ffff);
+                            self.invalidated_csrs.remove(name);
+                        }
+                        let (half_mask, shifted) = if is_high {
+                            (0xffff_ffff_0000_0000u64, (*val & 0xffff_ffff) << 32)
+                        } else {
+                            (0x0000_0000_ffff_ffffu64, *val & 0xffff_ffff)
+                        };
+                        if let Some(old) = self.csrs.get(base).copied() {
+                            self.csrs.insert(base.to_owned(), (old & !half_mask) | shifted);
+                        } else {
+                            let entry = self.partial_csrs.entry(base.to_owned()).or_insert((0, 0));
+                            entry.0 |= half_mask;
+                            entry.1 = (entry.1 & !half_mask) | shifted;
+                            if entry.0 == u64::MAX {
+                                let full = entry.1;
+                                self.partial_csrs.remove(base);
+                                self.csrs.insert(base.to_owned(), full);
+                                self.invalidated_csrs.remove(base);
+                            }
+                        }
+                        continue;
+                    }
+                    self.csrs.insert(name.clone(), *val);
+                    self.invalidated_csrs.remove(name);
+                    // 同步 RISC-V 浮点/向量 CSR 别名。
                     match name.as_str() {
-                        "mstatus" if self.xlen == 32 => {
-                            let lo = *val & 0xffff_ffff;
-                            if let Some(old) = self.csrs.get("mstatus").copied() {
-                                self.csrs.insert("mstatus".into(), (old & 0xffff_ffff_0000_0000) | lo);
-                            } else {
-                                let entry = self.partial_csrs.entry("mstatus".into()).or_insert((0, 0));
-                                entry.0 |= 0x0000_0000_ffff_ffff;
-                                entry.1 = (entry.1 & 0xffff_ffff_0000_0000) | lo;
-                                if entry.0 == u64::MAX {
-                                    let full = entry.1;
-                                    self.partial_csrs.remove("mstatus");
-                                    self.csrs.insert("mstatus".into(), full);
-                                    self.invalidated_csrs.remove("mstatus");
-                                }
-                            }
-                        }
-                        "mstatush" if self.xlen == 32 => {
-                            let hi = (*val & 0xffff_ffff) << 32;
-                            if let Some(old) = self.csrs.get("mstatus").copied() {
-                                self.csrs.insert("mstatus".into(), (old & 0x0000_0000_ffff_ffff) | hi);
-                            } else {
-                                let entry = self.partial_csrs.entry("mstatus".into()).or_insert((0, 0));
-                                entry.0 |= 0xffff_ffff_0000_0000;
-                                entry.1 = (entry.1 & 0x0000_0000_ffff_ffff) | hi;
-                                if entry.0 == u64::MAX {
-                                    let full = entry.1;
-                                    self.partial_csrs.remove("mstatus");
-                                    self.csrs.insert("mstatus".into(), full);
-                                    self.invalidated_csrs.remove("mstatus");
-                                }
-                            }
-                        }
                         "fcsr" => {
                             self.partial_csrs.remove("fcsr");
                             self.csrs.insert("fflags".into(), *val & 0x1f);
@@ -862,6 +892,7 @@ enum EvalFrame<'a> {
 pub struct ConcreteEvaluator<'a> {
     defs: &'a HashMap<Sym, Exp<Sym>>,
     env: HashMap<Sym, Exp<Sym>>,
+    sym_lengths: Option<&'a HashMap<Sym, u32>>,
     partial_sym_known: HashMap<Sym, (u64, u64)>,
     memory: Option<&'a BTreeMap<u64, u8>>,
     array_val_bits: Option<&'a HashMap<Sym, u32>>,
@@ -875,6 +906,7 @@ impl<'a> ConcreteEvaluator<'a> {
         Self {
             defs,
             env,
+            sym_lengths: None,
             partial_sym_known: HashMap::new(),
             memory: None,
             array_val_bits: None,
@@ -893,6 +925,7 @@ impl<'a> ConcreteEvaluator<'a> {
         Self {
             defs,
             env,
+            sym_lengths: None,
             partial_sym_known: HashMap::new(),
             memory: Some(memory),
             array_val_bits: Some(array_val_bits),
@@ -900,6 +933,11 @@ impl<'a> ConcreteEvaluator<'a> {
             slice_cache: HashMap::new(),
             visiting: HashSet::new(),
         }
+    }
+
+    /// 绑定声明位宽表（供 `infer_bv_width` 推断未绑定自由符号位宽，避免跨段 Concat 退化为整值求值）。
+    pub fn set_sym_lengths(&mut self, sym_lengths: &'a HashMap<Sym, u32>) {
+        self.sym_lengths = Some(sym_lengths);
     }
 
     /// 同步部分已知位域约束（供 `ExtractSlice` 在已知掩码完整覆盖目标位段时安全求值，不猜测未知位）。
@@ -951,6 +989,8 @@ impl<'a> ConcreteEvaluator<'a> {
                     Exp::Var(sym) => {
                         if let Some(val) = self.env.get(sym) {
                             stack.push(WidthTask::Enter(val));
+                        } else if let Some(&w) = self.sym_lengths.and_then(|m| m.get(sym)) {
+                            results.push(Some(w));
                         } else if let Some(&cached) = memo.get(sym) {
                             results.push(cached);
                         } else if let Some(def) = self.defs.get(sym) {
@@ -1341,6 +1381,18 @@ impl<'a> ConcreteEvaluator<'a> {
                     Exp::Ite(c, t, e) => {
                         stack.push(EvalFrame::ExtractIte { t, e, hi, lo });
                         stack.push(EvalFrame::Enter(c));
+                    }
+                    Exp::Extract(ihi, ilo, inner) => {
+                        if ilo <= ihi {
+                            let inner_w = ihi - ilo + 1;
+                            if hi < inner_w {
+                                if let (Some(new_hi), Some(new_lo)) = (hi.checked_add(*ilo), lo.checked_add(*ilo)) {
+                                    stack.push(EvalFrame::ExtractSlice { exp: inner, hi: new_hi, lo: new_lo });
+                                    continue;
+                                }
+                            }
+                        }
+                        results.push(ConcreteEvalResult::Unsupported("oob_extract"));
                     }
                     Exp::Concat(high, low) => {
                         if let Some(low_w) = self.infer_bv_width(low) {
@@ -1972,7 +2024,9 @@ fn bind_encoding_bits<B: BV>(
         }
         Val::Symbolic(sym) => {
             if let Some(def) = defs.get(sym) {
-                bind_exp_from_bits(def, u64::from(encoding), width, defs, sym_lengths, env, 0).map_err(|_| None)?;
+                let mut partial_enc = HashMap::new();
+                bind_exp_from_bits(def, u64::from(encoding), width, defs, sym_lengths, env, &mut partial_enc)
+                    .map_err(|_| None)?;
             } else {
                 env.insert(*sym, bits64(u64::from(encoding), width));
             }
@@ -1980,6 +2034,7 @@ fn bind_encoding_bits<B: BV>(
         }
         Val::MixedBits(segments) => {
             let mut shift = width;
+            let mut partial_enc: HashMap<Sym, (u64, u64)> = HashMap::new();
             for seg in segments {
                 let seg_w = match seg {
                     BitsSegment::Concrete(bv) => bv.len(),
@@ -2001,7 +2056,8 @@ fn bind_encoding_bits<B: BV>(
                     }
                     BitsSegment::Symbolic(sym) => {
                         if let Some(def) = defs.get(sym) {
-                            bind_exp_from_bits(def, slice, seg_w, defs, sym_lengths, env, 0).map_err(|_| None)?;
+                            bind_exp_from_bits(def, slice, seg_w, defs, sym_lengths, env, &mut partial_enc)
+                                .map_err(|_| None)?;
                         } else {
                             env.insert(*sym, bits64(slice, seg_w));
                         }
@@ -2024,7 +2080,7 @@ fn bind_exp_from_bits(
     defs: &HashMap<Sym, Exp<Sym>>,
     sym_lengths: &HashMap<Sym, u32>,
     env: &mut HashMap<Sym, Exp<Sym>>,
-    _depth: usize,
+    partial_enc: &mut HashMap<Sym, (u64, u64)>,
 ) -> Result<(), bool> {
     enum Task<'e> {
         Enter(&'e Exp<Sym>, u64, u32),
@@ -2086,6 +2142,50 @@ fn bind_exp_from_bits(
                             if hw + lw == width {
                                 stack.push(Task::Enter(hi, value >> lw, hw));
                                 stack.push(Task::Enter(lo, value & mask_u64(lw), lw));
+                            }
+                        }
+                    }
+                    Exp::Extract(hi, lo, inner) => {
+                        // 拆分立即数（如 STORE/BRANCH/JAL 的 `hi = Extract(11,5,imm)`, `lo = Extract(4,0,imm)`）：
+                        // 按源自由符号累计已知位并检测重叠冲突，全位观测齐备后立即绑定。
+                        if hi >= lo && (hi - lo + 1) == width && *hi < 64 {
+                            let mut cur = inner.as_ref();
+                            let mut seen = HashSet::new();
+                            while let Exp::Var(s) = cur {
+                                if !seen.insert(*s) {
+                                    break;
+                                }
+                                if let Some(def) = defs.get(s) {
+                                    cur = def;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if let Exp::Var(sym) = cur {
+                                if !defs.contains_key(sym) {
+                                    let seg_mask = mask_u64(width) << lo;
+                                    let seg_val = (value & mask_u64(width)) << lo;
+                                    let entry = partial_enc.entry(*sym).or_insert((0, 0));
+                                    let overlap = entry.0 & seg_mask;
+                                    if (entry.1 & overlap) != (seg_val & overlap) {
+                                        return Err(false);
+                                    }
+                                    entry.0 |= seg_mask;
+                                    entry.1 = (entry.1 & !seg_mask) | seg_val;
+                                    if let Some(&decl_w) = sym_lengths.get(sym) {
+                                        let full_mask = mask_u64(decl_w);
+                                        if decl_w > 0 && decl_w <= 64 && (entry.0 & full_mask) == full_mask {
+                                            let bound = bits64(entry.1 & full_mask, decl_w);
+                                            if let Some(existing) = env.get(sym) {
+                                                if concrete_eq(existing, &bound) != Some(true) {
+                                                    return Err(false);
+                                                }
+                                            } else {
+                                                env.insert(*sym, bound);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2934,6 +3034,7 @@ impl<B: BV> CompiledResidentPath<B> {
         }
 
         let mut evaluator = ConcreteEvaluator::with_memory(&self.defs, env, step.memory, &self.sym_array_val_bits);
+        evaluator.set_sym_lengths(&self.sym_lengths);
         evaluator.set_partial_sym_known(&partial_sym_known);
 
         // 先收集访存读取符号并与异常失效 CSR 符号合并，禁止自由等式传播反向猜测这些符号。
@@ -5813,5 +5914,62 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             eval_dag.eval_exp(&Exp::Extract(7, 0, Box::new(Exp::Var(Sym::from_u32(1030))))),
             ConcreteEvalResult::Value(bits64(0x5a, 8))
         );
+
+        // 10. r24 P1-1/P1-2: RV32 menvcfg/menvcfgh 64 位合并 + 计数器 CSR（minstret）标记 Unknown。
+        let mut rv32_env = SpikeRollingState::new(32, BTreeMap::new());
+        rv32_env.apply_commits(&[
+            SpikeCommit::Csr("menvcfg".into(), 0),
+            SpikeCommit::Csr("menvcfgh".into(), 0x8000_0000),
+            SpikeCommit::Csr("minstret".into(), 0),
+        ]);
+        let pre_env = rv32_env.prestate_for_line(&line);
+        assert_eq!(
+            pre_env.registers.get("menvcfg"),
+            Some(&ConcreteInputVal::Bits { value: 0x8000_0000_0000_0000, width: 64 })
+        );
+        assert_eq!(pre_env.registers.get("minstret"), Some(&ConcreteInputVal::Unknown));
+
+        // 11. r24 P2-1/P2-2/P2-3: 嵌套 Extract 合并 + 自由符号声明位宽 Concat 切片 + Extract 拆分立即数编码绑定。
+        let nested_ext = Exp::Extract(
+            7,
+            0,
+            Box::new(Exp::Extract(31, 0, Box::new(Exp::Select(Box::new(Exp::Var(arr2)), Box::new(bits64(0, 64)))))),
+        );
+        let mem_zero = BTreeMap::from([(0u64, 0xaau8)]);
+        let mut eval_nested = ConcreteEvaluator::with_memory(&defs_empty, HashMap::new(), &mem_zero, &arr2_bits);
+        assert_eq!(eval_nested.eval_exp(&nested_ext), ConcreteEvalResult::Value(bits64(0xaa, 8)));
+
+        let free_lo = Sym::from_u32(1100);
+        let sym_lens = HashMap::from([(free_lo, 8u32)]);
+        let mut eval_concat_free = ConcreteEvaluator::new(&defs_empty, HashMap::new());
+        eval_concat_free.set_sym_lengths(&sym_lens);
+        assert_eq!(
+            eval_concat_free.eval_exp(&Exp::Extract(
+                15,
+                8,
+                Box::new(Exp::Concat(Box::new(bits64(0xab, 8)), Box::new(Exp::Var(free_lo))))
+            )),
+            ConcreteEvalResult::Value(bits64(0xab, 8))
+        );
+
+        let imm_sym = Sym::from_u32(1200);
+        let hi_sym = Sym::from_u32(1201);
+        let lo_sym = Sym::from_u32(1202);
+        let enc_defs = HashMap::from([
+            (hi_sym, Exp::Extract(11, 5, Box::new(Exp::Var(imm_sym)))),
+            (lo_sym, Exp::Extract(4, 0, Box::new(Exp::Var(imm_sym)))),
+        ]);
+        let enc_lens = HashMap::from([(imm_sym, 12u32)]);
+        let enc_val: Val<B64> = Val::MixedBits(vec![
+            BitsSegment::Symbolic(hi_sym),
+            BitsSegment::Concrete(B64::new(0x02, 5)),
+            BitsSegment::Concrete(B64::new(0x01, 5)),
+            BitsSegment::Concrete(B64::new(0x2, 3)),
+            BitsSegment::Symbolic(lo_sym),
+            BitsSegment::Concrete(B64::new(0x23, 7)),
+        ]);
+        let mut enc_env = HashMap::new();
+        assert_eq!(bind_encoding_bits(&enc_val, 0x0020_a223, 32, &enc_defs, &enc_lens, &mut enc_env), Ok(()));
+        assert_eq!(enc_env.get(&imm_sym), Some(&bits64(4, 12)));
     }
 }

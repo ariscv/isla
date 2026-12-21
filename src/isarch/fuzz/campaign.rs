@@ -2265,7 +2265,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
             .fuzz_core_budget
             .unwrap_or_else(|| if options.difftest.is_some() { producer_threads + workers } else { producer_threads })
             .max(1) as f64;
-        let balancer_for_sampler = auto_balancer.clone();
+        let balancer_for_sampler = if options.difftest.is_some() { auto_balancer.clone() } else { None };
         let live_reader = Arc::clone(live);
         let sampler = super::dag_coverage::DagCovTimeseriesSampler::start_with_origin(
             dag_cov_out,
