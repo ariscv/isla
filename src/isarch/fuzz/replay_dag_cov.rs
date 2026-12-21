@@ -9,8 +9,8 @@
 //! - 对不支持的极端表达式、未绑定符号、歧义步骤及未解析 Spike 写入做显式统计记录，绝不静默误判。
 
 use super::dag_coverage::{
-    aggregate_replay_timeseries, parse_replay_manifest, DagClassKey, DagCoverageTracker, GuardArm, OfflineDagCovTagger,
-    OfflineElfTagRecord, ReplayManifestEntry,
+    aggregate_replay_timeseries, parse_replay_manifest, DagClassKey, DagCoverageReport, DagCoverageTracker, GuardArm,
+    OfflineDagCovTagger, OfflineElfTagRecord, ReplayManifestEntry,
 };
 use crate::isarch::resident::ResidentPath;
 use goblin::elf::{program_header as ph, Elf};
@@ -45,6 +45,8 @@ pub struct ReplayDagCovConfig {
     pub spike_isa: String,
     pub spike_timeout: Duration,
     pub max_steps_per_elf: usize,
+    /// 额外禁止被输出文件覆盖的受保护输入路径（如 `--path-cache-read` 缓存目录及其中的 `manifest.json`/`paths.bin`/`segments.bin`）。
+    pub protected_paths: Vec<PathBuf>,
 }
 
 impl ReplayDagCovConfig {
@@ -1477,7 +1479,7 @@ struct CompiledResidentPath<B: BV> {
 }
 
 impl<B: BV> CompiledResidentPath<B> {
-    fn from_resident(path: &ResidentPath<B>, shared: Option<&SharedState<B>>) -> Self {
+    fn from_resident(path: &ResidentPath<B>, shared: Option<&SharedState<B>>, pc_tracking_verified: bool) -> Self {
         let is_execution_error = matches!(path.path.terminal, Terminal::ExecutionError { .. });
         let mut defs = HashMap::new();
         let mut sym_lengths = HashMap::new();
@@ -1560,12 +1562,14 @@ impl<B: BV> CompiledResidentPath<B> {
         }
 
         // 复用 path_cache::adapt_paths_to_target (path_cache.rs:2675-2795) 的保守静态 PC 无关性证明：
-        // 要求 PC / nextPC 均可被追踪、后态与写守卫未修改、checkpoint.trace 在 entry_events 之后未读/写/假设 PC 或 nextPC、
+        // 要求调用方明确确认 `untraced_registers` 已可靠恢复（`pc_tracking_verified == true`）、
+        // PC / nextPC 均可被追踪、后态与写守卫未修改、checkpoint.trace 在 entry_events 之后未读/写/假设 PC 或 nextPC、
         // old_next - old_pc == insn_bytes，且字面量未出现在 defs/asserts/mem_events 中。
         let pc_entry =
             path.path.pre.get("PC").map(|v| ("PC", v)).or_else(|| path.path.pre.get("pc").map(|v| ("pc", v)));
-        let pc_independent = match (shared, pc_entry, path.path.pre.get("nextPC"), encoding_mask) {
-            (Some(shared), Some((pc_name, Val::Bits(old_pc))), Some(Val::Bits(old_next)), Some(mask)) => {
+        let pc_independent = match (pc_tracking_verified, shared, pc_entry, path.path.pre.get("nextPC"), encoding_mask)
+        {
+            (true, Some(shared), Some((pc_name, Val::Bits(old_pc))), Some(Val::Bits(old_next)), Some(mask)) => {
                 let w = old_pc.len();
                 let insn_bytes = u64::from(mask.width / 8);
                 let pc_v = old_pc.lower_u64() & mask_u64(w);
@@ -1868,6 +1872,8 @@ impl<B: BV> CompiledResidentPath<B> {
                     }
                     if all_present {
                         evaluator.bind(*val_sym, u128_to_exp(read_val, *bytes * 8));
+                        // 步内读取产生新绑定后立即传播依赖等式（如后续访存的守卫缩写引用本次 ReadMem 结果）。
+                        self.propagate_free_equalities(&mut evaluator, &mem_read_syms);
                     }
                 }
             }
@@ -1957,8 +1963,21 @@ impl<B: BV> CompiledResidentPath<B> {
         for _ in 0..4 {
             let mut progressed = false;
             for assert_exp in &self.asserts {
-                if let Exp::Eq(lhs, rhs) = assert_exp {
-                    match (lhs.as_ref(), rhs.as_ref()) {
+                match assert_exp {
+                    Exp::Var(sym) if can_bind(*sym, evaluator) => {
+                        // 默认数组内存模型以 `Assert(Var(sc_ok))` 表示独占写成功。
+                        evaluator.bind(*sym, Exp::Bool(true));
+                        progressed = true;
+                    }
+                    Exp::Not(inner) => {
+                        if let Exp::Var(sym) = inner.as_ref() {
+                            if can_bind(*sym, evaluator) {
+                                evaluator.bind(*sym, Exp::Bool(false));
+                                progressed = true;
+                            }
+                        }
+                    }
+                    Exp::Eq(lhs, rhs) => match (lhs.as_ref(), rhs.as_ref()) {
                         (Exp::Var(sym), other) if can_bind(*sym, evaluator) => {
                             if let ConcreteEvalResult::Value(v) = evaluator.eval_exp(other) {
                                 evaluator.bind(*sym, v);
@@ -1979,7 +1998,8 @@ impl<B: BV> CompiledResidentPath<B> {
                                 progressed = true;
                             }
                         }
-                    }
+                    },
+                    _ => {}
                 }
             }
             if !progressed {
@@ -1996,7 +2016,18 @@ pub struct OfflineReplayEvaluator<B: BV> {
 
 impl<B: BV> OfflineReplayEvaluator<B> {
     pub fn new(resident_paths: &[ResidentPath<B>], shared: Option<&SharedState<B>>) -> Self {
-        let paths = resident_paths.iter().map(|p| CompiledResidentPath::from_resident(p, shared)).collect();
+        Self::new_with_tracking(resident_paths, shared, false)
+    }
+
+    pub fn new_with_tracking(
+        resident_paths: &[ResidentPath<B>],
+        shared: Option<&SharedState<B>>,
+        pc_tracking_verified: bool,
+    ) -> Self {
+        let paths = resident_paths
+            .iter()
+            .map(|p| CompiledResidentPath::from_resident(p, shared, pc_tracking_verified))
+            .collect();
         Self { paths }
     }
 
@@ -2234,7 +2265,7 @@ fn normalize_path_for_collision(path: &Path) -> PathBuf {
     base
 }
 
-fn paths_collide(a: &Path, b: &Path) -> bool {
+pub(crate) fn paths_collide(a: &Path, b: &Path) -> bool {
     if a == b || normalize_path_for_collision(a) == normalize_path_for_collision(b) {
         return true;
     }
@@ -2255,6 +2286,7 @@ fn validate_output_not_colliding(
     label: &str,
     manifest_path: &Path,
     entries: &[ReplayManifestEntry],
+    protected_paths: &[PathBuf],
     other_output: Option<&Path>,
 ) -> Result<(), String> {
     if let Some(other) = other_output {
@@ -2264,6 +2296,11 @@ fn validate_output_not_colliding(
     }
     if paths_collide(manifest_path, output_path) {
         return Err(format!("{label} 不得覆盖输入清单 {}", manifest_path.display()));
+    }
+    for protected in protected_paths {
+        if paths_collide(protected, output_path) {
+            return Err(format!("{label} 不得覆盖受保护的输入路径 {}", protected.display()));
+        }
     }
     for entry in entries {
         if paths_collide(&entry.elf, output_path) {
@@ -2279,7 +2316,8 @@ pub fn run_replay_dag_cov<B: BV>(
     resident_paths: &[ResidentPath<B>],
     shared: &SharedState<B>,
     xlen: u32,
-) -> Result<(Vec<OfflineElfTagRecord>, ReplayEvalDiagnostics), String> {
+    pc_tracking_verified: bool,
+) -> Result<(Vec<OfflineElfTagRecord>, DagCoverageReport, ReplayEvalDiagnostics), String> {
     let ts_path_opt = if let Some(interval) = config.interval_secs {
         if !interval.is_finite() || interval <= 0.0 {
             return Err(format!("--interval 必须为有限正数，收到 {interval}"));
@@ -2309,6 +2347,7 @@ pub fn run_replay_dag_cov<B: BV>(
         "--replay-output",
         &config.manifest_path,
         &entries,
+        &config.protected_paths,
         ts_path_opt.as_deref(),
     )?;
     if let Some(ts_path) = &ts_path_opt {
@@ -2317,13 +2356,14 @@ pub fn run_replay_dag_cov<B: BV>(
             "时间序列输出路径",
             &config.manifest_path,
             &entries,
+            &config.protected_paths,
             Some(&config.output_path),
         )?;
     }
 
     let tracker = DagCoverageTracker::from_resident_paths(resident_paths)?;
     let mut tagger = OfflineDagCovTagger::new(tracker);
-    let evaluator = OfflineReplayEvaluator::new(resident_paths, Some(shared));
+    let evaluator = OfflineReplayEvaluator::new_with_tracking(resident_paths, Some(shared), pc_tracking_verified);
     let mut diag = ReplayEvalDiagnostics::default();
     let mut records = Vec::with_capacity(entries.len());
 
@@ -2338,6 +2378,7 @@ pub fn run_replay_dag_cov<B: BV>(
         "--replay-output",
         &config.manifest_path,
         &entries,
+        &config.protected_paths,
         ts_path_opt.as_deref(),
     )?;
     let mut out_file = File::create(&config.output_path)
@@ -2382,6 +2423,7 @@ pub fn run_replay_dag_cov<B: BV>(
             "时间序列输出路径",
             &config.manifest_path,
             &entries,
+            &config.protected_paths,
             Some(&config.output_path),
         )?;
         let mut ts_file =
@@ -2393,7 +2435,8 @@ pub fn run_replay_dag_cov<B: BV>(
         ts_file.flush().map_err(|e| format!("刷新时间分桶输出失败：{e}"))?;
     }
 
-    Ok((records, diag))
+    let report = tagger.report();
+    Ok((records, report, diag))
 }
 
 #[cfg(test)]
@@ -2649,6 +2692,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             spike_isa: "rv64gc".into(),
             spike_timeout: Duration::from_millis(120),
             max_steps_per_elf: 100,
+            protected_paths: Vec::new(),
         };
         let evaluator = OfflineReplayEvaluator::<B64> { paths: Vec::new() };
         let mut rolling = SpikeRollingState::new(64, BTreeMap::new());
@@ -2786,14 +2830,22 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             records: Vec::new().into(),
             pure_definitions: Vec::new(),
         };
-        let compiled_indep = CompiledResidentPath::from_resident(&indep_resident, Some(&shared));
-        assert!(compiled_indep.pc_independent, "未读写 PC/nextPC 的顺序路径应判定为 PC 无关");
+        let compiled_indep = CompiledResidentPath::from_resident(&indep_resident, Some(&shared), true);
+        assert!(compiled_indep.pc_independent, "已验证跟踪配置且未读写 PC/nextPC 的顺序路径应判定为 PC 无关");
+        // 未验证跟踪配置（旧缓存缺少 untraced_registers 快照）时必须禁止重定位！
+        let compiled_unverified = CompiledResidentPath::from_resident(&indep_resident, Some(&shared), false);
+        assert!(!compiled_unverified.pc_independent, "缺少 untraced_registers 快照时必须禁止 PC 重定位");
+        // 后态改写 PC 时必须禁止重定位！
+        let mut post_mod_resident = indep_resident.clone();
+        post_mod_resident.path.post.insert("PC".into(), Val::Bits(B64::new(0x8000_0008, 64)));
+        let compiled_post_mod = CompiledResidentPath::from_resident(&post_mod_resident, Some(&shared), true);
+        assert!(!compiled_post_mod.pc_independent, "后态改写 PC 的路径必须判定为 PC 相关并拒绝重定位");
 
         // 2b. PC 相关路径（如 AUIPC）：trace 在 entry_events 之后包含 ReadReg(PC)，即使断言中没有完整 PC 字面量也必须判定为 PC 相关！
         let mut solver_dep = Solver::<B64>::new(&context);
         solver_dep.add_event(Event::ReadReg(pc_sym_name, Vec::new(), pc_val.clone()));
-        let dep_resident = ResidentPath { checkpoint: checkpoint(&mut solver_dep), ..indep_resident };
-        let compiled_dep = CompiledResidentPath::from_resident(&dep_resident, Some(&shared));
+        let dep_resident = ResidentPath { checkpoint: checkpoint(&mut solver_dep), ..indep_resident.clone() };
+        let compiled_dep = CompiledResidentPath::from_resident(&dep_resident, Some(&shared), true);
         assert!(!compiled_dep.pc_independent, "body 读取 PC 的路径必须判定为 PC 相关并拒绝重定位");
 
         // 3. P1 #3 + P2 #4 + P2 #5:
@@ -2861,7 +2913,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             records: Vec::new().into(),
             pure_definitions: Vec::new(),
         };
-        let compiled_m = CompiledResidentPath::from_resident(&m_resident, Some(&shared));
+        let compiled_m = CompiledResidentPath::from_resident(&m_resident, Some(&shared), true);
         let mem = BTreeMap::from([(0x8000_2000u64, 0x55u8)]);
         let step = ConcreteStepInput {
             encoding: 0x0050_0093,
@@ -2885,5 +2937,154 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             Box::new(bits64(0x55, 64)),
         ));
         assert_eq!(compiled_partial.evaluate_step(&step), Err(ConcreteEvalResult::Unbound(partial_sym)));
+    }
+
+    #[test]
+    fn r6_fixes_cover_untraced_restore_protected_cache_bare_sc_ok_chained_read_guard_and_empty_manifest() {
+        use isla_lib::executor::path_cache::NameEnvironment;
+        use isla_lib::executor::samples::SamplePath;
+        use isla_lib::executor::MergeRecord;
+        use isla_lib::ir::Symtab;
+        use isla_lib::smt::{checkpoint, smtlib::Ty, Config, Context, ReadOpts, Solver, WriteOpts};
+
+        // 1. P1 #1: NameEnvironment 保存并恢复 untraced_registers；无快照时 has_verified_untraced_registers() == false。
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let pc_enc = zencode::encode("PC");
+        let next_pc_enc = zencode::encode("nextPC");
+        let mut symtab = Symtab::new();
+        let pc_name = symtab.intern(&pc_enc);
+        let _next_pc_name = symtab.intern(&next_pc_enc);
+        let mut shared_orig = SharedState::<B64>::empty(symtab);
+        shared_orig.untraced_registers.insert(pc_name);
+        let env_legacy = NameEnvironment::capture(&shared_orig.symtab, &shared_orig.type_info);
+        assert!(!env_legacy.has_verified_untraced_registers());
+        let env_with_untraced = NameEnvironment::capture_with_untraced(
+            &shared_orig.symtab,
+            &shared_orig.type_info,
+            &shared_orig.untraced_registers,
+        );
+        assert!(env_with_untraced.has_verified_untraced_registers());
+        let restored = env_with_untraced.restore::<B64>();
+        assert!(restored.untraced_registers.contains(&pc_name), "恢复后必须保留 PC 在 untraced_registers 中");
+
+        // 2. P2 #3 + P2 #4: 默认内存模型裸 `Assert(Var(sc_ok))` 成功独占写前递 + 步内先 ReadMem 后触发守卫缩写再 ReadMem。
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let loc = SourceLoc::unknown();
+        let sc_ok = solver.declare_const(Ty::Bool, loc);
+        let r1_sym = solver.declare_const(Ty::BitVec(8), loc);
+        let g_after_r1 = solver.declare_const(Ty::Bool, loc);
+        let r2_sym = solver.declare_const(Ty::BitVec(8), loc);
+        // 裸 Assert(Var(sc_ok)) 表示默认数组模型中独占写成功
+        solver.assert(Exp::Var(sc_ok));
+        // 守卫缩写依赖第一次 ReadMem 的结果 r1_sym
+        solver.assert(Exp::Eq(
+            Box::new(Exp::Var(g_after_r1)),
+            Box::new(Exp::Eq(Box::new(Exp::Var(r1_sym)), Box::new(bits64(0xaa, 8)))),
+        ));
+        solver.assert(Exp::Eq(Box::new(Exp::Var(r2_sym)), Box::new(bits64(0xbb, 8))));
+        let sc_write = Event::WriteMem {
+            value: sc_ok,
+            write_kind: Val::Unit,
+            address: Val::Bits(B64::new(0x8000_3000, 64)),
+            data: Val::Bits(B64::new(0xaa, 8)),
+            bytes: 1,
+            tag_value: None,
+            opts: WriteOpts::exclusive(),
+            region: "ram",
+        };
+        let read1 = Event::ReadMem {
+            value: Val::Symbolic(r1_sym),
+            read_kind: Val::Unit,
+            address: Val::Bits(B64::new(0x8000_3000, 64)),
+            bytes: 1,
+            tag_value: None,
+            opts: ReadOpts::default(),
+            region: "ram",
+        };
+        let read2 = Event::ReadMem {
+            value: Val::Symbolic(r2_sym),
+            read_kind: Val::Unit,
+            address: Val::Bits(B64::new(0x8000_3008, 64)),
+            bytes: 1,
+            tag_value: None,
+            opts: ReadOpts::default(),
+            region: "ram",
+        };
+        let resident = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "SC_CHAIN".into(),
+            signature: 5,
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Bits(B64::new(0x0050_0093, 32)))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: vec![sc_write, read1, read2],
+                memory_guards: [(2, Exp::Var(g_after_r1))].into(),
+                register_write_guards: Default::default(),
+            },
+            records: vec![MergeRecord {
+                record_id: 1,
+                parent_record: None,
+                arm: "root",
+                condition: sc_ok,
+                outcome: RegionRecordOutcome::Live,
+                point_id: 0,
+                function_name: String::new(),
+                source_location: String::new(),
+                merged_states: 0,
+            }]
+            .into(),
+            pure_definitions: Vec::new(),
+        };
+        let compiled = CompiledResidentPath::from_resident(&resident, Some(&restored), true);
+        let mem = BTreeMap::from([(0x8000_3000u64, 0x11u8), (0x8000_3008u64, 0xbbu8)]);
+        let step = ConcreteStepInput {
+            encoding: 0x0050_0093,
+            width: 32,
+            registers: BTreeMap::new(),
+            relocatable_regs: BTreeSet::new(),
+            memory: &mem,
+        };
+        assert_eq!(
+            compiled.evaluate_step(&step),
+            Ok(Some(DagClassKey::new("SC_CHAIN", 5, "1"))),
+            "裸 Assert(Var(sc_ok)) 独占写前递 + 步内先读后用守卫缩写 均应精确命中"
+        );
+
+        // 3. P1 #2 + P2 #6: 保护缓存 manifest.json 不被截断 + 空清单返回真实 total_guards = 2！
+        let dir = std::env::temp_dir().join(format!(
+            "isla-replay-r6-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cache_manifest = dir.join("manifest.json");
+        fs::write(&cache_manifest, b"{\"keep\":true}").unwrap();
+        let empty_manifest = dir.join("empty.manifest");
+        fs::write(&empty_manifest, "# comment only\n\n").unwrap();
+        let bad_cfg = ReplayDagCovConfig {
+            manifest_path: empty_manifest.clone(),
+            output_path: cache_manifest.clone(),
+            interval_secs: None,
+            timeseries_output_path: None,
+            spike_bin: PathBuf::from("spike"),
+            spike_isa: "rv64gc".into(),
+            spike_timeout: Duration::from_secs(1),
+            max_steps_per_elf: 10,
+            protected_paths: vec![cache_manifest.clone()],
+        };
+        let err = run_replay_dag_cov(&bad_cfg, &[resident.clone()], &restored, 64, true).unwrap_err();
+        assert!(err.contains("受保护"), "覆盖缓存文件必须被拒绝：{err}");
+        assert_eq!(fs::read(&cache_manifest).unwrap(), b"{\"keep\":true}", "缓存文件绝不能被截断");
+
+        let ok_cfg = ReplayDagCovConfig { output_path: dir.join("out.jsonl"), ..bad_cfg };
+        let (records, report, _diag) = run_replay_dag_cov(&ok_cfg, &[resident], &restored, 64, true).unwrap();
+        assert!(records.is_empty());
+        assert_eq!(report.covered_guards, 0);
+        assert_eq!(report.total_guards, 2, "空重放清单也必须返回真实 total_guards = 2");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

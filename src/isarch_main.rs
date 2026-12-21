@@ -575,12 +575,25 @@ fn run_replay_dag_cov_cli(matches: &getopts::Matches, program_started: std::time
     let timeseries_output_path = matches.opt_str("replay-timeseries-output").map(Into::into);
     let spike_bin: std::path::PathBuf = matches.opt_str("spike").unwrap_or_else(|| "spike".into()).into();
 
+    let mut protected_paths: Vec<std::path::PathBuf> = Vec::new();
+    for dir in &dirs {
+        protected_paths.push(dir.clone());
+        for name in ["manifest.json", "paths.bin", "segments.bin"] {
+            protected_paths.push(dir.join(name));
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                protected_paths.push(entry.path());
+            }
+        }
+    }
+
     match isarch::path_cache::with_offline_replay_cache::<B129, _>(
         &dirs,
         encoding,
         cache_opts.crosscheck,
         &stages,
-        |resident_paths, shared, detected_xlen| {
+        |resident_paths, shared, detected_xlen, pc_tracking_verified| {
             let (spike_isa, xlen) = match &cli_spike_isa {
                 Some(isa) => {
                     let isa_lower = isa.to_ascii_lowercase();
@@ -614,17 +627,24 @@ fn run_replay_dag_cov_cli(matches: &getopts::Matches, program_started: std::time
                 spike_isa,
                 spike_timeout: Duration::from_secs(spike_timeout_secs),
                 max_steps_per_elf,
+                protected_paths: protected_paths.clone(),
             };
-            isarch::fuzz::replay_dag_cov::run_replay_dag_cov(&config, resident_paths, shared, xlen)
+            isarch::fuzz::replay_dag_cov::run_replay_dag_cov(
+                &config,
+                resident_paths,
+                shared,
+                xlen,
+                pc_tracking_verified,
+            )
         },
     ) {
-        Ok((records, diag)) => {
+        Ok((records, report, diag)) => {
             eprintln!(
                 "[REPLAY_DAG_COV_SUMMARY] {}",
                 serde_json::json!({
                     "elves": records.len(),
-                    "cum_covered": records.last().map_or(0, |r| r.cum_covered),
-                    "total_guards": records.last().map_or(0, |r| r.total_guards),
+                    "cum_covered": report.covered_guards,
+                    "total_guards": report.total_guards,
                     "diagnostics": diag,
                 })
             );
