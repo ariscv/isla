@@ -2943,9 +2943,10 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
     fn r6_fixes_cover_untraced_restore_protected_cache_bare_sc_ok_chained_read_guard_and_empty_manifest() {
         use isla_lib::executor::path_cache::NameEnvironment;
         use isla_lib::executor::samples::SamplePath;
-        use isla_lib::executor::MergeRecord;
-        use isla_lib::ir::Symtab;
+        use isla_lib::executor::RegionMergeRecord;
+        use isla_lib::ir::{regions::RegionPoint, Symtab, TOP_LEVEL_LET};
         use isla_lib::smt::{checkpoint, smtlib::Ty, Config, Context, ReadOpts, Solver, WriteOpts};
+        use std::sync::Arc;
 
         // 1. P1 #1: NameEnvironment 保存并恢复 untraced_registers；无快照时 has_verified_untraced_registers() == false。
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
@@ -3025,16 +3026,21 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 memory_guards: [(2, Exp::Var(g_after_r1))].into(),
                 register_write_guards: Default::default(),
             },
-            records: vec![MergeRecord {
+            records: vec![RegionMergeRecord {
                 record_id: 1,
                 parent_record: None,
                 arm: "root",
+                function: TOP_LEVEL_LET,
+                branch_pc: 0,
+                join: RegionPoint::FunctionExit,
                 condition: sc_ok,
-                outcome: RegionRecordOutcome::Live,
-                point_id: 0,
-                function_name: String::new(),
-                source_location: String::new(),
-                merged_states: 0,
+                source_loc: loc,
+                depth: 0,
+                outcome: RegionRecordOutcome::Merged,
+                value_symbols: Arc::new(HashSet::new()),
+                input_symbols: Arc::new(HashSet::new()),
+                single_arm_reads: Arc::from([]),
+                memory_reads: Arc::from([]),
             }]
             .into(),
             pure_definitions: Vec::new(),
@@ -3083,8 +3089,8 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         let ok_cfg = ReplayDagCovConfig { output_path: dir.join("out.jsonl"), ..bad_cfg };
         let (records, report, _diag) = run_replay_dag_cov(&ok_cfg, &[resident], &restored, 64, true).unwrap();
         assert!(records.is_empty());
-        assert_eq!(report.covered_guards, 0);
-        assert_eq!(report.total_guards, 2, "空重放清单也必须返回真实 total_guards = 2");
+        assert_eq!(report.covered_guards(), 0);
+        assert_eq!(report.total_guards(), 2, "空重放清单也必须返回真实 total_guards = 2");
         let _ = fs::remove_dir_all(&dir);
     }
 }

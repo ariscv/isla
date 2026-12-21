@@ -180,7 +180,8 @@ pub fn save<B: BV>(
         assert_eq!(paths.len(), facts.len(), "缓存事实与路径数不同");
         let mut plan = TracePlan::default();
         let checkpoints = paths.iter().map(|path| plan.capture(&path.checkpoint)).collect::<Vec<_>>();
-        let names = NameEnvironment::capture(&shared.symtab, &shared.type_info);
+        let names =
+            NameEnvironment::capture_with_untraced(&shared.symtab, &shared.type_info, &shared.untraced_registers);
         let mut pre_state = target.pre_state().iter().map(|(n, v)| (*n, v.clone().into())).collect::<Vec<_>>();
         pre_state.sort_by_key(|(n, _)| *n);
         // 零路径没有检查点声明可供恢复。

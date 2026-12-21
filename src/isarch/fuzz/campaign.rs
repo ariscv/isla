@@ -1785,6 +1785,37 @@ fn write_stop(options: &Options, timing: &Value) {
     eprintln!("[FUZZ_CAMPAIGN_STOP] {timing}");
 }
 
+/// 校验在线 `--fuzz-dag-cov-output` 不与 campaign 保留的日志/语料/报告文件发生路径碰撞（含符号链接与 `..`）。
+fn validate_dag_cov_output_path(output_dir: &Path, dag_cov_output: &Path) -> Result<(), String> {
+    const RESERVED_FILES: &[&str] = &[
+        "feedback-state.jsonl",
+        "coverage-points.dict.jsonl",
+        "corpus.jsonl",
+        "hardware-only-corpus.jsonl",
+        "corpus-added.jsonl",
+        "feedback-observations.jsonl",
+        "difftest-results.jsonl",
+        "findings.jsonl",
+        "hardware-timing.jsonl",
+        "schedule-scores.jsonl",
+        "run-manifest.json",
+        "campaign-stop.json",
+        "summary.json",
+        "report.json",
+    ];
+    for name in RESERVED_FILES {
+        let reserved = output_dir.join(name);
+        if super::replay_dag_cov::paths_collide(dag_cov_output, &reserved) {
+            return Err(format!(
+                "--fuzz-dag-cov-output（{}）不得与 campaign 保留文件 {} 冲突",
+                dag_cov_output.display(),
+                reserved.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn finish_empty<B: BV>(
     options: &Options,
     summary: &crate::isarch::solve_summary::SolveSummary,
@@ -1808,6 +1839,7 @@ pub(super) fn finish_empty<B: BV>(
     let tracker =
         super::dag_coverage::DagCoverageTracker::from_resident_paths(paths).expect("常驻路径 DAG 守卫结构非法");
     if options.dag_cov_enabled {
+        validate_dag_cov_output_path(&options.output, &options.dag_cov_output_path())?;
         let report = tracker.report();
         let sampler = super::dag_coverage::DagCovTimeseriesSampler::start(
             options.dag_cov_output_path(),
@@ -2140,6 +2172,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
         .dag_cov_enabled
         .then(|| Arc::new(Mutex::new((state.dag_coverage.report(), state.progress.completed as u64))));
     let dag_cov_sampler = if let Some(live) = &dag_cov_live {
+        let dag_cov_out = options.dag_cov_output_path();
+        validate_dag_cov_output_path(&options.output, &dag_cov_out)?;
         writer.attach_dag_cov_live(Arc::clone(live));
         let active_cores = options
             .fuzz_core_budget
@@ -2147,7 +2181,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
             .max(1) as f64;
         let live_reader = Arc::clone(live);
         let sampler = super::dag_coverage::DagCovTimeseriesSampler::start(
-            options.dag_cov_output_path(),
+            dag_cov_out,
             Duration::from_secs(options.dag_cov_interval_secs),
             move || {
                 let (report, samples) = live_reader.lock().unwrap_or_else(|e| e.into_inner()).clone();

@@ -2248,7 +2248,7 @@ pub fn with_offline_replay_cache<B: BV, R>(
     encoding: Encoding,
     crosscheck: bool,
     stages: &Stages,
-    f: impl FnOnce(&[ResidentPath<B>], &SharedState<'_, B>, u32) -> Result<R, String>,
+    f: impl FnOnce(&[ResidentPath<B>], &SharedState<'_, B>, u32, bool) -> Result<R, String>,
 ) -> Result<R, String> {
     if dirs.is_empty() {
         return Err("路径缓存目录为空，无法执行 replay-dag-cov".into());
@@ -2314,8 +2314,9 @@ pub fn with_offline_replay_cache<B: BV, R>(
         .unwrap_or(64);
 
     let manifest = first_manifest.expect("非空缓存目录列表必须加载到至少一个清单");
+    let pc_tracking_verified = manifest.names.has_verified_untraced_registers();
     let shared = manifest.names.restore::<B>();
-    f(&resident_paths, &shared, detected_xlen)
+    f(&resident_paths, &shared, detected_xlen, pc_tracking_verified)
 }
 
 /// 按缓存清单自身的 `clause` 字段加载已认证缓存（用于多子句合并 fuzz）。

@@ -643,8 +643,8 @@ fn run_replay_dag_cov_cli(matches: &getopts::Matches, program_started: std::time
                 "[REPLAY_DAG_COV_SUMMARY] {}",
                 serde_json::json!({
                     "elves": records.len(),
-                    "cum_covered": report.covered_guards,
-                    "total_guards": report.total_guards,
+                    "cum_covered": report.covered_guards(),
+                    "total_guards": report.total_guards(),
                     "diagnostics": diag,
                 })
             );
