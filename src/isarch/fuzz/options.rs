@@ -510,12 +510,14 @@ impl Options {
                         let bin_path = Path::new(bin);
                         out.push(bin_path.to_path_buf());
                         out.extend(super::replay_dag_cov::resolve_all_executables_in_path(bin_path));
-                        // 同步保护由 objdump 推导出的同前缀 objcopy（对齐 platform/runners/vexriscv.rs:23-33）。
-                        if bin.ends_with("objdump") {
-                            let objcopy = format!("{}objcopy", &bin[..bin.len() - "objdump".len()]);
-                            let objcopy_path = Path::new(&objcopy);
-                            out.push(objcopy_path.to_path_buf());
-                            out.extend(super::replay_dag_cov::resolve_all_executables_in_path(objcopy_path));
+                        // 同步保护由 objdump / nm / gcc / cc 推导出的同前缀 objcopy（对齐 platform/runners/vexriscv.rs:23-33,98-108）。
+                        for suffix in ["objdump", "nm", "gcc", "cc"] {
+                            if let Some(prefix) = bin.strip_suffix(suffix) {
+                                let objcopy = format!("{prefix}objcopy");
+                                let objcopy_path = Path::new(&objcopy);
+                                out.push(objcopy_path.to_path_buf());
+                                out.extend(super::replay_dag_cov::resolve_all_executables_in_path(objcopy_path));
+                            }
                         }
                     }
                 }
@@ -569,7 +571,7 @@ impl Options {
                     }
                 }
                 if let Some(p) = option("testcase-compiler") {
-                    protected.extend(super::replay_dag_cov::resolve_all_executables_in_path(Path::new(&p)));
+                    protect_cmd_token(&p, &mut protected);
                 }
                 if matches.opt_defined("path-cache-read") {
                     for raw in matches.opt_strs("path-cache-read") {

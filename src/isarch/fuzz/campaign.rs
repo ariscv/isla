@@ -1831,6 +1831,7 @@ fn validate_dag_cov_output_path(options: &Options, dag_cov_output: &Path) -> Res
         "difftest",
         "dag",
     ];
+    super::replay_dag_cov::reject_multi_hardlink_output(dag_cov_output, "--fuzz-dag-cov-output")?;
     let mut dirs_to_protect: Vec<&Path> = vec![options.output.as_path()];
     if let Some(corpus_dir) = options.corpus.as_deref().and_then(Path::parent) {
         if !corpus_dir.as_os_str().is_empty() {
@@ -4611,9 +4612,11 @@ pub(super) fn run_with_chain_classes<B: BV>(
         *live.lock().unwrap_or_else(|e| e.into_inner()) =
             (state.dag_coverage.report(), state.progress.completed as u64);
     }
+    let mut sampler_err: Option<String> = None;
     if let Some(sampler) = dag_cov_sampler {
         if let Err(err) = sampler.finish() {
             eprintln!("警告：结束在线 DAG 覆盖率采样器失败：{err}");
+            sampler_err = Some(err);
         }
     }
     write_stop(options, &timing);
@@ -4621,6 +4624,9 @@ pub(super) fn run_with_chain_classes<B: BV>(
         std::panic::resume_unwind(payload);
     }
     if let Some(err) = fatal_error {
+        return Err(err);
+    }
+    if let Some(err) = sampler_err {
         return Err(err);
     }
     Ok(timing)

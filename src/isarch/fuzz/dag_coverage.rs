@@ -957,9 +957,23 @@ pub fn aggregate_replay_timeseries(
     }
     indexed.sort_by(|a, b| a.0.total_cmp(&b.0));
 
+    /// 左闭右开 `[k * interval, (k + 1) * interval)` 精确桶索引（修正 IEEE-754 除法如 `0.29 / 0.01 = 28.999999999999996` 的边界舍入误差）。
+    fn exact_bucket_index(ts: f64, interval_secs: f64, max_buckets: usize) -> f64 {
+        let mut idx = (ts / interval_secs).floor();
+        if !idx.is_finite() || idx < 0.0 || idx >= (max_buckets as f64) {
+            return idx;
+        }
+        if (idx + 1.0) * interval_secs <= ts {
+            idx += 1.0;
+        } else if idx > 0.0 && idx * interval_secs > ts {
+            idx -= 1.0;
+        }
+        idx
+    }
+
     const MAX_REPLAY_BUCKETS: usize = 10_000_000;
     let max_ts = indexed.last().unwrap().0;
-    let max_bucket_f = (max_ts / interval_secs).floor();
+    let max_bucket_f = exact_bucket_index(max_ts, interval_secs, MAX_REPLAY_BUCKETS);
     if !max_bucket_f.is_finite() || max_bucket_f < 0.0 || max_bucket_f >= (MAX_REPLAY_BUCKETS as f64) {
         return Err(format!("时间戳 {max_ts} 与 --interval {interval_secs} 产生的桶数超出安全上限"));
     }
@@ -976,7 +990,7 @@ pub fn aggregate_replay_timeseries(
     let mut points = Vec::with_capacity(bucket_count);
     for bucket in 0..=max_bucket {
         while cursor < indexed.len() {
-            let rec_bucket = (indexed[cursor].0 / interval_secs).floor() as usize;
+            let rec_bucket = exact_bucket_index(indexed[cursor].0, interval_secs, MAX_REPLAY_BUCKETS) as usize;
             if rec_bucket > bucket {
                 break;
             }

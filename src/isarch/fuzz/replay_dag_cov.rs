@@ -79,7 +79,16 @@ pub struct ReplayEvalDiagnostics {
 /// 模型无关的具体前态输入值（由架构适配层构造，核心求值器不特判具体寄存器名）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConcreteInputVal {
-    Bits { value: u64, width: u32 },
+    Bits {
+        value: u64,
+        width: u32,
+    },
+    /// 部分已知位域（例如仅观测到 `frm` 或 `fflags` 写入时的 `fcsr` 已知位）：仅校验 `known_mask` 中的位，不猜测未知位。
+    PartialBits {
+        known_mask: u64,
+        value: u64,
+        width: u32,
+    },
     EnumName(String),
 }
 
@@ -279,12 +288,21 @@ pub struct SpikeRollingState {
     pub xregs: [u64; 32],
     pub fregs: [u64; 32],
     pub csrs: BTreeMap<String, u64>,
+    /// 尚未掌握完整值的 CSR 部分已知位域 `(known_mask, known_value)`（如仅观测到 `frm` 或 `fflags` 时的 `fcsr`）。
+    pub partial_csrs: BTreeMap<String, (u64, u64)>,
     pub memory: BTreeMap<u64, u8>,
 }
 
 impl SpikeRollingState {
     pub fn new(xlen: u32, initial_memory: BTreeMap<u64, u8>) -> Self {
-        Self { xlen, xregs: [0u64; 32], fregs: [0u64; 32], csrs: BTreeMap::new(), memory: initial_memory }
+        Self {
+            xlen,
+            xregs: [0u64; 32],
+            fregs: [0u64; 32],
+            csrs: BTreeMap::new(),
+            partial_csrs: BTreeMap::new(),
+            memory: initial_memory,
+        }
     }
 
     /// 将当前 Spike 滚动前态投影为模型无关的 `ConcreteStepInput`（零内存拷贝）。
@@ -307,6 +325,11 @@ impl SpikeRollingState {
         }
         for (name, &val) in &self.csrs {
             registers.insert(name.clone(), ConcreteInputVal::Bits { value: val, width: self.xlen });
+        }
+        for (name, &(known_mask, value)) in &self.partial_csrs {
+            if !self.csrs.contains_key(name) && known_mask != 0 {
+                registers.insert(name.clone(), ConcreteInputVal::PartialBits { known_mask, value, width: self.xlen });
+            }
         }
         let relocatable_regs = BTreeSet::from(["PC".into(), "pc".into(), "nextPC".into()]);
         ConcreteStepInput {
@@ -337,21 +360,26 @@ impl SpikeRollingState {
                     // 同步 RISC-V 浮点控制状态 CSR 别名（fcsr[4:0]=fflags, fcsr[7:5]=frm），对齐 isa/riscv/coverage.rs:152-155。
                     match name.as_str() {
                         "fcsr" => {
+                            self.partial_csrs.remove("fcsr");
                             self.csrs.insert("fflags".into(), *val & 0x1f);
                             self.csrs.insert("frm".into(), (*val >> 5) & 0x7);
                         }
                         "fflags" => {
                             if let Some(old_fcsr) = self.csrs.get("fcsr").copied() {
                                 self.csrs.insert("fcsr".into(), (old_fcsr & !0x1f) | (*val & 0x1f));
-                            } else if let Some(frm) = self.csrs.get("frm").copied() {
-                                self.csrs.insert("fcsr".into(), ((frm & 0x7) << 5) | (*val & 0x1f));
+                            } else {
+                                let entry = self.partial_csrs.entry("fcsr".into()).or_insert((0, 0));
+                                entry.0 |= 0x1f;
+                                entry.1 = (entry.1 & !0x1f) | (*val & 0x1f);
                             }
                         }
                         "frm" => {
                             if let Some(old_fcsr) = self.csrs.get("fcsr").copied() {
                                 self.csrs.insert("fcsr".into(), (old_fcsr & !0xe0) | ((*val & 0x7) << 5));
-                            } else if let Some(fflags) = self.csrs.get("fflags").copied() {
-                                self.csrs.insert("fcsr".into(), ((*val & 0x7) << 5) | (fflags & 0x1f));
+                            } else {
+                                let entry = self.partial_csrs.entry("fcsr".into()).or_insert((0, 0));
+                                entry.0 |= 0xe0;
+                                entry.1 = (entry.1 & !0xe0) | ((*val & 0x7) << 5);
                             }
                         }
                         _ => {}
@@ -1869,6 +1897,13 @@ impl<B: BV> CompiledResidentPath<B> {
                         return Ok(None);
                     }
                 }
+                (Val::Bits(expected_bv), ConcreteInputVal::PartialBits { known_mask, value, .. }) => {
+                    let w = expected_bv.len();
+                    let mask = *known_mask & mask_u64(w);
+                    if (expected_bv.lower_u64() & mask) != (*value & mask) {
+                        return Ok(None);
+                    }
+                }
                 (Val::Enum(expected_enum), ConcreteInputVal::EnumName(obs_name)) => {
                     if let Some(exp_name) = self.enum_names_by_member.get(expected_enum) {
                         if exp_name != obs_name {
@@ -2637,15 +2672,47 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// 保守拒绝覆盖/追加已存在的多硬链接普通文件（`nlink > 1`），防止经由外部硬链接别名破坏受保护目录内的输入文件。
+pub(crate) fn reject_multi_hardlink_output(output_path: &Path, label: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = fs::metadata(output_path) {
+            if meta.is_file() && meta.nlink() > 1 {
+                return Err(format!(
+                    "{label}（{}）指向存在多硬链接的普通文件（nlink={}），为防止修改受保护输入文件已拒绝写入",
+                    output_path.display(),
+                    meta.nlink()
+                ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (output_path, label);
+    }
+    Ok(())
+}
+
 /// 判断 `candidate` 是否与 `protected` 碰撞，或规范化后位于 `protected` 子树之下（拦截符号链接指向受保护子树及 `-S` 源码目录内文件），
-/// 或 `protected` 位于 `candidate` 子树之下（拦截将受保护路径建为父目录）。
+/// 或 `protected` 位于 `candidate` 子树之下，或 `candidate` 原始未消解父路径分量中直接经过 `protected`（拦截 `<output>/campaign-stop.json/../series.jsonl` 在建目录时创建同名目录）。
 pub(crate) fn path_collides_or_descends(candidate: &Path, protected: &Path) -> bool {
     if paths_collide(candidate, protected) {
         return true;
     }
     let norm_cand = normalize_path_for_collision(candidate);
     let norm_prot = normalize_path_for_collision(protected);
-    norm_cand == norm_prot || norm_cand.starts_with(&norm_prot) || norm_prot.starts_with(&norm_cand)
+    if norm_cand == norm_prot || norm_cand.starts_with(&norm_prot) || norm_prot.starts_with(&norm_cand) {
+        return true;
+    }
+    // 检查原始路径的每一级父目录分量（含 `..` 之前将由 `create_dir_all` 创建的中间分量）。
+    candidate.ancestors().skip(1).any(|anc| {
+        if anc.as_os_str().is_empty() {
+            return false;
+        }
+        let norm_anc = normalize_path_for_collision(anc);
+        norm_anc == norm_prot || norm_anc.starts_with(&norm_prot)
+    })
 }
 
 /// 递归收集路径缓存根目录及全部嵌套叶子缓存目录中的受保护文件（遇到含 `manifest.json` 的叶子缓存目录即停止向下递归，对齐 `path_cache.rs:2096-2105`，不跟随叶子内部目录符号链接）。
@@ -2741,9 +2808,13 @@ fn validate_output_not_colliding(
     spike_bin: &Path,
     other_output: Option<&Path>,
 ) -> Result<(), String> {
+    reject_multi_hardlink_output(output_path, label)?;
     if let Some(other) = other_output {
-        if paths_collide(output_path, other) {
-            return Err(format!("{label} 与另一输出路径冲突（{}），请指定不同路径", output_path.display()));
+        if path_collides_or_descends(output_path, other) {
+            return Err(format!(
+                "{label} 与另一输出路径存在碰撞或父子路径冲突（{}），请指定不同路径",
+                output_path.display()
+            ));
         }
     }
     if paths_collide(manifest_path, output_path) {
@@ -2780,9 +2851,9 @@ pub fn run_replay_dag_cov<B: BV>(
             return Err(format!("--interval 必须为有限正数，收到 {interval}"));
         }
         let ts_path = config.resolved_timeseries_output();
-        if paths_collide(&config.output_path, &ts_path) {
+        if path_collides_or_descends(&config.output_path, &ts_path) {
             return Err(format!(
-                "--replay-output 与时间序列输出路径冲突（{}），请指定不同路径",
+                "--replay-output 与时间序列输出路径存在碰撞或父子路径冲突（{}），请指定不同路径",
                 config.output_path.display()
             ));
         }
