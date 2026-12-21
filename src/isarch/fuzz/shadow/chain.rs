@@ -5,9 +5,11 @@
 use super::*;
 mod prepend;
 use crate::isarch::target::Target;
+#[cfg(test)]
+use isla_lib::executor::samples::JudgedSample;
 use isla_lib::{
     error::{ExecError, SmtError},
-    executor::samples::{equal, JudgedSample, MemoryCell},
+    executor::samples::{equal, MemoryCell},
     log,
     smt::smtlib::{Def, Exp, Ty},
 };

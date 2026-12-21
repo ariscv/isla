@@ -651,6 +651,9 @@ fn classify_with<B: BV>(
         CertifyOutcome::Rejected(JudgeReject::AmbiguousCrossPath) => {
             Err(ExecError::Type(format!("输入 {} 被多条路径接纳", input.sample_id), SourceLoc::unknown()))
         }
+        CertifyOutcome::Rejected(JudgeReject::PostStateMismatch) if mode == Classification::ExternalCorpus => {
+            Err(ExecError::Type("非确定寄存器的联合见证不可达".into(), SourceLoc::unknown()))
+        }
         CertifyOutcome::Rejected(_) | CertifyOutcome::Unknown(_) => Ok(None),
     }
 }
@@ -839,6 +842,13 @@ pub(super) fn classify_step<B: BV>(
     for (index, (path, fact)) in paths.iter().zip(facts).enumerate() {
         if isla_lib::executor::program_control::stopping() {
             return Err(ExecError::ProgramStopped);
+        }
+        // 没有指令编码的通用输入以子句标识选择语义域。带编码的输入必须扫描跨子句竞争路径。
+        if !input.pre_registers.contains_key("$encoding")
+            && !input.clause_id.is_empty()
+            && input.clause_id != path.clause_id
+        {
+            continue;
         }
         if !path.path.pre.iter().all(|(name, v)| {
             isa.is_some_and(|isa| isa.is_program_counter_register(name))
