@@ -74,6 +74,8 @@ pub struct ReplayEvalDiagnostics {
     pub unbound_symbol_events: usize,
     pub unparsed_spike_commits: usize,
     pub spike_failures: usize,
+    #[serde(default)]
+    pub trap_events: usize,
 }
 
 /// 模型无关的具体前态输入值（由架构适配层构造，核心求值器不特判具体寄存器名）。
@@ -241,6 +243,14 @@ pub fn parse_spike_commit_line(line: &str) -> Option<SpikeCommitLine> {
     Some(SpikeCommitLine { privilege, pc, encoding, width, commits, unparsed_commits })
 }
 
+/// 检测 Spike `-l --log-commits` 输出中的异常/陷阱入口行（如 `core   0: exception trap_..., epc 0x...`）。
+pub fn is_spike_exception_line(line: &str) -> bool {
+    line.trim()
+        .strip_prefix("core")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(_, body)| body.trim_start().starts_with("exception "))
+}
+
 /// 从 ELF 的 `PT_LOAD` 段加载初始内存镜像（校验 `p_filesz <= p_memsz`、地址不溢出与总容量上限）。
 pub fn load_elf_initial_memory(elf_path: &Path) -> Result<BTreeMap<u64, u8>, String> {
     const MAX_ELF_LOAD_BYTES: usize = 64 * 1024 * 1024;
@@ -271,8 +281,8 @@ pub fn load_elf_initial_memory(elf_path: &Path) -> Result<BTreeMap<u64, u8>, Str
             .checked_add(mem_size)
             .filter(|&n| n <= MAX_ELF_LOAD_BYTES)
             .ok_or_else(|| format!("ELF {} 的 PT_LOAD 总内存超过安全上限（64 MiB）", elf_path.display()))?;
-        let raw_base = if phdr.p_paddr != 0 { phdr.p_paddr } else { phdr.p_vaddr };
-        let base_addr = raw_base
+        let base_addr = phdr
+            .p_paddr
             .checked_add(load_bias)
             .ok_or_else(|| format!("ELF {} 的 PT_LOAD 偏置地址溢出", elf_path.display()))?;
         if mem_size > 0 && base_addr.checked_add((mem_size - 1) as u64).is_none() {
@@ -331,6 +341,8 @@ impl SpikeRollingState {
         }
         fn csr_bit_width(name: &str, xlen: u32) -> u32 {
             match name {
+                "mstatus" => 64,
+                "mstatush" => 32,
                 "fcsr" => 32,
                 "fflags" => 5,
                 "frm" => 3,
@@ -382,9 +394,43 @@ impl SpikeRollingState {
                     }
                 }
                 SpikeCommit::Csr(name, val) => {
-                    self.csrs.insert(name.clone(), *val);
-                    // 同步 RISC-V 浮点控制状态 CSR 别名（fcsr[4:0]=fflags, fcsr[7:5]=frm），对齐 isa/riscv/coverage.rs:152-155。
+                    // RV32 下 Sail 的 `mstatus` 为 64 位寄存器，而 Spike 分别通过 `mstatus`（低 32 位）与 `mstatush`（高 32 位）提交；
+                    // 因此 RV32 的 `mstatus` 不可直接作为完整 64 位值写入，需按高低半部累计已知位。
+                    if !(self.xlen == 32 && name == "mstatus") {
+                        self.csrs.insert(name.clone(), *val);
+                    }
+                    // 同步 RISC-V 浮点/向量/RV32 mstatush 等 CSR 别名。
                     match name.as_str() {
+                        "mstatus" if self.xlen == 32 => {
+                            let lo = *val & 0xffff_ffff;
+                            if let Some(old) = self.csrs.get("mstatus").copied() {
+                                self.csrs.insert("mstatus".into(), (old & 0xffff_ffff_0000_0000) | lo);
+                            } else {
+                                let entry = self.partial_csrs.entry("mstatus".into()).or_insert((0, 0));
+                                entry.0 |= 0x0000_0000_ffff_ffff;
+                                entry.1 = (entry.1 & 0xffff_ffff_0000_0000) | lo;
+                                if entry.0 == u64::MAX {
+                                    let full = entry.1;
+                                    self.partial_csrs.remove("mstatus");
+                                    self.csrs.insert("mstatus".into(), full);
+                                }
+                            }
+                        }
+                        "mstatush" if self.xlen == 32 => {
+                            let hi = (*val & 0xffff_ffff) << 32;
+                            if let Some(old) = self.csrs.get("mstatus").copied() {
+                                self.csrs.insert("mstatus".into(), (old & 0x0000_0000_ffff_ffff) | hi);
+                            } else {
+                                let entry = self.partial_csrs.entry("mstatus".into()).or_insert((0, 0));
+                                entry.0 |= 0xffff_ffff_0000_0000;
+                                entry.1 = (entry.1 & 0x0000_0000_ffff_ffff) | hi;
+                                if entry.0 == u64::MAX {
+                                    let full = entry.1;
+                                    self.partial_csrs.remove("mstatus");
+                                    self.csrs.insert("mstatus".into(), full);
+                                }
+                            }
+                        }
                         "fcsr" => {
                             self.partial_csrs.remove("fcsr");
                             self.csrs.insert("fflags".into(), *val & 0x1f);
@@ -453,6 +499,19 @@ impl SpikeRollingState {
                     }
                 }
             }
+        }
+    }
+
+    /// 发生异常/陷阱入口时，Spike 的 `take_trap` 会修改 `mstatus`/`sstatus`/`mepc`/`mcause` 等 CSR 而不产生对应 commitlog；
+    /// 立即失效所有受异常入口影响的 CSR，防止后续指令沿用过期 CSR 错误点亮守卫臂。
+    pub fn invalidate_trap_affected_csrs(&mut self) {
+        const TRAP_AFFECTED_CSRS: &[&str] = &[
+            "mstatus", "mstatush", "sstatus", "vsstatus", "hstatus", "mepc", "mcause", "mtval", "mtval2", "mtinst",
+            "sepc", "scause", "stval", "htval", "htinst", "vsepc", "vscause", "vstval", "tcontrol",
+        ];
+        for csr in TRAP_AFFECTED_CSRS {
+            self.csrs.remove(*csr);
+            self.partial_csrs.remove(*csr);
         }
     }
 }
@@ -657,10 +716,33 @@ enum EvalFrame<'a> {
     FinishIte(&'a Exp<Sym>, &'a Exp<Sym>),
     FinishBinLhs(&'a Exp<Sym>, &'a Exp<Sym>),
     FinishBinRhs(&'a Exp<Sym>, Exp<Sym>),
-    FinishDistinct { remaining: &'a [Exp<Sym>], collected: Vec<Exp<Sym>> },
-    SelectIdx { array: &'a Exp<Sym> },
-    SelectStep { array: &'a Exp<Sym>, target_idx: u128, target_w: u32, hops: usize },
-    SelectCheckStore { prev: &'a Exp<Sym>, wval: &'a Exp<Sym>, target_idx: u128, target_w: u32, hops: usize },
+    FinishDistinct {
+        remaining: &'a [Exp<Sym>],
+        collected: Vec<Exp<Sym>>,
+    },
+    FinishExtract {
+        hi: u32,
+        lo: u32,
+    },
+    SelectIdx {
+        array: &'a Exp<Sym>,
+        bit_slice: Option<(u32, u32)>,
+    },
+    SelectStep {
+        array: &'a Exp<Sym>,
+        target_idx: u128,
+        target_w: u32,
+        bit_slice: Option<(u32, u32)>,
+        hops: usize,
+    },
+    SelectCheckStore {
+        prev: &'a Exp<Sym>,
+        wval: &'a Exp<Sym>,
+        target_idx: u128,
+        target_w: u32,
+        bit_slice: Option<(u32, u32)>,
+        hops: usize,
+    },
 }
 
 /// 纯具体常量代入求值器（零 Z3、显式堆栈迭代、记忆化缓存）：
@@ -744,12 +826,39 @@ impl<'a> ConcreteEvaluator<'a> {
                     Exp::Bits(_) | Exp::Bits64(_) | Exp::Bool(_) | Exp::Enum(_) => {
                         results.push(ConcreteEvalResult::Value(exp.clone()));
                     }
-                    Exp::Not(a)
-                    | Exp::Bvnot(a)
-                    | Exp::Bvneg(a)
-                    | Exp::Extract(_, _, a)
-                    | Exp::ZeroExtend(_, a)
-                    | Exp::SignExtend(_, a) => {
+                    Exp::Extract(hi, lo, a) => {
+                        // 若被切片目标是内存数组 `Select(arr, idx)`（含穿过 DefineConst 别名），直接按位段求值，
+                        // 仅要求覆盖 `lo/8 ..= hi/8` 的字节存在，避免无关相邻字节缺失导致合法窄访存误报 Unbound。
+                        let mut cur = a.as_ref();
+                        let mut hops = 0usize;
+                        while let Exp::Var(s) = cur {
+                            if hops >= 64
+                                || self.env.contains_key(s)
+                                || self.cache.contains_key(s)
+                                || self.visiting.contains(s)
+                            {
+                                break;
+                            }
+                            if let Some(def) = self.defs.get(s) {
+                                cur = def;
+                                hops += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Exp::Select(arr, idx) = cur {
+                            if hi >= lo {
+                                stack.push(EvalFrame::SelectIdx { array: arr, bit_slice: Some((*hi, *lo)) });
+                                stack.push(EvalFrame::Enter(idx));
+                            } else {
+                                results.push(ConcreteEvalResult::Unsupported("oob_extract"));
+                            }
+                        } else {
+                            stack.push(EvalFrame::FinishUnary(exp));
+                            stack.push(EvalFrame::Enter(a));
+                        }
+                    }
+                    Exp::Not(a) | Exp::Bvnot(a) | Exp::Bvneg(a) | Exp::ZeroExtend(_, a) | Exp::SignExtend(_, a) => {
                         stack.push(EvalFrame::FinishUnary(exp));
                         stack.push(EvalFrame::Enter(a));
                     }
@@ -809,7 +918,7 @@ impl<'a> ConcreteEvaluator<'a> {
                     }
                     Exp::App(..) => results.push(ConcreteEvalResult::Unsupported("uninterpreted_app")),
                     Exp::Select(arr, idx) => {
-                        stack.push(EvalFrame::SelectIdx { array: arr });
+                        stack.push(EvalFrame::SelectIdx { array: arr, bit_slice: None });
                         stack.push(EvalFrame::Enter(idx));
                     }
                     Exp::Store(..) => results.push(ConcreteEvalResult::Unsupported("smt_array_op")),
@@ -925,7 +1034,26 @@ impl<'a> ConcreteEvaluator<'a> {
                         other => results.push(other),
                     }
                 }
-                EvalFrame::SelectIdx { array } => {
+                EvalFrame::FinishExtract { hi, lo } => {
+                    let res = results.pop().expect("FinishExtract 缺少求值结果");
+                    let out = match res {
+                        ConcreteEvalResult::Value(va) => {
+                            if let Some(bits) = exp_to_bits_vec(&va) {
+                                let (hi_u, lo_u) = (hi as usize, lo as usize);
+                                if lo_u > hi_u || hi_u >= bits.len() {
+                                    ConcreteEvalResult::Unsupported("oob_extract")
+                                } else {
+                                    ConcreteEvalResult::Value(bits_vec_to_exp(bits[lo_u..=hi_u].to_vec()))
+                                }
+                            } else {
+                                ConcreteEvalResult::Unsupported("non_bv_extract")
+                            }
+                        }
+                        other => other,
+                    };
+                    results.push(out);
+                }
+                EvalFrame::SelectIdx { array, bit_slice } => {
                     let res = results.pop().expect("SelectIdx 缺少索引求值结果");
                     match res {
                         ConcreteEvalResult::Value(idx_val) => {
@@ -934,6 +1062,7 @@ impl<'a> ConcreteEvaluator<'a> {
                                     array,
                                     target_idx: idx_u128,
                                     target_w: idx_w,
+                                    bit_slice,
                                     hops: 0,
                                 });
                             } else {
@@ -943,7 +1072,7 @@ impl<'a> ConcreteEvaluator<'a> {
                         other => results.push(other),
                     }
                 }
-                EvalFrame::SelectStep { array, target_idx, target_w, hops } => {
+                EvalFrame::SelectStep { array, target_idx, target_w, bit_slice, hops } => {
                     if hops >= 256 {
                         results.push(ConcreteEvalResult::Unsupported("deep_store_chain"));
                         continue;
@@ -955,13 +1084,20 @@ impl<'a> ConcreteEvaluator<'a> {
                                 wval: wval_exp,
                                 target_idx,
                                 target_w,
+                                bit_slice,
                                 hops: hops + 1,
                             });
                             stack.push(EvalFrame::Enter(waddr_exp));
                         }
                         Exp::Var(sym) => {
                             if let Some(def) = self.defs.get(sym) {
-                                stack.push(EvalFrame::SelectStep { array: def, target_idx, target_w, hops: hops + 1 });
+                                stack.push(EvalFrame::SelectStep {
+                                    array: def,
+                                    target_idx,
+                                    target_w,
+                                    bit_slice,
+                                    hops: hops + 1,
+                                });
                             } else if let (Some(mem), Some(arr_bits_map)) = (self.memory, self.array_val_bits) {
                                 let Some(&val_bits) = arr_bits_map.get(sym) else {
                                     results.push(ConcreteEvalResult::Unsupported("undeclared_array_select"));
@@ -980,10 +1116,20 @@ impl<'a> ConcreteEvaluator<'a> {
                                     results.push(ConcreteEvalResult::Unsupported("array_addr_overflow"));
                                     continue;
                                 };
+                                let (first_byte, last_byte) = match bit_slice {
+                                    Some((hi, lo)) => {
+                                        if lo > hi || hi >= val_bits {
+                                            results.push(ConcreteEvalResult::Unsupported("oob_extract"));
+                                            continue;
+                                        }
+                                        (u64::from(lo / 8), u64::from(hi / 8))
+                                    }
+                                    None => (0, stride - 1),
+                                };
                                 let mut word = 0u64;
                                 let mut missing = false;
                                 let mut overflow = false;
-                                for b in 0..stride {
+                                for b in first_byte..=last_byte {
                                     let Some(addr) = byte_base.checked_add(b) else {
                                         overflow = true;
                                         break;
@@ -1000,6 +1146,10 @@ impl<'a> ConcreteEvaluator<'a> {
                                     results.push(ConcreteEvalResult::Unsupported("array_addr_overflow"));
                                 } else if missing {
                                     results.push(ConcreteEvalResult::Unbound(*sym));
+                                } else if let Some((hi, lo)) = bit_slice {
+                                    let out_w = hi - lo + 1;
+                                    let sliced = (word >> lo) & mask_u64(out_w);
+                                    results.push(ConcreteEvalResult::Value(bits64(sliced, out_w)));
                                 } else {
                                     results.push(ConcreteEvalResult::Value(bits64(word, val_bits)));
                                 }
@@ -1010,7 +1160,7 @@ impl<'a> ConcreteEvaluator<'a> {
                         _ => results.push(ConcreteEvalResult::Unsupported("smt_array_op")),
                     }
                 }
-                EvalFrame::SelectCheckStore { prev, wval, target_idx, target_w, hops } => {
+                EvalFrame::SelectCheckStore { prev, wval, target_idx, target_w, bit_slice, hops } => {
                     let res = results.pop().expect("SelectCheckStore 缺少写入索引结果");
                     match res {
                         ConcreteEvalResult::Value(waddr_val) => {
@@ -1020,9 +1170,18 @@ impl<'a> ConcreteEvaluator<'a> {
                             };
                             // 完整 128 位索引与位宽比对，绝不截断为 u64。
                             if wa_u128 == target_idx && wa_w == target_w {
+                                if let Some((hi, lo)) = bit_slice {
+                                    stack.push(EvalFrame::FinishExtract { hi, lo });
+                                }
                                 stack.push(EvalFrame::Enter(wval));
                             } else {
-                                stack.push(EvalFrame::SelectStep { array: prev, target_idx, target_w, hops });
+                                stack.push(EvalFrame::SelectStep {
+                                    array: prev,
+                                    target_idx,
+                                    target_w,
+                                    bit_slice,
+                                    hops,
+                                });
                             }
                         }
                         other => results.push(other),
@@ -2180,21 +2339,35 @@ impl<B: BV> CompiledResidentPath<B> {
             .collect();
         self.propagate_free_equalities(&mut evaluator, &mem_read_syms);
 
+        // 在派生前态校验、编码校验及访存事件之前，先解析已可求值的 `Val::Guarded` 寄存器前态，
+        // 复用与普通前态一致的自由符号/枚举/MixedBits 绑定与冲突校验；若守卫依赖步内 ReadMem 则延迟到访存后解析。
+        if !self.resolve_guarded_pre_checks(
+            &mut guarded_pre_checks,
+            &mut evaluator,
+            &mem_read_syms,
+            &mut derived_pre_checks,
+            &mut derived_enum_checks,
+            &mut partial_sym_known,
+            true,
+        )? {
+            return Ok(None);
+        }
+
         // 校验派生寄存器前态（位向量与枚举）。
-        for (sym, expected) in &derived_pre_checks {
-            match evaluator.eval_sym(*sym) {
+        for (sym, expected) in derived_pre_checks.drain(..) {
+            match evaluator.eval_sym(sym) {
                 ConcreteEvalResult::Value(actual) => {
-                    if concrete_eq(&actual, expected) != Some(true) {
+                    if concrete_eq(&actual, &expected) != Some(true) {
                         return Ok(None);
                     }
                 }
                 other => return Err(other),
             }
         }
-        for (sym, obs_name) in &derived_enum_checks {
-            match evaluator.eval_sym(*sym) {
+        for (sym, obs_name) in derived_enum_checks.drain(..) {
+            match evaluator.eval_sym(sym) {
                 ConcreteEvalResult::Value(Exp::Enum(actual_member)) => {
-                    if self.enum_names_by_member.get(&actual_member).is_some_and(|n| n != obs_name) {
+                    if self.enum_names_by_member.get(&actual_member).is_some_and(|n| n != &obs_name) {
                         return Ok(None);
                     }
                 }
@@ -2319,6 +2492,44 @@ impl<B: BV> CompiledResidentPath<B> {
 
         self.propagate_free_equalities(&mut evaluator, &mem_read_syms);
 
+        // 若有依赖步内 ReadMem 的 `Val::Guarded` 寄存器前态，此时完成最终解析与派生校验。
+        if !guarded_pre_checks.is_empty() {
+            if !self.resolve_guarded_pre_checks(
+                &mut guarded_pre_checks,
+                &mut evaluator,
+                &mem_read_syms,
+                &mut derived_pre_checks,
+                &mut derived_enum_checks,
+                &mut partial_sym_known,
+                false,
+            )? {
+                return Ok(None);
+            }
+            for (sym, expected) in derived_pre_checks.drain(..) {
+                match evaluator.eval_sym(sym) {
+                    ConcreteEvalResult::Value(actual) => {
+                        if concrete_eq(&actual, &expected) != Some(true) {
+                            return Ok(None);
+                        }
+                    }
+                    other => return Err(other),
+                }
+            }
+            for (sym, obs_name) in derived_enum_checks.drain(..) {
+                match evaluator.eval_sym(sym) {
+                    ConcreteEvalResult::Value(Exp::Enum(actual_member)) => {
+                        if self.enum_names_by_member.get(&actual_member).is_some_and(|n| n != &obs_name) {
+                            return Ok(None);
+                        }
+                    }
+                    ConcreteEvalResult::Value(_) => {
+                        return Err(ConcreteEvalResult::Unsupported("non_enum_derived_pre"));
+                    }
+                    other => return Err(other),
+                }
+            }
+        }
+
         // 核对部分已知位域（PartialBits）与已求值符号寄存器前态的已知位一致性：
         // - 冲突立即拒绝；
         // - 若派生符号（defs）整体求值返回 Unbound/Unsupported，绝不静默放行，显式返回 Err 诊断。
@@ -2339,73 +2550,6 @@ impl<B: BV> CompiledResidentPath<B> {
                         return Err(other);
                     }
                 }
-            }
-        }
-
-        // 校验 Val::Guarded 寄存器前态（对齐 samples.rs:292-299 按守卫选择分支的语义）。
-        for &(mut cur_val, observed) in &guarded_pre_checks {
-            let mut hops = 0usize;
-            while let Val::Guarded(guard_sym, branches) = cur_val {
-                if hops >= 64 {
-                    return Err(ConcreteEvalResult::Unsupported("deep_guarded_prestate"));
-                }
-                hops += 1;
-                match evaluator.eval_bool(&Exp::Var(*guard_sym)) {
-                    Ok(true) => cur_val = unwrap_single_field_struct(&branches.0),
-                    Ok(false) => cur_val = unwrap_single_field_struct(&branches.1),
-                    Err(err) => return Err(err),
-                }
-            }
-            match (cur_val, observed) {
-                (Val::Poison, _) => return Ok(None),
-                (Val::Bits(expected_bv), ConcreteInputVal::Bits { value, .. }) => {
-                    let w = expected_bv.len();
-                    if (expected_bv.lower_u64() & mask_u64(w)) != (*value & mask_u64(w)) {
-                        return Ok(None);
-                    }
-                }
-                (Val::Bits(expected_bv), ConcreteInputVal::PartialBits { known_mask, value, .. }) => {
-                    let w = expected_bv.len();
-                    let mask = *known_mask & mask_u64(w);
-                    if (expected_bv.lower_u64() & mask) != (*value & mask) {
-                        return Ok(None);
-                    }
-                }
-                (Val::Symbolic(sym), ConcreteInputVal::Bits { value, width }) => {
-                    let w = self.sym_lengths.get(sym).copied().unwrap_or(*width);
-                    let expected = bits64(*value & mask_u64(w), w);
-                    match evaluator.eval_sym(*sym) {
-                        ConcreteEvalResult::Value(actual) => {
-                            if concrete_eq(&actual, &expected) != Some(true) {
-                                return Ok(None);
-                            }
-                        }
-                        other => return Err(other),
-                    }
-                }
-                (Val::Symbolic(sym), ConcreteInputVal::PartialBits { known_mask, value, .. }) => {
-                    match evaluator.eval_sym(*sym) {
-                        ConcreteEvalResult::Value(actual) => {
-                            if let Some((v, w)) = exp_to_u128(&actual) {
-                                let mask = *known_mask & mask_u64(w);
-                                if ((v as u64) & mask) != (*value & mask) {
-                                    return Ok(None);
-                                }
-                            } else {
-                                return Err(ConcreteEvalResult::Unsupported("non_bv_guarded_partial_sym"));
-                            }
-                        }
-                        other => return Err(other),
-                    }
-                }
-                (Val::Enum(expected_enum), ConcreteInputVal::EnumName(obs_name)) => {
-                    if let Some(exp_name) = self.enum_names_by_member.get(expected_enum) {
-                        if exp_name != obs_name {
-                            return Ok(None);
-                        }
-                    }
-                }
-                _ => return Err(ConcreteEvalResult::Unsupported("unsupported_guarded_prestate_branch")),
             }
         }
 
@@ -2537,6 +2681,193 @@ impl<B: BV> CompiledResidentPath<B> {
             }
         }
     }
+
+    /// 迭代解析 `Val::Guarded` 寄存器前态，复用与普通前态一致的自由符号/枚举/MixedBits 绑定与冲突校验。
+    /// 返回 `Ok(true)` 表示全部已解析分支与观测一致，`Ok(false)` 表示不匹配（拒绝路径），`Err` 表示求值诊断错误。
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_guarded_pre_checks<'p>(
+        &'p self,
+        pending: &mut Vec<(&'p Val<B>, &'p ConcreteInputVal)>,
+        evaluator: &mut ConcreteEvaluator<'_>,
+        mem_read_syms: &HashSet<Sym>,
+        derived_pre_checks: &mut Vec<(Sym, Exp<Sym>)>,
+        derived_enum_checks: &mut Vec<(Sym, String)>,
+        partial_sym_known: &mut HashMap<Sym, (u64, u64)>,
+        allow_defer_unbound: bool,
+    ) -> Result<bool, ConcreteEvalResult> {
+        while !pending.is_empty() {
+            let mut progressed = false;
+            let mut next_pending = Vec::new();
+            for (orig_val, observed) in std::mem::take(pending) {
+                let mut cur_val = orig_val;
+                let mut hops = 0usize;
+                let mut deferred = false;
+                while let Val::Guarded(guard_sym, branches) = cur_val {
+                    if hops >= 64 {
+                        return Err(ConcreteEvalResult::Unsupported("deep_guarded_prestate"));
+                    }
+                    hops += 1;
+                    match evaluator.eval_bool(&Exp::Var(*guard_sym)) {
+                        Ok(true) => cur_val = unwrap_single_field_struct(&branches.0),
+                        Ok(false) => cur_val = unwrap_single_field_struct(&branches.1),
+                        Err(ConcreteEvalResult::Unbound(_)) if allow_defer_unbound => {
+                            next_pending.push((cur_val, observed));
+                            deferred = true;
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                if deferred {
+                    continue;
+                }
+                progressed = true;
+                match (cur_val, observed) {
+                    (Val::Poison, _) => return Ok(false),
+                    (Val::Unit, _) => {}
+                    (Val::Bits(expected_bv), ConcreteInputVal::Bits { value, .. }) => {
+                        let w = expected_bv.len();
+                        if (expected_bv.lower_u64() & mask_u64(w)) != (*value & mask_u64(w)) {
+                            return Ok(false);
+                        }
+                    }
+                    (Val::Bits(expected_bv), ConcreteInputVal::PartialBits { known_mask, value, .. }) => {
+                        let w = expected_bv.len();
+                        let mask = *known_mask & mask_u64(w);
+                        if (expected_bv.lower_u64() & mask) != (*value & mask) {
+                            return Ok(false);
+                        }
+                    }
+                    (Val::Symbolic(sym), ConcreteInputVal::Bits { value, width }) => {
+                        let w = self.sym_lengths.get(sym).copied().unwrap_or(*width);
+                        let bound = bits64(*value & mask_u64(w), w);
+                        if self.defs.contains_key(sym) {
+                            derived_pre_checks.push((*sym, bound));
+                        } else if let Some(existing) = evaluator.env.get(sym) {
+                            if concrete_eq(existing, &bound) != Some(true) {
+                                return Ok(false);
+                            }
+                        } else {
+                            evaluator.bind(*sym, bound);
+                        }
+                    }
+                    (Val::Symbolic(sym), ConcreteInputVal::PartialBits { known_mask, value, width }) => {
+                        let w = self.sym_lengths.get(sym).copied().unwrap_or(*width);
+                        let mask = *known_mask & mask_u64(w);
+                        let val = *value & mask;
+                        if mask != 0 {
+                            if !self.defs.contains_key(sym) {
+                                if let Some(existing) = evaluator.env.get(sym) {
+                                    if let Some((ev, ew)) = exp_to_u128(existing) {
+                                        let m = mask & mask_u64(ew);
+                                        if ((ev as u64) & m) != (val & m) {
+                                            return Ok(false);
+                                        }
+                                    } else {
+                                        return Err(ConcreteEvalResult::Unsupported("non_bv_guarded_partial_sym"));
+                                    }
+                                }
+                            }
+                            if let Some(prev) = partial_sym_known.get_mut(sym) {
+                                let overlap = prev.0 & mask;
+                                if (prev.1 & overlap) != (val & overlap) {
+                                    return Ok(false);
+                                }
+                                prev.0 |= mask;
+                                prev.1 |= val;
+                            } else {
+                                partial_sym_known.insert(*sym, (mask, val));
+                            }
+                        }
+                    }
+                    (Val::Symbolic(sym), ConcreteInputVal::EnumName(obs_name)) => {
+                        if self.defs.contains_key(sym) {
+                            derived_enum_checks.push((*sym, obs_name.clone()));
+                        } else if let Some(&enum_id) = self.sym_enums.get(sym) {
+                            if let Some(&member) = self.enum_members_by_name.get(&(enum_id, obs_name.clone())) {
+                                let bound = Exp::Enum(member);
+                                if let Some(existing) = evaluator.env.get(sym) {
+                                    if concrete_eq(existing, &bound) != Some(true) {
+                                        return Ok(false);
+                                    }
+                                } else {
+                                    evaluator.bind(*sym, bound);
+                                }
+                            } else {
+                                return Err(ConcreteEvalResult::Unsupported("unknown_enum_prestate"));
+                            }
+                        } else {
+                            return Err(ConcreteEvalResult::Unsupported("unknown_enum_prestate"));
+                        }
+                    }
+                    (Val::Enum(expected_enum), ConcreteInputVal::EnumName(obs_name)) => {
+                        if self.enum_names_by_member.get(expected_enum).is_some_and(|n| n != obs_name) {
+                            return Ok(false);
+                        }
+                    }
+                    (Val::MixedBits(segments), ConcreteInputVal::Bits { value, width }) => {
+                        let mut seg_widths = Vec::with_capacity(segments.len());
+                        let mut total_w = 0u32;
+                        for seg in segments {
+                            let w = match seg {
+                                BitsSegment::Concrete(bv) => bv.len(),
+                                BitsSegment::Symbolic(sym) => {
+                                    match exp_width(&Exp::Var(*sym), &self.defs, &self.sym_lengths, 0) {
+                                        Some(w) if w > 0 => w,
+                                        _ => {
+                                            return Err(ConcreteEvalResult::Unsupported(
+                                                "unknown_guarded_mixedbits_sym_width",
+                                            ));
+                                        }
+                                    }
+                                }
+                            };
+                            total_w += w;
+                            seg_widths.push(w);
+                        }
+                        if total_w > *width {
+                            return Ok(false);
+                        }
+                        let mut shift = total_w;
+                        for (seg, seg_w) in segments.iter().zip(seg_widths.into_iter()) {
+                            if seg_w == 0 || seg_w > shift {
+                                return Ok(false);
+                            }
+                            shift -= seg_w;
+                            let slice = if shift >= 64 { 0 } else { (*value >> shift) & mask_u64(seg_w) };
+                            match seg {
+                                BitsSegment::Concrete(bv) => {
+                                    if (bv.lower_u64() & mask_u64(seg_w)) != slice {
+                                        return Ok(false);
+                                    }
+                                }
+                                BitsSegment::Symbolic(sym) => {
+                                    let bound = bits64(slice, seg_w);
+                                    if self.defs.contains_key(sym) {
+                                        derived_pre_checks.push((*sym, bound));
+                                    } else if let Some(existing) = evaluator.env.get(sym) {
+                                        if concrete_eq(existing, &bound) != Some(true) {
+                                            return Ok(false);
+                                        }
+                                    } else {
+                                        evaluator.bind(*sym, bound);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => return Err(ConcreteEvalResult::Unsupported("unsupported_guarded_prestate_branch")),
+                }
+            }
+            *pending = next_pending;
+            if progressed {
+                self.propagate_free_equalities(evaluator, mem_read_syms);
+            } else {
+                break;
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// 离线具体路径评估引擎（共享于全部待打标 ELF；无歧义唯一接纳，支持流式逐行消费）。
@@ -2659,6 +2990,7 @@ fn stream_spike_and_evaluate<B: BV>(
 ) -> Result<Vec<DagClassKey>, String> {
     let mut cmd = Command::new(&config.spike_bin);
     cmd.arg(format!("--isa={}", config.spike_isa))
+        .arg("-l")
         .arg("--log-commits")
         .arg(elf_path)
         .stdout(Stdio::null())
@@ -2675,6 +3007,11 @@ fn stream_spike_and_evaluate<B: BV>(
     let mut read_error: Option<String> = None;
 
     let mut process_line = |line: &str, step_count: &mut usize| {
+        if is_spike_exception_line(line) {
+            rolling.invalidate_trap_affected_csrs();
+            diag.trap_events += 1;
+            return;
+        }
         if let Some(parsed) = parse_spike_commit_line(line) {
             diag.unparsed_spike_commits += parsed.unparsed_commits;
             let prestate = rolling.prestate_for_line(&parsed);
@@ -4318,6 +4655,99 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 memory: &empty_mem,
             }),
             Ok(Some(DagClassKey::new("MIXED_DEF", 6, "")))
+        );
+    }
+
+    #[test]
+    fn r18_fixes_trap_csr_invalidation_guarded_free_sym_mstatush_and_narrow_select() {
+        // 1. P1 #1: Spike 异常入口行识别与受影响 CSR 失效。
+        assert!(is_spike_exception_line("core   0: exception trap_machine_ecall, epc 0x0000000080000004"));
+        assert!(!is_spike_exception_line("core   0: 3 0x0000000080000004 (0x00000073)"));
+        let mut rolling = SpikeRollingState::new(64, BTreeMap::new());
+        rolling.apply_commits(&[SpikeCommit::Csr("mstatus".into(), 0x8), SpikeCommit::Csr("fcsr".into(), 0x20)]);
+        assert_eq!(rolling.csrs.get("mstatus"), Some(&0x8));
+        rolling.invalidate_trap_affected_csrs();
+        assert!(!rolling.csrs.contains_key("mstatus"));
+        assert!(!rolling.partial_csrs.contains_key("mstatus"));
+        assert_eq!(rolling.csrs.get("fcsr"), Some(&0x20));
+
+        // 2. P2 #4: RV32 mstatus / mstatush 按高低半部累计，合并为 64 位 Sail mstatus。
+        let mut rv32 = SpikeRollingState::new(32, BTreeMap::new());
+        rv32.apply_commits(&[SpikeCommit::Csr("mstatus".into(), 0)]);
+        assert!(!rv32.csrs.contains_key("mstatus"));
+        assert_eq!(rv32.partial_csrs.get("mstatus"), Some(&(0x0000_0000_ffff_ffff, 0)));
+        rv32.apply_commits(&[SpikeCommit::Csr("mstatush".into(), 0x200)]);
+        assert!(!rv32.partial_csrs.contains_key("mstatus"));
+        assert_eq!(rv32.csrs.get("mstatus"), Some(&(0x200u64 << 32)));
+        let line = SpikeCommitLine {
+            privilege: 3,
+            pc: 0x8000_0000,
+            encoding: 0x0000_0013,
+            width: 32,
+            commits: Vec::new(),
+            unparsed_commits: 0,
+        };
+        let pre = rv32.prestate_for_line(&line);
+        assert_eq!(pre.registers.get("mstatus"), Some(&ConcreteInputVal::Bits { value: 0x200u64 << 32, width: 64 }));
+
+        // 3. P2 #5: Extract(7, 0, Select(mem, idx)) 仅要求被提取字节存在，不要求同字其余 7 字节存在。
+        let mem_arr = Sym::from_u32(900);
+        let mem_idx = bits64(0x8000_1000 / 8, 64);
+        let mut mem = BTreeMap::new();
+        mem.insert(0x8000_1000, 0xaa);
+        let defs = HashMap::new();
+        let arr_bits = HashMap::from([(mem_arr, 64u32)]);
+        let mut eval = ConcreteEvaluator::with_memory(&defs, HashMap::new(), &mem, &arr_bits);
+        let extract_low =
+            Exp::Extract(7, 0, Box::new(Exp::Select(Box::new(Exp::Var(mem_arr)), Box::new(mem_idx.clone()))));
+        assert_eq!(eval.eval_exp(&extract_low), ConcreteEvalResult::Value(bits64(0xaa, 8)));
+        // 缺失的相邻字节（bit 15..8）仍必须返回 Unbound，绝不猜值。
+        let extract_missing =
+            Exp::Extract(15, 8, Box::new(Exp::Select(Box::new(Exp::Var(mem_arr)), Box::new(mem_idx))));
+        assert_eq!(eval.eval_exp(&extract_missing), ConcreteEvalResult::Unbound(mem_arr));
+
+        // 4. P2 #2: Val::Guarded 选中分支中的自由符号必须绑定并可供后续断言/守卫使用。
+        use isla_lib::executor::samples::SamplePath;
+        use isla_lib::smt::smtlib::Ty;
+        use isla_lib::smt::{checkpoint, Config, Context, Solver};
+        let context = Context::new(Config::new());
+        let loc = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&context);
+        let g_sym = solver.define_const(Exp::Bool(true), loc);
+        let s_sym = solver.declare_const(Ty::BitVec(64), loc);
+        solver.assert_eq(Exp::Var(s_sym), bits64(5, 64));
+        let res_guarded = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "GUARDED_FREE".into(),
+            signature: 42,
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0050_0093, 32))),
+                    ("x1".into(), Val::Guarded(g_sym, Box::new((Val::Symbolic(s_sym), Val::Poison)))),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let compiled = CompiledResidentPath::from_resident(&res_guarded, None, true);
+        let empty_mem = BTreeMap::new();
+        assert_eq!(
+            compiled.evaluate_step(&ConcreteStepInput {
+                encoding: 0x0050_0093,
+                width: 32,
+                registers: BTreeMap::from([("x1".into(), ConcreteInputVal::Bits { value: 5, width: 64 })]),
+                relocatable_regs: BTreeSet::new(),
+                memory: &empty_mem,
+            }),
+            Ok(Some(DagClassKey::new("GUARDED_FREE", 42, "")))
         );
     }
 }
