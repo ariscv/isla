@@ -228,6 +228,11 @@ pub struct Sample {
     pub checks: ExpectedStateChecks,
     /// 与 isa-state 同源的展示值，检查使用上面的保类型值。
     pub isa_state: BTreeMap<String, String>,
+    /// 按起始地址记录已知的初始标签。未提供的标签不能推定为零。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pre_tags: BTreeMap<u64, bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_tags: BTreeMap<u64, bool>,
     pub pre_memory: Vec<MemoryCell>,
     pub post_memory: Vec<MemoryCell>,
     pub result: Value,
@@ -621,6 +626,8 @@ impl<B: BV> SamplePath<B> {
             post_registers,
             checks,
             isa_state: BTreeMap::new(),
+            pre_tags: Default::default(),
+            post_tags: Default::default(),
             pre_memory: cells(pre),
             post_memory: cells(post),
             result,
@@ -784,6 +791,22 @@ impl<B: BV> SamplePath<B> {
             },
             guards.different,
         ))
+    }
+
+    /// 原地认证的类型化入口，沿用当前求解器与具体化回调。
+    #[allow(unused_variables)]
+    pub fn certify_materialized_typed(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        sample: Sample,
+        guard_vector: String,
+        records: &[super::RegionMergeRecord<B>],
+        signature: u64,
+        facts: &fast::FastFacts,
+        consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+    ) -> CertifyResult<JudgedSample> {
+        todo!("Phase 1 implementation")
     }
 
     /// 对已在当前路径 `solver` 上具体化完成的样本直接做原地认证（零 checkpoint 重放、零兄弟路径扫描）。
@@ -1117,6 +1140,8 @@ impl<B: BV> SamplePath<B> {
             post_registers,
             checks,
             isa_state: BTreeMap::new(),
+            pre_tags: Default::default(),
+            post_tags: Default::default(),
             pre_memory: cells(pre),
             post_memory: cells(post),
             result,
@@ -1125,6 +1150,38 @@ impl<B: BV> SamplePath<B> {
         })
     }
 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum JudgeReject {
+    NonUniquePostState,
+    UninstallableLayout,
+    AmbiguousCrossPath,
+    PostStateMismatch,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum UnknownReason {
+    Relocation,
+    IncompleteCoverage,
+    AddressConflict,
+    StateConflict,
+    MissingInput,
+    SoftTimeout,
+}
+
+pub enum CertifyOutcome<T> {
+    Accepted(T),
+    Rejected(JudgeReject),
+    Unknown(UnknownReason),
+}
+
+#[derive(Debug)]
+pub enum CertifyFatal {
+    Stopped,
+    Internal(ExecError),
+}
+
+pub type CertifyResult<T> = Result<CertifyOutcome<T>, CertifyFatal>;
 
 /// 每个（输入样本，接纳路径）一行；类号由使用方按规范守卫向量反查。
 #[derive(Serialize)]
@@ -2297,6 +2354,8 @@ mod tests {
                 post_registers: BTreeMap::new(),
                 checks: Default::default(),
                 isa_state: BTreeMap::new(),
+                pre_tags: Default::default(),
+                post_tags: Default::default(),
                 pre_memory: vec![
                     MemoryCell { address: 0x1000, value: Some(0x11), bytes: 1 },
                     MemoryCell { address: 0x2000, value: Some(0x22), bytes: 1 },
@@ -2358,6 +2417,8 @@ mod tests {
                 post_registers: BTreeMap::new(),
                 checks: Default::default(),
                 isa_state: BTreeMap::new(),
+                pre_tags: Default::default(),
+                post_tags: Default::default(),
                 pre_memory: Vec::new(),
                 post_memory: Vec::new(),
                 result: json!({"bool": true}),

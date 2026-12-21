@@ -323,7 +323,7 @@ impl Directory {
 }
 
 /// 已认证前态的轻量键。样本编号、类号和可重新判定的后态不参与去重。
-pub(super) fn input_key(sample: &Sample) -> u128 {
+pub fn input_key(sample: &Sample) -> u128 {
     input_key_on_path(sample, sample.path_signature)
 }
 

@@ -501,6 +501,8 @@ mod tests {
                     post_registers: BTreeMap::new(),
                     checks: Default::default(),
                     isa_state: BTreeMap::new(),
+                    pre_tags: Default::default(),
+                    post_tags: Default::default(),
                     pre_memory: vec![],
                     post_memory: vec![],
                     result: json!({"unit":true}),
@@ -546,6 +548,8 @@ mod tests {
             post_registers: BTreeMap::new(),
             checks: Default::default(),
             isa_state: BTreeMap::new(),
+            pre_tags: Default::default(),
+            post_tags: Default::default(),
             pre_memory: Vec::new(),
             post_memory: Vec::new(),
             result: json!({"unit":true}),
@@ -609,6 +613,8 @@ mod tests {
                     )]),
                     checks: Default::default(),
                     isa_state: BTreeMap::from([("display".into(), format!("解{solution}"))]),
+                    pre_tags: Default::default(),
+                    post_tags: Default::default(),
                     pre_memory: vec![MemoryCell { address: 10, value: None, bytes: 1 }],
                     post_memory: (0..=solution)
                         .map(|offset| MemoryCell { address: 10 + offset, value: Some(offset as u8), bytes: 1 })

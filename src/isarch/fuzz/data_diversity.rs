@@ -575,6 +575,8 @@ mod tests {
             post_registers: BTreeMap::from([("r2".into(), bv(post_x2, 64))]),
             checks: Default::default(),
             isa_state: BTreeMap::new(),
+            pre_tags: Default::default(),
+            post_tags: Default::default(),
             pre_memory: Vec::new(),
             post_memory: Vec::new(),
             result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
