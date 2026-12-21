@@ -3,6 +3,8 @@
 mod fixture;
 #[path = "backward_p1/memory.rs"]
 mod memory;
+#[path = "backward_p1/position.rs"]
+mod position;
 #[path = "backward_p1/prepend.rs"]
 mod prepend;
 #[path = "backward_p1/search.rs"]
