@@ -80,7 +80,23 @@ fn snapshot(root: &Path) -> BTreeMap<&'static str, Vec<u8>> {
 
 fn reject_unchanged(root: &Path) {
     let before = snapshot(root);
-    assert!(std::panic::catch_unwind(|| recover_history(root)).is_err());
+    let err = std::panic::catch_unwind(|| recover_history(root)).expect_err("损坏日志必须被明确完整性错误拒绝");
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.contains("摘要")
+            || msg.contains("损坏")
+            || msg.contains("校验")
+            || msg.contains("不匹配")
+            || msg.contains("截断")
+            || msg.contains("超过")
+            || msg.contains("行尾")
+            || msg.contains("提交"),
+        "完整性拒绝必须包含明确诊断消息，实际 panic: {msg:?}"
+    );
     assert_eq!(snapshot(root), before);
 }
 

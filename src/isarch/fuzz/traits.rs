@@ -38,17 +38,17 @@ impl ReplayScheduler {
     }
 }
 impl ReplayScheduler {
-    pub fn round_robin(classes: usize) -> Self {
+    pub(super) fn round_robin(classes: usize) -> Self {
         Self { position: 0, total: usize::MAX, classes: Some(classes) }
     }
 
-    pub fn advance_round_robin(&mut self, class: usize) {
+    pub(super) fn advance_round_robin(&mut self, class: usize) {
         let classes = self.classes.expect("需要轮询调度");
         assert!(classes > 0, "轮询调度推进时类数必须大于零");
         self.position = (class + 1) % classes;
     }
 
-    pub fn grow_round_robin(&mut self, total_classes: usize) {
+    pub(super) fn grow_round_robin(&mut self, total_classes: usize) {
         if let Some(classes) = &mut self.classes {
             assert!(total_classes >= *classes);
             *classes = total_classes;

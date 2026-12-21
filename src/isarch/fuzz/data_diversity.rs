@@ -608,8 +608,12 @@ mod tests {
         assert!(tracker.is_novel(&obs1));
         let (strict1, gain1) = tracker.record_observation(&obs1);
         // pre r1=3 (ieee_subnormal) + pre r2=0 (zero) + post r2=5 (bitmap + ieee_subnormal + trans) + joint fp = 6
-        assert_eq!(strict1[UarchSubspace::ExuArithFpVec as usize], 6);
-        assert_eq!(gain1[UarchSubspace::ExuArithFpVec as usize], 3.5);
+        let mut expected_strict1 = [0usize; CORE_SUBSPACE_COUNT];
+        let mut expected_gain1 = [0.0f64; CORE_SUBSPACE_COUNT];
+        expected_strict1[UarchSubspace::ExuArithFpVec as usize] = 6;
+        expected_gain1[UarchSubspace::ExuArithFpVec as usize] = 3.5;
+        assert_eq!(strict1, expected_strict1);
+        assert_eq!(gain1, expected_gain1);
 
         // Exact duplicate yields 0 novelty
         assert!(!tracker.is_novel(&obs1));
@@ -623,16 +627,20 @@ mod tests {
         let obs2 = DataObservation::from_sample(&s2);
         assert!(tracker.is_novel(&obs2));
         let (strict2, gain2) = tracker.record_observation(&obs2);
-        assert_eq!(strict2[UarchSubspace::ExuArithFpVec as usize], 6);
-        assert_eq!(gain2[UarchSubspace::ExuArithFpVec as usize], 3.5);
+        assert_eq!(strict2, expected_strict1);
+        assert_eq!(gain2, expected_gain1);
 
-        // Memory write fingerprint adds LSU subspace novelty
+        // Memory write fingerprint adds LSU subspace novelty (and leaves all other subspaces strictly 0)
         let mut s3 = s2.clone();
         s3.post_memory.push(MemoryCell { address: 0x8000_0000, bytes: 1, value: Some(0xff) });
         let obs3 = DataObservation::from_sample(&s3);
         let (strict3, gain3) = tracker.record_observation(&obs3);
-        assert_eq!(strict3[UarchSubspace::LsuMemQueue as usize], 2);
-        assert_eq!(gain3[UarchSubspace::LsuMemQueue as usize], 1.75);
+        let mut expected_strict3 = [0usize; CORE_SUBSPACE_COUNT];
+        let mut expected_gain3 = [0.0f64; CORE_SUBSPACE_COUNT];
+        expected_strict3[UarchSubspace::LsuMemQueue as usize] = 2;
+        expected_gain3[UarchSubspace::LsuMemQueue as usize] = 1.75;
+        assert_eq!(strict3, expected_strict3);
+        assert_eq!(gain3, expected_gain3);
     }
 
     #[test]

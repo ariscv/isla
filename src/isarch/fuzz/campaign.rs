@@ -36,7 +36,7 @@ mod output;
 mod timing;
 #[cfg(test)]
 use super::Executor;
-pub use output::{recover_history, FeedbackRecord, Journal, PointTable};
+pub(super) use output::recover_history;
 use output::CampaignOutput;
 use timing::Stage;
 
@@ -96,9 +96,9 @@ pub(super) fn certify_rematerialized_on_path<'a, 'ctx, 'ir, B: BV>(
 
 /// 任何类（含初始冷门类与动态新类）享受紧凑 `overdue` 保底窗口的最大探底次数。
 /// 完成前 2 次探底后自动退回常规低频窗口 `2 * counts.len()`，防止零增益冷类在长跑中反复插队抢占热点预算。
-pub const MIN_PROBE_COUNT: usize = 2;
+const MIN_PROBE_COUNT: usize = 2;
 
-pub struct FeedbackScheduler {
+pub(super) struct FeedbackScheduler {
     initial_len: usize,
     counts: Vec<usize>,
     scores: Vec<f64>,
@@ -107,7 +107,7 @@ pub struct FeedbackScheduler {
     cached_order: Vec<usize>,
 }
 impl FeedbackScheduler {
-    pub fn new(scores: Vec<f64>) -> Self {
+    pub(super) fn new(scores: Vec<f64>) -> Self {
         assert!(scores.iter().all(|s| s.is_finite() && *s > 0.0));
         let len = scores.len();
         let mut sched = Self {
@@ -125,12 +125,12 @@ impl FeedbackScheduler {
     /// 锚定初始类数的紧凑探底保底窗口，仅用于尚未完成 `MIN_PROBE_COUNT` 次探底的类，
     /// 防止动态 `grow()` 将类数撑大后稀释冷门类的首次探底触发。
     #[inline]
-    pub fn initial_overdue_window(&self) -> usize {
+    pub(super) fn initial_overdue_window(&self) -> usize {
         (2 * self.initial_len).max(64).min(2 * self.counts.len().max(1))
     }
 
     #[inline]
-    pub fn overdue_threshold(&self, class: usize) -> usize {
+    fn overdue_threshold(&self, class: usize) -> usize {
         if self.counts[class] < MIN_PROBE_COUNT {
             self.initial_overdue_window()
         } else {
@@ -139,23 +139,20 @@ impl FeedbackScheduler {
     }
 
     #[inline]
-    pub fn is_overdue(&self, class: usize) -> bool {
+    fn is_overdue(&self, class: usize) -> bool {
         self.position.saturating_sub(self.last_served[class]) >= self.overdue_threshold(class)
     }
 
+    #[cfg(test)]
     #[inline]
-    pub fn count(&self, class: usize) -> usize {
+    fn count(&self, class: usize) -> usize {
         self.counts[class]
     }
 
+    #[cfg(test)]
     #[inline]
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.counts.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.counts.is_empty()
     }
 
     #[inline]
@@ -191,14 +188,14 @@ impl FeedbackScheduler {
         self.cached_order.insert(insert_at, class);
     }
 
-    pub fn set_scores(&mut self, scores: Vec<f64>) {
+    pub(super) fn set_scores(&mut self, scores: Vec<f64>) {
         assert_eq!(scores.len(), self.scores.len());
         assert!(scores.iter().all(|s| s.is_finite() && *s > 0.0));
         self.scores = scores;
         self.resort();
     }
 
-    pub fn set_score(&mut self, class: usize, score: f64) {
+    fn set_score(&mut self, class: usize, score: f64) {
         assert!(score.is_finite() && score > 0.0);
         if (self.scores[class] - score).abs() == 0.0 {
             return;
@@ -207,7 +204,7 @@ impl FeedbackScheduler {
         self.reposition(class);
     }
 
-    pub fn order_slice(&self) -> &[usize] {
+    pub(super) fn order_slice(&self) -> &[usize] {
         &self.cached_order
     }
 
@@ -216,7 +213,7 @@ impl FeedbackScheduler {
         self.cached_order.clone()
     }
 
-    pub fn scheduled(&mut self, class: usize) {
+    pub(super) fn scheduled(&mut self, class: usize) {
         self.position += 1;
         self.counts[class] += 1;
         self.last_served[class] = self.position;
@@ -249,7 +246,7 @@ impl FeedbackScheduler {
         self.reposition(class);
     }
 
-    pub fn grow(&mut self, initial_score: f64) {
+    pub(super) fn grow(&mut self, initial_score: f64) {
         assert!(initial_score.is_finite() && initial_score > 0.0);
         let new_idx = self.counts.len();
         self.counts.push(0);
@@ -261,15 +258,15 @@ impl FeedbackScheduler {
     }
 }
 
-pub const COMBINED_FEEDBACK_MULT_MIN: f64 = 0.25;
-pub const COMBINED_FEEDBACK_MULT_MAX: f64 = 32.0;
+const COMBINED_FEEDBACK_MULT_MIN: f64 = 0.25;
+const COMBINED_FEEDBACK_MULT_MAX: f64 = 32.0;
 
-/// 向量反馈模式下的统一三要素类得分与停滞衰减计算（供 `Schedule::compute_class_score` 与外部行为测试共用）：
+/// 向量反馈模式下的统一三要素类得分与停滞衰减计算：
 /// 1. 单一动态反馈：`vec_mult * decay`（per-class 能量对数增益 × 停滞衰减）
 /// 2. 轻量拓扑引导：`dag_boost`（DAG 稀有度/邻近度引导）
 /// 3. 静态语义先验：`prior_boost`（模型无关 7 级先验权重，不再叠加滑窗动态乘子与重复 `flush_boost`）
 /// 返回 `(final_score, decay)`。
-pub fn compute_vector_feedback_score(
+fn compute_vector_feedback_score(
     base_score: f64,
     scheduled_count: usize,
     completed_rounds: usize,
@@ -524,7 +521,7 @@ fn neighbors_in_targets(
 }
 
 #[cfg(test)]
-pub fn neighbors(parent: &ClassIdentity, classes: &[ClassIdentity], hits: &[usize]) -> Vec<usize> {
+pub(super) fn neighbors(parent: &ClassIdentity, classes: &[ClassIdentity], hits: &[usize]) -> Vec<usize> {
     let targets: Vec<usize> =
         classes.iter().enumerate().filter_map(|(i, key)| (key.path_key() == parent.path_key()).then_some(i)).collect();
     neighbors_in_targets(parent, &targets, classes, hits)
@@ -539,16 +536,16 @@ fn targets_by_path(classes: &[ClassIdentity]) -> BTreeMap<(&str, u64), Vec<usize
     targets
 }
 
-pub struct RoundProgress {
-    pub active: Vec<bool>,
-    pub in_flight: Vec<usize>,
-    pub served: Vec<bool>,
-    pub completed: usize,
-    pub needs_refresh: bool,
+struct RoundProgress {
+    active: Vec<bool>,
+    in_flight: Vec<usize>,
+    served: Vec<bool>,
+    completed: usize,
+    needs_refresh: bool,
 }
 
 impl RoundProgress {
-    pub fn new(classes: usize) -> Self {
+    fn new(classes: usize) -> Self {
         Self {
             active: vec![true; classes],
             in_flight: vec![0; classes],
@@ -558,12 +555,12 @@ impl RoundProgress {
         }
     }
 
-    pub fn complete(&mut self, class: usize) {
+    fn complete(&mut self, class: usize) {
         self.served[class] = true;
         self.advance();
     }
 
-    pub fn advance(&mut self) {
+    fn advance(&mut self) {
         if self.served.iter().any(|served| *served)
             && self
                 .served
@@ -577,22 +574,22 @@ impl RoundProgress {
     }
 }
 
-pub struct StopProgress {
-    pub completed: usize,
-    pub bugs: usize,
-    pub stalled: usize,
-    pub consecutive_invalid: usize,
-    pub last_progress: Instant,
+struct StopProgress {
+    completed: usize,
+    bugs: usize,
+    stalled: usize,
+    consecutive_invalid: usize,
+    last_progress: Instant,
 }
 
 impl StopProgress {
-    pub fn new(now: Instant) -> Self {
+    fn new(now: Instant) -> Self {
         Self { completed: 0, bugs: 0, stalled: 0, consecutive_invalid: 0, last_progress: now }
     }
-    pub fn invalid_attempt(&mut self) {
+    fn invalid_attempt(&mut self) {
         self.consecutive_invalid += 1;
     }
-    pub fn record(&mut self, covered: bool, bug: bool, now: Instant) {
+    fn record(&mut self, covered: bool, bug: bool, now: Instant) {
         self.consecutive_invalid = 0;
         self.completed += 1;
         self.bugs += usize::from(bug);
@@ -603,7 +600,7 @@ impl StopProgress {
             self.stalled += 1;
         }
     }
-    pub fn reason(
+    fn reason(
         &self,
         max_rounds: Option<usize>,
         stop_on_bugs: Option<usize>,

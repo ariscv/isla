@@ -803,5 +803,51 @@ fn fcov_data_mode_awards_cycle_delta_stall_novelty_without_verilator_cov() {
     // Observation 3: duplicate stall tier yields exact 0 novelty and 0.0 energy.
     let o3 = state.record_observation_with_data(Some(&feat), Some(&d_obs), None, None, Some(&perf_stalled));
     assert_eq!(o3.admission_novelty, 0);
+    assert_eq!(o3.strict_subspace_novelty, [0; CORE_SUBSPACE_COUNT]);
+    assert_eq!(o3.vector_gain, [0.0; CORE_SUBSPACE_COUNT]);
     assert_eq!(o3.weighted_energy, 0.0);
+}
+
+#[test]
+fn vector_uarch_exact_full_gain_vector_uncore_zero_and_repeat_reward() {
+    let sel = FeedbackSelection::All;
+    let mut state = FeedbackState::with_mode(&sel, FeedbackMode::VectorUarch);
+
+    // 1. 纯 uncore / 噪声覆盖点必须返回全零向量与零能量。
+    let noise_cov = BTreeMap::from([
+        ("TOP.soc.uncore.plic.irq0".into(), 5u64),
+        ("TOP.soc.debug.jtag_dtm.state".into(), 3u64),
+    ]);
+    let o_noise = state.record_observation_with_data(None, None, None, Some(&noise_cov), None);
+    assert_eq!(o_noise.strict_subspace_novelty, [0; CORE_SUBSPACE_COUNT]);
+    assert_eq!(o_noise.vector_gain, [0.0; CORE_SUBSPACE_COUNT]);
+    assert_eq!(o_noise.weighted_energy, 0.0);
+    assert_eq!(o_noise.admission_novelty, 0);
+
+    // 2. 精确核对单子空间（LsuMemQueue）首次发现与重复（桶提升）的完整增益向量，确保不串扰其他子空间。
+    let lsu_cov_1 = BTreeMap::from([("TOP.core.memBlock.lsq.loadQueue.enq".into(), 1u64)]);
+    let o_first = state.record_observation_with_data(None, None, None, Some(&lsu_cov_1), None);
+    let mut exp_strict = [0usize; CORE_SUBSPACE_COUNT];
+    let mut exp_gain = [0.0f64; CORE_SUBSPACE_COUNT];
+    exp_strict[UarchSubspace::LsuMemQueue as usize] = 1;
+    exp_gain[UarchSubspace::LsuMemQueue as usize] = 1.0;
+    assert_eq!(o_first.strict_subspace_novelty, exp_strict);
+    assert_eq!(o_first.vector_gain, exp_gain);
+    assert_eq!(o_first.admission_novelty, 1);
+
+    // 同一点计数不变 -> 全零
+    let o_dup = state.record_observation_with_data(None, None, None, Some(&lsu_cov_1), None);
+    assert_eq!(o_dup.strict_subspace_novelty, [0; CORE_SUBSPACE_COUNT]);
+    assert_eq!(o_dup.vector_gain, [0.0; CORE_SUBSPACE_COUNT]);
+    assert_eq!(o_dup.admission_novelty, 0);
+
+    // 另一独立子空间（MmuPtwPmp）只点亮 MmuPtwPmp，不影响 LsuMemQueue
+    let mmu_cov = BTreeMap::from([("TOP.core.memBlock.ptw.tlb_miss".into(), 1u64)]);
+    let o_mmu = state.record_observation_with_data(None, None, None, Some(&mmu_cov), None);
+    let mut exp_mmu_strict = [0usize; CORE_SUBSPACE_COUNT];
+    let mut exp_mmu_gain = [0.0f64; CORE_SUBSPACE_COUNT];
+    exp_mmu_strict[UarchSubspace::MmuPtwPmp as usize] = 1;
+    exp_mmu_gain[UarchSubspace::MmuPtwPmp as usize] = 1.0;
+    assert_eq!(o_mmu.strict_subspace_novelty, exp_mmu_strict);
+    assert_eq!(o_mmu.vector_gain, exp_mmu_gain);
 }
