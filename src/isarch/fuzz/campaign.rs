@@ -21,7 +21,7 @@ use isla_lib::{
     error::{ExecError, SmtError},
     executor::{
         program_control,
-        samples::{fast::FastFacts, mutation::ExhaustionReason, Sample},
+        samples::{fast::FastFacts, mutation::ExhaustionReason, CertifyFatal, CertifyOutcome, Sample},
     },
     ir::SharedState,
     log,
@@ -64,7 +64,6 @@ pub(super) fn certify_rematerialized_on_path<'a, 'ctx, 'ir, B: BV>(
         return RematerializeCertifyOutcome::Unknown;
     }
     // 与 prove_chain / solve_next_step 一致：以重求解后的 $encoding 为准，去掉 $instruction 由 judge 重新物化。
-    use isla_lib::executor::samples::CertifyOutcome;
     let mut judge_input = super::classifier::installed_input(candidate, mutators.isa.or_else(|| target.sample_isa()));
     judge_input.pre_registers.remove("$instruction");
     let query = mutators.with_path_solver(resident, facts, context, shared, target, |solver| {
@@ -405,6 +404,14 @@ impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
         super::shadow::ShadowSynthesizeOutcome,
     > {
         assert!(parent.sample.shadow.is_none() && parent.guard_unique && parent.post_unique);
+        if let Some(error) = &self.facts_error {
+            return Err(match CertifyOutcome::<()>::from_error(error.clone()) {
+                Err(CertifyFatal::Stopped) => ShadowSynthesizeOutcome::Cancelled,
+                Err(error) => ShadowSynthesizeOutcome::SolverError(format!("{error:?}")),
+                Ok(CertifyOutcome::Unknown(_)) => ShadowSynthesizeOutcome::Unknown,
+                _ => unreachable!(),
+            });
+        }
         let outcome = self.catalog.synthesize_chained_sequence(
             &parent.sample,
             0,
@@ -422,7 +429,6 @@ impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
         };
         candidate.shadow = Some(spec);
         use super::shadow::ShadowSynthesizeOutcome;
-        use isla_lib::executor::samples::{CertifyFatal, CertifyOutcome};
         match self.certify_with_steps(&candidate, super::Classification::Certified) {
             Ok(CertifyOutcome::Accepted(row)) => Ok(row),
             Ok(CertifyOutcome::Rejected(_)) => Err(ShadowSynthesizeOutcome::NoCandidate),
@@ -871,7 +877,7 @@ impl Schedule {
             lazy_retry_enqueued: BTreeSet::new(),
             lazy_in_flight: 0,
             lazy_retry_in_flight: 0,
-            lazy_round_progressed: true,
+            lazy_round_progressed: false,
             path_priors: Vec::new(),
             class_priors: vec![SemanticPriorClass::PlainAlu; classes],
             prior_tracker: SemanticPriorTracker::new(false),
@@ -1695,9 +1701,8 @@ fn certify_candidate<B: BV>(
     shared: &SharedState<B>,
     target: &dyn Target<B>,
     replay: Option<&dyn crate::isarch::isa::Isa>,
-) -> Result<Option<(Value, Sample)>, ExecError> {
+) -> Result<CertifyOutcome<(Value, Sample)>, ExecError> {
     use super::classifier::{certify_input, Classification};
-    use isla_lib::executor::samples::{CertifyFatal, CertifyOutcome};
     record["actual_certified"] = json!(false);
     match certify_input(
         sample,
@@ -1711,11 +1716,10 @@ fn certify_candidate<B: BV>(
         None,
         |row, _, value| (value, row.sample),
     ) {
-        Ok(CertifyOutcome::Accepted(proof)) => {
-            record["actual_certified"] = json!(true);
-            Ok(Some(proof))
+        Ok(outcome) => {
+            record["actual_certified"] = json!(matches!(outcome, CertifyOutcome::Accepted(_)));
+            Ok(outcome)
         }
-        Ok(CertifyOutcome::Rejected(_) | CertifyOutcome::Unknown(_)) => Ok(None),
         Err(CertifyFatal::Stopped) => Err(ExecError::ProgramStopped),
         Err(CertifyFatal::Internal(error)) => Err(error),
         Err(CertifyFatal::InvalidCorpus(_)) => unreachable!("内部候选不导入语料"),
@@ -3221,7 +3225,6 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 #[cfg(feature = "fuzz-shadow")]
                                 if prepend {
                                     use super::backward::BackwardChainOutcome::*;
-                                    use isla_lib::executor::samples::CertifyFatal;
                                     let clause = leading_clauses[job.rng.next_u64() as usize % leading_clauses.len()];
                                     preparation.chain_metrics.attempts += 1;
                                     let outcome = isla_lib::smt::with_interruptible_timeout(smt_timeout, || {
@@ -3363,10 +3366,9 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 };
                                 candidate.shadow = Some(spec.clone());
                                 // 前向生成的局部见证必须在包含空子句的完整目录上重验。
-                                let proof = if matches!(slots, ShadowAttempt::Chained) {
+                                let expected_guard = if matches!(slots, ShadowAttempt::Chained) {
                                     #[cfg(feature = "fuzz-shadow")]
                                     {
-                                        use isla_lib::executor::samples::{CertifyFatal, CertifyOutcome};
                                         let result = isla_lib::smt::with_interruptible_timeout(smt_timeout, || {
                                             super::shadow::prove_chain_with_steps_and_context(
                                                 &candidate,
@@ -3450,32 +3452,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     preparation.certify.record(started.elapsed());
                                     match certified {
                                         RematerializeCertifyOutcome::Certified(witness, sample) => {
-                                            let checked = certify_candidate(
-                                                &sample,
-                                                &mut job.record,
-                                                view,
-                                                &mut context,
-                                                shared,
-                                                target,
-                                                replay_isa,
-                                            );
-                                            let Some(proof) = until_program_stop(checked, "重求解候选竞争认证失败")
-                                            else {
-                                                synth_cancelled = true;
-                                                break;
-                                            };
-                                            let Some((row, actual)) = proof else {
-                                                preparation.chain_certify_rejected += 1;
-                                                continue;
-                                            };
-                                            if witness["guard_vector"] != row["guard_vector"]
-                                                || actual.path_signature != sample.path_signature
-                                                || actual.clause_id != sample.clause_id
-                                            {
-                                                continue;
-                                            }
-                                            candidate = actual;
-                                            Some(row)
+                                            candidate = sample;
+                                            witness["guard_vector"].as_str().unwrap().to_owned()
                                         }
                                         RematerializeCertifyOutcome::Rejected(reason) => {
                                             preparation.chain_certify_rejected += 1;
@@ -3498,8 +3476,42 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         }
                                     }
                                 } else {
-                                    None
+                                    identity.guard_vector.clone()
                                 };
+                                // 更换阴影窗口后也核对实际安装入口，不能从父本手工拼出证书。
+                                let started = Instant::now();
+                                let checked = certify_candidate(
+                                    &candidate,
+                                    &mut job.record,
+                                    view,
+                                    &mut context,
+                                    shared,
+                                    target,
+                                    replay_isa,
+                                );
+                                preparation.certify.record(started.elapsed());
+                                let Some(proof) = until_program_stop(checked, "阴影候选竞争认证失败") else {
+                                    synth_cancelled = true;
+                                    break;
+                                };
+                                let (mut row, actual) = match proof {
+                                    CertifyOutcome::Accepted(proof) => proof,
+                                    CertifyOutcome::Rejected(_) => {
+                                        preparation.chain_certify_rejected += 1;
+                                        continue;
+                                    }
+                                    CertifyOutcome::Unknown(_) => {
+                                        synth_unknown = true;
+                                        break;
+                                    }
+                                };
+                                if row["guard_vector"] != expected_guard
+                                    || actual.path_signature != identity.path_signature
+                                    || actual.clause_id != identity.clause_id
+                                {
+                                    continue;
+                                }
+                                candidate = actual;
                                 // 只有完整可安装的窗口才参与去重、调度和反馈。
                                 if isa.unwrap().generate_case(&candidate).is_err() {
                                     preparation.shadow_uninstallable += 1;
@@ -3516,29 +3528,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     if !schedule.claim_candidate(&candidate, identity.path_signature) {
                                         continue;
                                     }
-                                    let (actual_identity, row) = if let Some(mut row) = proof {
-                                        let actual_identity =
-                                            bind_class(directory, &options.scenario, &mut candidate, &mut row);
-                                        (actual_identity, row)
-                                    } else {
-                                        let class_id = directory.classes.get(&identity).map(|(id, _)| *id);
-                                        candidate.class_id = class_id;
-                                        let mut row = serde_json::to_value(isla_lib::executor::samples::JudgedSample {
-                                            schema_version: 1,
-                                            sample_id: candidate.sample_id,
-                                            path_signature: identity.path_signature,
-                                            guard_order: Vec::new(),
-                                            guard_vector: identity.guard_vector.clone(),
-                                            guard_assignment: BTreeMap::new(),
-                                            guard_unique: true,
-                                            post_unique: true,
-                                            sample: candidate.clone(),
-                                        })
-                                        .unwrap();
-                                        row["clause_id"] = json!(identity.clause_id);
-                                        super::io::canonical_coordinates(&mut row);
-                                        (identity.clone(), row)
-                                    };
+                                    let actual_identity =
+                                        bind_class(directory, &options.scenario, &mut candidate, &mut row);
                                     ChainSubmission {
                                         identity: actual_identity,
                                         sample: candidate,
@@ -3892,7 +3883,10 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         #[cfg(feature = "fuzz-mab")]
                         let mut chosen_mab_arm: Option<super::mab::MutationArm> = None;
                         let mut shadow_parent = None;
-                        let lazy_candidate = matches!(scheduled, Scheduled::LazyPrestate { .. });
+                        let lazy_retry = match &scheduled {
+                            Scheduled::LazyPrestate { is_retry, .. } => Some(*is_retry),
+                            _ => None,
+                        };
                         let (mut sample, mut record, parent_entry, in_place_judged) = match scheduled {
                             Scheduled::Shadow { .. } => unreachable!("Shadow 分支已提前处理"),
                             Scheduled::LazyPrestate { path_index, sample_id_hint, is_retry } => {
@@ -4002,11 +3996,6 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                             preparation.lazy_prestate.duplicates += 1;
                                             preparation.duplicates += 1;
                                             continue;
-                                        }
-                                        schedule.state.lock().unwrap().lazy_round_progressed = true;
-                                        preparation.lazy_prestate.succeeded += 1;
-                                        if is_retry {
-                                            preparation.lazy_prestate.retry_succeeded += 1;
                                         }
                                         let record = json!({
                                             "sample_id": sample_id_hint,
@@ -4438,7 +4427,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         if schedule.producer_stop.requested() || difftest::cancelled_requested() {
                             break;
                         }
-                        let (mut judged, mut judged_sample, pool_certified) = if lazy_candidate
+                        let (mut judged, mut judged_sample, pool_certified) = if lazy_retry.is_some()
                             || in_place_judged.is_some()
                         {
                             let started = Instant::now();
@@ -4446,7 +4435,22 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 certify_candidate(&sample, &mut record, view, &mut context, shared, target, replay_isa);
                             preparation.certify.record(started.elapsed());
                             let Some(proof) = until_program_stop(result, "候选竞争认证失败") else { break };
-                            let Some((row, typed_sample)) = proof else { continue };
+                            let (row, typed_sample) = match proof {
+                                CertifyOutcome::Accepted(proof) => proof,
+                                CertifyOutcome::Rejected(_) => continue,
+                                CertifyOutcome::Unknown(_) => {
+                                    preparation.deferred_smt += 1;
+                                    continue;
+                                }
+                            };
+                            // 单路径见证遭到竞争拒绝时，本轮没有进展，不再填充相同的懒生成队列。
+                            if let Some(is_retry) = lazy_retry {
+                                schedule.state.lock().unwrap().lazy_round_progressed = true;
+                                preparation.lazy_prestate.succeeded += 1;
+                                if is_retry {
+                                    preparation.lazy_prestate.retry_succeeded += 1;
+                                }
+                            }
                             if let Some(witness) = in_place_judged {
                                 if witness.path_signature != typed_sample.path_signature
                                     || witness.sample.clause_id != typed_sample.clause_id

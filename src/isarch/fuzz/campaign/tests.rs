@@ -667,12 +667,132 @@ fn 默认调度拒绝懒生成和原地变异的双路径见证() {
             let pool =
                 super::super::classifier::ResidentView { paths: &paths[..1], facts: &facts[..1], clauses: &single };
             let proof = certify_candidate(&sample, &mut record, pool, &mut context, &shared, &target, None).unwrap();
-            assert_eq!(proof.is_some(), !filtered);
+            if filtered {
+                assert!(matches!(
+                    proof,
+                    CertifyOutcome::Unknown(isla_lib::executor::samples::UnknownReason::IncompleteCoverage)
+                ));
+            } else {
+                assert!(matches!(proof, CertifyOutcome::Accepted(_)));
+            }
             assert_eq!(record["actual_certified"], !filtered);
         }
         let certified = certify_candidate(&sample, &mut record, view, &mut context, &shared, &target, None).unwrap();
-        assert!(certified.is_none());
+        assert!(matches!(
+            certified,
+            CertifyOutcome::Rejected(isla_lib::executor::samples::JudgeReject::AmbiguousCrossPath)
+        ));
         assert_eq!(record["actual_certified"], false);
+        sample.shadow = Some(isla_lib::executor::samples::ShadowSpec {
+            topology: "independent".into(),
+            fallthrough: vec![vec![0x13, 0, 0, 0]],
+            ..Default::default()
+        });
+        let inherited = certify_candidate(&sample, &mut record, view, &mut context, &shared, &target, None).unwrap();
+        assert!(matches!(
+            inherited,
+            CertifyOutcome::Rejected(isla_lib::executor::samples::JudgeReject::AmbiguousCrossPath)
+        ));
+        assert_eq!(record["actual_certified"], false);
+    }
+}
+
+#[test]
+fn 默认生产者不提交懒生成或原地变异的竞争候选() {
+    use isla_lib::smt::smtlib::{Exp, Ty};
+    if !run_in_program_control_process(concat!(module_path!(), "::默认生产者不提交懒生成或原地变异的竞争候选"))
+    {
+        return;
+    }
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let ctx = Context::new(Config::for_model());
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    for lazy in [true, false] {
+        let root = std::env::temp_dir().join(format!("isla-competition-{nonce}-{lazy}"));
+        std::fs::create_dir(&root).unwrap();
+        let mut options = test_options(&root);
+        options.fuzz_producers = Some(1);
+        options.budget = Some(1);
+        assert!(!options.certify_all);
+        let mut solver = Solver::new(&ctx);
+        let x = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        let path = SamplePath {
+            terminal: Default::default(),
+            pre: BTreeMap::from([("value".into(), Val::Symbolic(x))]),
+            post: Default::default(),
+            result: Val::Symbolic(x),
+            memory: vec![],
+            memory_guards: Default::default(),
+            register_write_guards: Default::default(),
+        };
+        // 原地变异的父本为假，唯一替代值为真，两条路径均接纳。懒生成时两条路径完全相同。
+        let paths = [1, 2].map(|signature| {
+            if !lazy && signature == 2 {
+                solver.assert(Exp::Var(x));
+            }
+            ResidentPath {
+                coverage: crate::isarch::resident::ClauseCoverage::complete(2),
+                clause_id: "C".into(),
+                signature,
+                checkpoint: checkpoint(&mut solver),
+                path: path.clone(),
+                records: Default::default(),
+                pure_definitions: vec![],
+            }
+        });
+        let facts = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
+        let mut corpus = Vec::new();
+        let mut directory = Directory { classes: BTreeMap::new(), entries: BTreeMap::new() };
+        let mut seeds = vec![];
+        if lazy {
+            seeds = super::super::classifier::order_lazy_seed_paths(&paths, None);
+            assert_eq!(seeds, [0, 1]);
+        } else {
+            let mut sample = super::super::tests::example_sample();
+            sample.sample_id = 0;
+            sample.path_signature = 1;
+            sample.clause_id = "C".into();
+            sample.pre_memory.clear();
+            sample.pre_registers = BTreeMap::from([("value".into(), json!({"bool":false}))]);
+            let id = ClassIdentity {
+                scenario_config_id: options.scenario.clone(),
+                clause_id: "C".into(),
+                path_signature: 1,
+                guard_vector: String::new(),
+            };
+            directory.entries.insert(0, id.clone());
+            directory.classes.insert(id, (0, 0));
+            corpus.push(sample);
+        }
+        let timing = run(
+            &options,
+            (None, false),
+            &corpus,
+            &corpus,
+            &directory,
+            &paths,
+            &facts,
+            &shared,
+            &target,
+            &seeds,
+            &mut NoModel,
+            1,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(timing["stop_reason"], "candidates-exhausted");
+        assert_eq!(timing["completed_samples"], 0);
+        assert_eq!(timing["corpus_added"], 0);
+        if lazy {
+            assert_eq!(timing["lazy_prestate"]["attempts"], 2);
+            assert_eq!(timing["lazy_prestate"]["succeeded"], 0);
+        } else {
+            assert_eq!(timing["solver_attempts"], 2);
+        }
+        assert_eq!(lines(&root.join("mutations.jsonl")), Vec::<Value>::new());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
