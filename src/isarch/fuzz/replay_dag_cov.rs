@@ -1173,7 +1173,79 @@ fn exp_width(
     }
 }
 
+/// 递归解包 Sail 单字段 bitfield 包装结构体（如 CSR 的 `struct { bits: bv64 }`），保持模型无关。
+fn unwrap_single_field_struct<B: BV>(mut val: &Val<B>) -> &Val<B> {
+    while let Val::Struct(fields) = val {
+        if fields.len() == 1 {
+            val = fields.values().next().unwrap();
+        } else {
+            break;
+        }
+    }
+    val
+}
+
+/// 绑定后逐位段验证 `$encoding` 确实求值为实际机器码（同时覆盖 `Val::Bits`、`Val::Symbolic` 与 `Val::MixedBits`）。
+fn verify_bound_encoding<B: BV>(
+    enc_val: &Val<B>,
+    encoding: u32,
+    width: u32,
+    defs: &HashMap<Sym, Exp<Sym>>,
+    sym_lengths: &HashMap<Sym, u32>,
+    evaluator: &mut ConcreteEvaluator<'_>,
+) -> Result<bool, ConcreteEvalResult> {
+    match enc_val {
+        Val::Bits(bv) => Ok(bv.len() == width && (bv.lower_u64() as u32 & (mask_u64(width) as u32)) == encoding),
+        Val::Symbolic(enc_sym) => {
+            let expected = bits64(u64::from(encoding), width);
+            match evaluator.eval_sym(*enc_sym) {
+                ConcreteEvalResult::Value(actual) => Ok(concrete_eq(&actual, &expected) == Some(true)),
+                other => Err(other),
+            }
+        }
+        Val::MixedBits(segments) => {
+            let mut shift = width;
+            for seg in segments {
+                let seg_w = match seg {
+                    BitsSegment::Concrete(bv) => bv.len(),
+                    BitsSegment::Symbolic(sym) => sym_lengths
+                        .get(sym)
+                        .copied()
+                        .or_else(|| exp_encoding_mask(&Exp::Var(*sym), defs, sym_lengths, 0).map(|(w, _, _)| w))
+                        .unwrap_or(0),
+                };
+                if seg_w == 0 || seg_w > shift {
+                    return Ok(false);
+                }
+                shift -= seg_w;
+                let expected_slice = (u64::from(encoding) >> shift) & mask_u64(seg_w);
+                match seg {
+                    BitsSegment::Concrete(bv) => {
+                        if (bv.lower_u64() & mask_u64(seg_w)) != expected_slice {
+                            return Ok(false);
+                        }
+                    }
+                    BitsSegment::Symbolic(sym) => {
+                        let expected_exp = bits64(expected_slice, seg_w);
+                        match evaluator.eval_sym(*sym) {
+                            ConcreteEvalResult::Value(actual) => {
+                                if concrete_eq(&actual, &expected_exp) != Some(true) {
+                                    return Ok(false);
+                                }
+                            }
+                            other => return Err(other),
+                        }
+                    }
+                }
+            }
+            Ok(shift == 0)
+        }
+        _ => Err(ConcreteEvalResult::Unsupported("unsupported_encoding_val")),
+    }
+}
+
 /// 预处理后的可零 Z3 具体求值路径索引项（完全模型无关）。
+#[derive(Clone)]
 struct CompiledResidentPath<B: BV> {
     clause_id: String,
     signature: u64,
@@ -1310,21 +1382,21 @@ impl<B: BV> CompiledResidentPath<B> {
 
     /// 用模型无关的具体前态对当前路径求值（零 Z3）：
     /// - 执行错误终态或静态/具体编码或前态不匹配：返回 `Ok(None)`；
-    /// - 路径断言全部为 `true` 且所有激活 live 守卫求值为具体布尔：返回 `Ok(Some(DagClassKey))`；
-    /// - 遇到不支持表达式或未绑定符号：返回 `Err(ConcreteEvalResult)` 供显式记录。
+    /// - 路径缺少 `$encoding`、存在不支持表达式或未绑定符号：返回 `Err(ConcreteEvalResult)` 供显式记录；
+    /// - 路径断言全部为 `true` 且所有激活 live 守卫求值为具体布尔：返回 `Ok(Some(DagClassKey))`。
     fn evaluate_step(&self, step: &ConcreteStepInput<'_>) -> Result<Option<DagClassKey>, ConcreteEvalResult> {
         if self.is_execution_error {
             return Ok(None);
         }
+        let Some(enc_val) = self.pre.get("$encoding") else {
+            return Err(ConcreteEvalResult::Unsupported("missing_encoding_prestate"));
+        };
         let mut env = HashMap::new();
-        if let Some(enc_val) = self.pre.get("$encoding") {
-            if bind_encoding_bits(enc_val, step.encoding, step.width, &self.defs, &self.sym_lengths, &mut env).is_err()
-            {
-                return Ok(None);
-            }
+        if bind_encoding_bits(enc_val, step.encoding, step.width, &self.defs, &self.sym_lengths, &mut env).is_err() {
+            return Ok(None);
         }
 
-        // 绑定并校验全部顶层前态寄存器（具体前态冲突直接拒绝）。
+        // 绑定并校验全部顶层前态寄存器（支持 Sail 单字段 bitfield 结构体，具体前态冲突直接拒绝）。
         for (name, val) in &self.pre {
             if name == "$encoding" || name == "$instruction" {
                 continue;
@@ -1332,7 +1404,8 @@ impl<B: BV> CompiledResidentPath<B> {
             let Some(observed) = step.registers.get(name) else {
                 continue;
             };
-            match (val, observed) {
+            let leaf_val = unwrap_single_field_struct(val);
+            match (leaf_val, observed) {
                 (Val::Bits(expected_bv), ConcreteInputVal::Bits { value, .. }) => {
                     let w = expected_bv.len();
                     if (expected_bv.lower_u64() & mask_u64(w)) != (*value & mask_u64(w)) {
@@ -1367,17 +1440,11 @@ impl<B: BV> CompiledResidentPath<B> {
 
         let mut evaluator = ConcreteEvaluator::new(&self.defs, env);
 
-        // 验证绑定后的完整 `$encoding` 表达式确实等于实际机器码（防止部分绑定漏检固定位）。
-        if let Some(Val::Symbolic(enc_sym)) = self.pre.get("$encoding") {
-            let expected_enc = bits64(u64::from(step.encoding), step.width);
-            match evaluator.eval_sym(*enc_sym) {
-                ConcreteEvalResult::Value(actual_enc) => {
-                    if concrete_eq(&actual_enc, &expected_enc) != Some(true) {
-                        return Ok(None);
-                    }
-                }
-                other => return Err(other),
-            }
+        // 验证绑定后的完整 `$encoding`（涵盖 Val::Symbolic 与 Val::MixedBits 所有位段）确实等于实际机器码。
+        match verify_bound_encoding(enc_val, step.encoding, step.width, &self.defs, &self.sym_lengths, &mut evaluator) {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(err) => return Err(err),
         }
 
         // 仅对真正无定义且未绑定的声明符号做轻量等式传播（绝不覆盖 `defs` 中已有定义！）。
@@ -1407,32 +1474,37 @@ impl<B: BV> CompiledResidentPath<B> {
             }
         }
 
-        // 绑定已激活访存读取的字节值（小端序）。
+        // 绑定已激活访存读取的字节值（小端序）；若访存守卫或地址求值遇不支持/未绑定，显式返回错误。
         for (val_sym, addr_exp, guard_exp, bytes) in &self.mem_reads {
             if evaluator.env.contains_key(val_sym) || self.defs.contains_key(val_sym) {
                 continue;
             }
-            if evaluator.eval_bool(guard_exp) != Ok(true) {
-                continue;
+            match evaluator.eval_bool(guard_exp) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(err) => return Err(err),
             }
-            if let ConcreteEvalResult::Value(addr_val) = evaluator.eval_exp(addr_exp) {
-                if let Some((addr_u128, _)) = exp_to_u128(&addr_val) {
-                    let base = addr_u128 as u64;
-                    let mut read_val = 0u128;
-                    let mut all_present = true;
-                    for b in 0..*bytes {
-                        match step.memory.get(&base.wrapping_add(u64::from(b))) {
-                            Some(&byte) => read_val |= u128::from(byte) << (b * 8),
-                            None => {
-                                all_present = false;
-                                break;
-                            }
-                        }
-                    }
-                    if all_present {
-                        evaluator.bind(*val_sym, u128_to_exp(read_val, *bytes * 8));
+            let addr_val = match evaluator.eval_exp(addr_exp) {
+                ConcreteEvalResult::Value(v) => v,
+                other => return Err(other),
+            };
+            let Some((addr_u128, _)) = exp_to_u128(&addr_val) else {
+                return Err(ConcreteEvalResult::Unsupported("non_bv_mem_read_addr"));
+            };
+            let base = addr_u128 as u64;
+            let mut read_val = 0u128;
+            let mut all_present = true;
+            for b in 0..*bytes {
+                match step.memory.get(&base.wrapping_add(u64::from(b))) {
+                    Some(&byte) => read_val |= u128::from(byte) << (b * 8),
+                    None => {
+                        all_present = false;
+                        break;
                     }
                 }
+            }
+            if all_present {
+                evaluator.bind(*val_sym, u128_to_exp(read_val, *bytes * 8));
             }
         }
 
@@ -1638,7 +1710,25 @@ fn stream_spike_and_evaluate<B: BV>(
 
     drop(rx);
     let _ = reader_thread.join();
-    let status = child.wait().map_err(|e| format!("等待 Spike 进程退出失败：{e}"))?;
+    let status = if stopped_by_limit || read_error.is_some() {
+        child.wait().map_err(|e| format!("等待 Spike 进程退出失败：{e}"))?
+    } else {
+        // 即使子进程提前关闭 stderr，仍须严格遵守 spike_timeout，绝不无限制阻塞在 wait()。
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if started.elapsed() >= config.spike_timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("Spike 执行 {} 超时（{:?}）", elf_path.display(), config.spike_timeout));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(format!("等待 Spike 进程退出失败：{e}")),
+            }
+        }
+    };
     if let Some(err) = read_error {
         return Err(err);
     }
@@ -1844,6 +1934,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         let x = Sym::from_u32(1);
         let y = Sym::from_u32(2);
         let defs = HashMap::from([(y, Exp::Bvadd(Box::new(Exp::Var(x)), Box::new(bits64(1, 64))))]);
+        let enc_fixed: Val<B64> = Val::Bits(B64::new(0x0050_0093, 32));
         let compiled_conflict = CompiledResidentPath::<B64> {
             clause_id: "CONFLICT".into(),
             signature: 1,
@@ -1855,7 +1946,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             enum_members_by_name: HashMap::new(),
             enum_names_by_member: HashMap::new(),
             asserts: vec![Exp::Eq(Box::new(Exp::Var(y)), Box::new(bits64(3, 64)))],
-            pre: BTreeMap::from([("x1".into(), Val::Symbolic(x))]),
+            pre: BTreeMap::from([("$encoding".into(), enc_fixed.clone()), ("x1".into(), Val::Symbolic(x))]),
             mem_reads: Vec::new(),
             preorder_guards: Vec::new(),
         };
@@ -1880,7 +1971,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             enum_members_by_name: HashMap::new(),
             enum_names_by_member: HashMap::new(),
             asserts: Vec::new(),
-            pre: BTreeMap::from([("x1".into(), Val::Bits(B64::new(5, 64)))]),
+            pre: BTreeMap::from([("$encoding".into(), enc_fixed.clone()), ("x1".into(), Val::Bits(B64::new(5, 64)))]),
             mem_reads: Vec::new(),
             preorder_guards: Vec::new(),
         };
@@ -1891,6 +1982,13 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             memory: &empty_mem,
         };
         assert_eq!(compiled_concrete_pre.evaluate_step(&step_mismatch), Ok(None));
+
+        // Missing `$encoding` in legacy path prestate MUST return Unsupported rather than accepting any encoding!
+        let compiled_no_enc = CompiledResidentPath::<B64> { pre: BTreeMap::new(), ..compiled_concrete_pre.clone() };
+        assert_eq!(
+            compiled_no_enc.evaluate_step(&step_mismatch),
+            Err(ConcreteEvalResult::Unsupported("missing_encoding_prestate"))
+        );
 
         // Counterexample from Astra P1 #5: ExecutionError excluded, and ambiguous 2-path match rejected & diagnosed!
         let p_err = CompiledResidentPath::<B64> { is_execution_error: true, ..compiled_concrete_pre };
@@ -1905,7 +2003,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             enum_members_by_name: HashMap::new(),
             enum_names_by_member: HashMap::new(),
             asserts: Vec::new(),
-            pre: BTreeMap::new(),
+            pre: BTreeMap::from([("$encoding".into(), enc_fixed.clone())]),
             mem_reads: Vec::new(),
             preorder_guards: Vec::new(),
         };
@@ -1920,7 +2018,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             enum_members_by_name: HashMap::new(),
             enum_names_by_member: HashMap::new(),
             asserts: Vec::new(),
-            pre: BTreeMap::new(),
+            pre: BTreeMap::from([("$encoding".into(), enc_fixed)]),
             mem_reads: Vec::new(),
             preorder_guards: Vec::new(),
         };
@@ -1929,5 +2027,44 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         assert_eq!(eval_ambig.evaluate_single_step(&step_mismatch, &mut diag), None);
         assert_eq!(diag.ambiguous_steps, 1);
         assert_eq!(diag.matched_steps, 0);
+    }
+
+    #[test]
+    fn stream_spike_enforces_timeout_even_when_child_closes_stderr_early() {
+        let dir = std::env::temp_dir().join(format!(
+            "isla-replay-timeout-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mock_spike = dir.join("mock_spike.sh");
+        fs::write(&mock_spike, "#!/bin/sh\nexec 2>&-\nsleep 2\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&mock_spike).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&mock_spike, perms).unwrap();
+        }
+        let dummy_elf = dir.join("dummy.elf");
+        fs::write(&dummy_elf, b"").unwrap();
+        let config = ReplayDagCovConfig {
+            manifest_path: dir.join("m.txt"),
+            output_path: dir.join("out.jsonl"),
+            interval_secs: None,
+            timeseries_output_path: None,
+            spike_bin: mock_spike,
+            spike_isa: "rv64gc".into(),
+            spike_timeout: Duration::from_millis(120),
+            max_steps_per_elf: 100,
+        };
+        let evaluator = OfflineReplayEvaluator::<B64> { paths: Vec::new() };
+        let mut rolling = SpikeRollingState::new(64, BTreeMap::new());
+        let mut diag = ReplayEvalDiagnostics::default();
+        let started = Instant::now();
+        let res = stream_spike_and_evaluate(&config, &dummy_elf, &evaluator, &mut rolling, &mut diag);
+        assert!(res.is_err(), "提前关闭 stderr 但超时的子进程必须返回超时错误");
+        assert!(started.elapsed() < Duration::from_millis(800), "超时控制不得等满子进程的 2s 睡眠");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
