@@ -577,3 +577,19 @@ fn 复合寄存器长度或元素冲突时排除候选() {
         assert!(matches!(dag.query().prepend_symbolic("P", &sample("Q", 201, Q), None), ProvenUnsat));
     }
 }
+
+#[test]
+fn 末槽无候选时仍须区分覆盖完整与未决() {
+    let mut dag = Dag::new();
+    let mut q = dag.anchor();
+    dag.add(vec![dag.producer(101, 0x4000)]);
+    q.shadow = Some(isla_lib::executor::samples::ShadowSpec {
+        topology: "chained_sequence".into(),
+        chained_suffix: [P, Q, P, R].map(|word| word.to_le_bytes().to_vec()).into(),
+        ..Default::default()
+    });
+    let mut query = dag.query();
+    assert!(matches!(query.prepend_symbolic("P", &q, None), ProvenUnsat));
+    query.clauses.get_mut("Q").unwrap().coverage.complete = false;
+    assert!(matches!(query.prepend_symbolic("P", &q, None), Unknown(UnknownReason::IncompleteCoverage)));
+}

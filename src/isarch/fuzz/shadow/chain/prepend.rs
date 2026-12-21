@@ -232,14 +232,21 @@ impl<B: BV> ShadowCatalog<B> {
             for bytes in &suffix[1..] {
                 let Some(bits) = isa.encoding_le_bytes_to_bitstring(bytes) else { return ProvenUnsat };
                 let encoding = json!({"bits":bits});
-                choices.push(
-                    view.paths
-                        .iter()
-                        .filter(|path| {
-                            path.path.pre.get("$encoding").is_some_and(|v| val_may_match(v, &encoding, shared))
-                        })
-                        .collect::<Vec<_>>(),
-                );
+                let mut slot = Vec::new();
+                for path in view.paths {
+                    if program_control::stopping() {
+                        return CancelledOrError(CertifyFatal::Stopped);
+                    }
+                    if path.path.pre.get("$encoding").is_some_and(|v| val_may_match(v, &encoding, shared)) {
+                        slot.push(path);
+                    }
+                }
+                let empty = slot.is_empty();
+                choices.push(slot);
+                // 保留空槽供组合迭代器识别，仍按下方的槽位覆盖检查聚合未决结果。
+                if empty {
+                    break;
+                }
             }
         }
         let indices = self.by_clause.get(clause).map(Vec::as_slice).unwrap_or_default();
@@ -298,7 +305,11 @@ impl<B: BV> ShadowCatalog<B> {
                 continue;
             }
             let candidate = Candidate { path, anchor, suffix: &suffix, pc, next, width, shared, isa };
-            for tail in symbolic::combinations(&choices) {
+            for tail in symbolic::combinations(&choices, program_control::stopping) {
+                let tail = match tail {
+                    Ok(tail) => tail,
+                    Err(error) => return CancelledOrError(error),
+                };
                 let generated = if let Some((q, solver)) = &mut joint {
                     let tx = solver.start_transaction();
                     let result = symbolic::generate(candidate, q, &tail, view, solver);
