@@ -12,12 +12,12 @@ use isla_lib::executor::samples::{
     fast::FastFacts, CertifyFatal, CertifyOutcome, CertifyResult, JudgeReject, JudgedSample, MemoryCell, Sample,
     UnknownReason,
 };
-use isla_lib::ir::{BitsSegment, SharedState, Val};
-use isla_lib::smt::{Config, ManagedContext, Solver};
+use isla_lib::ir::{BitsSegment, Name, SharedState, Val};
+use isla_lib::smt::{smtlib::Exp, Config, ManagedContext, Solver};
 use isla_lib::source_loc::SourceLoc;
 use isla_lib::zencode;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
@@ -597,8 +597,20 @@ fn val_may_match<B: BV>(reg_val: &Val<B>, input_val: &Value, shared: &SharedStat
     }
 }
 
-fn pre_state_may_match<B: BV>(path: &ResidentPath<B>, input: &Sample, shared: &SharedState<B>) -> bool {
+fn pre_state_may_match<B: BV>(
+    path: &ResidentPath<B>,
+    input: &Sample,
+    shared: &SharedState<B>,
+    forbidden: Option<&BTreeSet<String>>,
+    relocating: Option<&dyn Isa>,
+) -> bool {
     for (name, reg_val) in &path.path.pre {
+        // 非确定寄存器的任意字段见证都不能用于静态剪枝。位置寄存器在平移后再比较。
+        if forbidden.is_some_and(|names| names.contains(name))
+            || relocating.is_some_and(|isa| isa.is_program_counter_register(name))
+        {
+            continue;
+        }
         let Some(input_val) = input.pre_registers.get(name) else {
             continue;
         };
@@ -785,7 +797,7 @@ fn classify_paths<B: BV>(
     let mut outcome = classify(&expanded)?;
     // 生成父样本时可以只给寄存器。若首次发现纯写足迹，用它建立安装入口，再独立扫描完整路径池。
     // 已声明的内存（包括显式空初值）绝不能用此次见证改写。
-    if let CertifyOutcome::Accepted((_, candidate)) = &outcome {
+    if let CertifyOutcome::Accepted((_, candidate, _)) = &outcome {
         if mode != Classification::ExternalCorpus
             && input.pre_memory.is_empty()
             && input.post_memory.is_empty()
@@ -798,7 +810,7 @@ fn classify_paths<B: BV>(
         }
     }
     Ok(match outcome {
-        CertifyOutcome::Accepted((_, mut row)) => {
+        CertifyOutcome::Accepted((_, mut row, _)) => {
             if isa.is_some_and(|isa| !isa.layout_allowed(&row.sample)) {
                 return Ok(CertifyOutcome::Rejected(JudgeReject::UninstallableLayout));
             }
@@ -842,6 +854,8 @@ pub(super) fn installation_matches(installed: &Sample, sample: &Sample, isa: Opt
         && actual.pre_tags == installed.pre_tags
 }
 
+pub(super) type PreservedFields = BTreeMap<String, BTreeSet<Vec<Name>>>;
+
 /// 入口绑定与后缀重验共用完整路径池。先检查子句覆盖，再逐路径核对位置和输入。
 pub(super) fn classify_step<B: BV>(
     input: &Sample,
@@ -851,8 +865,8 @@ pub(super) fn classify_step<B: BV>(
     shared: &SharedState<B>,
     target: &dyn Target<B>,
     isa: Option<&dyn Isa>,
-    forbidden: Option<&std::collections::BTreeSet<String>>,
-) -> Result<CertifyOutcome<(usize, JudgedSample)>, ExecError> {
+    forbidden: Option<&BTreeSet<String>>,
+) -> Result<CertifyOutcome<(usize, JudgedSample, PreservedFields)>, ExecError> {
     use crate::isarch::resident::PathPositionSemantics as Position;
     use CertifyOutcome::*;
     let ResidentView { paths, facts, clauses } = view;
@@ -874,11 +888,7 @@ pub(super) fn classify_step<B: BV>(
         if scope.is_some_and(|id| id != path.clause_id) {
             continue;
         }
-        if !path.path.pre.iter().all(|(name, v)| {
-            isa.is_some_and(|isa| isa.is_program_counter_register(name))
-                || forbidden.is_some_and(|names| names.contains(name))
-                || input.pre_registers.get(name).is_none_or(|i| val_may_match(v, i, shared))
-        }) {
+        if !pre_state_may_match(path, input, shared, forbidden, isa) {
             continue;
         }
         let clause = &clauses[&path.clause_id];
@@ -921,22 +931,32 @@ pub(super) fn classify_step<B: BV>(
                 }
             }
         }
-        if !pre_state_may_match(path, &local, shared) {
+        if !pre_state_may_match(path, &local, shared, forbidden, None) {
             continue;
         }
-        let visit = |solver: &mut Solver<B>| {
-            let mut partial_writes = Vec::new();
+        let mut preserved = PreservedFields::new();
+        let mut visit = |solver: &mut Solver<B>| {
             if let Some(names) = forbidden.filter(|set| !set.is_empty()) {
                 let (read, partial) = path.register_access_conditions(shared, names);
-                if read != isla_lib::smt::smtlib::Exp::Bool(false) || !partial.is_empty() {
+                if read != Exp::Bool(false) || !partial.is_empty() {
                     let mut known = local.as_ref().clone();
                     known.pre_registers.retain(|name, _| !names.contains(name));
                     if path.path.permits_read(solver, shared, &known, read)? {
                         return Ok(Unknown(UnknownReason::StateConflict));
                     }
-                    for (name, uncovered) in partial {
-                        if path.path.permits_read(solver, shared, &known, uncovered)? {
-                            partial_writes.push(name);
+                    for (name, fields) in partial {
+                        for (field, uncovered) in fields {
+                            if uncovered != Exp::Bool(true) {
+                                if !path.path.permits_read(solver, shared, &known, uncovered.clone())? {
+                                    continue;
+                                }
+                                // 同一入口下写与不写都可达时，不能用某个模型决定字段来源。
+                                let written = Exp::Not(Box::new(uncovered)).eval();
+                                if path.path.permits_read(solver, shared, &known, written)? {
+                                    return Ok(Unknown(UnknownReason::StateConflict));
+                                }
+                            }
+                            preserved.entry(name.clone()).or_default().insert(field);
                         }
                     }
                 }
@@ -962,9 +982,8 @@ pub(super) fn classify_step<B: BV>(
             )?;
             if let Accepted(row) = &mut outcome {
                 let checks = &mut row.sample.checks;
-                checks
-                    .nondeterministic_registers
-                    .extend(partial_writes.into_iter().filter(|name| checks.written_registers.contains(name)));
+                preserved.retain(|name, _| checks.written_registers.contains(name));
+                checks.nondeterministic_registers.extend(preserved.keys().cloned());
                 if !tag_writes_allowed {
                     return Ok(Rejected(JudgeReject::UninstallableLayout));
                 }
@@ -1002,7 +1021,7 @@ pub(super) fn classify_step<B: BV>(
                 if accepted.is_some() {
                     return Ok(Rejected(JudgeReject::AmbiguousCrossPath));
                 }
-                accepted = Some((index, row));
+                accepted = Some((index, row, preserved));
             }
             Unknown(reason) => unknown = Some(reason),
             Rejected(JudgeReject::NoMatch) => (),

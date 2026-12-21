@@ -440,3 +440,102 @@ fn 缺少读事件时不得用非确定寄存器决定访存或路径() {
         );
     }
 }
+
+#[test]
+fn 混合结构体的具体字段不能按非确定见证剪掉竞争路径() {
+    use isla_lib::smt::{Accessor, Event};
+    let mut dag = Dag::new();
+    let id = |name| dag.shared.symtab.lookup(&isla_lib::zencode::encode(name));
+    let (reg, a, b) = (id("x5"), id("x6"), id("x7"));
+    let pair = |x, y| Val::Struct([(a, x), (b, y)].into_iter().collect());
+    dag.add(vec![dag.path("P", 101, P, |s, p| {
+        put(p, "x5", pair(Val::Symbolic(s.declare_bitvector(64, loc())), bv(0)));
+    })]);
+    dag.add(vec![dag.path("Q", 201, Q, |_, _| {})]);
+    dag.add(vec![dag.path("other", 301, Q, |s, p| {
+        let entry = pair(bv(1), Val::Symbolic(s.declare_bitvector(64, loc())));
+        p.pre.insert("x5".into(), entry.clone());
+        s.add_event(Event::ReadReg(reg, vec![Accessor::Field(a)], entry));
+    })]);
+    let mut query = dag.query();
+    let Ok(CertifyOutcome::Accepted(row)) = query.certify(&sample("P", 101, P), Classification::Certified) else {
+        panic!("前导应产生非确定字段")
+    };
+    assert_eq!(row.sample.post_registers["x5"]["struct"]["x6"], bits(0));
+    assert!(matches!(
+        query.certify(&chain(1), Classification::Certified),
+        Ok(CertifyOutcome::Unknown(UnknownReason::StateConflict))
+    ));
+}
+
+#[test]
+fn 已覆盖字段的读取不能掩盖另一字段的存储数据依赖() {
+    use isla_lib::smt::{smtlib::Exp, Accessor, Event};
+    let mut dag = Dag::new();
+    let id = |name| dag.shared.symtab.lookup(&isla_lib::zencode::encode(name));
+    let (reg, a, b) = (id("x5"), id("x6"), id("x7"));
+    let pair = |x, y| Val::Struct([(a, x), (b, y)].into_iter().collect());
+    dag.add(vec![dag.path("P", 101, P, |s, p| {
+        put(p, "x5", pair(bv(0), Val::Symbolic(s.declare_bitvector(64, loc()))));
+    })]);
+    dag.add(vec![dag.path("Q", 201, Q, |s, p| {
+        let y = s.declare_bitvector(64, loc());
+        p.pre.insert("x5".into(), pair(bv(0), Val::Symbolic(y)));
+        let post = pair(bv(8), Val::Symbolic(y));
+        s.add_event(Event::WriteReg(reg, vec![Accessor::Field(a)], post.clone()));
+        s.add_event(Event::ReadReg(reg, vec![Accessor::Field(a)], post.clone()));
+        put(p, "x5", post);
+        write(s, p, A, 1, 0, None);
+        let Event::WriteMem { data, .. } = &mut p.memory[0] else { unreachable!() };
+        *data = Val::Symbolic(s.define_const(Exp::Extract(7, 0, Box::new(Exp::Var(y))), loc()));
+    })]);
+    let mut input = chain(1);
+    input.pre_memory = cells(A, &[None]);
+    input.post_memory = cells(A, &[Some(0)]);
+    input.checks.written_memory.insert(A);
+    assert!(matches!(
+        dag.query().certify(&input, Classification::Certified),
+        Ok(CertifyOutcome::Unknown(UnknownReason::StateConflict))
+    ));
+}
+
+#[test]
+fn 部分写入后未覆盖字段仍须与同源寄存器联合验证() {
+    use isla_lib::smt::{Accessor, Event};
+    let mut dag = Dag::new();
+    let id = |name| dag.shared.symtab.lookup(&isla_lib::zencode::encode(name));
+    let (reg, a, b) = (id("x5"), id("x6"), id("x7"));
+    let pair = |x, y| Val::Struct([(a, x), (b, y)].into_iter().collect());
+    dag.add(vec![dag.path("P", 101, P, |s, p| {
+        let t = Val::Symbolic(s.declare_bitvector(64, loc()));
+        put(p, "x5", pair(bv(0), t.clone()));
+        put(p, "x1", t);
+    })]);
+    dag.add(vec![dag.path("Q", 201, Q, |s, p| {
+        let y = Val::Symbolic(s.declare_bitvector(64, loc()));
+        p.pre.insert("x5".into(), pair(bv(0), y.clone()));
+        let post = pair(bv(8), y);
+        s.add_event(Event::WriteReg(reg, vec![Accessor::Field(a)], post.clone()));
+        put(p, "x5", post);
+    })]);
+    let mut input = chain(1);
+    input.checks.written_registers = ["x5".into(), "x1".into()].into();
+    input.checks.nondeterministic_registers = input.checks.written_registers.clone();
+    input.post_registers.insert("x5".into(), serde_json::json!({"struct":{"x6":bits(8),"x7":bits(0)}}));
+    input.post_registers.insert("x1".into(), bits(1));
+    let mut query = dag.query();
+    assert!(matches!(
+        query.certify(&input, Classification::ExternalCorpus),
+        Ok(CertifyOutcome::Rejected(JudgeReject::PostStateMismatch))
+    ));
+    input.post_registers.get_mut("x5").unwrap()["struct"]["x7"] = bits(1);
+    let Ok(CertifyOutcome::Accepted(row)) = query.certify(&input, Classification::ExternalCorpus) else {
+        panic!("两个同源字段均为 1 时联合见证应可达")
+    };
+    assert_eq!(row.sample.post_registers["x5"], input.post_registers["x5"]);
+    input.post_registers.get_mut("x5").unwrap()["struct"]["x6"] = bits(0);
+    assert!(matches!(
+        query.certify(&input, Classification::ExternalCorpus),
+        Ok(CertifyOutcome::Rejected(JudgeReject::PostStateMismatch))
+    ));
+}

@@ -139,7 +139,7 @@ impl<'a, 'ir, B: BV> ChainQuery<'a, 'ir, B> {
             Err(e) => CertifyOutcome::from_error(e)?,
         };
         Ok(match result {
-            CertifyOutcome::Accepted((_, row)) => SlotOutcome::Sat(row),
+            CertifyOutcome::Accepted((_, row, _)) => SlotOutcome::Sat(row),
             CertifyOutcome::Rejected(JudgeReject::NoMatch) => SlotOutcome::Unsat,
             CertifyOutcome::Rejected(_) => SlotOutcome::Unknown(UnknownReason::StateConflict),
             CertifyOutcome::Unknown(r) => SlotOutcome::Unknown(r),
@@ -862,8 +862,10 @@ fn solve_next_step<B: BV>(
                             continue;
                         }
                         let mut sample = sample;
-                        for (name, uncovered) in &partial {
-                            if *uncovered != Exp::Bool(false) && sample.checks.written_registers.contains(name) {
+                        for (name, fields) in &partial {
+                            if fields.values().any(|uncovered| *uncovered != Exp::Bool(false))
+                                && sample.checks.written_registers.contains(name)
+                            {
                                 sample.checks.nondeterministic_registers.insert(name.clone());
                             }
                         }
@@ -887,6 +889,10 @@ fn solve_next_step<B: BV>(
         // 此处只生成见证。完整路径池使用整链最终安装入口统一认证。
         outcome
     })
+}
+
+fn register_origins<B: BV>(value: &Val<B>, step: usize) -> BTreeMap<Vec<Name>, (usize, &Val<B>)> {
+    crate::isarch::resident::register_fields(value).map(|(path, field)| (path, (step, field))).collect()
 }
 
 /// 独立重放认证整条前向链式序列 $S_0 \xrightarrow{I_1} S_1 \xrightarrow{I_2} \dots \xrightarrow{I_k} S_k$，
@@ -922,7 +928,7 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
     }
     let mut installed = installed_input(input, Some(isa));
     installed.shadow = None;
-    let (first, mut step1_judged) = match classify_step(
+    let (first, mut step1_judged, _) = match classify_step(
         &installed,
         Classification::Certified,
         view,
@@ -954,8 +960,12 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
     };
     let mut step_classes = Vec::new();
     let mut nondet_steps = vec![(first, installed.clone())];
-    let mut nondet_origins: BTreeMap<String, usize> =
-        state.nondeterministic_registers.iter().map(|n| (n.clone(), 0)).collect();
+    let mut nondet_origins = BTreeMap::new();
+    if external_corpus {
+        for name in &state.nondeterministic_registers {
+            nondet_origins.insert(name.clone(), register_origins(&paths[first].path.post[name], 0));
+        }
+    }
     let mut memory: BTreeMap<_, _> =
         installed.pre_memory.iter().filter_map(|c| c.value.map(|b| (c.address, b))).collect();
     for (index, bytes) in spec.chained_suffix.iter().enumerate() {
@@ -975,7 +985,7 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
         step.pre_memory =
             memory.iter().map(|(&address, &b)| MemoryCell { address, bytes: 1, value: Some(b) }).collect();
         step.pre_tags = state.current_tags.clone();
-        let (path_idx, row) = match classify_step(
+        let (path_idx, row, preserved) = match classify_step(
             &step,
             Classification::Certified,
             view,
@@ -1004,12 +1014,23 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
             Err(MergeReject::AddrConflict) => return Ok(Unknown(UnknownReason::AddressConflict)),
             Err(MergeReject::StateConflict) => return Ok(Unknown(UnknownReason::StateConflict)),
         }
-        for name in &sample.checks.written_registers {
-            nondet_origins.remove(name);
-        }
-        if !sample.checks.nondeterministic_registers.is_empty() {
+        if external_corpus {
+            nondet_origins.retain(|name, _| state.nondeterministic_registers.contains(name));
             for name in &sample.checks.nondeterministic_registers {
-                nondet_origins.insert(name.clone(), nondet_steps.len());
+                // 未覆盖字段继续引用原检查点里的表达式，避免在本步入口将其固定为任意见证。
+                let mut origins = register_origins(&paths[path_idx].path.post[name], nondet_steps.len());
+                if let Some(fields) = preserved.get(name) {
+                    for field in fields {
+                        let Some(previous) = nondet_origins.get(name).and_then(|old| old.get(field)) else {
+                            return Ok(Unknown(UnknownReason::StateConflict));
+                        };
+                        let Some(slot) = origins.get_mut(field) else {
+                            return Ok(Unknown(UnknownReason::StateConflict));
+                        };
+                        *slot = *previous;
+                    }
+                }
+                nondet_origins.insert(name.clone(), origins);
             }
             nondet_steps.push((path_idx, step));
         }
@@ -1042,36 +1063,33 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
         {
             return Ok(CertifyOutcome::Rejected(JudgeReject::PostStateMismatch));
         }
-        let mut by_step: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+        let mut by_step = BTreeMap::<usize, Vec<_>>::new();
         for name in &input.checks.nondeterministic_registers {
-            let Some(&step_id) = nondet_origins.get(name) else {
-                return Ok(CertifyOutcome::Rejected(JudgeReject::PostStateMismatch));
+            let (Some(witness), Some(expected), Some(origins)) =
+                (input.post_registers.get(name), final_sample.post_registers.get(name), nondet_origins.get(name))
+            else {
+                return Ok(Rejected(JudgeReject::PostStateMismatch));
             };
-            by_step.entry(step_id).or_default().push(name.as_str());
+            if !json_value_same_shape(witness, expected) {
+                return Ok(Rejected(JudgeReject::PostStateMismatch));
+            }
+            for (field, &(step_id, reg)) in origins {
+                let path: Vec<_> =
+                    field.iter().map(|id| FieldStep::Struct(zencode::decode(shared.symtab.to_str(*id)))).collect();
+                let Some(value) = extract_json_node(witness, &path) else {
+                    return Ok(Rejected(JudgeReject::PostStateMismatch));
+                };
+                if !super::super::corpus::value_shape(value, Some(reg), shared) {
+                    return Ok(Rejected(JudgeReject::PostStateMismatch));
+                }
+                by_step.entry(step_id).or_default().push((reg, value));
+            }
         }
-        for (step_id, regs) in by_step {
+        for (step_id, values) in by_step {
             let (path_idx, base_step_input) = &nondet_steps[step_id];
             let resident = &paths[*path_idx];
-            let mut witness_sample = base_step_input.clone();
-            witness_sample.post_registers.clear();
-            witness_sample.checks.nondeterministic_registers.clear();
-            for name in regs {
-                let Some(witness) = input.post_registers.get(name) else {
-                    return Ok(CertifyOutcome::Rejected(JudgeReject::PostStateMismatch));
-                };
-                let Some(expected_val) = final_sample.post_registers.get(name) else {
-                    return Ok(CertifyOutcome::Rejected(JudgeReject::PostStateMismatch));
-                };
-                if !super::super::corpus::value_shape(witness, resident.path.post.get(name), shared)
-                    || !json_value_same_shape(witness, expected_val)
-                {
-                    return Ok(CertifyOutcome::Rejected(JudgeReject::PostStateMismatch));
-                }
-                witness_sample.post_registers.insert(name.to_owned(), witness.clone());
-                witness_sample.checks.nondeterministic_registers.insert(name.to_owned());
-            }
             let valid = ctx.with_solver(&resident.checkpoint, |solver| {
-                resident.path.check_register_witness(solver, shared, &witness_sample)
+                resident.path.check_witness_values(solver, shared, base_step_input, &values)
             })?;
             if !valid {
                 return Ok(CertifyOutcome::Rejected(JudgeReject::PostStateMismatch));

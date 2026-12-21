@@ -1140,16 +1140,31 @@ impl<B: BV> SamplePath<B> {
         shared: &SharedState<B>,
         sample: &Sample,
     ) -> Result<bool, ExecError> {
-        if sample.checks.nondeterministic_registers.is_empty() {
+        let mut values = Vec::new();
+        for name in &sample.checks.nondeterministic_registers {
+            let (Some(reg), Some(value)) = (self.post.get(name), sample.post_registers.get(name)) else {
+                return Ok(false);
+            };
+            values.push((reg, value));
+        }
+        self.check_witness_values(solver, shared, sample, &values)
+    }
+
+    /// 同一步产生的寄存器和部分写入后仍保留的字段必须共享一个求解模型。
+    pub fn check_witness_values(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        sample: &Sample,
+        values: &[(&Val<B>, &Value)],
+    ) -> Result<bool, ExecError> {
+        if values.is_empty() {
             return Ok(true);
         }
         assert_eq!(solver.transaction_depth(), 0, "见证复核必须在路径结束后运行");
         let tx = solver.start_transaction();
         let outcome = (|| {
-            for name in &sample.checks.nondeterministic_registers {
-                let (Some(reg), Some(value)) = (self.post.get(name), sample.post_registers.get(name)) else {
-                    return Ok(false);
-                };
+            for &(reg, value) in values {
                 let condition = equal(reg, value, shared, solver)?;
                 solver.assert(condition);
             }

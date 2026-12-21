@@ -3,7 +3,7 @@ use super::target::Target;
 use isla_lib::bitvector::BV;
 use isla_lib::executor::samples::{profile, SampleChecker, SamplePath};
 use isla_lib::executor::MergeHistory;
-use isla_lib::ir::SharedState;
+use isla_lib::ir::{Name, SharedState, Val};
 use isla_lib::smt::{smtlib::Exp, Checkpoint, Config, Context, Solver, Sym};
 use isla_lib::timing::thread_cpu_time;
 use serde_json::json;
@@ -97,24 +97,47 @@ pub struct ResidentPath<B: BV> {
     pub pure_definitions: Vec<(u32, u32)>,
 }
 
+pub(super) type FieldConditions = BTreeMap<String, BTreeMap<Vec<Name>, Exp<Sym>>>;
+
+/// 访问检查和见证复核共用从根到叶的字段路径。非结构体寄存器用空路径表示整值。
+pub(super) fn register_fields<B: BV>(value: &Val<B>) -> impl Iterator<Item = (Vec<Name>, &Val<B>)> {
+    let mut pending = vec![(Vec::new(), value)];
+    std::iter::from_fn(move || {
+        while let Some((path, value)) = pending.pop() {
+            let Val::Struct(fields) = value else { return Some((path, value)) };
+            for (field, child) in fields {
+                let mut nested = path.clone();
+                nested.push(*field);
+                pending.push((nested, child));
+            }
+        }
+        None
+    })
+}
+
 impl<B: BV> ResidentPath<B> {
-    /// 返回覆盖前读取的条件，以及发生字段写的寄存器未被整体覆盖的条件。
+    /// 返回覆盖前读取的条件，以及部分写入时各叶字段仍保留入口值的条件。
     pub(super) fn register_access_conditions(
         &self,
         shared: &SharedState<B>,
         names: &std::collections::BTreeSet<String>,
-    ) -> (Exp<Sym>, BTreeMap<String, Exp<Sym>>) {
+    ) -> (Exp<Sym>, FieldConditions) {
         use isla_lib::{
-            smt::{smtlib::Def, Event},
+            smt::{smtlib::Def, Accessor, Event},
             zencode,
         };
-        let mut partial = BTreeMap::new();
+        let mut partial = FieldConditions::new();
         if names.is_empty() {
             return (Exp::Bool(false), partial);
         }
-        let mut written = std::collections::HashMap::new();
+        let mut written = FieldConditions::new();
         let mut conflict = Exp::Bool(false);
-        let mut untraced = names.clone();
+        let mut traced = BTreeMap::<String, Vec<_>>::new();
+        let covered = |writes: &BTreeMap<Vec<Name>, Exp<Sym>>, path: &[Name]| {
+            (0..=path.len())
+                .filter_map(|len| writes.get(&path[..len]))
+                .fold(Exp::Bool(false), |acc, guard| Exp::Or(Box::new(acc), Box::new(guard.clone())).eval())
+        };
         let trace = self.checkpoint.trace();
         let events = trace.iter().flat_map(|t| t.events_with_guards_rev()).collect::<Vec<_>>();
         if self.coverage.entry_events > events.len() {
@@ -131,25 +154,37 @@ impl<B: BV> ResidentPath<B> {
                 continue;
             }
             let active = guard.cloned().unwrap_or(Exp::Bool(true));
+            let writes = written.entry(name.clone()).or_default();
+            let mut path: Vec<_> = fields.iter().map(|Accessor::Field(field)| *field).collect();
             if write {
-                let covered = written.entry((*id, fields.as_slice())).or_insert(Exp::Bool(false));
-                *covered = Exp::Or(Box::new(std::mem::replace(covered, Exp::Bool(false))), Box::new(active)).eval();
+                let guard = writes.entry(path).or_insert(Exp::Bool(false));
+                *guard = Exp::Or(Box::new(std::mem::replace(guard, Exp::Bool(false))), Box::new(active)).eval();
             } else {
-                untraced.remove(&name);
                 // 执行器按从内到外的次序记录读字段，写字段则从根开始。只有祖先或同一字段的写能覆盖读。
-                let path: Vec<_> = fields.iter().rev().cloned().collect();
-                let covered = (0..=path.len())
-                    .filter_map(|len| written.get(&(*id, &path[..len])))
-                    .fold(Exp::Bool(false), |acc, guard| Exp::Or(Box::new(acc), Box::new(guard.clone())).eval());
-                let read = Exp::And(Box::new(active), Box::new(Exp::Not(Box::new(covered))));
+                path.reverse();
+                let read = Exp::And(Box::new(active), Box::new(Exp::Not(Box::new(covered(writes, &path)))));
                 conflict = Exp::Or(Box::new(conflict), Box::new(read)).eval();
+                traced.entry(name).or_default().push(path);
             }
         }
-        // 后续步骤只保存寄存器级的非确定集合。一次字段写不能清除其他字段的非确定性。
-        for &(id, fields) in written.keys() {
-            if !fields.is_empty() {
-                let whole = written.get(&(id, &[][..])).cloned().unwrap_or(Exp::Bool(false));
-                partial.insert(zencode::decode(shared.symtab.to_str(id)), Exp::Not(Box::new(whole)).eval());
+        // 读事件只解释该字段及其子树。兄弟字段即使共用一个符号，也要独立追溯。
+        let mut untraced = Default::default();
+        for name in names {
+            let entry = self.path.pre.get(name);
+            let writes = written.get(name).filter(|writes| writes.keys().any(|path| !path.is_empty()));
+            if writes.is_some() && !matches!(entry, Some(Val::Struct(_))) {
+                return (Exp::Bool(true), partial);
+            }
+            let Some(entry) = entry else { continue };
+            let reads = traced.get(name);
+            for (path, value) in register_fields(entry) {
+                if !reads.is_some_and(|reads| reads.iter().any(|read| path.starts_with(read))) {
+                    value.collect_symbolic_variables(&mut untraced);
+                }
+                if let Some(writes) = writes {
+                    let uncovered = Exp::Not(Box::new(covered(writes, &path))).eval();
+                    partial.entry(name.clone()).or_default().insert(path, uncovered);
+                }
             }
         }
         if untraced.is_empty() {
@@ -158,8 +193,17 @@ impl<B: BV> ResidentPath<B> {
         // 部分检查点仅保存 SMT 定义。无读事件时还须追溯访存和路径可达性，单纯保留原值不算读取。
         let mut used = self.path.result.symbolic_variables();
         for (name, value) in &self.path.post {
-            if self.path.pre.get(name) != Some(value) {
-                value.collect_symbolic_variables(&mut used);
+            // 只收集发生变化的字段。写 A 后原样保留的 B 不是计算依赖。
+            let mut pending = vec![(self.path.pre.get(name), value)];
+            while let Some((before, after)) = pending.pop() {
+                if before == Some(after) {
+                    continue;
+                }
+                if let (Some(Val::Struct(old)), Val::Struct(new)) = (before, after) {
+                    pending.extend(new.iter().map(|(field, child)| (old.get(field), child)));
+                } else {
+                    after.collect_symbolic_variables(&mut used);
+                }
             }
         }
         for event in &self.path.memory {
@@ -181,11 +225,7 @@ impl<B: BV> ResidentPath<B> {
                 _ => (),
             }
         }
-        if untraced
-            .iter()
-            .filter_map(|name| self.path.pre.get(name))
-            .any(|v| v.symbolic_variables().iter().any(|s| used.contains(s)))
-        {
+        if !untraced.is_disjoint(&used) {
             return (Exp::Bool(true), partial);
         }
         (conflict, partial)
