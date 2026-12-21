@@ -395,6 +395,8 @@ impl<B: BV> PathMutationSchema<B> {
 /// 增量阻断历史中的符号只在创建变异器的求解器实例中有效。
 pub struct PathMutator<B: BV> {
     pub profile: MutationProfile,
+    /// 仅在候选已经可满足后参与选值，不用于判定目标耗尽。
+    pub witness_preference: Option<Exp<Sym>>,
     #[cfg(feature = "fuzz-ablation")]
     pub structured_bitvec: bool,
     solver_identity: Arc<()>,
@@ -580,6 +582,7 @@ impl<B: BV> PathMutator<B> {
         Self {
             persistent,
             profile: MutationProfile::default(),
+            witness_preference: None,
             #[cfg(feature = "fuzz-ablation")]
             structured_bitvec: true,
             solver_identity: Arc::clone(solver.identity()),
@@ -592,6 +595,16 @@ impl<B: BV> PathMutator<B> {
 
     pub fn num_guards(&self) -> usize {
         self.schema.guards.len()
+    }
+
+    /// 热求解器跨候选复用。只把命中的偏好带入当前候选，立即撤销临时断言。
+    fn prefer_witness(&self, solver: &mut Solver<B>, condition: &mut Exp<Sym>) -> Result<bool, ExecError> {
+        let Some(preference) = &self.witness_preference else { return Ok(false) };
+        let trial = conjunction([condition.clone(), preference.clone()]);
+        let Some(tx) = solver.start_witness_preference(trial.clone())? else { return Ok(false) };
+        solver.rollback_transaction(tx);
+        *condition = Exp::Var(solver.define_const(trial, SourceLoc::unknown()));
+        Ok(true)
     }
 
     fn structured_mut_enabled(&self) -> bool {
@@ -870,6 +883,7 @@ impl<B: BV> PathMutator<B> {
                 } else if !query(solver, &condition)? {
                     continue;
                 }
+                self.prefer_witness(solver, &mut condition)?;
                 // 固定全部活动输入的自由位，消除求解器模型偏好的不确定性。
                 for (i, field) in self.schema.fields.iter().enumerate() {
                     if complete {
@@ -1521,7 +1535,7 @@ impl<B: BV> PathMutator<B> {
             };
             let mut condition = Exp::Var(remaining_sym);
             // `resolve_guard_target` 返回前最后一次查询已对 `remaining_sym` 返回 SAT。
-            let mut model_valid = true;
+            let mut model_valid = !self.prefer_witness(solver, &mut condition)?;
 
             let mut accepted_parent = vec![false; self.schema.fields.len()];
             let mut non_mutable_constrained = base_non_mutable_constrained.clone();

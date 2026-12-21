@@ -183,7 +183,8 @@ impl<B: BV> ShadowCatalog<B> {
                     solver.assert(condition);
                 }
                 p.bind_step_memory(solver, &BTreeMap::new(), &BTreeMap::new(), Some(anchor))?;
-                if !solver.check_sat(SourceLoc::unknown()).is_sat()? {
+                let idle = crate::isarch::samples::idle_preference(p, target, shared, solver);
+                if !solver.check_sat_for_witness(idle)? {
                     return Ok(None);
                 }
                 let mode = if path.records.is_empty() { "fork" } else { "merge" };

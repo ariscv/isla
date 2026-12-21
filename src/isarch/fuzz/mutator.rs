@@ -198,7 +198,8 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         let mut solver = Solver::from_checkpoint(context, path.checkpoint.clone());
         crate::isarch::samples::bind_payload(&path.path, target, &mut solver);
         let schema = schema_slot.get_or_init(|| Arc::new(PathMutationSchema::new(&path.path, &solver, &path.records)));
-        let mutator = PathMutator::from_schema(Arc::clone(schema), &solver, history);
+        let mut mutator = PathMutator::from_schema(Arc::clone(schema), &solver, history);
+        mutator.witness_preference = crate::isarch::samples::idle_preference(&path.path, target, shared, &solver);
         Self {
             path,
             isa: target.sample_isa(),

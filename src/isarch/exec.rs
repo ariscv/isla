@@ -2508,6 +2508,14 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                         // 样本功能独立于旧 JSON 是否被消费方过滤，每条可行完成路径均参与。
                         let count_enumeration = enumeration.enabled
                             && matches!(enumeration.mode, MergeEnumerationMode::Count | MergeEnumerationMode::Predict);
+                        let idle_preference = |solver: &Solver<B>| {
+                            super::target::idle_register_preference(
+                                target.symbolic_csrs(),
+                                &shared_state.symtab,
+                                solver,
+                                |name| target.pre_state().get_from_str(name, &shared_state.symtab),
+                            )
+                        };
                         let sample_enumeration = if count_enumeration && !samples.enabled() {
                             // 计数必须早于代表值钉选与输出过滤，和完整样本使用同一原路径条件。
                             let Some(enumeration) = error_recorder.terminal_work_or_stop(
@@ -2672,7 +2680,9 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                             let merge_enumeration = if bound_enabled {
                                 None
                             } else {
-                                let output = frame.enumerate_merges_output_with(
+                                let preference =
+                                    super::samples::idle_preference(&sample_path, target, shared_state, &solver);
+                                let output = frame.merge_enumeration().enumerate_merges_with_preference(
                                     &mut solver,
                                     &task_state,
                                     shared_state,
@@ -2703,6 +2713,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                     if grouped { Some(&complete_class) } else { None },
                                     samples.retain_solutions,
                                     samples.writer.as_ref().and(samples.witness_randomization_seed),
+                                    preference.as_ref(),
                                 );
                                 let Some(enumeration) =
                                     error_recorder.terminal_work_or_stop(output, "完成路径的合并枚举失败")
@@ -2757,8 +2768,19 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                             }
                             merge_enumeration
                         } else if !bound_enabled {
+                            let idle = idle_preference(&solver);
                             let Some(enumeration) = error_recorder.terminal_work_or_stop(
-                                frame.enumerate_merges(&mut solver, &task_state, shared_state, ret_val),
+                                frame.merge_enumeration().enumerate_merges_with_preference(
+                                    &mut solver,
+                                    &task_state,
+                                    shared_state,
+                                    ret_val,
+                                    &|_, _, _, _, _| Ok(()),
+                                    None,
+                                    true,
+                                    None,
+                                    idle.as_ref(),
+                                ),
                                 "完成路径的合并枚举失败",
                             ) else {
                                 return;
@@ -2956,6 +2978,13 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                     isla_lib::smt::SmtResult::Unproven(error) => ExecError::Unproven(error),
                                     _ => unreachable!(),
                                 };
+                                trace_diagnostics = error_recorder.record_error_diagnostic(&error, frame, shared_state);
+                                submit_trace(frame, &mut trace_diagnostics);
+                                return;
+                            }
+                            // 独立编码求解器已有原路径的见证，偏好冲突时回滚会恢复该模型。
+                            let idle = idle_preference(&solver);
+                            if let Err(error) = solver.try_witness_preference(idle) {
                                 trace_diagnostics = error_recorder.record_error_diagnostic(&error, frame, shared_state);
                                 submit_trace(frame, &mut trace_diagnostics);
                                 return;
@@ -4143,6 +4172,8 @@ mod tests {
             name: "cur_privilege".into(),
             pin_mask: 0u64.into(),
             pin_value: 0u64.into(),
+            idle_mask: Default::default(),
+            idle_value: Default::default(),
             nonzero_groups: vec![],
             derive_bit: None,
             allowed: Some(vec!["User".into(), "Supervisor".into()]),

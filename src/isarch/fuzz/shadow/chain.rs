@@ -665,6 +665,7 @@ fn solve_next_step<B: BV>(
     path_index: usize,
     sig: &ClauseIoSignature,
     profiles: &[ChainStepProfile],
+    csrs: &[isla_lib::config::SymbolicRegisterConfig],
     state: &ChainState,
     base_sample: &Sample,
     pc_name: &str,
@@ -699,7 +700,6 @@ fn solve_next_step<B: BV>(
         return StepSolveOutcome::Unsat;
     }
 
-    let info = SourceLoc::unknown();
     #[cfg(test)]
     let step_timeout = TEST_STEP_BUDGETS.with_borrow_mut(Vec::pop).unwrap_or(step_timeout);
     context.with_solver(&resident.checkpoint, |solver| {
@@ -790,18 +790,19 @@ fn solve_next_step<B: BV>(
                 for e in extra {
                     solver.assert(e.clone());
                 }
-                let query = isla_lib::smt::with_interruptible_query(remaining, || match solver.check_sat(info) {
-                    SmtResult::Sat => {
-                        let mode = if resident.records.is_empty() { "fork" } else { "merge" };
-                        let mut model = Model::new(solver);
-                        resident
-                            .path
-                            .materialize(&mut model, shared, mode, resident.signature, None)
-                            .map(|sample| Some(Ok(sample)))
+                let query = isla_lib::smt::with_interruptible_query(remaining, || {
+                    let idle = crate::isarch::target::idle_register_preference(csrs, &shared.symtab, solver, |name| {
+                        resident.path.pre.get(name)
+                    });
+                    if !solver.check_sat_for_witness(idle)? {
+                        return Ok(Some(Err(())));
                     }
-                    SmtResult::Unsat => Ok(Some(Err(()))),
-                    SmtResult::Unproven(err) => Err(ExecError::Unproven(err)),
-                    SmtResult::Error(err) => Err(ExecError::Smt(err)),
+                    let mode = if resident.records.is_empty() { "fork" } else { "merge" };
+                    let mut model = Model::new(solver);
+                    resident
+                        .path
+                        .materialize(&mut model, shared, mode, resident.signature, None)
+                        .map(|sample| Some(Ok(sample)))
                 });
                 solver.rollback_transaction(sub);
                 match query {
@@ -1167,6 +1168,7 @@ impl<B: BV> ShadowCatalog<B> {
         parent: &Sample,
         credit: usize,
         config: ShadowGrowthConfig,
+        csrs: &[isla_lib::config::SymbolicRegisterConfig],
         shared: &SharedState<B>,
         isa: &dyn Isa,
         rng: &mut (impl RngCore + ?Sized),
@@ -1293,6 +1295,7 @@ impl<B: BV> ShadowCatalog<B> {
                     sig.path_index,
                     sig,
                     &self.chain_profiles,
+                    csrs,
                     &state,
                     parent,
                     pc_name,

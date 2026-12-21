@@ -1960,6 +1960,50 @@ mod tests {
     }
 
     #[test]
+    fn idle_preference_preserves_both_guard_classes() {
+        use crate::executor::{ExecutionOptions, MergeEnumeration, TaskState};
+        use crate::smt::smtlib::{bits64, Exp::*};
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let shared = SharedState::empty(crate::ir::Symtab::new());
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let loc = SourceLoc::unknown();
+        let r = solver.declare_bitvector(8, loc);
+        let guard = solver.define_const(Eq(Box::new(Extract(0, 0, Box::new(Var(r)))), Box::new(bits64(1, 1))), loc);
+        let preference = Eq(Box::new(Var(r)), Box::new(bits64(9, 8)));
+        let mut limits = ExecutionOptions::default();
+        limits.path_merge.merge_enumeration.enabled = true;
+        limits.path_merge.merge_enumeration.class_cap = Some(1);
+        limits.path_merge.merge_enumeration.enumeration_threads = 2;
+        let state = TaskState::new().with_execution_options(limits);
+        for seed in [None, Some(13)] {
+            let values = std::sync::Mutex::new(Vec::new());
+            MergeEnumeration { records: &[judge_record(0, guard)], pure_definitions: &[], signature: 1 }
+                .enumerate_merges_with_preference(
+                    &mut solver,
+                    &state,
+                    &shared,
+                    &Val::Unit,
+                    &|_, _, _, _, model| {
+                        let Bits64(value) = model.get_var(r)?.unwrap_exp() else { unreachable!() };
+                        values.lock().unwrap().push(value.lower_u64());
+                        Ok(())
+                    },
+                    None,
+                    false,
+                    seed,
+                    Some(&preference),
+                )
+                .unwrap()
+                .unwrap();
+            let values = values.into_inner().unwrap();
+            assert_eq!(values.len(), 2);
+            assert!(values.contains(&9));
+            assert!(values.iter().any(|v| v & 1 == 0));
+        }
+    }
+
+    #[test]
     fn samples_judge_仅标记自由寄存器并严格核对其余后态() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());

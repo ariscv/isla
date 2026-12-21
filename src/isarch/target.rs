@@ -68,6 +68,43 @@ impl<B: BV> PreStateCtx<B> {
     }
 }
 
+/// 现场前态和缓存前态共用点分字段路径与单字段包装规则。
+pub(super) fn register_symbol<B: BV>(csr: &SymbolicRegisterConfig, symtab: &Symtab, mut value: &Val<B>) -> Option<Sym> {
+    if csr.name.contains('.') {
+        for field in csr.name.split('.').skip(1) {
+            let Val::Struct(fields) = value else { return None };
+            value = fields.get(&symtab.get(&zencode::encode(field))?)?;
+        }
+    } else if let Val::Struct(fields) = value {
+        if fields.len() == 1 {
+            value = fields.values().next().unwrap();
+        }
+    }
+    match value {
+        Val::Symbolic(sym) => Some(*sym),
+        _ => None,
+    }
+}
+
+/// 将同一见证的所有空闲位作为一个可撤销的偏好，缺省时不构造断言。
+pub(super) fn idle_register_preference<'a, B: BV + 'a>(
+    csrs: &[SymbolicRegisterConfig],
+    symtab: &Symtab,
+    solver: &Solver<B>,
+    pre: impl Fn(&str) -> Option<&'a Val<B>>,
+) -> Option<smtlib::Exp<Sym>> {
+    use smtlib::Exp::*;
+    csrs.iter()
+        .filter(|csr| csr.idle_mask.bits() != 0)
+        .filter_map(|csr| {
+            let sym = register_symbol(csr, symtab, pre(csr.register_name())?)?;
+            let width = solver.length(sym).expect("空闲偏好只支持位向量前态");
+            let (mask, value) = csr.idle_expressions(width);
+            Some(Eq(Box::new(Bvand(Box::new(Var(sym)), Box::new(mask))), Box::new(value)))
+        })
+        .reduce(|a, b| And(Box::new(a), Box::new(b)))
+}
+
 /// 同一指令宽度下配对的 IR 编码与译码入口。
 #[derive(Clone, Copy)]
 pub struct InstructionCodec {
@@ -375,6 +412,8 @@ where
                 csr.pin_mask,
                 width
             );
+
+            csr.check_idle_width(width);
 
             // 复用初态字段的符号，保留配置约束及同一结构内已注入的其他字段。
             let existing = self.pre_state().get(&name);
@@ -1552,10 +1591,138 @@ mod tests {
             name: name.to_string(),
             pin_mask: pin_mask.into(),
             pin_value: pin_value.into(),
+            idle_mask: Default::default(),
+            idle_value: Default::default(),
             nonzero_groups: groups,
             derive_bit: derive,
             allowed: None,
         }
+    }
+
+    #[test]
+    fn idle_sample_respects_fields_without_restricting_later_queries() {
+        use isla_lib::executor::samples::SamplePath;
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let mut shared = SharedState::<B64>::empty(Symtab::new());
+        let field = shared.symtab.intern("zdata");
+        let context = Context::new(Config::for_model());
+        let mut solver = Solver::new(&context);
+        let r = solver.declare_bitvector(8, SourceLoc::unknown());
+        let path = SamplePath {
+            pre: BTreeMap::from([("r".into(), Val::Struct([(field, Val::Symbolic(r))].into_iter().collect()))]),
+            post: Default::default(),
+            register_write_guards: Default::default(),
+            memory: vec![],
+            memory_guards: Default::default(),
+            result: Val::Symbolic(r),
+            terminal: Default::default(),
+        };
+        for name in ["r", "r.data"] {
+            let mut target = rv64();
+            let mut csr = symbolic_csr(name, 0, 0, vec![], None);
+            csr.idle_mask = 15u64.into();
+            csr.idle_value = 9u64.into();
+            target.symbolic_csrs = vec![csr];
+            for seed in [None, Some(23)] {
+                let sample = crate::isarch::samples::concretize_path_sample(
+                    &path,
+                    &mut solver,
+                    &shared,
+                    &target,
+                    "fork",
+                    1,
+                    seed,
+                )
+                .unwrap()
+                .unwrap();
+                assert!(sample.result["bits"].as_str().unwrap().ends_with("1001"));
+                assert_eq!(sample.pre_registers["r"]["struct"]["data"], sample.result);
+                assert_eq!(solver.transaction_depth(), 0);
+                assert_eq!(
+                    solver.check_sat_with(
+                        &smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(r)), Box::new(smtlib::bits64(5, 8))),
+                        SourceLoc::unknown()
+                    ),
+                    SmtResult::Sat
+                );
+            }
+        }
+    }
+
+    fn idle_witness(mask: u64, value: u64, path_bits: u32, required: u64) -> (bool, u64) {
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let mut symtab = Symtab::new();
+        let name = symtab.intern("zr");
+        let mut shared = SharedState::empty(symtab);
+        shared.registers.insert(name, Ty::Bits(8));
+        let context = Context::new(Config::for_sample(true));
+        let mut solver = Solver::<B64>::new_for_randomized_witness(&context, 17);
+        let mut regs = RegisterBindings::new();
+        regs.insert(name, false, UVal::Uninit(&Ty::Bits(8)));
+        let mut target = rv64();
+        let mut csr = symbolic_csr("r", 0, 0, vec![], None);
+        csr.idle_mask = mask.into();
+        csr.idle_value = value.into();
+        target.symbolic_csrs = vec![csr];
+        target.apply_symbolic_csrs_to_registers(&mut regs, &shared, &Bindings::default(), &mut solver).unwrap();
+        let Val::Symbolic(r) = target.pre_state().get(&name).unwrap() else { unreachable!() };
+        if path_bits > 0 {
+            solver.assert_eq(
+                smtlib::Exp::Extract(path_bits - 1, 0, Box::new(smtlib::Exp::Var(*r))),
+                smtlib::bits64(required, path_bits),
+            );
+        }
+        let events = solver.trace().to_vec().len();
+        let stats = isla_lib::smt::path_smt_stats();
+        let preference = idle_register_preference(target.symbolic_csrs(), &shared.symtab, &solver, |reg| {
+            target.pre_state().get_from_str(reg, &shared.symtab)
+        });
+        let preferred = solver.try_witness_preference(preference).unwrap();
+        assert_eq!(solver.transaction_depth(), 0);
+        if mask == 0 {
+            assert_eq!(isla_lib::smt::path_smt_stats(), stats);
+            assert!(!solver.has_stashed_model());
+        }
+        if !preferred {
+            assert_eq!(solver.trace().to_vec().len(), events);
+            assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat);
+        }
+        solver.fill_unassigned_witness(17).unwrap();
+        let Val::Bits(bits) = Model::new(&solver).get_val(&Val::Symbolic(*r)).unwrap() else { unreachable!() };
+        (preferred, bits.lower_u64())
+    }
+
+    #[test]
+    fn idle_unconstrained_register() {
+        let (preferred, value) = idle_witness(0x0f, 0, 0, 0);
+        assert!(preferred);
+        assert_eq!(value & 0x0f, 0);
+        assert_eq!(idle_witness(0x0f, 0x1a7, 8, 0xb7), (true, 0xb7));
+    }
+
+    #[test]
+    fn idle_conflict_preserves_path() {
+        let (preferred, value) = idle_witness(0x0f, 0, 4, 5);
+        assert!(!preferred);
+        assert_eq!(value & 0x0f, 5);
+    }
+
+    #[test]
+    fn idle_partial_conflict_preserves_path() {
+        let (preferred, value) = idle_witness(0x0f, 0, 2, 1);
+        assert!(!preferred);
+        assert_eq!(value & 3, 1);
+    }
+
+    #[test]
+    fn idle_disabled_skips_query_and_assertion() {
+        assert!(!idle_witness(0, 0, 0, 0).0);
+    }
+
+    #[test]
+    #[should_panic(expected = "idle_mask 0x100 含超出 8 位宽")]
+    fn idle_mask_rejects_overflow() {
+        idle_witness(0x100, 0, 0, 0);
     }
 
     /// 纯符号 x1 复用初态变量，所有地址位及未对齐地址均可取。
@@ -2026,6 +2193,8 @@ mod initial_state_tests {
             name: "fcsr".into(),
             pin_mask: 1u64.into(),
             pin_value: 1u64.into(),
+            idle_mask: Default::default(),
+            idle_value: Default::default(),
             nonzero_groups: Vec::new(),
             derive_bit: None,
             allowed: None,
@@ -2231,6 +2400,8 @@ mod symbolic_enum_tests {
                 name: "cur_privilege".into(),
                 pin_mask: 0u64.into(),
                 pin_value: 0u64.into(),
+                idle_mask: Default::default(),
+                idle_value: Default::default(),
                 nonzero_groups: vec![],
                 derive_bit: None,
                 allowed: Some(vec!["User".into(), "Supervisor".into()]),
@@ -2287,6 +2458,8 @@ mod symbolic_enum_tests {
                 name: "cur_privilege".into(),
                 pin_mask: 0u64.into(),
                 pin_value: 0u64.into(),
+                idle_mask: Default::default(),
+                idle_value: Default::default(),
                 nonzero_groups: vec![],
                 derive_bit: None,
                 allowed: Some(vec![member.into()]),
@@ -2323,6 +2496,8 @@ mod symbolic_enum_tests {
             name: "extra_mode".into(),
             pin_mask: 0u64.into(),
             pin_value: 0u64.into(),
+            idle_mask: Default::default(),
+            idle_value: Default::default(),
             nonzero_groups: vec![],
             derive_bit: None,
             allowed: Some(vec!["Enabled".into()]),

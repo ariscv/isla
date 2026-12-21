@@ -423,6 +423,11 @@ derive_bit = { bit = 63, groups = [[14, 13], [10, 9], [16, 15]] }  # SD 派生
   `Val::Symbolic` 是执行器最普适的值形状（执行期 CSR 写回、subrange、
   比较路径零风险；MixedBits 在部分 primop 无显式臂且 primop 层本轮禁改），
   且与 W17（符号声明 + bvule 断言）机制同构。
+- `idle_mask` 和 `idle_value` 各自默认为零。仅在具体化见证时尝试让前态满足
+  `(sym & idle_mask) == (idle_value & idle_mask)`。例如 `r = { idle_mask = "0x0f" }`
+  表示优先将低四位置零。掩码超出寄存器位宽会报错。所有非零掩码共同构成一次偏好，
+  与路径约束冲突时整组撤销，按原约束求解。未决、取消或错误会终止本次求解并上报。
+  掩码全部为零时不增加断言或求解查询。
 - `nonzero_groups`：每组断言"组内位按位或 ≠ 0"。用于表达"该位组有探索
   意义的取值域"——solve-state 绕过 decode，clause execute 本体不读 FS，
   纯符号时模型任意值取 0 会让 encdec 守卫恒假；FS≠0 域约束是 decode

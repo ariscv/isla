@@ -224,7 +224,7 @@ fn satisfiable<B: BV>(solver: &mut Solver<B>, condition: &Formula<Sym>) -> Resul
 }
 
 impl<B: BV> LocalFrame<'_, B> {
-    fn merge_enumeration(&self) -> MergeEnumeration<'_, B> {
+    pub fn merge_enumeration(&self) -> MergeEnumeration<'_, B> {
         MergeEnumeration {
             records: &self.region_merge_records,
             pure_definitions: &self.local_state.pure_definitions,
@@ -332,6 +332,32 @@ impl<B: BV> MergeEnumeration<'_, B> {
         retain_solutions: bool,
         witness_seed: Option<u64>,
     ) -> Result<Option<Value>, ExecError> {
+        self.enumerate_merges_with_preference(
+            solver,
+            state,
+            shared,
+            result,
+            consume,
+            complete,
+            retain_solutions,
+            witness_seed,
+            None,
+        )
+    }
+
+    /// 偏好只交给已选定守卫类和投影之后的代表求解器，不参与路径计数或剪枝。
+    pub fn enumerate_merges_with_preference(
+        &self,
+        solver: &mut Solver<B>,
+        state: &TaskState<B>,
+        shared: &SharedState<B>,
+        result: &Val<B>,
+        consume: &SampleConsumer<'_, B>,
+        complete: Option<&ClassConsumer<'_>>,
+        retain_solutions: bool,
+        witness_seed: Option<u64>,
+        preference: Option<&Formula<Sym>>,
+    ) -> Result<Option<Value>, ExecError> {
         let Some(config) = state.execution_options.as_ref().map(|limits| &limits.path_merge.merge_enumeration) else {
             return Ok(None);
         };
@@ -356,6 +382,7 @@ impl<B: BV> MergeEnumeration<'_, B> {
                 complete,
                 retain_solutions,
                 witness_seed,
+                preference,
                 None,
                 None,
                 false,
@@ -372,6 +399,7 @@ impl<B: BV> MergeEnumeration<'_, B> {
                 complete,
                 retain_solutions,
                 witness_seed,
+                preference,
                 None,
                 None,
                 false,
@@ -387,6 +415,7 @@ impl<B: BV> MergeEnumeration<'_, B> {
             complete,
             retain_solutions,
             witness_seed,
+            preference,
             false,
         )
         .map(Some)
@@ -402,6 +431,7 @@ impl<B: BV> MergeEnumeration<'_, B> {
         complete: Option<&ClassConsumer<'_>>,
         retain_solutions: bool,
         witness_seed: Option<u64>,
+        preference: Option<&Formula<Sym>>,
         partition: Option<&parallel::Partition>,
         plans: Option<&HashMap<Vec<bool>, parallel::ClassPlan>>,
         catalog_only: bool,
@@ -517,6 +547,7 @@ impl<B: BV> MergeEnumeration<'_, B> {
                 &|_, _, _, _, _| unreachable!("一级类目录不物化样本"),
                 None,
                 true,
+                None,
                 None,
                 true,
             )?;
@@ -872,19 +903,23 @@ impl<B: BV> MergeEnumeration<'_, B> {
                                 .iter()
                                 .fold(prefix.clone(), |condition, bit| And(Box::new(condition), Box::new(bit.clone())))
                         };
-                        if let Some(seed) = sample_seed {
-                            representative_solver.assert(condition.clone());
-                            assert!(
-                                representative_solver.check_sat(SourceLoc::unknown()).is_sat()?,
-                                "DFS 见证必须可重放"
-                            );
-                            representative_solver.fill_unassigned_witness(seed)?;
-                        } else if !canonical {
+                        if canonical || sample_seed.is_some() || preference.is_some() {
+                            representative_solver.assert(condition);
+                            let preferred = representative_solver.try_witness_preference(preference.cloned())?;
+                            if !canonical && !preferred {
+                                assert!(
+                                    representative_solver.check_sat(SourceLoc::unknown()).is_sat()?,
+                                    "DFS 见证必须可重放"
+                                );
+                            }
+                        } else {
                             assert!(satisfiable(&mut representative_solver, &condition)?, "DFS 见证必须可重放");
                         }
+                        if let Some(seed) = sample_seed {
+                            representative_solver.fill_unassigned_witness(seed)?;
+                        }
                         if canonical {
-                            // 独立代表求解器可以持久保存守卫类约束，后续只查询取值前缀。
-                            representative_solver.assert(condition);
+                            // 独立代表求解器已经固定守卫类，后续只查询取值前缀。
                             let mut condition = Bool(true);
                             let transaction = representative_solver.start_transaction();
                             let canonical = representative_solver.with_incremental_checks(|solver| {

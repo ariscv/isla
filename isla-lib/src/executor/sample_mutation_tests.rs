@@ -853,6 +853,21 @@ fn two_bit_fixture<B: BV>() -> (SamplePath<B>, SharedState<'static, B>, Sample, 
     (path, shared, parent, point)
 }
 
+#[test]
+fn mutation_idle_preference_never_excludes_remaining_values() {
+    let (path, shared, parent, checkpoint) = two_bit_fixture::<B64>();
+    let context = Context::new(Config::new());
+    let mut solver = Solver::from_checkpoint(&context, checkpoint);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]);
+    let Val::Symbolic(x) = path.pre["x"] else { unreachable!() };
+    mutator.witness_preference = Some(Exp::Eq(Box::new(Exp::Var(x)), Box::new(bits64(2, 2))));
+    for expected in [Some("10"), Some("01"), None] {
+        let changed = mutator.generate(&path, &mut solver, &shared, &parent, "", false, &mut || 1).unwrap();
+        assert_eq!(changed.map(|m| m.sample.result), expected.map(|bits| json!({"bits":bits})));
+        assert_eq!(solver.transaction_depth(), 0);
+    }
+}
+
 fn two_bit_replay<B: BV>() {
     let (path, shared, parent, point) = two_bit_fixture::<B>();
     let mut config = Config::new();
