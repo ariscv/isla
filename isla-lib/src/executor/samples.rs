@@ -793,8 +793,9 @@ impl<B: BV> SamplePath<B> {
         ))
     }
 
-    /// 原地认证的类型化入口，沿用当前求解器与具体化回调。
-    #[allow(unused_variables)]
+    /// 对已在当前路径 `solver` 上具体化完成的样本直接做原地认证（零 checkpoint 重放、零兄弟路径扫描）。
+    /// 当 `facts.is_complete()` 且前态内存无地址冲突、路径无写后读时，零额外 SAT 查询直接返回 `JudgedSample`；
+    /// 否则在当前活跃 `solver` 上执行 `judge` 认证，语义与全量认证完全等价。
     pub fn certify_materialized_typed(
         &self,
         solver: &mut Solver<B>,
@@ -803,26 +804,9 @@ impl<B: BV> SamplePath<B> {
         guard_vector: String,
         records: &[super::RegionMergeRecord<B>],
         signature: u64,
-        facts: &fast::FastFacts,
+        facts: Option<&fast::FastFacts>,
         consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
     ) -> CertifyResult<JudgedSample> {
-        todo!("Phase 1 implementation")
-    }
-
-    /// 对已在当前路径 `solver` 上具体化完成的样本直接做原地认证（零 checkpoint 重放、零兄弟路径扫描）。
-    /// 当 `facts.is_complete()` 且前态内存无地址冲突、路径无写后读时，零额外 SAT 查询直接返回 `JudgedSample`；
-    /// 否则在当前活跃 `solver` 上执行 `judge` 认证，语义与全量认证完全等价。
-    pub fn certify_materialized(
-        &self,
-        solver: &mut Solver<B>,
-        shared: &SharedState<B>,
-        sample: Sample,
-        guard_vector: String,
-        records: &[super::RegionMergeRecord<B>],
-        signature: u64,
-        facts: &fast::FastFacts,
-        consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
-    ) -> Result<JudgedSample, ExecError> {
         let mut memory = BTreeMap::new();
         let mut functional = true;
         for cell in &sample.pre_memory {
@@ -839,13 +823,13 @@ impl<B: BV> SamplePath<B> {
             writes && event.is_memory_read()
         });
         if !matches!(self.terminal, Terminal::ExecutionError { .. })
-            && facts.is_complete()
+            && facts.is_some_and(fast::FastFacts::is_complete)
             && functional
             && !reads_after_writes
         {
             let order = super::merge_record::guard_order(records);
             assert_eq!(guard_vector.len(), order.len(), "原地认证守卫向量长度与路径记录不匹配");
-            return Ok(JudgedSample {
+            return Ok(CertifyOutcome::Accepted(JudgedSample {
                 schema_version: 1,
                 sample_id: sample.sample_id,
                 path_signature: signature,
@@ -859,9 +843,12 @@ impl<B: BV> SamplePath<B> {
                 guard_unique: true,
                 post_unique: true,
                 sample,
-            });
+            }));
         }
-        Ok(self.judge(solver, shared, &sample, records, signature, consume)?.expect("原地生成的样本必须被当前路径接纳"))
+        match self.judge(solver, shared, &sample, records, signature, consume) {
+            Ok(row) => Ok(CertifyOutcome::Accepted(row.expect("原地生成的样本必须被当前路径接纳"))),
+            Err(error) => CertifyOutcome::from_error(error),
+        }
     }
 
     pub fn judge(
@@ -1153,6 +1140,8 @@ impl<B: BV> SamplePath<B> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum JudgeReject {
+    InvalidInput(String),
+    NoMatch,
     NonUniquePostState,
     UninstallableLayout,
     AmbiguousCrossPath,
@@ -1177,8 +1166,21 @@ pub enum CertifyOutcome<T> {
 
 #[derive(Debug)]
 pub enum CertifyFatal {
+    InvalidCorpus(String),
     Stopped,
     Internal(ExecError),
+}
+
+impl<T> CertifyOutcome<T> {
+    /// 保留底层错误。软超时的未决分类由第一期认证补齐。
+    pub fn from_error(error: ExecError) -> CertifyResult<T> {
+        match error {
+            ExecError::ProgramStopped | ExecError::Smt(crate::error::SmtError::ProgramStopped) => {
+                Err(CertifyFatal::Stopped)
+            }
+            error => Err(CertifyFatal::Internal(error)),
+        }
+    }
 }
 
 pub type CertifyResult<T> = Result<CertifyOutcome<T>, CertifyFatal>;

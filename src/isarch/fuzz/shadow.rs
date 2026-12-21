@@ -10,7 +10,7 @@ pub(super) use chain::prove_chain;
 #[cfg(test)]
 pub(super) use chain::prove_chain_with_context;
 pub(super) use chain::prove_chain_with_steps_and_context;
-pub use chain::ChainMetrics;
+pub use chain::{ChainMetrics, ChainQuery};
 use isla_lib::{
     bitvector::{b64::B64, BV},
     executor::samples::{Sample, SamplePath, ShadowSpec, Terminal},

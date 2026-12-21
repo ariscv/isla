@@ -1,4 +1,5 @@
 //! 分类最多持有一个求解器。单路径生产批次复用该求解器，多路径扫描按路径释放。
+use super::backward::BackwardChainOutcome;
 use super::corpus::{incompatible, validate_input, Directory};
 use super::io::{canonical_coordinates, write_json, write_lines};
 use super::{Executor, Mode, ReplayScheduler, Scheduler, Session};
@@ -7,7 +8,9 @@ use crate::isarch::resident::ResidentPath;
 use crate::isarch::target::Target;
 use isla_lib::bitvector::BV;
 use isla_lib::error::{ExecError, SmtError};
-use isla_lib::executor::samples::{fast::FastFacts, Sample};
+use isla_lib::executor::samples::{
+    fast::FastFacts, CertifyFatal, CertifyOutcome, CertifyResult, JudgeReject, JudgedSample, Sample,
+};
 use isla_lib::ir::{BitsSegment, SharedState, Val};
 use isla_lib::smt::{Config, ManagedContext, Solver};
 use isla_lib::source_loc::SourceLoc;
@@ -301,7 +304,7 @@ pub(super) fn classify(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Classification {
+pub enum Classification {
     Fast,
     Certified,
     ExternalCorpus,
@@ -540,7 +543,98 @@ fn pre_state_may_match<B: BV>(path: &ResidentPath<B>, input: &Sample, shared: &S
     true
 }
 
+pub(super) fn classification_row(row: &JudgedSample, clause_id: &str, step_classes: &[super::DagClassKey]) -> Value {
+    let mut row = serde_json::to_value(row).unwrap();
+    row["clause_id"] = json!(clause_id);
+    if !step_classes.is_empty() {
+        row["chain_step_classes"] = json!(step_classes);
+    }
+    canonical_coordinates(&mut row);
+    row
+}
+
 fn classify_with<B: BV>(
+    input: &Sample,
+    mode: Classification,
+    paths: &[ResidentPath<B>],
+    solvers: Solvers<'_, '_, B>,
+    facts: &[FastFacts],
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+    replay: Option<&dyn Isa>,
+) -> Result<Option<Value>, ExecError> {
+    Ok(classify_paths(input, mode, paths, solvers, facts, shared, target, replay)?
+        .map(|(row, clause, steps)| classification_row(&row, &clause, &steps)))
+}
+
+/// 语料导入和倒接重验共用同一分类、校验及错误边界。
+fn certify_input<B: BV, T>(
+    input: &Sample,
+    mode: Classification,
+    paths: &[ResidentPath<B>],
+    context: &mut ManagedContext,
+    facts: &[FastFacts],
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+    replay: Option<&dyn Isa>,
+    allow_prelude: bool,
+    check_identity: Option<&str>,
+    accept: impl FnOnce(JudgedSample, Vec<super::DagClassKey>, Value) -> T,
+) -> CertifyResult<T> {
+    let isa = replay.or_else(|| target.sample_isa());
+    for path in paths {
+        if input.clause_id.is_empty() || input.clause_id == path.clause_id {
+            if let Err(error) = validate_input(input, &path.path.pre, shared, isa, allow_prelude) {
+                return Ok(CertifyOutcome::Rejected(JudgeReject::InvalidInput(error)));
+            }
+        }
+    }
+    let (row, clause, steps) =
+        match classify_paths(input, mode, paths, Solvers::Scan(context), facts, shared, target, replay) {
+            Ok(Some(result)) => result,
+            Ok(None) => return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch)),
+            Err(error) => return CertifyOutcome::from_error(error),
+        };
+    let value = Some(classification_row(&row, &clause, &steps));
+    if let Some(scenario) = check_identity {
+        if let Err(error) = Directory::checked_identity(scenario, input, &value, isa) {
+            return Ok(CertifyOutcome::Rejected(JudgeReject::InvalidInput(error)));
+        }
+    }
+    Ok(CertifyOutcome::Accepted(accept(row, steps, value.unwrap())))
+}
+
+#[cfg(feature = "fuzz-shadow")]
+impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
+    pub fn certify_with_steps(
+        &mut self,
+        input: &Sample,
+        mode: Classification,
+    ) -> CertifyResult<(JudgedSample, Vec<super::DagClassKey>)> {
+        certify_input(
+            input,
+            mode,
+            &self.paths,
+            &mut self.context,
+            &self.facts,
+            self.shared,
+            self.target,
+            Some(self.isa),
+            true,
+            (mode == Classification::ExternalCorpus).then_some(self.scenario),
+            |row, steps, _| (row, steps),
+        )
+    }
+    pub fn certify(&mut self, input: &Sample, mode: Classification) -> CertifyResult<JudgedSample> {
+        Ok(match self.certify_with_steps(input, mode)? {
+            CertifyOutcome::Accepted((row, _)) => CertifyOutcome::Accepted(row),
+            CertifyOutcome::Rejected(reason) => CertifyOutcome::Rejected(reason),
+            CertifyOutcome::Unknown(reason) => CertifyOutcome::Unknown(reason),
+        })
+    }
+}
+
+fn classify_paths<B: BV>(
     input: &Sample,
     mode: Classification,
     paths: &[ResidentPath<B>],
@@ -549,7 +643,7 @@ fn classify_with<B: BV>(
     shared: &SharedState<B>,
     target: &dyn Target<B>,
     replay: Option<&dyn Isa>,
-) -> Result<Option<Value>, ExecError> {
+) -> Result<Option<(JudgedSample, String, Vec<super::DagClassKey>)>, ExecError> {
     let chained = input.shadow.as_ref().is_some_and(|s| s.is_chained());
     let isa = replay.or_else(|| target.sample_isa());
     if chained {
@@ -589,14 +683,7 @@ fn classify_with<B: BV>(
                     )?
                 }
             };
-            let Some((row, clause_id, step_classes)) = proved else { return Ok(None) };
-            let mut row = serde_json::to_value(row).unwrap();
-            row["clause_id"] = json!(clause_id);
-            if !step_classes.is_empty() {
-                row["chain_step_classes"] = json!(step_classes);
-            }
-            canonical_coordinates(&mut row);
-            return Ok(Some(row));
+            return Ok(proved);
         }
     } else {
         super::corpus::validate_sample_prelude(input, isa, true)
@@ -664,10 +751,7 @@ fn classify_with<B: BV>(
             Solvers::Scan(context) => with_path_solver(context, path, visit),
         }?;
         if let Some(row) = candidate {
-            let mut row = serde_json::to_value(row).unwrap();
-            row["clause_id"] = json!(path.clause_id);
-            canonical_coordinates(&mut row);
-            accepted = Some(row);
+            accepted = Some((row, path.clause_id.clone(), Vec::new()));
         }
     }
     Ok(accepted)
@@ -683,53 +767,67 @@ pub(super) fn record_chain_proof(sample: &mut Sample, installed: bool) {
     }
 }
 
-#[derive(Clone)]
-enum CertifyError {
-    Stopped,
-    Rejected(String),
-}
-
-// 只隔离外部链式序列。保留原始行和编号，绝不去掉失效窗口后执行主指令。
-fn certify_corpus_with(
+// 只隔离明确拒绝的外部链式序列，保持条目原编号和认证次序。
+fn certify_corpus_with<T>(
     corpus: &mut Vec<Sample>,
     isolate_chained: bool,
     rejected: &mut BTreeMap<u64, Value>,
-    mut certify: impl FnMut(&Sample) -> Result<Option<Value>, CertifyError>,
-) -> Result<Vec<Option<Value>>, String> {
-    let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
+    mut certify: impl FnMut(&Sample) -> CertifyResult<T>,
+) -> BackwardChainOutcome<Vec<T>> {
+    use BackwardChainOutcome::*;
+    let checks = isla_lib::executor::program_control::CheckScope::enter(true);
     let mut rows = Vec::with_capacity(corpus.len());
     let mut skipped = 0;
     for batch in corpus.chunks(MODEL_BATCH_SIZE) {
         for input in batch {
             let row = certify(input);
-            if matches!(row, Err(CertifyError::Stopped)) || isla_lib::executor::program_control::stopping() {
-                return Err(format!("初始 corpus 认证因 {} 停止，未发布正式文件", stop_reason_label()));
+            if isla_lib::executor::program_control::stopping() {
+                return CancelledOrError(CertifyFatal::Stopped);
             }
             match row {
-                Ok(value) => {
+                Ok(CertifyOutcome::Accepted(value)) => {
                     rows.push(value);
-                    // 续跑可能不再包含上轮隔离的样本。仅撤销本轮重新通过认证的记录。
                     rejected.remove(&input.sample_id);
                 }
-                Err(CertifyError::Rejected(error))
-                    if isolate_chained && input.shadow.as_ref().is_some_and(|s| s.is_chained()) =>
-                {
+                Ok(CertifyOutcome::Rejected(reason)) => {
+                    let error = match reason {
+                        JudgeReject::InvalidInput(error) => error,
+                        reason => format!("样本 {} 被拒绝：{reason:?}", input.sample_id),
+                    };
+                    if !isolate_chained || !input.shadow.as_ref().is_some_and(|s| s.is_chained()) {
+                        return CancelledOrError(CertifyFatal::InvalidCorpus(error));
+                    }
                     skipped += 1;
                     rejected.insert(input.sample_id, json!({"sample_id":input.sample_id,"reason":error}));
                 }
-                Err(CertifyError::Rejected(error)) => return Err(error),
-                Err(CertifyError::Stopped) => unreachable!("上方已拦截停止错误"),
+                Ok(CertifyOutcome::Unknown(reason)) => return Unknown(reason),
+                Err(error) => return CancelledOrError(error),
             }
         }
         eprintln!("[FUZZ_PROGRESS] {}", json!({"certified":true,"completed":rows.len()+skipped,"total":corpus.len()}));
     }
+    drop(checks);
     if skipped > 0 {
         corpus.retain(|s| !rejected.contains_key(&s.sample_id));
     }
     if corpus.is_empty() {
-        return Err(incompatible("重认证后没有可用的语料条目"));
+        return CancelledOrError(CertifyFatal::InvalidCorpus(incompatible("重认证后没有可用的语料条目")));
     }
-    Ok(rows)
+    Sat(rows)
+}
+
+fn corpus_rows<T>(outcome: BackwardChainOutcome<Vec<T>>) -> Result<Vec<T>, String> {
+    use BackwardChainOutcome::*;
+    match outcome {
+        Sat(rows) => Ok(rows),
+        CancelledOrError(CertifyFatal::Stopped) => {
+            Err(format!("初始 corpus 认证因 {} 停止，未发布正式文件", stop_reason_label()))
+        }
+        CancelledOrError(CertifyFatal::InvalidCorpus(error)) => Err(error),
+        CancelledOrError(CertifyFatal::Internal(error)) => Err(format!("初始 corpus 认证失败：{error}")),
+        Unknown(reason) => Err(format!("初始 corpus 认证未决：{reason:?}")),
+        BudgetExhausted { .. } | ProvenUnsat => unreachable!("语料认证不枚举倒接候选"),
+    }
 }
 
 #[cfg(test)]
@@ -739,28 +837,34 @@ fn certify_corpus(
     rejected: &mut BTreeMap<u64, Value>,
     mut certify: impl FnMut(&Sample) -> Result<Option<Value>, String>,
 ) -> Result<Vec<Option<Value>>, String> {
-    certify_corpus_with(corpus, isolate_chained, rejected, |input| certify(input).map_err(CertifyError::Rejected))
+    corpus_rows(certify_corpus_with(corpus, isolate_chained, rejected, |input| {
+        Ok(match certify(input) {
+            Ok(row) => CertifyOutcome::Accepted(row),
+            Err(error) => CertifyOutcome::Rejected(JudgeReject::InvalidInput(error)),
+        })
+    }))
 }
 
-fn certify_corpus_parallel<S, M, F>(
+/// 每个工作线程独占求解状态，按语料原顺序收集类型化认证结果。
+pub fn certify_corpus_parallel<T: Send, S, M, F>(
     corpus: &mut Vec<Sample>,
     isolate_chained: bool,
     rejected: &mut BTreeMap<u64, Value>,
     workers: usize,
     make_state: M,
     certify_one: F,
-) -> Result<Vec<Option<Value>>, String>
+) -> BackwardChainOutcome<Vec<T>>
 where
     M: Fn() -> S + Sync,
-    F: Fn(&mut S, &Sample) -> Result<Option<Value>, CertifyError> + Sync,
+    F: Fn(&mut S, &Sample) -> CertifyResult<T> + Sync,
 {
     if workers <= 1 {
         let mut state = make_state();
         return certify_corpus_with(corpus, isolate_chained, rejected, |input| certify_one(&mut state, input));
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let outcomes: std::sync::Mutex<Vec<Option<Result<Option<Value>, CertifyError>>>> =
-        std::sync::Mutex::new(vec![None; corpus.len()]);
+    let outcomes: std::sync::Mutex<Vec<Option<CertifyResult<T>>>> =
+        std::sync::Mutex::new((0..corpus.len()).map(|_| None).collect());
     std::thread::scope(|scope| {
         let corpus_ref = &*corpus;
         let next = &next;
@@ -787,7 +891,7 @@ where
     });
     let mut outcomes = outcomes.into_inner().unwrap().into_iter();
     certify_corpus_with(corpus, isolate_chained, rejected, |_| {
-        outcomes.next().flatten().unwrap_or(Err(CertifyError::Stopped))
+        outcomes.next().expect("认证结果与语料行数不一致").unwrap_or(Err(CertifyFatal::Stopped))
     })
 }
 
@@ -1071,33 +1175,30 @@ pub fn run<B: BV>(
     } else {
         let mode = if external { Classification::ExternalCorpus } else { Classification::Certified };
         let workers = threads.max(1).min(corpus.len().max(1));
-        certify_corpus_parallel(
+        corpus_rows(certify_corpus_parallel(
             &mut corpus,
             isolate_chained,
             &mut rejected,
             workers,
             || ManagedContext::new(Config::for_model()),
             |context, input| {
-                for path in &paths {
-                    if input.clause_id.is_empty() || input.clause_id == path.clause_id {
-                        validate_input(input, &path.path.pre, shared, effective_isa, allow_prelude)
-                            .map_err(CertifyError::Rejected)?;
-                    }
-                }
-                let row = classify_with(input, mode, &paths, Solvers::Scan(context), &facts, shared, target, replay)
-                    .map_err(|error| match error {
-                        ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped) => CertifyError::Stopped,
-                        other => {
-                            CertifyError::Rejected(incompatible(format!("样本 {} 认证失败：{other}", input.sample_id)))
-                        }
-                    })?;
-                if isolate_chained && input.shadow.as_ref().is_some_and(|s| s.is_chained()) {
-                    Directory::checked_identity(&options.scenario, input, &row, effective_isa)
-                        .map_err(CertifyError::Rejected)?;
-                }
-                Ok(row)
+                let check_identity = (isolate_chained && input.shadow.as_ref().is_some_and(|s| s.is_chained()))
+                    .then_some(options.scenario.as_str());
+                certify_input(
+                    input,
+                    mode,
+                    &paths,
+                    context,
+                    &facts,
+                    shared,
+                    target,
+                    replay,
+                    allow_prelude,
+                    check_identity,
+                    |_, _, row| Some(row),
+                )
             },
-        )
+        ))
     };
     let mut corpus_rows = match result {
         Ok(rows) => rows,
@@ -1635,7 +1736,7 @@ fn multi_worker_certify_corpus_soft_stop_does_not_reject_chained() {
         sample.sample_id = 100 + idx as u64;
     }
     let mut rejected = BTreeMap::new();
-    let err = certify_corpus_parallel(
+    let err = corpus_rows(certify_corpus_parallel(
         &mut corpus,
         true,
         &mut rejected,
@@ -1643,16 +1744,16 @@ fn multi_worker_certify_corpus_soft_stop_does_not_reject_chained() {
         || (),
         |_, sample| {
             if sample.sample_id == 100 {
-                return Ok(Some(json!(1)));
+                return Ok(CertifyOutcome::Accepted(Some(json!(1))));
             }
             let wait_start = Instant::now();
             while !isla_lib::executor::program_control::stopping() {
                 assert!(wait_start.elapsed() < Duration::from_secs(2), "工作线程未感知启动看门狗软停止");
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Err(CertifyError::Stopped)
+            Err(CertifyFatal::Stopped)
         },
-    )
+    ))
     .unwrap_err();
     assert_eq!(err, "初始 corpus 认证因 time-limit 停止，未发布正式文件");
     assert!(rejected.is_empty(), "软停止中止认证不得把链式序列样本写入 rejected 映射：{rejected:?}");

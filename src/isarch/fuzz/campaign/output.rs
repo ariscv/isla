@@ -330,8 +330,7 @@ impl<'a> CampaignOutput<'a> {
             if let Some(chain_steps) = initial_chain_classes.get(&sample.sample_id) {
                 entry.chain_step_classes = chain_steps.clone();
             }
-            let payload_classes =
-                crate::isarch::fuzz::dag_coverage::collect_payload_classes(Some(identity), &entry.chain_step_classes);
+            let payload_classes = entry.payload_classes(identity);
             dag_coverage.record_testcase(&payload_classes);
             if sample.shadow.as_ref().is_some_and(|spec| spec.chain_is_certified()) {
                 entry.chain_credit = credit;
@@ -837,17 +836,14 @@ impl<'a> CampaignOutput<'a> {
                             && (input.record["actual_certified"] == true
                                 || (input.record["operator"] == "S" && parent_smt_eligible))
                             && !super::is_hardware_only_sample(sample);
-                        let mut new_entry = CorpusEntry::new(
+                        let mut new_entry = CorpusEntry::admitted(
                             sample.clone(),
                             id.clone(),
                             origin,
-                            ShadowSlots::Unreplayable,
                             smt_parent_eligible,
+                            new_coverage,
+                            &input.payload_chain_classes,
                         );
-                        if sample.shadow.as_ref().is_some_and(|spec| spec.chain_is_certified()) {
-                            new_entry.chain_credit = new_coverage;
-                            new_entry.chain_step_classes = input.payload_chain_classes.clone();
-                        }
                         new_entry.configure_shadow(state.dead_enabled, state.chain_limit, self.replay_isa);
                         new_entry.born_from_near = input.record["operator"] == "near_jump";
                         let entry_idx = state.entries[class].len();

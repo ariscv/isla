@@ -12,6 +12,72 @@ use isla_lib::{
 };
 use serde_json::json;
 
+use super::super::{
+    backward::{BackwardChainOutcome, ChainProof, SlotOutcome},
+    Directory,
+};
+use crate::isarch::{path_cache::ResidentCache, resident::ClausePositionCoverage};
+use isla_lib::executor::samples::{fast::FastFacts, CertifyFatal};
+
+/// 目录下标、静态证明和求解器使用同一批驻留路径。
+pub struct ChainQuery<'a, 'ir, B: BV> {
+    pub paths: Vec<ResidentPath<B>>,
+    pub facts: Vec<FastFacts>,
+    pub clauses: BTreeMap<String, ClausePositionCoverage<B>>,
+    pub catalog: ShadowCatalog<B>,
+    pub(in crate::isarch::fuzz) shared: &'a SharedState<'ir, B>,
+    pub(in crate::isarch::fuzz) target: &'a dyn Target<B>,
+    pub(in crate::isarch::fuzz) isa: &'a dyn Isa,
+    pub(in crate::isarch::fuzz) context: ManagedContext,
+    pub(in crate::isarch::fuzz) directory: &'a Directory,
+    pub(in crate::isarch::fuzz) scenario: &'a str,
+}
+
+impl<'a, 'ir, B: BV> ChainQuery<'a, 'ir, B> {
+    pub fn new(
+        cache: ResidentCache<B>,
+        shared: &'a SharedState<'ir, B>,
+        target: &'a dyn Target<B>,
+        isa: &'a dyn Isa,
+        directory: &'a Directory,
+        scenario: &'a str,
+    ) -> Self {
+        let ResidentCache { paths, facts, clauses } = cache;
+        let catalog = ShadowCatalog::from_paths(&paths, shared, 1, isa);
+        let facts = facts.into_iter().map(Into::into).collect();
+        Self {
+            paths,
+            facts,
+            clauses,
+            catalog,
+            shared,
+            target,
+            isa,
+            directory,
+            scenario,
+            context: ManagedContext::new(isla_lib::smt::Config::for_model()),
+        }
+    }
+
+    /// 合法搜索域限整链最多六条且锚点无前导序列，越界为 ProvenUnsat。
+    /// 预算只计静态预筛后实际尝试的候选数，缺省不限制。
+    #[allow(unused_variables)]
+    pub fn prepend(
+        &mut self,
+        clause: &str,
+        anchor: &Sample,
+        budget: Option<usize>,
+    ) -> BackwardChainOutcome<ChainProof> {
+        todo!("Phase 1 implementation")
+    }
+
+    /// 按槽位检查路径重定位和所有编码相容子句的覆盖，包括零路径子句。
+    #[allow(unused_variables)]
+    pub fn bind_slot(&mut self, input: &Sample, pc: u64) -> Result<SlotOutcome, CertifyFatal> {
+        todo!("Phase 1 implementation")
+    }
+}
+
 /// 链式序列合成统计（写入 `log::SYM_EXEC`、`timing.json` 与 `campaign-stop.json`）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ChainMetrics {

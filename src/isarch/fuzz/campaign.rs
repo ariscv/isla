@@ -352,8 +352,8 @@ impl MutationOperator {
 }
 
 #[cfg_attr(test, derive(Clone))]
-struct CorpusEntry {
-    sample: Sample,
+pub struct CorpusEntry {
+    pub sample: Sample,
     input_id: String,
     origin: &'static str,
     slots: ShadowSlots,
@@ -366,7 +366,7 @@ struct CorpusEntry {
     chain_failures: usize,
     chain_available: bool,
     chain_credit: usize,
-    chain_step_classes: Vec<super::dag_coverage::DagClassKey>,
+    pub chain_step_classes: Vec<super::dag_coverage::DagClassKey>,
     #[allow(dead_code)]
     hw_mut_failures: BTreeMap<MutationOperator, usize>,
     selections: usize,
@@ -385,7 +385,51 @@ pub(super) fn is_hardware_only_sample(sample: &Sample) -> bool {
     )
 }
 
+#[cfg(feature = "fuzz-shadow")]
+impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
+    /// 与提交线程共用已认证样本的类号绑定、后缀解析与语料条目构造。
+    pub fn corpus_entry(
+        &self,
+        judged: &isla_lib::executor::samples::JudgedSample,
+        classes: &[super::DagClassKey],
+    ) -> (ClassIdentity, CorpusEntry) {
+        let mut sample = judged.sample.clone();
+        let mut row = super::classifier::classification_row(judged, &sample.clause_id, classes);
+        let identity = bind_class(self.directory, self.scenario, &mut sample, &mut row);
+        let steps = super::dag_coverage::parse_chain_step_classes(&row);
+        (identity, CorpusEntry::admitted(sample, format!("mutant:{}", judged.sample_id), "shadow", true, 0, &steps))
+    }
+}
+
+fn bind_class(directory: &Directory, scenario: &str, sample: &mut Sample, row: &mut Value) -> ClassIdentity {
+    let identity = directory.identity(scenario, row);
+    sample.class_id = directory.classes.get(&identity).map(|(id, _)| *id);
+    row["sample"]["class_id"] = json!(sample.class_id);
+    super::io::canonical_coordinates(row);
+    identity
+}
+
 impl CorpusEntry {
+    pub fn payload_classes(&self, identity: &ClassIdentity) -> Vec<super::DagClassKey> {
+        super::dag_coverage::collect_payload_classes(Some(identity), &self.chain_step_classes)
+    }
+
+    fn admitted(
+        sample: Sample,
+        input_id: String,
+        origin: &'static str,
+        eligible: bool,
+        credit: usize,
+        steps: &[super::DagClassKey],
+    ) -> Self {
+        let mut entry = Self::new(sample, input_id, origin, ShadowSlots::Unreplayable, eligible);
+        if entry.sample.shadow.as_ref().is_some_and(|spec| spec.chain_is_certified()) {
+            entry.chain_credit = credit;
+            entry.chain_step_classes = steps.to_vec();
+        }
+        entry
+    }
+
     fn configure_shadow(&mut self, dead_enabled: bool, limit: usize, isa: Option<&dyn crate::isarch::isa::Isa>) {
         if !dead_enabled && matches!(self.slots, ShadowSlots::FlushSlots(_)) {
             self.slots = ShadowSlots::ChainedOnly;
@@ -3223,11 +3267,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 *state.entries[parent_entry.0][parent_entry.1].failures(slots) = 0;
                             }
                             let (actual_identity, row) = if let Some(mut row) = proof {
-                                let actual_identity = directory.identity(&options.scenario, &row);
-                                let class_id = directory.classes.get(&actual_identity).map(|(id, _)| *id);
-                                candidate.class_id = class_id;
-                                row["sample"]["class_id"] = json!(class_id);
-                                super::io::canonical_coordinates(&mut row);
+                                let actual_identity =
+                                    bind_class(directory, &options.scenario, &mut candidate, &mut row);
                                 (actual_identity, row)
                             } else {
                                 let class_id = directory.classes.get(&identity).map(|(id, _)| *id);

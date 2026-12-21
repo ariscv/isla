@@ -181,7 +181,7 @@ impl ClassIdentity {
     }
 }
 
-pub(super) struct Directory {
+pub struct Directory {
     pub classes: BTreeMap<ClassIdentity, (usize, u64)>,
     pub entries: BTreeMap<u64, ClassIdentity>,
 }

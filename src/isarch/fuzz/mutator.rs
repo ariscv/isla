@@ -201,23 +201,23 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
             s.isa_state = crate::isarch::samples::isa_state(self.target, s, model, self.shared)?;
             Ok(())
         };
-        if let Some(facts) = self.facts {
-            self.path.path.certify_materialized(
-                solver,
-                self.shared,
-                sample,
-                guard_vector,
-                &self.path.records,
-                self.path.signature,
-                facts,
-                consume,
-            )
-        } else {
-            Ok(self
-                .path
-                .path
-                .judge(solver, self.shared, &sample, &self.path.records, self.path.signature, consume)?
-                .expect("原地生成的样本必须被当前路径接纳"))
+        use isla_lib::executor::samples::{CertifyFatal, CertifyOutcome};
+        match self.path.path.certify_materialized_typed(
+            solver,
+            self.shared,
+            sample,
+            guard_vector,
+            &self.path.records,
+            self.path.signature,
+            self.facts,
+            consume,
+        ) {
+            Ok(CertifyOutcome::Accepted(row)) => Ok(row),
+            Err(CertifyFatal::Internal(error)) => Err(error),
+            Err(CertifyFatal::Stopped) => Err(ExecError::ProgramStopped),
+            Err(CertifyFatal::InvalidCorpus(_)) => unreachable!("原地认证不读取外部语料"),
+            Ok(CertifyOutcome::Rejected(reason)) => panic!("原地生成的样本被拒绝：{reason:?}"),
+            Ok(CertifyOutcome::Unknown(reason)) => panic!("原地认证未决：{reason:?}"),
         }
     }
 

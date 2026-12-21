@@ -128,7 +128,10 @@ mod shadow {
 pub mod testcase;
 mod traits;
 
-pub use corpus::{input_key, ClassIdentity};
+#[cfg(feature = "fuzz-shadow")]
+pub use campaign::CorpusEntry;
+pub use classifier::{certify_corpus_parallel, Classification};
+pub use corpus::{input_key, ClassIdentity, Directory};
 pub use dag_coverage::{DagClassKey, DagCoverageReport, DagCoverageTracker, DagGuardNode, DagPathSpec, GuardArm};
 pub use difftest::Selection;
 #[cfg(feature = "fuzz-divefuzz")]
