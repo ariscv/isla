@@ -1019,6 +1019,10 @@ impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
         shadow_encoding_allowed(sample, bytes, XLEN, self.replay.as_deref())
     }
 
+    fn installation(&self) -> Option<&dyn super::super::Installation> {
+        self.replay.as_deref().map(|platform| platform as &dyn super::super::Installation)
+    }
+
     fn chain_installable(&self, sample: &Sample) -> bool {
         self.replay.as_ref().is_some_and(|config| super::sample::generate_case(sample, config, true).is_ok())
     }

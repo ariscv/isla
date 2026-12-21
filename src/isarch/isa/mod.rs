@@ -111,9 +111,29 @@ pub struct MemoryLayoutConstraint {
     pub excluded_ranges: Vec<(u64, u64)>,
 }
 
+/// 回放和认证共享平台安装规则。槽内缺失字节与显式空初值的写入含义不同。
+pub trait Installation {
+    fn slot_bytes(&self) -> u64;
+    fn fill_byte(&self) -> u8;
+    fn initial_write_byte(&self, post_byte: u8) -> u8;
+    fn slot_allowed(&self, address: u64, written: bool) -> bool;
+    /// 包含可执行权限和载荷之后的测试桩空间。
+    fn payload_allowed(&self, pc: u64, payload_len: u64) -> bool;
+}
+
 /// 供通用 fuzz 引擎（Shadow / Prelude / 外部基线策略）按能力接口查询的 ISA 语义。
 /// 通用层禁止直接假设具体架构寄存器名、指令格式或编码位布局。
 pub trait FuzzIsa {
+    fn installation(&self) -> Option<&dyn Installation> {
+        None
+    }
+    fn can_install_tags(&self) -> bool {
+        false
+    }
+    fn can_observe_tags(&self) -> bool {
+        false
+    }
+
     fn classify_register(&self, _name: &str) -> Option<(RegBank, u8)> {
         None
     }
