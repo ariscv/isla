@@ -431,6 +431,7 @@ impl SpikeRollingState {
                                 let num = r.strip_suffix('h').unwrap_or(r);
                                 if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
                                     Some(vec![
+                                        "mhpmcounter".into(),
                                         format!("mhpmcounter{num}"),
                                         format!("mhpmcounter{num}h"),
                                         format!("hpmcounter{num}"),
@@ -488,6 +489,11 @@ impl SpikeRollingState {
                         None
                     };
                     if let Some((base, is_high)) = rv32_split {
+                        if base.starts_with("mhpmevent") {
+                            self.csrs.remove("mhpmevent");
+                            self.partial_csrs.remove("mhpmevent");
+                            self.invalidated_csrs.insert("mhpmevent".into());
+                        }
                         if is_high {
                             self.csrs.insert(name.clone(), *val & 0xffff_ffff);
                             self.invalidated_csrs.remove(name);
@@ -3106,7 +3112,10 @@ impl<B: BV> CompiledResidentPath<B> {
                         }
                     }
                 }
-                (Val::Bits(_) | Val::Enum(_), ConcreteInputVal::Unknown) => {
+                (
+                    Val::Bits(_) | Val::Enum(_) | Val::Vector(_) | Val::OverlayVector(_) | Val::VectorPrefix { .. },
+                    ConcreteInputVal::Unknown,
+                ) => {
                     return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
                 }
                 (Val::Poison, _) => return Ok(None),
@@ -3502,28 +3511,73 @@ impl<B: BV> CompiledResidentPath<B> {
                                 evaluator.bind(sym, v);
                                 progressed = true;
                             } else {
-                                // 支持 `Extract(hi, lo, Var(sym)) == const`（如 JAL/BTYPE 固定最低位 0）与编码累计位拼接成完整符号。
+                                // 支持 `Extract(hi, lo, Var(sym)) == const`（含穿过 DefineConst 别名与嵌套 Extract，
+                                // 如 JAL/BTYPE 固定最低位 0）与编码累计位拼接成完整符号。
                                 let try_extract_pin = |ext_side: &Exp<Sym>,
                                                        val_side: &Exp<Sym>,
                                                        eval: &mut ConcreteEvaluator<'_>|
                                  -> Option<(Sym, u64, u64)> {
-                                    let Exp::Extract(hi, lo, inner) = ext_side else {
+                                    let mut cur = ext_side;
+                                    let mut seen_outer = HashSet::new();
+                                    while let Exp::Var(s) = cur {
+                                        if !seen_outer.insert(*s) {
+                                            return None;
+                                        }
+                                        if let Some(def) = self.defs.get(s) {
+                                            cur = def;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    let Exp::Extract(hi, lo, inner) = cur else {
                                         return None;
                                     };
-                                    let Exp::Var(sym) = inner.as_ref() else {
+                                    if hi < lo {
+                                        return None;
+                                    }
+                                    let seg_w = hi - lo + 1;
+                                    let mut eff_lo = *lo;
+                                    let mut eff_hi = *hi;
+                                    let mut inner_cur = inner.as_ref();
+                                    let mut seen_inner = HashSet::new();
+                                    loop {
+                                        match inner_cur {
+                                            Exp::Var(s) => {
+                                                if !seen_inner.insert(*s) {
+                                                    return None;
+                                                }
+                                                if let Some(def) = self.defs.get(s) {
+                                                    inner_cur = def;
+                                                } else {
+                                                    break;
+                                                }
+                                            }
+                                            Exp::Extract(ihi, ilo, next) => {
+                                                if ilo <= ihi && eff_hi < (ihi - ilo + 1) {
+                                                    eff_hi = eff_hi.checked_add(*ilo)?;
+                                                    eff_lo = eff_lo.checked_add(*ilo)?;
+                                                    inner_cur = next.as_ref();
+                                                } else {
+                                                    return None;
+                                                }
+                                            }
+                                            _ => return None,
+                                        }
+                                    }
+                                    let Exp::Var(sym) = inner_cur else {
                                         return None;
                                     };
-                                    if !can_bind(*sym, eval) || hi < lo || *hi >= 64 {
+                                    if !can_bind(*sym, eval) || eff_hi >= 64 {
                                         return None;
                                     }
                                     let ConcreteEvalResult::Value(v) = eval.eval_exp(val_side) else {
                                         return None;
                                     };
                                     let (bits, w) = exp_to_u128(&v)?;
-                                    if w != hi - lo + 1 || w > 64 {
+                                    if w != seg_w || w > 64 {
                                         return None;
                                     }
-                                    Some((*sym, mask_u64(w) << lo, ((bits as u64) & mask_u64(w)) << lo))
+                                    Some((*sym, mask_u64(w) << eff_lo, ((bits as u64) & mask_u64(w)) << eff_lo))
                                 };
                                 if let Some((sym, seg_mask, seg_val)) =
                                     try_extract_pin(l, r, evaluator).or_else(|| try_extract_pin(r, l, evaluator))
