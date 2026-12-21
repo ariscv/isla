@@ -254,33 +254,86 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
             );
             result.assert_eq(format!("{}::ledger_clause_sig_pairs", variant.id), &ledger_pairs, &expected_pairs);
 
-            // 3. 动态类注册核对：核对每条动态准入样本的实际 (clause_id, path_signature) 身份均在目标范围内，
-            //    且 dynamically_admitted_classes 与实际动态准入条目数完全一致！
+            // 3. P1-3：完整三元组 (clause_id, path_signature, guard_vector) 独立核对动态注册集合与动态准入集合：
+            //    - 从 ledger.jsonl 提取全部实际语义类三元组，排除初始类后去重 -> 全部在目标范围内且基数 == dynamically_registered_classes；
+            //    - 直接从 corpus-added.jsonl 自身的 identity 提取三元组，排除初始类后去重 -> 全部在目标范围内、是注册集合子集且基数 == dynamically_admitted_classes。
+            let initial_triples: BTreeSet<(String, u64, String)> = BTreeSet::from([(
+                first_target.clause_id.clone(),
+                first_target.signature,
+                "0".repeat(first_target.num_guards),
+            )]);
+            let initial_classes_summary =
+                artifacts.feedback_summary["path_jump"]["initial_semantic_classes"].as_u64().unwrap();
+            let dynamic_registered =
+                artifacts.feedback_summary["path_jump"]["dynamically_registered_classes"].as_u64().unwrap();
             let dynamic_admitted =
                 artifacts.feedback_summary["path_jump"]["dynamically_admitted_classes"].as_u64().unwrap();
-            let admitted_pairs: BTreeSet<(String, u64)> = artifacts
+
+            let dynamic_registered_triples: BTreeSet<(String, u64, String)> = artifacts
+                .ledger
+                .iter()
+                .map(|row| {
+                    let id = &row["actual_identity"];
+                    (
+                        id["clause_id"].as_str().unwrap().to_owned(),
+                        id["path_signature"].as_u64().unwrap(),
+                        id["guard_vector"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .filter(|triple| !initial_triples.contains(triple))
+                .collect();
+            let dynamic_admitted_triples: BTreeSet<(String, u64, String)> = artifacts
                 .corpus_added
                 .iter()
                 .map(|row| {
-                    let sid = row["sample_id"].as_u64().unwrap();
-                    let sample = corpus_by_id
-                        .get(&sid)
-                        .unwrap_or_else(|| panic!("corpus-added sample_id={sid} 缺失于 corpus.jsonl"));
-                    (sample.clause_id.clone(), sample.path_signature)
+                    let id = &row["identity"];
+                    (
+                        id["clause_id"].as_str().unwrap().to_owned(),
+                        id["path_signature"].as_u64().unwrap(),
+                        id["guard_vector"].as_str().unwrap().to_owned(),
+                    )
                 })
+                .filter(|triple| !initial_triples.contains(triple))
                 .collect();
+
+            let registered_all_in_scope = dynamic_registered_triples
+                .iter()
+                .all(|(c, s, _)| expected_pairs.contains(&(c.clone(), *s)));
+            let admitted_all_in_scope = dynamic_admitted_triples
+                .iter()
+                .all(|(c, s, _)| expected_pairs.contains(&(c.clone(), *s)));
+
+            result.assert_eq(
+                format!("{}::initial_semantic_classes_exact", variant.id),
+                &initial_classes_summary,
+                &(initial_triples.len() as u64),
+            );
             result.record(
-                format!("{}::dynamic_admissions_exact_count_and_in_scope", variant.id),
-                dynamic_admitted >= 1
-                    && dynamic_admitted == artifacts.corpus_added.len() as u64
-                    && !admitted_pairs.is_empty()
-                    && admitted_pairs.is_subset(&expected_pairs),
+                format!("{}::dynamic_registered_triples_exact_and_in_scope", variant.id),
+                dynamic_registered >= 1
+                    && dynamic_registered == dynamic_registered_triples.len() as u64
+                    && registered_all_in_scope,
                 format!(
-                    "dynamic_admitted == corpus_added.len() >= 1 and pairs subset of {expected_pairs:?}"
+                    "dynamically_registered_classes == ledger distinct dynamic triples >= 1 and all in {expected_pairs:?}"
                 ),
                 format!(
-                    "dynamic_admitted={dynamic_admitted}, corpus_added_len={}, admitted_pairs={admitted_pairs:?}",
-                    artifacts.corpus_added.len()
+                    "summary={dynamic_registered}, ledger_dynamic_count={}, in_scope={registered_all_in_scope}",
+                    dynamic_registered_triples.len()
+                ),
+            );
+            result.record(
+                format!("{}::dynamic_admitted_triples_exact_subset_and_in_scope", variant.id),
+                dynamic_admitted >= 1
+                    && dynamic_admitted == dynamic_admitted_triples.len() as u64
+                    && admitted_all_in_scope
+                    && dynamic_admitted_triples.is_subset(&dynamic_registered_triples),
+                format!(
+                    "dynamically_admitted_classes == corpus-added distinct dynamic triples >= 1, subset of registered, and all in {expected_pairs:?}"
+                ),
+                format!(
+                    "summary={dynamic_admitted}, admitted_distinct={}, subset_of_registered={}, in_scope={admitted_all_in_scope}",
+                    dynamic_admitted_triples.len(),
+                    dynamic_admitted_triples.is_subset(&dynamic_registered_triples)
                 ),
             );
         }
