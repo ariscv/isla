@@ -3273,25 +3273,32 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         .entries
                                         .get(parent_entry.0)
                                         .and_then(|v| v.get(parent_entry.1))
-                                        .map(|e| e.chain_step_classes.clone())
-                                        .unwrap_or_default()
+                                        .expect("链式父本条目必须存在于语料库中")
+                                        .chain_step_classes
+                                        .clone()
                                 };
-                                if let Some(steps) = window.get("steps").and_then(Value::as_array) {
-                                    for step in steps {
-                                        if let (Some(clause_id), Some(path_signature), Some(guard_vector)) = (
-                                            step.get("clause_id").and_then(Value::as_str),
-                                            step.get("path_signature").and_then(Value::as_u64),
-                                            step.get("guard_vector").and_then(Value::as_str),
-                                        ) {
-                                            classes.push(super::dag_coverage::DagClassKey::new(
-                                                clause_id,
-                                                path_signature,
-                                                guard_vector,
-                                            ));
-                                        }
-                                    }
+                                let steps = window
+                                    .get("steps")
+                                    .and_then(Value::as_array)
+                                    .expect("链式合成结果必须包含 steps 列表");
+                                for step in steps {
+                                    let clause_id =
+                                        step.get("clause_id").and_then(Value::as_str).expect("链式步骤缺少 clause_id");
+                                    let path_signature = step
+                                        .get("path_signature")
+                                        .and_then(Value::as_u64)
+                                        .expect("链式步骤缺少 path_signature");
+                                    let guard_vector = step
+                                        .get("guard_vector")
+                                        .and_then(Value::as_str)
+                                        .expect("链式步骤缺少 guard_vector");
+                                    classes.push(super::dag_coverage::DagClassKey::new(
+                                        clause_id,
+                                        path_signature,
+                                        guard_vector,
+                                    ));
                                 }
-                                debug_assert_eq!(
+                                assert_eq!(
                                     classes.len(),
                                     spec.chained_suffix.len(),
                                     "链式序列 payload_chain_classes 长度必须与 chained_suffix 一致"
@@ -4289,13 +4296,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 row["sample"]["class_id"] = json!(class_id);
                             }
                         }
-                        let payload_chain_classes = judged
-                            .as_ref()
-                            .and_then(|row| row.get("chain_step_classes"))
-                            .and_then(|steps| {
-                                serde_json::from_value::<Vec<super::dag_coverage::DagClassKey>>(steps.clone()).ok()
-                            })
-                            .unwrap_or_default();
+                        let payload_chain_classes =
+                            judged.as_ref().map(super::dag_coverage::parse_chain_step_classes).unwrap_or_default();
                         let input = Prepared {
                             sample,
                             judged_sample,

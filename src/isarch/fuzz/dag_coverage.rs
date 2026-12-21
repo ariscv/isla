@@ -7,7 +7,7 @@ use super::corpus::ClassIdentity;
 use crate::isarch::resident::ResidentPath;
 use isla_lib::{bitvector::BV, executor::RegionRecordOutcome};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// 守卫节点在父守卫下的条件分支臂。
@@ -139,10 +139,51 @@ impl DagClassKey {
     }
 }
 
+/// `u128` 的 JSON 序列化/反序列化适配器：`<= u64::MAX` 编码为 JSON 整数，更大值编码为十进制字符串，
+/// 反序列化同时兼容整数与十进制字符串，确保任意宽度的 `DagCoverageReport` 均可无损 JSON 往返。
+mod u128_json {
+    use serde::{de, Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(value: &u128, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Ok(small) = u64::try_from(*value) {
+            serializer.serialize_u64(small)
+        } else {
+            serializer.serialize_str(&value.to_string())
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> {
+        struct U128Visitor;
+        impl<'de> de::Visitor<'de> for U128Visitor {
+            type Value = u128;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a non-negative integer or base-10 string representing u128")
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(u128::from(value))
+            }
+
+            fn visit_u128<E: de::Error>(self, value: u128) -> Result<Self::Value, E> {
+                Ok(value)
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                value.parse::<u128>().map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(U128Visitor)
+    }
+}
+
 /// DAG Coverage 只读快照报告。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DagCoverageReport {
+    #[serde(with = "u128_json")]
     covered: u128,
+    #[serde(with = "u128_json")]
     total: u128,
     fraction: String,
     percentage: f64,
@@ -186,19 +227,7 @@ impl DagCoverageReport {
     }
 
     pub fn to_json(&self) -> Value {
-        let covered_json =
-            if let Ok(v) = u64::try_from(self.covered) { json!(v) } else { json!(self.covered.to_string()) };
-        let total_json = if let Ok(v) = u64::try_from(self.total) { json!(v) } else { json!(self.total.to_string()) };
-        json!({
-            "covered": covered_json,
-            "total": total_json,
-            "fraction": self.fraction,
-            "percentage": self.percentage,
-            "percentage_formatted": self.percentage_formatted,
-            "covered_paths": self.covered_paths,
-            "total_paths": self.total_paths,
-            "rejected_observations": self.rejected_observations,
-        })
+        serde_json::to_value(self).expect("DagCoverageReport 必须可序列化为 JSON")
     }
 }
 
@@ -490,6 +519,30 @@ impl DagCoverageTracker {
     pub fn to_json(&self) -> Value {
         self.report().to_json()
     }
+}
+
+/// 从 `judged` JSON 行严格解析多指令链式后缀的 `DagClassKey` 列表。
+/// 若样本携带非空 `chained_suffix`，则要求 `chain_step_classes` 存在、格式合法且长度与后缀一致。
+pub(crate) fn parse_chain_step_classes(row: &Value) -> Vec<DagClassKey> {
+    let expected_suffix_len = row
+        .get("sample")
+        .and_then(|s| s.get("shadow"))
+        .and_then(|s| s.get("chained_suffix"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let parsed = match row.get("chain_step_classes") {
+        Some(steps) => serde_json::from_value::<Vec<DagClassKey>>(steps.clone())
+            .expect("chain_step_classes 必须是合法的 DagClassKey 列表"),
+        None => Vec::new(),
+    };
+    if expected_suffix_len > 0 {
+        assert_eq!(
+            parsed.len(),
+            expected_suffix_len,
+            "已认证链式样本的 chain_step_classes 长度必须与 chained_suffix 一致"
+        );
+    }
+    parsed
 }
 
 /// 从主指令 `ClassIdentity` 与可选的多指令后缀 payload 步骤类列表组装完整 payload class 列表。

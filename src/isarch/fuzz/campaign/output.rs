@@ -1367,3 +1367,181 @@ fn dag_coverage_resume_and_import_never_lights_incomplete_difftest_and_restores_
 
     let _ = std::fs::remove_dir_all(&tmp_base);
 }
+
+#[cfg(test)]
+#[test]
+fn dag_coverage_incremental_chain_preserves_full_payload_classes_in_journal_and_entry() {
+    use crate::isarch::fuzz::dag_coverage::{DagClassKey, DagCoverageTracker, DagGuardNode, DagPathSpec};
+    use isla_lib::executor::samples::ShadowSpec;
+
+    let tmp_base = std::env::temp_dir().join(format!(
+        "isla-dag-cov-chain-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let dir_a = tmp_base.join("run_a");
+    let dir_b = tmp_base.join("run_b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    let id_a = ClassIdentity {
+        scenario_config_id: "S".into(),
+        clause_id: "C0".into(),
+        path_signature: 10,
+        guard_vector: "0".into(),
+    };
+    let key_a = DagClassKey::from_class_identity(&id_a);
+    let key_b = DagClassKey::new("C0", 10, "1");
+    let key_c = DagClassKey::new("C1", 20, "1");
+
+    let make_tracker = || {
+        DagCoverageTracker::new([
+            DagPathSpec::new("C0", 10, vec![DagGuardNode::root(0)]),
+            DagPathSpec::new("C1", 20, vec![DagGuardNode::root(0)]),
+        ])
+        .unwrap()
+    };
+
+    // 父本为 2 指令链 [A, B]
+    let mut parent = crate::isarch::fuzz::tests::example_sample();
+    parent.sample_id = 1;
+    parent.clause_id = "C0".into();
+    parent.path_signature = 10;
+    parent.shadow = Some(ShadowSpec {
+        topology: "chained_sequence".into(),
+        chained_suffix: vec![vec![0x13, 0x00, 0x00, 0x00]],
+        main_certified: true,
+        chain_certified: true,
+        actual_certified: true,
+        installed: true,
+        ..Default::default()
+    });
+
+    let directory =
+        Directory { classes: BTreeMap::from([(id_a.clone(), (0, 1))]), entries: BTreeMap::from([(1, id_a.clone())]) };
+    let classes: Vec<_> = directory.classes.keys().cloned().collect();
+    let mut options_a = crate::isarch::fuzz::campaign::tests::test_options(&dir_a);
+    options_a.scenario = "S".into();
+    let selection = FeedbackSelection::None;
+    let initial_chains = BTreeMap::from([(1u64, vec![key_b.clone()])]);
+
+    let (mut writer, mut state, _) = CampaignOutput::open_with_dag_coverage(
+        &options_a,
+        None,
+        &directory,
+        std::slice::from_ref(&parent),
+        &classes,
+        FeedbackState::new(&selection),
+        &selection,
+        (None, false),
+        Instant::now(),
+        false,
+        make_tracker(),
+        &initial_chains,
+    );
+    // 初始语料点亮 [A, B] -> 2/4，且父本条目完整保存 chain_step_classes = [B]
+    assert_eq!(state.dag_coverage.report().fraction(), "2/4");
+    assert_eq!(state.entries[0][0].chain_step_classes, vec![key_b.clone()]);
+    state.pending = 1;
+    state.rounds.in_flight[0] = 1;
+
+    // 模拟增量增长后的 3 指令链 [A, B, C]，继承父本 [B] 并追加 [C]
+    let mut grown = parent.clone();
+    grown.sample_id = 2;
+    grown.shadow = Some(ShadowSpec {
+        topology: "chained_sequence".into(),
+        chained_suffix: vec![vec![0x13, 0x00, 0x00, 0x00], vec![0x33, 0x00, 0x00, 0x00]],
+        main_certified: true,
+        chain_certified: true,
+        actual_certified: true,
+        installed: true,
+        ..Default::default()
+    });
+    let row = json!({
+        "sample_id": 2,
+        "sample": &grown,
+        "clause_id": "C0",
+        "path_signature": 10,
+        "guard_vector": "0",
+    });
+    let schedule = std::sync::Arc::new(CampaignSchedule {
+        state: std::sync::Mutex::new(state),
+        changed: std::sync::Condvar::new(),
+        producer_stop: super::ProducerStop::default(),
+        deadline_reached: std::sync::atomic::AtomicBool::new(false),
+        campaign_started: Instant::now(),
+    });
+    let input = super::Prepared {
+        judged_sample: Some(grown.clone()),
+        sample: grown,
+        record: json!({
+            "sample_id": 2,
+            "operator": "S",
+            "actual_certified": true,
+            "actual_identity": &id_a,
+            "parent_corpus_entry": {"identity": &id_a, "input_id": "initial:1"},
+        }),
+        judged: Some(row.clone()),
+        certificate: Some(row),
+        payload_chain_classes: vec![key_b.clone(), key_c.clone()],
+        hardware_only: false,
+        feature: None,
+        extraction: std::time::Duration::ZERO,
+        parent_entry: Some((0, 0)),
+        #[cfg(feature = "fuzz-mab")]
+        mab_arm: None,
+    };
+    writer.record(
+        &options_a,
+        &classes,
+        &schedule,
+        Submission {
+            input,
+            cluster_id: Some(0),
+            reservation: super::Reservation {
+                schedule: schedule.clone(),
+                class: Some(0),
+                is_lazy_retry: false,
+                mutation: None,
+            },
+        },
+        None,
+    );
+    writer.journal.sync();
+
+    // 校验内存状态与 journal 持久化记录均包含完整 [A, B, C]
+    {
+        let state = schedule.state.lock().unwrap();
+        assert_eq!(state.dag_coverage.report().fraction(), "3/4");
+        assert_eq!(state.dag_coverage.report().percentage(), 75.0);
+    }
+    let persisted: Vec<FeedbackRecord> = read_lines(&dir_a.join(JOURNAL)).collect();
+    let last_payload = persisted
+        .iter()
+        .rev()
+        .find_map(|rec| rec.dag_payload_classes.as_ref())
+        .expect("journal 必须持久化增量链的完整 dag_payload_classes");
+    assert_eq!(last_payload, &vec![key_a.clone(), key_b.clone(), key_c.clone()]);
+
+    // 跨目录导入（即使不传 initial_chains）也能从 journal 完整恢复 3/4
+    let mut options_b = crate::isarch::fuzz::campaign::tests::test_options(&dir_b);
+    options_b.scenario = "S".into();
+    let (_writer_b, imported, _) = CampaignOutput::open_with_dag_coverage(
+        &options_b,
+        None,
+        &directory,
+        std::slice::from_ref(&parent),
+        &classes,
+        FeedbackState::new(&selection),
+        &selection,
+        (Some(&dir_a), false),
+        Instant::now(),
+        false,
+        make_tracker(),
+        &BTreeMap::new(),
+    );
+    assert_eq!(imported.dag_coverage.report().fraction(), "3/4");
+    assert_eq!(imported.dag_coverage.report().percentage(), 75.0);
+
+    let _ = std::fs::remove_dir_all(&tmp_base);
+}

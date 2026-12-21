@@ -332,4 +332,25 @@ fn output_contract_partial_full_and_json_serialization() {
     assert_eq!(full.percentage_formatted(), "100.00%");
     assert_eq!(full.covered_paths(), 3);
     assert_eq!(full.total_paths(), 3);
+
+    // 验证小分母与超 u64::MAX 大分母（2^64、2^127、u128::MAX）的 JSON 序列化与 DagCoverageReport 反序列化无损往返。
+    let full_rt: DagCoverageReport = serde_json::from_value(full.to_json()).unwrap();
+    assert_eq!(full_rt, full);
+
+    for (width, expected_total) in [(64usize, 1u128 << 64), (127, 1u128 << 127), (200, u128::MAX)] {
+        let guards: Vec<_> = (0..width).map(root).collect();
+        let mut wide = DagCoverageTracker::new([DagPathSpec::new("WIDE", width as u64, guards)]).unwrap();
+        let gv = "0".repeat(width);
+        assert!(wide.record_class(&class_key("WIDE", width as u64, &gv)));
+        let report = wide.report();
+        assert_eq!(report.covered(), 1);
+        assert_eq!(report.total(), expected_total);
+        assert_eq!(report.fraction(), format!("1/{expected_total}"));
+
+        let via_to_json = wide.to_json();
+        let via_serde = serde_json::to_value(&report).unwrap();
+        assert_eq!(via_to_json, via_serde);
+        let decoded: DagCoverageReport = serde_json::from_value(via_serde).unwrap();
+        assert_eq!(decoded, report);
+    }
 }

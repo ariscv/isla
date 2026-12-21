@@ -1221,8 +1221,7 @@ pub fn run<B: BV>(
             .zip(&corpus_rows)
             .filter_map(|(sample, row)| {
                 let row = row.as_ref()?;
-                let steps = row.get("chain_step_classes")?;
-                let parsed: Vec<super::dag_coverage::DagClassKey> = serde_json::from_value(steps.clone()).ok()?;
+                let parsed = super::dag_coverage::parse_chain_step_classes(row);
                 (!parsed.is_empty()).then_some((sample.sample_id, parsed))
             })
             .collect();
@@ -1327,10 +1326,7 @@ pub fn run<B: BV>(
         for row in judged.iter_mut().flatten() {
             let identity = directory.identity(&options.scenario, row);
             row["sample"]["class_id"] = json!(directory.classes.get(&identity).map(|(class_id, _)| class_id));
-            let chain_steps = row
-                .get("chain_step_classes")
-                .and_then(|steps| serde_json::from_value::<Vec<super::dag_coverage::DagClassKey>>(steps.clone()).ok())
-                .unwrap_or_default();
+            let chain_steps = super::dag_coverage::parse_chain_step_classes(row);
             let payload_classes = super::dag_coverage::collect_payload_classes(Some(&identity), &chain_steps);
             dag_coverage.record_testcase(&payload_classes);
         }
