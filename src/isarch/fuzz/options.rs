@@ -129,7 +129,9 @@ impl TargetScope {
         for raw in raw_values {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                return Err("--fuzz-target-scope 不能为空，请指定有效的子句名（例如 LOAD,STORE 或 zLOAD,zSTORE）".into());
+                return Err(
+                    "--fuzz-target-scope 不能为空，请指定有效的子句名（例如 LOAD,STORE 或 zLOAD,zSTORE）".into()
+                );
             }
             for part in trimmed.split(',') {
                 let item = part.trim();
@@ -256,9 +258,15 @@ pub struct Options {
     pub stall_seconds: Option<usize>,
     pub time_limit_seconds: Option<usize>,
     pub known_bug_policy: KnownBugPolicy,
+    pub dag_cov_enabled: bool,
+    pub dag_cov_interval_secs: u64,
+    pub dag_cov_output: Option<PathBuf>,
     pub difftest: Option<Selection>,
 }
 impl Options {
+    pub fn dag_cov_output_path(&self) -> PathBuf {
+        self.dag_cov_output.clone().unwrap_or_else(|| self.output.join("dag-coverage-timeseries.jsonl"))
+    }
     pub(super) fn effective_path_jump_mode(&self) -> super::path_jump::PathJumpMode {
         use super::path_jump::PathJumpMode;
         if !matches!(self.mode, Mode::Campaign) || self.control_percent == 100 {
@@ -479,6 +487,18 @@ impl Options {
             stall_seconds: threshold("fuzz-stall-seconds")?,
             time_limit_seconds: threshold("fuzz-time-limit")?,
             known_bug_policy,
+            dag_cov_enabled: matches.opt_defined("fuzz-dag-cov") && matches.opt_present("fuzz-dag-cov"),
+            dag_cov_interval_secs: match option("fuzz-dag-cov-interval") {
+                None => 120,
+                Some(value) => {
+                    let secs = value.parse::<u64>().map_err(|_| "--fuzz-dag-cov-interval 必须是正整数秒".to_owned())?;
+                    if secs == 0 {
+                        return Err("--fuzz-dag-cov-interval 必须大于 0".into());
+                    }
+                    secs
+                }
+            },
+            dag_cov_output: option("fuzz-dag-cov-output").map(PathBuf::from),
             difftest: match (executor.as_deref(), unified) {
                 (None | Some("difftest"), Some(config)) => {
                     let host = match option("difftest-host").as_deref() {

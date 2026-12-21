@@ -3864,6 +3864,9 @@ mod tests {
                 stall_seconds: None,
                 time_limit_seconds: None,
                 known_bug_policy: fuzz::KnownBugPolicy::Filter,
+                dag_cov_enabled: false,
+                dag_cov_interval_secs: 120,
+                dag_cov_output: None,
                 difftest: None,
             }),
             ..Default::default()

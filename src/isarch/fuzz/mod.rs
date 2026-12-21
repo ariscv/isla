@@ -27,6 +27,7 @@ pub mod platform;
 pub mod prelude;
 mod prior;
 mod replay;
+pub mod replay_dag_cov;
 mod report;
 #[cfg(feature = "fuzz-shadow")]
 mod shadow;

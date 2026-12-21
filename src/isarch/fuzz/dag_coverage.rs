@@ -1,4 +1,4 @@
-//! DAG Guard-Arm Coverage（线性 O(V) 架构守卫分支臂覆盖率）及在线/离线双路线核心契约：
+//! DAG Guard-Arm Coverage（线性 O(V) 架构守卫分支臂覆盖率）及在线/离线双路线核心实现：
 //! - 分子与分母统一为单个 live 守卫分支臂 `(clause_id, path_signature, record_id, GuardArm::{Then, Else})`；
 //! - 仅可达/存活（祖先链无 `dead` 且自身非 `dead`）的守卫节点贡献 2 条臂到 `total_guards`；
 //! - 保留 `covered_paths / total_paths`（终结路径覆盖）与 `unique_guard_vectors`（绝对去重计数附注）；
@@ -9,8 +9,14 @@ use crate::isarch::resident::ResidentPath;
 use isla_lib::{bitvector::BV, executor::RegionRecordOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 /// 守卫节点在父守卫下的条件分支臂。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -247,16 +253,207 @@ impl DagCoverageReport {
     }
 }
 
+fn compute_ratio_and_percentage(covered_guards: usize, total_guards: usize) -> (f64, f64) {
+    if total_guards == 0 {
+        (0.0, 0.0)
+    } else if covered_guards >= total_guards {
+        (1.0, 100.0)
+    } else {
+        let ratio = ((covered_guards as f64) / (total_guards as f64)).clamp(0.0, 1.0);
+        let percentage = ((covered_guards as f64) * 100.0 / (total_guards as f64)).clamp(0.0, 100.0);
+        (ratio, percentage)
+    }
+}
+
+/// 单条路径预处理后的前序守卫树模型（严格 O(V + E) 显式栈构造与校验）。
+#[derive(Clone, Debug)]
+struct PathDagModel {
+    /// 按规范 `guard_order`（与 `isla-lib` 完全一致）排列的父坐标与分支臂。
+    /// 因前序遍历保证父节点必在子节点之前，对任意 `coord`，`parent_coord < coord`。
+    parent_by_coord: Vec<Option<(usize, GuardArm)>>,
+    /// 每个规范坐标对应的原始 `record_id`。
+    record_id_by_coord: Vec<usize>,
+    /// 节点是否存活且可达（自身非 `dead` 且全部祖先均非 `dead`）。
+    live_by_coord: Vec<bool>,
+    /// 本路径的 live 守卫分支臂总数（`2 * live_count`）。
+    total_guards: usize,
+}
+
+impl PathDagModel {
+    fn build(spec: &DagPathSpec) -> Result<Self, String> {
+        let n = spec.guards.len();
+        if n == 0 {
+            return Ok(Self {
+                parent_by_coord: Vec::new(),
+                record_id_by_coord: Vec::new(),
+                live_by_coord: Vec::new(),
+                total_guards: 0,
+            });
+        }
+
+        // 1. 映射 record_id -> 输入切片索引，检测重复 record_id。
+        let mut id_to_idx = HashMap::with_capacity(n);
+        for (idx, node) in spec.guards.iter().enumerate() {
+            if id_to_idx.insert(node.record_id, idx).is_some() {
+                return Err(format!(
+                    "路径 ({}, {}) 内存在重复的守卫 record_id={}",
+                    spec.clause_id, spec.path_signature, node.record_id
+                ));
+            }
+        }
+
+        // 2. 构建邻接表（所有子节点按原始切片索引升序保留，保证前序遍历与 `guard_order` 字典序完全等价）。
+        let mut roots = Vec::new();
+        let mut all_children: Vec<Vec<(usize, GuardArm)>> = vec![Vec::new(); n];
+        for (idx, node) in spec.guards.iter().enumerate() {
+            match node.parent {
+                None => roots.push(idx),
+                Some((parent_id, arm)) => {
+                    let Some(&parent_idx) = id_to_idx.get(&parent_id) else {
+                        return Err(format!(
+                            "路径 ({}, {}) 的守卫 record_id={} 引用了不存在的父节点 parent_id={}",
+                            spec.clause_id, spec.path_signature, node.record_id, parent_id
+                        ));
+                    };
+                    if parent_idx == idx {
+                        return Err(format!(
+                            "路径 ({}, {}) 的守卫 record_id={} 存在自环",
+                            spec.clause_id, spec.path_signature, node.record_id
+                        ));
+                    }
+                    all_children[parent_idx].push((idx, arm));
+                }
+            }
+        }
+
+        // 3. 显式栈前序遍历：生成与 `guard_order` 一致的坐标映射，传播祖先 dead 状态并检测环/不可达节点。
+        let mut parent_by_coord = Vec::with_capacity(n);
+        let mut record_id_by_coord = Vec::with_capacity(n);
+        let mut live_by_coord = Vec::with_capacity(n);
+        let mut visited = vec![false; n];
+        // 栈元素：(node_idx, parent_coord_and_arm, parent_live)
+        let mut preorder_stack: Vec<(usize, Option<(usize, GuardArm)>, bool)> = Vec::with_capacity(n);
+        for &root_idx in roots.iter().rev() {
+            preorder_stack.push((root_idx, None, true));
+        }
+        let mut live_count = 0usize;
+        while let Some((idx, parent_coord, parent_live)) = preorder_stack.pop() {
+            if visited[idx] {
+                return Err(format!(
+                    "路径 ({}, {}) 的守卫图存在环或重复父边（record_id={}）",
+                    spec.clause_id, spec.path_signature, spec.guards[idx].record_id
+                ));
+            }
+            visited[idx] = true;
+            let coord = parent_by_coord.len();
+            let node = &spec.guards[idx];
+            let live = parent_live && !node.dead;
+            if live {
+                live_count += 1;
+            }
+            parent_by_coord.push(parent_coord);
+            record_id_by_coord.push(node.record_id);
+            live_by_coord.push(live);
+            // 逆序入栈，保证按原切片索引升序出栈访问子节点。
+            for &(child_idx, arm) in all_children[idx].iter().rev() {
+                preorder_stack.push((child_idx, Some((coord, arm)), live));
+            }
+        }
+        if parent_by_coord.len() != n {
+            return Err(format!(
+                "路径 ({}, {}) 存在无法从根节点到达的守卫（可能存在环）",
+                spec.clause_id, spec.path_signature
+            ));
+        }
+
+        let total_guards = live_count.checked_mul(2).ok_or_else(|| {
+            format!("路径 ({}, {}) 的 live 守卫分支臂总数溢出 usize", spec.clause_id, spec.path_signature)
+        })?;
+
+        Ok(Self { parent_by_coord, record_id_by_coord, live_by_coord, total_guards })
+    }
+
+    /// 校验 `guard_vector` 规范性并提取所有激活且 live 守卫节点所走的 `(record_id, GuardArm)` 列表。
+    /// - 长度必须等于守卫数，字符仅含 `'0'`/`'1'`；
+    /// - 非激活节点（祖先未走向其所在臂）与 `dead`（或祖先含 `dead`）节点的位必须为 `'0'`；
+    /// - 合法时返回 `Some(active_arms)`，非法时返回 `None`。
+    fn extract_active_arms(&self, guard_vector: &str) -> Option<Vec<(usize, GuardArm)>> {
+        let n = self.parent_by_coord.len();
+        if guard_vector.len() != n {
+            return None;
+        }
+        let bytes = guard_vector.as_bytes();
+        let mut active_nodes = vec![false; n];
+        let mut values = vec![false; n];
+        let mut active_arms = Vec::new();
+        for coord in 0..n {
+            let val = match bytes[coord] {
+                b'0' => false,
+                b'1' => true,
+                _ => return None,
+            };
+            let parent_active = match self.parent_by_coord[coord] {
+                None => true,
+                Some((parent_coord, arm)) => {
+                    active_nodes[parent_coord]
+                        && match arm {
+                            GuardArm::Then => values[parent_coord],
+                            GuardArm::Else => !values[parent_coord],
+                        }
+                }
+            };
+            if !self.live_by_coord[coord] || !parent_active {
+                if val {
+                    return None;
+                }
+                active_nodes[coord] = false;
+                values[coord] = false;
+            } else {
+                active_nodes[coord] = true;
+                values[coord] = val;
+                let taken = if val { GuardArm::Then } else { GuardArm::Else };
+                active_arms.push((self.record_id_by_coord[coord], taken));
+            }
+        }
+        Some(active_arms)
+    }
+}
+
 /// DAG Guard-Arm Coverage 追踪器（只暴露最小只读查询与观测记录方法，不泄露可变内部状态）。
 #[derive(Clone, Debug, Default)]
 pub struct DagCoverageTracker {
-    _private: (),
+    paths: BTreeMap<(String, u64), PathDagModel>,
+    total_guards: usize,
+    covered_guards: BTreeSet<DagGuardArmKey>,
+    covered_paths: BTreeSet<(String, u64)>,
+    unique_guard_vectors: BTreeSet<DagClassKey>,
+    rejected_observations: usize,
 }
 
 impl DagCoverageTracker {
     /// 从抽象路径规格集合构造追踪器。拒绝重复 `(clause_id, path_signature)` 与非法守卫图。
-    pub fn new(_specs: impl IntoIterator<Item = DagPathSpec>) -> Result<Self, String> {
-        todo!("Stage 3: implement linear O(V) live guard-arm DAG model")
+    pub fn new(specs: impl IntoIterator<Item = DagPathSpec>) -> Result<Self, String> {
+        let mut paths = BTreeMap::new();
+        let mut total_guards = 0usize;
+        for spec in specs {
+            let key = (spec.clause_id.clone(), spec.path_signature);
+            if paths.contains_key(&key) {
+                return Err(format!("DAG 中存在重复的路径键 ({}, {})", key.0, key.1));
+            }
+            let model = PathDagModel::build(&spec)?;
+            total_guards = total_guards
+                .checked_add(model.total_guards)
+                .ok_or_else(|| "DAG 总 guard-arm 数溢出 usize".to_owned())?;
+            paths.insert(key, model);
+        }
+        Ok(Self {
+            paths,
+            total_guards,
+            covered_guards: BTreeSet::new(),
+            covered_paths: BTreeSet::new(),
+            unique_guard_vectors: BTreeSet::new(),
+            rejected_observations: 0,
+        })
     }
 
     /// 从生产 `ResidentPath` 列表构造追踪器。
@@ -266,17 +463,42 @@ impl DagCoverageTracker {
 
     /// 整个 DAG 的 live 守卫分支臂总数（线性 O(V)：每个存活且祖先链无 dead 的守卫节点贡献 2 条臂）。
     pub fn total_guards(&self) -> usize {
-        todo!("Stage 3")
+        self.total_guards
     }
 
     /// 已去重点亮的 live 守卫分支臂总数。
     pub fn covered_guards(&self) -> usize {
-        todo!("Stage 3")
+        self.covered_guards.len()
     }
 
     /// 查询单条路径的 live 守卫分支臂总数。
-    pub fn path_total_guards(&self, _clause_id: &str, _path_signature: u64) -> Option<usize> {
-        todo!("Stage 3")
+    pub fn path_total_guards(&self, clause_id: &str, path_signature: u64) -> Option<usize> {
+        self.paths.get(&(clause_id.to_owned(), path_signature)).map(|model| model.total_guards)
+    }
+
+    /// 内部记录辅助：校验合法性，点亮全部激活 live 守卫臂，并返回 `(新点亮臂数, 本次命中的全部臂键)`。
+    fn record_class_detailed(&mut self, class: &DagClassKey) -> Option<(usize, Vec<DagGuardArmKey>)> {
+        let path_key = (class.clause_id.clone(), class.path_signature);
+        let Some(model) = self.paths.get(&path_key) else {
+            self.rejected_observations += 1;
+            return None;
+        };
+        let Some(active_arms) = model.extract_active_arms(&class.guard_vector) else {
+            self.rejected_observations += 1;
+            return None;
+        };
+        self.covered_paths.insert(path_key);
+        self.unique_guard_vectors.insert(class.clone());
+        let mut newly_covered = 0usize;
+        let mut arm_keys = Vec::with_capacity(active_arms.len());
+        for (record_id, arm) in active_arms {
+            let key = DagGuardArmKey::new(&class.clause_id, class.path_signature, record_id, arm);
+            if self.covered_guards.insert(key.clone()) {
+                newly_covered += 1;
+            }
+            arm_keys.push(key);
+        }
+        Some((newly_covered, arm_keys))
     }
 
     /// 点亮一条路径观测（`guard_vector`）：
@@ -284,19 +506,39 @@ impl DagCoverageTracker {
     ///   返回 `Some(newly_covered_guards)`（0 守卫线性路径或重复命中返回 `Some(0)`）；
     /// - 非法观测（未知路径、长度错误、非法字符、非激活或 `dead` 节点为 `'1'`）：
     ///   拒绝并递增 `rejected_observations`，不污染分子/分母/路径/附注计数，返回 `None`。
-    pub fn record_class(&mut self, _class: &DagClassKey) -> Option<usize> {
-        todo!("Stage 3")
+    pub fn record_class(&mut self, class: &DagClassKey) -> Option<usize> {
+        self.record_class_detailed(class).map(|(new_guards, _)| new_guards)
     }
 
     /// 点亮一个测试用例的所有 payload 指令对应的观测列表。
     /// 返回本次累计新点亮的 live guard-arm 数量；非法项被拒绝而不影响其余合法项。
-    pub fn record_testcase(&mut self, _payload_classes: &[DagClassKey]) -> usize {
-        todo!("Stage 3")
+    pub fn record_testcase(&mut self, payload_classes: &[DagClassKey]) -> usize {
+        let mut newly_covered = 0usize;
+        for class in payload_classes {
+            if let Some(added) = self.record_class(class) {
+                newly_covered += added;
+            }
+        }
+        newly_covered
     }
 
     /// 生成当前覆盖率只读报告快照。
     pub fn report(&self) -> DagCoverageReport {
-        todo!("Stage 3")
+        let covered_guards = self.covered_guards.len();
+        let total_guards = self.total_guards;
+        let (ratio, percentage) = compute_ratio_and_percentage(covered_guards, total_guards);
+        DagCoverageReport {
+            covered_guards,
+            total_guards,
+            fraction: format!("{covered_guards}/{total_guards}"),
+            ratio,
+            percentage,
+            percentage_formatted: format!("{percentage:.2}%"),
+            covered_paths: self.covered_paths.len(),
+            total_paths: self.paths.len(),
+            unique_guard_vectors: self.unique_guard_vectors.len(),
+            rejected_observations: self.rejected_observations,
+        }
     }
 
     /// 导出结构化 JSON 摘要。
@@ -328,34 +570,143 @@ pub struct DagCovTimeseriesPoint {
     pub unique_guard_vectors: usize,
 }
 
+impl DagCovTimeseriesPoint {
+    fn from_snapshot(snap: DagCovLiveSnapshot, elapsed_sec: f64) -> Self {
+        Self {
+            covered_guards: snap.report.covered_guards,
+            total_guards: snap.report.total_guards,
+            fraction: snap.report.fraction,
+            ratio: snap.report.ratio,
+            elapsed_sec,
+            core_hours: snap.core_hours,
+            samples: snap.samples,
+            covered_paths: snap.report.covered_paths,
+            total_paths: snap.report.total_paths,
+            unique_guard_vectors: snap.report.unique_guard_vectors,
+        }
+    }
+}
+
+fn write_timeseries_point(file: &mut File, point: &DagCovTimeseriesPoint) -> Result<(), String> {
+    let line = serde_json::to_string(point).map_err(|e| format!("序列化 DAG 覆盖率时间序列失败：{e}"))?;
+    writeln!(file, "{line}").and_then(|()| file.flush()).map_err(|e| format!("写入 DAG 覆盖率时间序列失败：{e}"))
+}
+
 /// 在线独立轻量计时线程采样器（`Condvar::wait_timeout` + 干净退出信号）。
 ///
 /// 隐式退出契约（`Drop`）：若调用方未显式调用 `finish()` 即提前返回或释放采样器，
 /// `Drop` 必须同样发送退出信号、立即唤醒计时线程、刷出终帧并 `join` 回收线程，
 /// 确保释放完成后不再触发任何 `snapshot_fn` 回调。
 pub struct DagCovTimeseriesSampler {
-    _private: (),
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<Result<(), String>>>,
 }
 
 impl DagCovTimeseriesSampler {
     /// 启动独立计时线程并立即同步写出 `t=0` 首帧（`elapsed_sec == 0.0`）。
     /// `interval` 必须大于 0，否则返回 `Err`。
-    pub fn start<F>(_output_path: PathBuf, _interval: Duration, _snapshot_fn: F) -> Result<Self, String>
+    pub fn start<F>(output_path: PathBuf, interval: Duration, snapshot_fn: F) -> Result<Self, String>
     where
         F: Fn() -> DagCovLiveSnapshot + Send + 'static,
     {
-        todo!("Stage 3: implement Condvar::wait_timeout independent sampler thread")
+        if interval.is_zero() {
+            return Err("DAG 覆盖率采样间隔必须大于 0".into());
+        }
+        if let Some(parent) = output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建 DAG 覆盖率输出目录 {} 失败：{e}", parent.display()))?;
+            }
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&output_path)
+            .map_err(|e| format!("打开 DAG 覆盖率输出文件 {} 失败：{e}", output_path.display()))?;
+
+        let started = Instant::now();
+        let initial = DagCovTimeseriesPoint::from_snapshot(snapshot_fn(), 0.0);
+        write_timeseries_point(&mut file, &initial)?;
+
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let signal_clone = Arc::clone(&stop_signal);
+        let handle = thread::Builder::new()
+            .name("dag-cov-sampler".into())
+            .spawn(move || -> Result<(), String> {
+                let (lock, cvar) = &*signal_clone;
+                let mut next_tick = started + interval;
+                let mut last_error: Option<String> = None;
+                loop {
+                    let now = Instant::now();
+                    let wait_for = next_tick.saturating_duration_since(now);
+                    let stopped = {
+                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if *guard {
+                            true
+                        } else if !wait_for.is_zero() {
+                            let (guard, _) = cvar.wait_timeout(guard, wait_for).unwrap_or_else(|e| e.into_inner());
+                            *guard
+                        } else {
+                            false
+                        }
+                    };
+                    if stopped {
+                        // 退出前强制刷出终帧。
+                        let final_point =
+                            DagCovTimeseriesPoint::from_snapshot(snapshot_fn(), started.elapsed().as_secs_f64());
+                        if let Err(err) = write_timeseries_point(&mut file, &final_point) {
+                            last_error.get_or_insert(err);
+                        }
+                        break;
+                    }
+                    let tick_now = Instant::now();
+                    if tick_now >= next_tick {
+                        let point = DagCovTimeseriesPoint::from_snapshot(
+                            snapshot_fn(),
+                            tick_now.duration_since(started).as_secs_f64(),
+                        );
+                        if let Err(err) = write_timeseries_point(&mut file, &point) {
+                            last_error.get_or_insert(err);
+                        }
+                        // 按固定节拍步进，若单次写入或调度略超时则对齐到未来最近节拍，不产生突发连发。
+                        while next_tick <= tick_now {
+                            next_tick += interval;
+                        }
+                    }
+                }
+                match last_error {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                }
+            })
+            .map_err(|e| format!("启动 DAG 覆盖率计时线程失败：{e}"))?;
+
+        Ok(Self { stop_signal, handle: Some(handle) })
+    }
+
+    fn shutdown_inner(&mut self) -> Result<(), String> {
+        {
+            let (lock, cvar) = &*self.stop_signal;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            handle.join().map_err(|_| "DAG 覆盖率计时线程异常 panic".to_owned())?
+        } else {
+            Ok(())
+        }
     }
 
     /// 发送退出信号、立即唤醒计时线程、强制刷出终帧并干净回收线程。
-    pub fn finish(self) -> Result<(), String> {
-        todo!("Stage 3")
+    pub fn finish(mut self) -> Result<(), String> {
+        self.shutdown_inner()
     }
 }
 
 impl Drop for DagCovTimeseriesSampler {
     fn drop(&mut self) {
-        // Stage 3: 若尚未 finish，则通过 Condvar 立即唤醒后台线程、刷出终帧并 join。
+        let _ = self.shutdown_inner();
     }
 }
 
@@ -367,6 +718,14 @@ pub struct ReplayManifestEntry {
     pub elf: PathBuf,
 }
 
+fn parse_valid_ts(raw: &str, line_no: usize) -> Result<f64, String> {
+    let ts: f64 = raw.parse().map_err(|_| format!("清单第 {line_no} 行时间戳无效：{raw:?}"))?;
+    if !ts.is_finite() || ts < 0.0 {
+        return Err(format!("清单第 {line_no} 行时间戳必须为有限非负数：{raw:?}"));
+    }
+    Ok(if ts == 0.0 { 0.0 } else { ts })
+}
+
 /// 宽松解析离线重放清单：
 /// - 忽略空行与 `#` 注释行；空清单或纯注释清单返回 `Ok(vec![])`；
 /// - 解析优先级：若行内包含 `\t`，严格按 `\t` 分列（允许路径含空格）；否则按空白分列；
@@ -374,8 +733,46 @@ pub struct ReplayManifestEntry {
 /// - 2 列：`<id>` `<elf_path>` -> `ts = None`；
 /// - 3 列：`<id>` `<ts>` `<elf_path>` -> `ts = Some(f64)`（校验有限非负 `f64`，`0.0` 合法）；
 /// - 空 `id`、空 `elf_path`、超过 3 列或 `ts` 非法（负数/`NaN`/`inf`/非数字）时返回 `Err`。
-pub fn parse_replay_manifest(_content: &str) -> Result<Vec<ReplayManifestEntry>, String> {
-    todo!("Stage 3: implement lenient replay manifest parser")
+pub fn parse_replay_manifest(content: &str) -> Result<Vec<ReplayManifestEntry>, String> {
+    let mut entries = Vec::new();
+    let mut auto_idx = 0usize;
+    for (raw_idx, raw_line) in content.lines().enumerate() {
+        let line_no = raw_idx + 1;
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        auto_idx += 1;
+        let cols: Vec<&str> = if line.contains('\t') {
+            line.split('\t').map(str::trim).collect()
+        } else {
+            trimmed.split_whitespace().collect()
+        };
+        match cols.as_slice() {
+            [elf] => {
+                if elf.is_empty() {
+                    return Err(format!("清单第 {line_no} 行缺少 ELF 路径"));
+                }
+                entries.push(ReplayManifestEntry { id: auto_idx.to_string(), ts: None, elf: PathBuf::from(elf) });
+            }
+            [id, elf] => {
+                if id.is_empty() || elf.is_empty() {
+                    return Err(format!("清单第 {line_no} 行 id 或 ELF 路径为空"));
+                }
+                entries.push(ReplayManifestEntry { id: (*id).to_owned(), ts: None, elf: PathBuf::from(elf) });
+            }
+            [id, ts_raw, elf] => {
+                if id.is_empty() || elf.is_empty() {
+                    return Err(format!("清单第 {line_no} 行 id 或 ELF 路径为空"));
+                }
+                let ts = parse_valid_ts(ts_raw, line_no)?;
+                entries.push(ReplayManifestEntry { id: (*id).to_owned(), ts: Some(ts), elf: PathBuf::from(elf) });
+            }
+            _ => return Err(format!("清单第 {line_no}行列数非法（仅支持 1/2/3 列，实际 {} 列）", cols.len())),
+        }
+    }
+    Ok(entries)
 }
 
 /// 离线逐 ELF 打标器输出的 JSONL 行。
@@ -410,33 +807,71 @@ pub struct ReplayTimeseriesPoint {
 /// - 将输入去重并按字符串字典序升序排序；
 /// - 依次喂入域分隔前缀 `b"dag-guard-arm-class-v1\0"` 及每个元素的 `(len as u64).to_le_bytes()` + UTF-8 字节；
 /// - 空集合亦返回确定性哈希且与任何非空集合不同。
-pub fn compute_guard_class_hash(_hit_guards: &[String]) -> String {
-    todo!("Stage 3: implement deterministic SHA-256 class_hash over sorted deduped hit_guards")
+pub fn compute_guard_class_hash(hit_guards: &[String]) -> String {
+    let unique_sorted: BTreeSet<&str> = hit_guards.iter().map(String::as_str).collect();
+    let mut hasher = Sha256::new();
+    hasher.input(b"dag-guard-arm-class-v1\0");
+    for guard in unique_sorted {
+        hasher.input((guard.len() as u64).to_le_bytes());
+        hasher.input(guard.as_bytes());
+    }
+    let digest = hasher.result();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// 离线逐 ELF 打标器：复用同一个 `DagCoverageTracker` 核心，保证在线与离线口径严格一致。
 #[derive(Clone, Debug)]
 pub struct OfflineDagCovTagger {
-    _private: (),
+    tracker: DagCoverageTracker,
 }
 
 impl OfflineDagCovTagger {
-    pub fn new(_tracker: DagCoverageTracker) -> Self {
-        todo!("Stage 3")
+    pub fn new(tracker: DagCoverageTracker) -> Self {
+        Self { tracker }
     }
 
     pub fn tag_elf(
         &mut self,
-        _id: impl Into<String>,
-        _ts: Option<f64>,
-        _elf: impl Into<String>,
-        _observations: &[DagClassKey],
+        id: impl Into<String>,
+        ts: Option<f64>,
+        elf: impl Into<String>,
+        observations: &[DagClassKey],
     ) -> OfflineElfTagRecord {
-        todo!("Stage 3")
+        let mut hit_paths = BTreeSet::new();
+        let mut hit_guards = BTreeSet::new();
+        let mut new_guards = 0usize;
+        for obs in observations {
+            if let Some((added, arms)) = self.tracker.record_class_detailed(obs) {
+                new_guards += added;
+                hit_paths.insert(format!("{}:{}", obs.clause_id(), obs.path_signature()));
+                for arm in arms {
+                    hit_guards.insert(arm.canonical_id());
+                }
+            }
+        }
+        let hit_paths: Vec<String> = hit_paths.into_iter().collect();
+        let hit_guards: Vec<String> = hit_guards.into_iter().collect();
+        let class_hash = compute_guard_class_hash(&hit_guards);
+        OfflineElfTagRecord {
+            id: id.into(),
+            ts,
+            elf: elf.into(),
+            hit_paths,
+            hit_guards,
+            new_guards,
+            class_hash,
+            cum_covered: self.tracker.covered_guards(),
+            total_guards: self.tracker.total_guards(),
+        }
     }
 
     pub fn report(&self) -> DagCoverageReport {
-        todo!("Stage 3")
+        self.tracker.report()
     }
 }
 
@@ -448,10 +883,69 @@ impl OfflineDagCovTagger {
 /// - 即使输入 `ts` 乱序，仍按 `ts` 升序对 `hit_guards` 求单调累积并集，且连续输出中间空桶（沿用累积值）；
 /// - `total_guards == 0` 时 `ratio` 安全为 `0.0`、`fraction` 为 `"0/0"`。
 pub fn aggregate_replay_timeseries(
-    _records: &[OfflineElfTagRecord],
-    _interval_secs: f64,
+    records: &[OfflineElfTagRecord],
+    interval_secs: f64,
 ) -> Result<Vec<ReplayTimeseriesPoint>, String> {
-    todo!("Stage 3: implement optional --interval time-bucketing")
+    if !interval_secs.is_finite() || interval_secs <= 0.0 {
+        return Err(format!("--interval 必须为有限正数，收到 {interval_secs}"));
+    }
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
+    let total_guards = records[0].total_guards;
+    let mut indexed: Vec<(f64, &OfflineElfTagRecord)> = Vec::with_capacity(records.len());
+    for rec in records {
+        let Some(ts) = rec.ts else {
+            return Err(format!("记录 id={:?} 缺少时间戳 ts，无法执行 --interval 时间分桶", rec.id));
+        };
+        if !ts.is_finite() || ts < 0.0 {
+            return Err(format!("记录 id={:?} 时间戳 ts={ts:?} 非法（必须为有限非负数）", rec.id));
+        }
+        if rec.total_guards != total_guards {
+            return Err(format!(
+                "记录 id={:?} 的 total_guards={} 与首条记录 total_guards={} 不一致",
+                rec.id, rec.total_guards, total_guards
+            ));
+        }
+        indexed.push((ts, rec));
+    }
+    indexed.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let max_ts = indexed.last().unwrap().0;
+    let max_bucket_f = (max_ts / interval_secs).floor();
+    if !max_bucket_f.is_finite() || max_bucket_f > (usize::MAX as f64) {
+        return Err(format!("时间戳 {max_ts} 与 --interval {interval_secs} 产生的桶数超出范围"));
+    }
+    let max_bucket = max_bucket_f as usize;
+
+    let mut seen_guards: BTreeSet<&str> = BTreeSet::new();
+    let mut elf_count = 0usize;
+    let mut cursor = 0usize;
+    let mut points = Vec::with_capacity(max_bucket + 1);
+    for bucket in 0..=max_bucket {
+        while cursor < indexed.len() {
+            let rec_bucket = (indexed[cursor].0 / interval_secs).floor() as usize;
+            if rec_bucket > bucket {
+                break;
+            }
+            for guard in &indexed[cursor].1.hit_guards {
+                seen_guards.insert(guard.as_str());
+            }
+            elf_count += 1;
+            cursor += 1;
+        }
+        let covered_guards = seen_guards.len();
+        let (ratio, _) = compute_ratio_and_percentage(covered_guards, total_guards);
+        points.push(ReplayTimeseriesPoint {
+            elapsed_sec: ((bucket + 1) as f64) * interval_secs,
+            covered_guards,
+            total_guards,
+            fraction: format!("{covered_guards}/{total_guards}"),
+            ratio,
+            elf_count,
+        });
+    }
+    Ok(points)
 }
 
 /// 将父本已继承的链式后缀类列表与本次增量合成的 `window["steps"]` 拼接为完整后缀类列表，
@@ -510,4 +1004,70 @@ pub(crate) fn collect_payload_classes(
     }
     classes.extend(chain_step_classes.iter().cloned());
     classes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use isla_lib::{
+        bitvector::b64::B64,
+        executor::{MergeHistory, RegionMergeRecord},
+        ir::{regions::RegionPoint, Name},
+        smt::Sym,
+        source_loc::SourceLoc,
+    };
+
+    fn make_record(
+        record_id: usize,
+        parent_record: Option<usize>,
+        arm: &'static str,
+        outcome: RegionRecordOutcome,
+    ) -> RegionMergeRecord<B64> {
+        RegionMergeRecord {
+            record_id,
+            parent_record,
+            arm,
+            function: Name::from_u32(0),
+            branch_pc: 0,
+            join: RegionPoint::Instruction(0),
+            condition: Sym::from_u32(0),
+            source_loc: SourceLoc::unknown(),
+            depth: 0,
+            outcome,
+            value_symbols: Default::default(),
+            input_symbols: Default::default(),
+            single_arm_reads: Vec::new().into(),
+            memory_reads: Vec::new().into(),
+        }
+    }
+
+    #[test]
+    fn preorder_matches_isla_lib_guard_order_when_children_precede_parents() {
+        let records = vec![
+            make_record(30, Some(10), "else", RegionRecordOutcome::Merged),
+            make_record(20, Some(10), "then", RegionRecordOutcome::Merged),
+            make_record(10, None, "root", RegionRecordOutcome::Merged),
+        ];
+        let history = MergeHistory::from(records);
+        let guards = history
+            .iter()
+            .map(|r| match (r.parent_record, r.arm) {
+                (None, "root") => DagGuardNode::root(r.record_id),
+                (Some(p), "then") => DagGuardNode::child(r.record_id, p, GuardArm::Then),
+                (Some(p), "else") => DagGuardNode::child(r.record_id, p, GuardArm::Else),
+                _ => unreachable!(),
+            })
+            .collect();
+        let spec = DagPathSpec::new("ORDER", 1, guards);
+        let model = PathDagModel::build(&spec).unwrap();
+        // 输入索引：0 -> id 30 (else of 10), 1 -> id 20 (then of 10), 2 -> id 10 (root).
+        // guard_order 按祖先索引链字典序：[2] (id 10), [2, 0] (id 30, else), [2, 1] (id 20, then)。
+        assert_eq!(model.parent_by_coord, vec![None, Some((0, GuardArm::Else)), Some((0, GuardArm::Then))]);
+        assert_eq!(model.record_id_by_coord, vec![10, 30, 20]);
+        assert_eq!(model.total_guards, 6);
+        assert_eq!(model.extract_active_arms("010"), Some(vec![(10, GuardArm::Else), (30, GuardArm::Then)]));
+        assert_eq!(model.extract_active_arms("001"), None);
+        assert_eq!(model.extract_active_arms("101"), Some(vec![(10, GuardArm::Then), (20, GuardArm::Then)]));
+        assert_eq!(model.extract_active_arms("110"), None);
+    }
 }

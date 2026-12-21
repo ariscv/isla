@@ -232,6 +232,9 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
         difftest: None,
     };
     let sample = super::super::tests::example_sample();
@@ -438,6 +441,9 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
         difftest: None,
     };
     let shared = SharedState::empty(Symtab::new());
@@ -714,6 +720,9 @@ pub(super) fn test_options(output: &Path) -> Options {
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
         difftest: None,
     }
 }
@@ -1055,6 +1064,9 @@ sys.exit(7)
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
         difftest: Some(Selection { platform: Arc::new(platform), workers: 2 }),
     };
     let identity = ClassIdentity {
@@ -3591,6 +3603,9 @@ fn campaign_lazy_prestate_zero_startup_smt_concurrent_producers_admit_corpus_and
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
         difftest: None,
     };
 
@@ -3791,6 +3806,9 @@ fn campaign_lazy_prestate_with_control_percent_terminates_without_deadlock() {
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
         difftest: None,
     };
     let timing50 = run(
@@ -3944,6 +3962,9 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
         difftest: None,
     };
 
@@ -4289,6 +4310,9 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
         difftest: Some(Selection { platform: Arc::new(platform), workers: 1 }),
     };
 
@@ -4499,6 +4523,9 @@ fn campaign_lazy_prestate_retries_deferred_once_and_stops_without_loop() {
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
         difftest: None,
     };
     let ok_timing = run(
@@ -5350,20 +5377,12 @@ fn inflight_uncompleted_class_preserves_unit_decay_across_advanced_rounds_until_
         guard_vector: "0".into(),
     };
     let mk_entry = |id: &str| {
-        CorpusEntry::new(
-            super::super::tests::example_sample(),
-            id.into(),
-            "initial",
-            ShadowSlots::Unreplayable,
-            true,
-        )
+        CorpusEntry::new(super::super::tests::example_sample(), id.into(), "initial", ShadowSlots::Unreplayable, true)
     };
     let fb = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
     let mut state = Schedule::new(vec![vec![mk_entry("seed:0")], vec![mk_entry("seed:1")]], fb, true, Instant::now());
-    let directory = Directory {
-        classes: BTreeMap::from([(c0.clone(), (0, 0)), (c1.clone(), (1, 1))]),
-        entries: BTreeMap::new(),
-    };
+    let directory =
+        Directory { classes: BTreeMap::from([(c0.clone(), (0, 0)), (c1.clone(), (1, 1))]), entries: BTreeMap::new() };
     state.init_classes(&[c0.clone(), c1.clone()], &directory);
 
     // 锁定 ffcc23e8 核心不变量：
@@ -5388,5 +5407,8 @@ fn inflight_uncompleted_class_preserves_unit_decay_across_advanced_rounds_until_
 
     state.rounds.completed = 13;
     let decayed = state.compute_class_score(0, &c0);
-    assert!((decayed - (-0.25_f64).exp()).abs() < 1e-12, "首次零增益完成并推进 1 轮后应精确衰减至 exp(-0.25)，实际={decayed}");
+    assert!(
+        (decayed - (-0.25_f64).exp()).abs() < 1e-12,
+        "首次零增益完成并推进 1 轮后应精确衰减至 exp(-0.25)，实际={decayed}"
+    );
 }

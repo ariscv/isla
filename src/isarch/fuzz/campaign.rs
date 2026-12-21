@@ -2127,6 +2127,32 @@ pub(super) fn run_with_chain_classes<B: BV>(
     let started = Instant::now();
     writer.reset_campaign_started(started);
     state.progress.last_progress = started;
+    let dag_cov_live = options
+        .dag_cov_enabled
+        .then(|| Arc::new(Mutex::new((state.dag_coverage.report(), state.progress.completed as u64))));
+    let dag_cov_sampler = if let Some(live) = &dag_cov_live {
+        writer.attach_dag_cov_live(Arc::clone(live));
+        let active_cores = options
+            .fuzz_core_budget
+            .unwrap_or_else(|| if options.difftest.is_some() { producer_threads + workers } else { producer_threads })
+            .max(1) as f64;
+        let live_reader = Arc::clone(live);
+        let sampler = super::dag_coverage::DagCovTimeseriesSampler::start(
+            options.dag_cov_output_path(),
+            Duration::from_secs(options.dag_cov_interval_secs),
+            move || {
+                let (report, samples) = live_reader.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                super::dag_coverage::DagCovLiveSnapshot {
+                    report,
+                    samples,
+                    core_hours: started.elapsed().as_secs_f64() * active_cores / 3600.0,
+                }
+            },
+        )?;
+        Some(sampler)
+    } else {
+        None
+    };
     let schedule = Arc::new(CampaignSchedule {
         state: Mutex::new(state),
         changed: Condvar::new(),
@@ -4450,6 +4476,15 @@ pub(super) fn run_with_chain_classes<B: BV>(
     });
     if let Some(err) = &fatal_error {
         timing["fatal_error"] = json!(err);
+    }
+    if let Some(live) = &dag_cov_live {
+        *live.lock().unwrap_or_else(|e| e.into_inner()) =
+            (state.dag_coverage.report(), state.progress.completed as u64);
+    }
+    if let Some(sampler) = dag_cov_sampler {
+        if let Err(err) = sampler.finish() {
+            eprintln!("警告：结束在线 DAG 覆盖率采样器失败：{err}");
+        }
     }
     write_stop(options, &timing);
     if let Some(payload) = panic {

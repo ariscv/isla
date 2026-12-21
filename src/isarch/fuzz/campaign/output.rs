@@ -226,9 +226,16 @@ pub(super) struct CampaignOutput<'a> {
     pub(super) attempts: usize,
     pub(super) certified: usize,
     last_emitted_scores: Option<Vec<f64>>,
+    dag_cov_live: Option<std::sync::Arc<std::sync::Mutex<(crate::isarch::fuzz::dag_coverage::DagCoverageReport, u64)>>>,
 }
 
 impl<'a> CampaignOutput<'a> {
+    pub(super) fn attach_dag_cov_live(
+        &mut self,
+        live: std::sync::Arc<std::sync::Mutex<(crate::isarch::fuzz::dag_coverage::DagCoverageReport, u64)>>,
+    ) {
+        self.dag_cov_live = Some(live);
+    }
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open(
@@ -403,6 +410,7 @@ impl<'a> CampaignOutput<'a> {
             attempts: 0,
             certified: 0,
             last_emitted_scores: None,
+            dag_cov_live: None,
         };
 
         let mut checkpoint = false;
@@ -922,6 +930,10 @@ impl<'a> CampaignOutput<'a> {
                     None
                 }
             });
+            if let Some(live) = &self.dag_cov_live {
+                *live.lock().unwrap_or_else(|e| e.into_inner()) =
+                    (state.dag_coverage.report(), state.progress.completed as u64);
+            }
             schedule.stop_if_ready(&state, options, classes);
             (added, shadow_inspect, new_coverage, scores, data_obs, dag_payload_classes)
         };
