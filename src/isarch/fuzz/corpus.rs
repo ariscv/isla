@@ -181,7 +181,7 @@ impl ClassIdentity {
     }
 }
 
-pub struct Directory {
+pub(super) struct Directory {
     pub classes: BTreeMap<ClassIdentity, (usize, u64)>,
     pub entries: BTreeMap<u64, ClassIdentity>,
 }
@@ -327,7 +327,7 @@ pub(super) fn input_key(sample: &Sample) -> u128 {
     input_key_on_path(sample, sample.path_signature)
 }
 
-pub fn input_key_on_path(sample: &Sample, signature: u64) -> u128 {
+pub(super) fn input_key_on_path(sample: &Sample, signature: u64) -> u128 {
     fn hash_value(value: &Value, hash: &mut impl Hasher) {
         std::mem::discriminant(value).hash(hash);
         match value {
@@ -382,4 +382,50 @@ pub fn input_key_on_path(sample: &Sample, signature: u64) -> u128 {
         hash.finish()
     };
     (u128::from(digest(state)) << 64) | u128::from(digest(other))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use isla_lib::executor::samples::MemoryCell;
+    use serde_json::json;
+
+    #[test]
+    fn input_key_on_path_invariance_and_sensitivity() {
+        let mut base = super::super::tests::example_sample();
+        base.pre_registers.insert("x1".into(), json!({"bits": format!("{:064b}", 0x0000_0001u64)}));
+        base.pre_memory.push(MemoryCell { address: 0x8000_0008, bytes: 1, value: Some(0x55) });
+        let k_base = input_key_on_path(&base, 777);
+
+        // 1. 元数据（sample_id / class_id / ret_val / mode）变化绝不改变输入键
+        let mut meta_changed = base.clone();
+        meta_changed.sample_id = 9999;
+        meta_changed.class_id = Some(42);
+        meta_changed.ret_val = "changed".into();
+        meta_changed.mode = "other".into();
+        assert_eq!(input_key_on_path(&meta_changed, 777), k_base);
+
+        // 2. 后态（post_registers / post_memory）变化绝不改变输入键
+        let mut post_changed = base.clone();
+        post_changed.post_registers.insert("x2".into(), json!({"bits": format!("{:064b}", 0xdead_beefu64)}));
+        post_changed.post_memory.push(MemoryCell { address: 0x8000_0000, bytes: 1, value: Some(0xaa) });
+        assert_eq!(input_key_on_path(&post_changed, 777), k_base);
+
+        // 3. 前态寄存器保持键集结构不变、仅修改已有值，必须改变输入键
+        let mut pre_reg_changed = base.clone();
+        pre_reg_changed
+            .pre_registers
+            .insert("x1".into(), json!({"bits": format!("{:064b}", 0x1234_5678u64)}));
+        assert_eq!(pre_reg_changed.pre_registers.len(), base.pre_registers.len());
+        assert_ne!(input_key_on_path(&pre_reg_changed, 777), k_base);
+
+        // 4. 前态内存保持长度与地址结构不变、仅修改已有字节值，必须改变输入键
+        let mut pre_mem_changed = base.clone();
+        pre_mem_changed.pre_memory[0].value = Some(0x56);
+        assert_eq!(pre_mem_changed.pre_memory.len(), base.pre_memory.len());
+        assert_ne!(input_key_on_path(&pre_mem_changed, 777), k_base);
+
+        // 5. 路径签名不同必须改变输入键
+        assert_ne!(input_key_on_path(&base, 778), k_base);
+    }
 }

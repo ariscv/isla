@@ -60,14 +60,14 @@ impl FromStr for PathJumpMode {
 }
 
 #[derive(Clone, Debug)]
-pub struct DagPathMeta {
-    pub path_index: usize,
-    pub clause_id: String,
-    pub signature: u64,
-    pub num_guards: usize,
-    pub is_normal_terminal: bool,
-    pub executable: bool,
-    pub family: String,
+pub(super) struct DagPathMeta {
+    pub(super) path_index: usize,
+    pub(super) clause_id: String,
+    pub(super) signature: u64,
+    pub(super) num_guards: usize,
+    pub(super) is_normal_terminal: bool,
+    pub(super) executable: bool,
+    pub(super) family: String,
 }
 
 /// 从子句标识提取结构相近前缀（仅作跨子句邻近度决胜，不硬编码具体指令语义）。
@@ -82,11 +82,11 @@ fn clause_family(clause_id: &str) -> String {
     }
 }
 
-pub struct DagCatalog {
-    pub paths: Vec<DagPathMeta>,
-    pub by_key: BTreeMap<(String, u64), usize>,
-    pub by_clause: BTreeMap<String, Vec<usize>>,
-    pub executable_indices: Vec<usize>,
+pub(super) struct DagCatalog {
+    pub(super) paths: Vec<DagPathMeta>,
+    pub(super) by_key: BTreeMap<(String, u64), usize>,
+    pub(super) by_clause: BTreeMap<String, Vec<usize>>,
+    pub(super) executable_indices: Vec<usize>,
 }
 
 impl DagCatalog {
@@ -527,6 +527,7 @@ pub fn inherit_compatible_shadow(parent: &Sample, child: &mut Sample, isa: Optio
     true
 }
 
+
 /// 回放需要完整的执行结局和后态。校验通过后再同步提交输入与两档判定。
 pub(super) fn inherit_judged_shadow(
     parent: &Sample,
@@ -556,4 +557,161 @@ pub(super) fn inherit_judged_shadow(
         row["sample"]["shadow"] = serde_json::to_value(&input.shadow).unwrap();
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isarch::fuzz::TargetScope;
+    use crate::isarch::resident::ResidentPath;
+    use isla_lib::{
+        bitvector::b64::B64,
+        executor::{
+            samples::{SamplePath, Terminal},
+            RegionMergeRecord, RegionRecordOutcome,
+        },
+        ir::{regions::RegionPoint, Name, Val},
+        smt::{checkpoint, Config, Context, Solver},
+        source_loc::SourceLoc,
+    };
+    use std::{
+        collections::{BTreeMap, HashSet},
+        sync::Arc,
+    };
+
+    fn make_path(clause_id: &str, signature: u64, terminal: Terminal, num_guards: usize) -> ResidentPath<B64> {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let records: Vec<RegionMergeRecord<B64>> = (0..num_guards)
+            .map(|i| {
+                let cond = solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, SourceLoc::unknown());
+                RegionMergeRecord {
+                    record_id: i,
+                    parent_record: None,
+                    arm: "root",
+                    function: Name::from_u32(0),
+                    branch_pc: i,
+                    join: RegionPoint::Instruction(i + 1),
+                    condition: cond,
+                    source_loc: SourceLoc::unknown(),
+                    depth: 0,
+                    outcome: RegionRecordOutcome::Merged,
+                    value_symbols: Arc::new(HashSet::new()),
+                    input_symbols: Arc::new(HashSet::new()),
+                    single_arm_reads: Arc::from([]),
+                    memory_reads: Arc::from([]),
+                }
+            })
+            .collect();
+        ResidentPath {
+            coverage: Default::default(),
+            clause_id: clause_id.into(),
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal,
+                pre: BTreeMap::new(),
+                post: BTreeMap::new(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::new(),
+            },
+            signature,
+            records: records.into(),
+            pure_definitions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn dag_catalog_plan_near_and_far_priorities_and_128_129_guard_boundary() {
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        // 使用真实 DagCatalog::from_paths_with_scope 构造目录（不手工复制 family_of）。
+        let paths = vec![
+            // 0: 父路径 zLOAD Normal (sig=101, 4 guards)
+            make_path("zLOAD", 101, Terminal::Normal, 4),
+            // 1: 同子句异终态近邻兄弟 zLOAD SailException (sig=102, 5 guards -> |5-4|=1，异终态在同子句远跳中应击败守卫差更大的 Normal)
+            make_path("zLOAD", 102, Terminal::SailException { throw_location: "trap:1".into() }, 5),
+            // 2: 同子句同终态远邻兄弟 zLOAD Normal (sig=103, 12 guards -> |12-4|=8)
+            make_path("zLOAD", 103, Terminal::Normal, 12),
+            // 3: 同子句同终态中邻兄弟 zLOAD Normal (sig=104, 6 guards -> |6-4|=2)
+            make_path("zLOAD", 104, Terminal::Normal, 6),
+            // 4: 同家族 zLOADW Normal (sig=200, 4 guards) — 验证末尾 W 家族归一
+            make_path("zLOADW", 200, Terminal::Normal, 4),
+            // 5: 异家族重路径 zMUL Normal (sig=300, 129 guards -> heavy > 128)
+            make_path("zMUL", 300, Terminal::Normal, 129),
+            // 6: 异家族轻路径 zDIV Normal (sig=301, 128 guards -> light <= 128)
+            make_path("zDIV", 301, Terminal::Normal, 128),
+        ];
+        let catalog = DagCatalog::from_paths_with_scope(&paths, &TargetScope::default());
+        assert_eq!(catalog.paths[0].family, "LOAD");
+        assert_eq!(catalog.paths[4].family, "LOAD", "末尾 W 必须归入同一家族 LOAD");
+        assert_eq!(catalog.paths[5].num_guards, 129);
+        assert_eq!(catalog.paths[6].num_guards, 128);
+
+        let parent = ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "zLOAD".into(),
+            path_signature: 101,
+            guard_vector: "0000".into(),
+        };
+        let path_hits = vec![1, 0, 0, 0, 0, 0, 0];
+        let mut path_exhausted = vec![false; paths.len()];
+        let empty = BTreeSet::new();
+        let mut rng = crate::isarch::fuzz::random_stream(42, "path-jump-unit", 0);
+
+        // Near jump:
+        // Tier 1: 同路径翻守卫 (idx=0)
+        // Tier 2 (Top2): 同子句未访问兄弟优先同终态 (Normal) 且按守卫差升序 ->
+        //                idx=3 (Normal, |6-4|=2) 排在 idx=2 (Normal, |12-4|=8) 之前，两者均在计划中并优于异终态 idx=1。
+        let near = catalog.plan_near_jump(&parent, &path_hits, &path_exhausted, &empty, &empty, &mut rng);
+        assert!(matches!(near[0], PathJumpStep::SamePathGuardFlip { path_index: 0, only_unvisited: true, .. }));
+        assert!(
+            matches!(near[1], PathJumpStep::CrossResidentPath { path_index: 3, .. }),
+            "近跳同子句兄弟 Top1 应为同终态且守卫差更小的 idx=3，实际：{near:?}"
+        );
+        assert!(
+            matches!(near[2], PathJumpStep::CrossResidentPath { path_index: 2, .. }),
+            "近跳同子句兄弟 Top2 应包含同终态次近兄弟 idx=2，实际：{near:?}"
+        );
+
+        // Far jump:
+        // Tier 1 (Top2): 同子句未访问远端路径 — 异终态 SailException (idx=1, 守卫差仅 1) 必须严格击败
+        //                同终态但守卫差更大的 Normal (idx=2, 守卫差 8) 与 (idx=3, 守卫差 2)！
+        //                且 Top2 为守卫差更大的同终态 idx=2。
+        // Tier 2: 同路径 >=3 守卫远端翻转 (idx=0)
+        let far = catalog.plan_far_jump(&parent, &path_hits, &path_exhausted, &empty, &mut rng);
+        assert!(
+            matches!(far[0], PathJumpStep::CrossResidentPath { path_index: 1, .. }),
+            "同子句异终态兄弟 idx=1 (SailException, |5-4|=1) 必须严格优先于同终态 idx=2 (Normal, |12-4|=8)：{far:?}"
+        );
+        assert!(
+            matches!(far[1], PathJumpStep::CrossResidentPath { path_index: 2, .. }),
+            "同子句同终态兄弟中守卫差更大的 idx=2 (|12-4|=8) 必须排在 idx=3 (|6-4|=2) 之前：{far:?}"
+        );
+        assert!(
+            matches!(far[2], PathJumpStep::SamePathGuardFlip { path_index: 0, min_dist: 3, .. }),
+            "Tier 2 应为同路径 >=3 守卫远端翻转：{far:?}"
+        );
+
+        // 128 vs 129 守卫轻重临界值：仅剩 idx=5 (129) 与 idx=6 (128) 可跨子句选择时，必须优先选中 128 守卫轻路径。
+        let mut only_128_129_exhausted = vec![true; paths.len()];
+        only_128_129_exhausted[5] = false;
+        only_128_129_exhausted[6] = false;
+        let far_boundary =
+            catalog.plan_far_jump(&parent, &path_hits, &only_128_129_exhausted, &empty, &mut rng);
+        assert!(
+            matches!(far_boundary[0], PathJumpStep::CrossResidentPath { path_index: 6, .. }),
+            "128 守卫轻路径 (idx=6) 必须严格优先于 129 守卫重路径 (idx=5)：{far_boundary:?}"
+        );
+
+        // 耗尽过滤：标记 idx=3 耗尽且 unvisited_near_exhausted 含 (0, "0000")，两者均不得出现在计划中。
+        path_exhausted[3] = true;
+        let unvisited_exhausted = BTreeSet::from([(0usize, "0000".to_owned())]);
+        let near_filtered =
+            catalog.plan_near_jump(&parent, &path_hits, &path_exhausted, &unvisited_exhausted, &empty, &mut rng);
+        assert!(!near_filtered
+            .iter()
+            .any(|s| matches!(s, PathJumpStep::SamePathGuardFlip { path_index: 0, only_unvisited: true, .. })));
+        assert!(!near_filtered.iter().any(|s| matches!(s, PathJumpStep::CrossResidentPath { path_index: 3, .. })));
+    }
 }

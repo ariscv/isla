@@ -1,0 +1,30 @@
+{
+  "name": "target_scope_interleaved_and_single",
+  "variants": [
+    {
+      "id": "interleaved_load_store",
+      "scope": "LOAD,STORE",
+      "paths": [
+        { "clause_id": "zMUL", "signature": 77, "selector": 1, "terminal": "normal", "num_guards": 1 },
+        { "clause_id": "zLOAD", "signature": 77, "selector": 2, "terminal": "normal", "num_guards": 2 },
+        { "clause_id": "zADD", "signature": 102, "selector": 3, "terminal": "normal", "num_guards": 1 },
+        { "clause_id": "zLOAD", "signature": 103, "selector": 4, "terminal": "execution_error", "num_guards": 1 },
+        { "clause_id": "zSTORE", "signature": 104, "selector": 5, "terminal": "normal", "num_guards": 1 },
+        { "clause_id": "zSUB", "signature": 105, "selector": 6, "terminal": "normal", "num_guards": 1 }
+      ],
+      "allowed_clauses": ["zLOAD", "zSTORE"],
+      "expected_discovered_signatures": [77, 104],
+      "budget": 24
+    },
+    {
+      "id": "single_target_no_aux",
+      "scope": "zLOAD",
+      "paths": [
+        { "clause_id": "zLOAD", "signature": 201, "selector": 11, "terminal": "normal", "num_guards": 2 }
+      ],
+      "allowed_clauses": ["zLOAD"],
+      "expected_discovered_signatures": [201],
+      "budget": 10
+    }
+  ]
+}

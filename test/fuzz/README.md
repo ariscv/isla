@@ -1,48 +1,45 @@
-# External Behavioral Test Suite (`test/fuzz/`)
+# 外部行为验收测试套件（`test/fuzz/`）
 
-Lightweight, zero-Verilator, pure-abstract external behavioral test suite driven by 12 minimal human-readable JSON scenarios. Every scenario invokes the real production `isla::isarch::fuzz` APIs through the public crate interface, prints a structured trace and Expected-vs-Actual report, and supports `--simulate-broken` counter-example verification (`[VIOLATION]` diagnostics + exit code 1).
+独立外部行为验收套件（`cargo test --test fuzz_behavioral`），仅通过 `isla::isarch::fuzz` 稳定公共入口（`Session::new`、`fuzz::run`、`Platform::new`、`Selection::new`、`PlatformRunner`、`TargetScope`、`KnownBugPolicy`、`ThreeWayOracle`）驱动真实生产 campaign 链路，零 Verilator 仿真器依赖，零内部状态机直改。
 
-## Scenarios (12)
+## 设计边界与环境依赖
 
-| # | Scenario File | Core Production Mechanisms Tested |
-|---|---|---|
-| 1 | `unified_antistarvation.json` | `FeedbackScheduler` + `compute_vector_feedback_score` anti-starvation, bounded multiplier, anchored overdue window after `grow()` |
-| 2 | `target_scope_vs_aux_pool.json` | `TargetScope` + `DagCatalog::from_paths_with_scope` payload isolation vs full auxiliary pool + fail-fast validation |
-| 3 | `dag_path_jump_plan.json` | `DagCatalog::{plan_near_jump, plan_far_jump}` Near 5-tier & Far 4-tier priority (light `<=128` before heavy `>128`) + exhaustion filtering |
-| 4 | `semantic_prior_sliding_window.json` | `SemanticPriorClass` 7-tier static order + `SemanticPriorTracker` Laplace FIFO sliding window (overtake, positive floor, rebound, disabled=1.0) |
-| 5 | `data_diversity_feedback.json` | `classify_boundary_mask` (12 buckets + 64-bit NaN-boxed f32) + `DataObservation` + `DataDiversityTracker` (idempotence, routing, u128 round-trip) |
-| 6 | `vector_feedback_and_cycle_delta.json` | `FeedbackState` + `FcovIsaTracker` + `PointCoverage` + `PerfMetrics` (HiFuzz `dim_weights`, uncore/noise filtering, 2D fcov, passive `Δcycle`, mode isolation) |
-| 7 | `compact_journal_recovery.json` | `PointTable` + `Journal` + `recover_history` (sparse delta round-trip, crash tail truncation, fail-fast tamper rejection) |
-| 8 | `corpus_dedup_and_reconfirm.json` | `input_key_on_path` + `Directory::reconfirm` + `recorded_max_sample_id`/`next_sample_id` (invariance, subset rank compaction, narrow-scope resume IDs) |
-| 9 | `lazy_seed_fair_ordering.json` | `order_lazy_seed_paths_in_scope` (`ExecutionError` exclusion, ascending clause size, Normal-first round-robin, `class_limit` fairness) |
-| 10 | `autobalance_and_gates.json` | `BalancerCore` + `DynamicConcurrencyGate` + `DutCpuParallelismGuard` + `AutoBalancer` hot reload (non-yielding budget, floor, smooth step, invalid TOML preservation) |
-| 11 | `three_way_oracle_and_policy.json` | `platform::observation::compare` + `ThreeWayOracle::compare` + `KnownBugPolicy` (`source_priv`, `Hang`/`AssertionCrash`, `UnmodeledSailException`, `Filter`/`Guide`/`Seed`) |
-| 12 | `round_and_stop_invariants.json` | `RoundProgress` + `StopProgress` + `ReplayScheduler` (inactive class non-blocking, 1024 invalid fuse, stall threshold & progress reset, batch/RR/grow) |
+- **外部契约测试（`test/fuzz/`）**：通过真实公共入口与真实持久化产物（`corpus.jsonl`、`corpus-added.jsonl`、`ledger.jsonl`、`mutations.jsonl`、`feedback-observations.jsonl`、`feedback-summary.json`、`findings-summary.json`、`schedule-scores.jsonl`、`timing.json`、`statistics.json`、`difftest/input-*/result.json`）验证端到端外部行为。昂贵的硬件仿真器由纯 Rust 确定性 `MockPlatformRunner`（实现公共 `PlatformRunner` trait）替换。
+- **内部单元测试（`src/isarch/fuzz/**`）**：覆盖纯算法、打分公式、`FeedbackScheduler` / `RoundProgress` / `StopProgress` / `ReplayScheduler` 不变量、`DagCatalog` 候选排序与 `128/129` 守卫临界值、`SemanticPriorTracker` 滑窗、`DataDiversityTracker` 边界掩码、`BalancerCore` / `DynamicConcurrencyGate` 并发门控、`input_key_on_path` 输入键不变性，以及 `Journal` / `PointTable` 内部快照恢复。
+- **禁止伪造反例**：不保留靠覆写/反转生产输出制造失败的 `--simulate-broken` 分支；所有负向测试均修改真实输入、文件或配置（已提交日志篡改、崩溃尾部截断、含不存在子句的目标范围、全范围外外部语料、非法热重载控制 TOML、`Selection::new(..., 0)`）。
+- **不污染生产二进制**：仅注册为 Cargo 集成测试 `[[test]] name = "fuzz_behavioral"`，不作为默认 `[[bin]]` 构建。
+- **构建依赖**：difftest 路径测试会通过真实 `Platform::run_case` 汇编并链接最小 `_start: nop` ELF，需要本机已安装 RISC-V 汇编与链接工具链（`riscv64-linux-gnu-as`、`riscv64-linux-gnu-ld`）。
 
-## Quick Run
+## 目录结构（6 大外部行为领域）
 
-```bash
-# 1. Run all 12 scenarios as an external Cargo integration test (prod PASS + broken FAIL) with full features
-CARGO_TARGET_DIR=/tmp_ssd/baiyifan/target-fuzz-behavioral \
-  cargo test --test fuzz_behavioral \
-  --features fuzz-ablation,fuzz-drvfuzz,fuzz-divefuzz,fuzz-mab,fuzz-simfuzz
-
-# 2. Run all 12 scenarios via the standalone CLI driver (prints full traces + Expected vs Actual)
-CARGO_TARGET_DIR=/tmp_ssd/baiyifan/target-fuzz-behavioral \
-  cargo run --quiet --bin fuzz-behavioral \
-  --features fuzz-ablation,fuzz-drvfuzz,fuzz-divefuzz,fuzz-mab,fuzz-simfuzz -- --all
-
-# 3. Run with default features (no extra feature flags required)
-CARGO_TARGET_DIR=/tmp_ssd/baiyifan/target-fuzz-behavioral \
-  cargo test --test fuzz_behavioral
-
-# 4. Run a single scenario in counter-example mode (--simulate-broken -> exit code 1)
-CARGO_TARGET_DIR=/tmp_ssd/baiyifan/target-fuzz-behavioral \
-  cargo run --bin fuzz-behavioral -- \
-  --scenario test/fuzz/scenarios/dag_path_jump_plan.json \
-  --simulate-broken
+```text
+test/fuzz/
+├── README.md
+├── suite.rs
+├── support/
+│   ├── mod.rs
+│   ├── campaign.rs       # 纯 Rust 确定性 MockPlatformRunner + 真实 fuzz::run 驱动 + RAII TempDirGuard
+│   ├── fixtures.rs       # 最小真实 ResidentPath<B64>、SharedState<B64> 与可回放 RISC-V Sample 构造器
+│   ├── observations.rs   # 严格区分必需/可选产物的 JSON / JSONL 结构化读取器
+│   └── registry.rs       # 统一夹具发现（非空、错误透传）与结构化 ScenarioResult
+└── scenarios/
+    ├── scheduling/       # 真实 campaign 防饿死（窗口分离 + 两次探底 + 在途保护）与 75/25 路径跳转及引导节流
+    ├── target_scope/     # 目标范围隔离 + 负向输入 + fuzz-shadow 下真实 ShadowCatalog 辅助池 ADD 合成
+    ├── feedback_admission/ # 反馈模式隔离（VectorUarch / 纯 Δcycle FcovData / DataDiversity）与语料准入
+    ├── recovery/         # 窄范围续跑磁盘唯一最大 sample_id + 完整日志恢复、二次回放与篡改完整性拒绝
+    ├── oracle_policy/    # 真实 MismatchRules + ThreeWayOracle 端到端 Filter/Guide/Seed 与 source_priv/空后态对照
+    └── lifecycle/        # 真实 campaign 停机条件（max-rounds / stall-samples / stop-on-bugs）与控制文件热重载
 ```
 
-## Adding a New Scenario
+## 运行方式
 
-Drop a new `.json` file into `test/fuzz/scenarios/` with a matching `ScenarioSpec` variant in `test/fuzz/driver.rs` and runner implementation in `test/fuzz/scenarios_runner/`. `fuzz-behavioral --all` automatically discovers and executes every `.json` file in `scenarios/`.
+```bash
+# 默认 features（验证目标范围隔离，且明确校验零 Shadow 合成）
+CARGO_TARGET_DIR=/tmp_ssd/baiyifan/target-refactor-fuzz-tests \
+  cargo test --test fuzz_behavioral
+
+# 全量 features 含 fuzz-shadow（额外验证真实 ShadowCatalog 辅助池合成 32-bit RTYPE ADD）
+CARGO_TARGET_DIR=/tmp_ssd/baiyifan/target-refactor-fuzz-tests \
+  cargo test --test fuzz_behavioral \
+  --features fuzz-ablation,fuzz-drvfuzz,fuzz-divefuzz,fuzz-mab,fuzz-simfuzz,fuzz-shadow
+```
