@@ -423,9 +423,47 @@ fn bytes<B: BV>(event: &Event<B>) -> Result<Vec<MemoryAccess>, ExecError> {
 }
 
 impl<B: BV> SamplePath<B> {
+    /// 在当前保存点导入一步。记录编号和访存下标仅在该步内有效。
+    pub fn import_step(
+        &self,
+        solver: &mut Solver<B>,
+        point: &crate::smt::Checkpoint<B>,
+        records: &[super::RegionMergeRecord<B>],
+    ) -> Result<(Self, Vec<super::RegionMergeRecord<B>>), ExecError> {
+        let map = solver.import_checkpoint(point)?;
+        let registers = |values: &BTreeMap<String, Val<B>>| {
+            values.iter().map(|(key, value)| (key.clone(), value.remap_symbols(&map))).collect()
+        };
+        let path = Self {
+            terminal: self.terminal.clone(),
+            pre: registers(&self.pre),
+            post: registers(&self.post),
+            result: self.result.remap_symbols(&map),
+            memory: self.memory.iter().map(|event| map.event(event)).collect(),
+            memory_guards: self.memory_guards.iter().map(|(&i, guard)| (i, map.exp(guard))).collect(),
+            register_write_guards: self
+                .register_write_guards
+                .iter()
+                .map(|(reg, guard)| (reg.clone(), map.exp(guard)))
+                .collect(),
+        };
+        Ok((path, records.iter().map(|record| record.remap_symbols(&map)).collect()))
+    }
+
     /// 合成阶段新地址的初值自由，重复读取同一地址必须一致。后继只约束已知的入口单元。
     pub fn bind_step_memory(
         &self,
+        solver: &mut Solver<B>,
+        data: &BTreeMap<u64, u8>,
+        tags: &BTreeMap<u64, bool>,
+        successor: Option<&Sample>,
+    ) -> Result<(), ExecError> {
+        Self::bind_chain_memory(&[self], solver, data, tags, successor)
+    }
+
+    /// 各步独立展开本步守卫，共用按执行顺序更新的数据与标签历史。
+    pub fn bind_chain_memory(
+        steps: &[&Self],
         solver: &mut Solver<B>,
         data: &BTreeMap<u64, u8>,
         tags: &BTreeMap<u64, bool>,
@@ -441,9 +479,10 @@ impl<B: BV> SamplePath<B> {
             .collect::<Vec<_>>();
         let next_tags =
             successor.into_iter().flat_map(|s| &s.pre_tags).map(|(&a, &v)| (a, u64::from(v))).collect::<Vec<_>>();
-        for (events, initial, next, width) in
-            [(self.accesses()?, known_data, next_data, 8), (self.tag_accesses()?, known_tags, next_tags, 1)]
-        {
+        for (accesses, initial, next, width) in [
+            (Self::accesses as fn(&Self) -> _, known_data, next_data, 8),
+            (Self::tag_accesses, known_tags, next_tags, 1),
+        ] {
             let mut history = initial
                 .into_iter()
                 .map(|(a, v)| (bits64(a, 64), bits64(v, width), Exp::Bool(true)))
@@ -473,15 +512,17 @@ impl<B: BV> SamplePath<B> {
                 }
                 Ok(previous)
             };
-            for (a, v, c, read) in events {
-                if super::program_control::stopping() {
-                    return Err(ExecError::ProgramStopped);
+            for step in steps {
+                for (a, v, c, read) in accesses(step)? {
+                    if super::program_control::stopping() {
+                        return Err(ExecError::ProgramStopped);
+                    }
+                    if read {
+                        let valid = bind(solver, &a, &v, &history)?;
+                        solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(c.clone()))), Box::new(valid)).eval());
+                    }
+                    history.push((a, v, c));
                 }
-                if read {
-                    let valid = bind(solver, &a, &v, &history)?;
-                    solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(c.clone()))), Box::new(valid)).eval());
-                }
-                history.push((a, v, c));
             }
             for (a, v) in next {
                 let condition = bind(solver, &bits64(a, 64), &bits64(v, width), &history)?;
