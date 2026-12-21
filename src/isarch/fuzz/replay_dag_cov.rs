@@ -132,7 +132,7 @@ pub struct SpikeCommitLine {
 
 fn parse_hex_u64(token: &str) -> Option<u64> {
     let hex = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X"))?;
-    if hex.is_empty() || hex.len() > 16 {
+    if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     u64::from_str_radix(hex, 16).ok()
@@ -150,6 +150,9 @@ pub fn parse_spike_commit_line(line: &str) -> Option<SpikeCommitLine> {
     let enc_tok = tokens.next()?;
     let enc_inner = enc_tok.strip_prefix('(')?.strip_suffix(')')?;
     let enc_hex = enc_inner.strip_prefix("0x").or_else(|| enc_inner.strip_prefix("0X"))?;
+    if enc_hex.is_empty() || enc_hex.len() > 8 || !enc_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let width = if enc_hex.len() <= 4 { 16 } else { 32 };
     let encoding = u32::from_str_radix(enc_hex, 16).ok()?;
 
@@ -217,8 +220,8 @@ pub fn parse_spike_commit_line(line: &str) -> Option<SpikeCommitLine> {
                             i += 3;
                             continue;
                         }
-                        // 超宽十六进制内存写（如 >16 位十六进制数字）：按小端字节序列精确解析，绝不误判为 MemRead。
-                        if !hex.is_empty() && hex.len() <= 512 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        // 超宽十六进制内存写（如 >16 位十六进制数字，支持任意合法长度）：按小端字节序列精确解析，绝不误判为 MemRead。
+                        if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                             let padded = if hex.len() % 2 == 1 { format!("0{hex}") } else { hex.to_owned() };
                             let mut le_bytes = Vec::with_capacity(padded.len() / 2);
                             let mut pos = padded.len();
@@ -2186,6 +2189,11 @@ fn bind_encoding_bits<B: BV>(
                 bind_exp_from_bits(def, u64::from(encoding), width, defs, sym_lengths, env, partial_enc)
                     .map_err(|_| None)?;
             } else {
+                if let Some(&decl_w) = sym_lengths.get(sym) {
+                    if decl_w != width {
+                        return Err(None);
+                    }
+                }
                 env.insert(*sym, bits64(u64::from(encoding), width));
             }
             Ok(())
@@ -2282,6 +2290,11 @@ fn bind_exp_from_bits(
                                 stack.push(Task::Enter(def, value, width));
                             }
                         } else {
+                            if let Some(&decl_w) = sym_lengths.get(sym) {
+                                if decl_w != width {
+                                    return Err(false);
+                                }
+                            }
                             let bound = bits64(value & mask_u64(width), width);
                             if let Some(existing) = env.get(sym) {
                                 if concrete_eq(existing, &bound) != Some(true) {
@@ -2510,6 +2523,13 @@ fn verify_bound_encoding<B: BV>(
     match enc_val {
         Val::Bits(bv) => Ok(bv.len() == width && (bv.lower_u64() as u32 & (mask_u64(width) as u32)) == encoding),
         Val::Symbolic(enc_sym) => {
+            if !defs.contains_key(enc_sym) {
+                if let Some(&decl_w) = sym_lengths.get(enc_sym) {
+                    if decl_w != width {
+                        return Ok(false);
+                    }
+                }
+            }
             let expected = bits64(u64::from(encoding), width);
             match evaluator.eval_sym(*enc_sym) {
                 ConcreteEvalResult::Value(actual) => Ok(concrete_eq(&actual, &expected) == Some(true)),
@@ -3011,8 +3031,7 @@ impl<B: BV> CompiledResidentPath<B> {
                 forbidden_free_syms.extend(deps.iter().copied());
                 match leaf_unobs {
                     Val::Guarded(..) => guarded_pre_checks.push((leaf_unobs, &UNKNOWN_INPUT_VAL)),
-                    Val::Symbolic(_) | Val::MixedBits(_) => unknown_direct_syms.extend(deps),
-                    _ => {}
+                    _ => unknown_direct_syms.extend(deps),
                 }
                 continue;
             };
@@ -6574,5 +6593,74 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         wide_rolling.apply_commits(&wide_line.commits);
         assert_eq!(wide_rolling.memory.get(&0x1000), Some(&0x01));
         assert_eq!(wide_rolling.memory.get(&0x100f), Some(&0x00));
+
+        // 16. r31 回归：未观测复合寄存器（Val::Vector）共享符号拒绝；>256B（512B）内存写无截断；
+        // 非法 `0x+1` 写值拒绝；自由 `$encoding` 符号位宽不匹配（64 位声明 vs 32 位机器码）拒绝。
+        let res_sh_vec = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "UNOBS_SHARED_VEC".into(),
+            signature: 112,
+            checkpoint: checkpoint(&mut s_shared),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0000_0013, 32))),
+                    ("x1".into(), Val::Symbolic(sh_s)),
+                    ("pmpaddr_n".into(), Val::Vector(vec![Val::Symbolic(sh_s)])),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_sh_vec = CompiledResidentPath::from_resident(&res_sh_vec, None, true);
+        assert_eq!(
+            c_sh_vec.evaluate_step(&step_x1_only),
+            Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"))
+        );
+
+        let hex_512b = format!("{}01", "00".repeat(511));
+        let line_512b =
+            parse_spike_commit_line(&format!("core   0: 3 0x0000000080000000 (0x00000027) mem 0x1000 0x{hex_512b}"))
+                .unwrap();
+        assert_eq!(line_512b.unparsed_commits, 0);
+        assert!(
+            matches!(line_512b.commits.as_slice(), [SpikeCommit::MemWriteWide(0x1000, bytes)] if bytes.len() == 512 && bytes[0] == 1 && bytes[511] == 0)
+        );
+        let mut rolling_512b = SpikeRollingState::new(64, BTreeMap::from([(0x1000u64, 0xaa), (0x11ffu64, 0xbb)]));
+        rolling_512b.apply_commits(&line_512b.commits);
+        assert_eq!(rolling_512b.memory.get(&0x1000), Some(&0x01));
+        assert_eq!(rolling_512b.memory.get(&0x11ff), Some(&0x00));
+
+        let plus_line = parse_spike_commit_line("core   0: 3 0x0000000080000000 (0x00000023) mem 0x1000 0x+1").unwrap();
+        assert_eq!(plus_line.unparsed_commits, 1);
+        assert!(plus_line.commits.is_empty());
+
+        let mut s_enc64 = Solver::<B64>::new(&context);
+        let enc64 = s_enc64.declare_const(Ty::BitVec(64), loc);
+        let res_enc64 = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "FREE_ENC_64BIT".into(),
+            signature: 113,
+            checkpoint: checkpoint(&mut s_enc64),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Symbolic(enc64))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_enc64 = CompiledResidentPath::from_resident(&res_enc64, None, true);
+        assert_eq!(c_enc64.evaluate_step(&step_x1_only), Ok(None));
     }
 }
