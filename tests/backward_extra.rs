@@ -301,3 +301,19 @@ fn 顺序地址见证不能证明非确定的下一地址唯一() {
         Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch))
     ));
 }
+
+#[test]
+fn 前插时未提交的下一地址写保留顺序入口() {
+    use isla_lib::smt::smtlib::{Exp, Ty};
+    let mut dag = Dag::new();
+    let q = dag.anchor();
+    dag.add(vec![dag.path("P", 101, P, |s, p| {
+        let guard = s.declare_const(Ty::Bool, loc());
+        s.assert_eq(Exp::Var(guard), Exp::Bool(false));
+        p.post.insert("nextPC".into(), bv(PC + 16));
+        p.register_write_guards.insert("nextPC".into(), Exp::Var(guard));
+    })]);
+    let proof = sat(dag.query().prepend("P", &q, None));
+    assert_eq!(proof.steps[0].post_registers["nextPC"], bits(PC + 4));
+    assert!(proof.steps[0].checks.preserved_registers.contains("nextPC"));
+}

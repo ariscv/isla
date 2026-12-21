@@ -153,16 +153,21 @@ impl<B: BV> ShadowCatalog<B> {
                 let p = &path.path;
                 let retire = retirement(&p.result, shared, isa, solver)?;
                 solver.assert(retire);
-                for (reg, address) in [(&p.pre[pc_name], pc), (&p.pre[next_name], next), (&p.post[next_name], next)] {
-                    let condition = equal(reg, &u64_to_json_bits(address, width), shared, solver)?;
+                let expected_next = u64_to_json_bits(next, width);
+                for (reg, value) in
+                    [(&p.pre[pc_name], &u64_to_json_bits(pc, width)), (&p.pre[next_name], &expected_next)]
+                {
+                    let condition = equal(reg, value, shared, solver)?;
                     solver.assert(condition);
                 }
-                for (name, value) in &anchor.pre_registers {
+                // 顺序退休与锚点寄存器都约束有效后态，未提交写保留前态。
+                let anchor_inputs = anchor.pre_registers.iter().filter_map(|(name, value)| {
+                    (!matches!(name.as_str(), "$encoding" | "$instruction") && !isa.is_program_counter_register(name))
+                        .then_some((name.as_str(), value))
+                });
+                for (name, value) in std::iter::once((next_name, &expected_next)).chain(anchor_inputs) {
                     if program_control::stopping() {
                         return Err(ExecError::ProgramStopped);
-                    }
-                    if matches!(name.as_str(), "$encoding" | "$instruction") || isa.is_program_counter_register(name) {
-                        continue;
                     }
                     let before = p.pre.get(name).map(|v| equal(v, value, shared, solver)).transpose()?;
                     let after = p.post.get(name).map(|v| equal(v, value, shared, solver)).transpose()?;
