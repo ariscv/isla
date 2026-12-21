@@ -1805,9 +1805,18 @@ pub(super) fn finish_empty<B: BV>(
     let mut stages = timing::Stages::default();
     stages.initial_corpus_solve.total = initial_solve;
     let min_cpu_percent = options.difftest.as_ref().and_then(|sel| sel.platform.config().dut.min_cpu_percent);
-    let dag_coverage = super::dag_coverage::DagCoverageTracker::from_resident_paths(paths)
-        .expect("常驻路径 DAG 守卫结构非法")
-        .to_json();
+    let tracker =
+        super::dag_coverage::DagCoverageTracker::from_resident_paths(paths).expect("常驻路径 DAG 守卫结构非法");
+    if options.dag_cov_enabled {
+        let report = tracker.report();
+        let sampler = super::dag_coverage::DagCovTimeseriesSampler::start(
+            options.dag_cov_output_path(),
+            Duration::from_secs(options.dag_cov_interval_secs),
+            move || super::dag_coverage::DagCovLiveSnapshot { report: report.clone(), samples: 0, core_hours: 0.0 },
+        )?;
+        sampler.finish()?;
+    }
+    let dag_coverage = tracker.to_json();
     write_stop(
         options,
         &json!({

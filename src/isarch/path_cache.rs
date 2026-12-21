@@ -2242,6 +2242,32 @@ pub fn load<B: BV>(
     load_inner(dir, encoding, crosscheck, Some((shared, Some(clause))), stages, false, read_manifest(dir))
 }
 
+/// 离线零 Z3 加载全部缓存目录的路径与符号表，并把只读引用交给回调（专供 `replay-dag-cov` 使用，绝不初始化 Z3）。
+pub fn with_offline_replay_cache<B: BV, R>(
+    dirs: &[PathBuf],
+    encoding: Encoding,
+    crosscheck: bool,
+    stages: &Stages,
+    f: impl FnOnce(&[ResidentPath<B>], &SharedState<'_, B>) -> Result<R, String>,
+) -> Result<R, String> {
+    if dirs.is_empty() {
+        return Err("路径缓存目录为空，无法执行 replay-dag-cov".into());
+    }
+    let mut resident_paths = Vec::new();
+    let mut first_manifest = None;
+    for dir in dirs {
+        let raw = read_manifest(dir);
+        let loaded = load_inner::<B>(dir, encoding, crosscheck, None, stages, true, raw);
+        resident_paths.extend(loaded.paths);
+        if first_manifest.is_none() {
+            first_manifest = Some(loaded.manifest);
+        }
+    }
+    let manifest = first_manifest.expect("非空缓存目录列表必须加载到至少一个清单");
+    let shared = manifest.names.restore::<B>();
+    f(&resident_paths, &shared)
+}
+
 /// 按缓存清单自身的 `clause` 字段加载已认证缓存（用于多子句合并 fuzz）。
 pub fn load_with_manifest_clause<B: BV>(
     dir: &Path,

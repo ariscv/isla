@@ -275,6 +275,8 @@ struct PathDagModel {
     record_id_by_coord: Vec<usize>,
     /// 节点是否存活且可达（自身非 `dead` 且全部祖先均非 `dead`）。
     live_by_coord: Vec<bool>,
+    /// 每个规范坐标已点亮的分支臂位图（bit 0 = `Else`，bit 1 = `Then`），保证单次观测 O(V) 点亮。
+    covered_arms_by_coord: Vec<u8>,
     /// 本路径的 live 守卫分支臂总数（`2 * live_count`）。
     total_guards: usize,
 }
@@ -287,6 +289,7 @@ impl PathDagModel {
                 parent_by_coord: Vec::new(),
                 record_id_by_coord: Vec::new(),
                 live_by_coord: Vec::new(),
+                covered_arms_by_coord: Vec::new(),
                 total_guards: 0,
             });
         }
@@ -370,14 +373,20 @@ impl PathDagModel {
             format!("路径 ({}, {}) 的 live 守卫分支臂总数溢出 usize", spec.clause_id, spec.path_signature)
         })?;
 
-        Ok(Self { parent_by_coord, record_id_by_coord, live_by_coord, total_guards })
+        Ok(Self {
+            parent_by_coord,
+            record_id_by_coord,
+            live_by_coord,
+            covered_arms_by_coord: vec![0u8; n],
+            total_guards,
+        })
     }
 
-    /// 校验 `guard_vector` 规范性并提取所有激活且 live 守卫节点所走的 `(record_id, GuardArm)` 列表。
+    /// 校验 `guard_vector` 规范性并提取所有激活且 live 守卫节点所走的 `(coord, record_id, GuardArm)` 列表。
     /// - 长度必须等于守卫数，字符仅含 `'0'`/`'1'`；
     /// - 非激活节点（祖先未走向其所在臂）与 `dead`（或祖先含 `dead`）节点的位必须为 `'0'`；
     /// - 合法时返回 `Some(active_arms)`，非法时返回 `None`。
-    fn extract_active_arms(&self, guard_vector: &str) -> Option<Vec<(usize, GuardArm)>> {
+    fn extract_active_arms(&self, guard_vector: &str) -> Option<Vec<(usize, usize, GuardArm)>> {
         let n = self.parent_by_coord.len();
         if guard_vector.len() != n {
             return None;
@@ -412,7 +421,7 @@ impl PathDagModel {
                 active_nodes[coord] = true;
                 values[coord] = val;
                 let taken = if val { GuardArm::Then } else { GuardArm::Else };
-                active_arms.push((self.record_id_by_coord[coord], taken));
+                active_arms.push((coord, self.record_id_by_coord[coord], taken));
             }
         }
         Some(active_arms)
@@ -424,7 +433,7 @@ impl PathDagModel {
 pub struct DagCoverageTracker {
     paths: BTreeMap<(String, u64), PathDagModel>,
     total_guards: usize,
-    covered_guards: BTreeSet<DagGuardArmKey>,
+    covered_guards_count: usize,
     covered_paths: BTreeSet<(String, u64)>,
     unique_guard_vectors: BTreeSet<DagClassKey>,
     rejected_observations: usize,
@@ -449,7 +458,7 @@ impl DagCoverageTracker {
         Ok(Self {
             paths,
             total_guards,
-            covered_guards: BTreeSet::new(),
+            covered_guards_count: 0,
             covered_paths: BTreeSet::new(),
             unique_guard_vectors: BTreeSet::new(),
             rejected_observations: 0,
@@ -468,7 +477,7 @@ impl DagCoverageTracker {
 
     /// 已去重点亮的 live 守卫分支臂总数。
     pub fn covered_guards(&self) -> usize {
-        self.covered_guards.len()
+        self.covered_guards_count
     }
 
     /// 查询单条路径的 live 守卫分支臂总数。
@@ -476,10 +485,10 @@ impl DagCoverageTracker {
         self.paths.get(&(clause_id.to_owned(), path_signature)).map(|model| model.total_guards)
     }
 
-    /// 内部记录辅助：校验合法性，点亮全部激活 live 守卫臂，并返回 `(新点亮臂数, 本次命中的全部臂键)`。
+    /// 内部记录辅助：校验合法性，以 O(V) 按坐标位图点亮全部激活 live 守卫臂，并返回 `(新点亮臂数, 本次命中的全部臂键)`。
     fn record_class_detailed(&mut self, class: &DagClassKey) -> Option<(usize, Vec<DagGuardArmKey>)> {
         let path_key = (class.clause_id.clone(), class.path_signature);
-        let Some(model) = self.paths.get(&path_key) else {
+        let Some(model) = self.paths.get_mut(&path_key) else {
             self.rejected_observations += 1;
             return None;
         };
@@ -487,17 +496,22 @@ impl DagCoverageTracker {
             self.rejected_observations += 1;
             return None;
         };
-        self.covered_paths.insert(path_key);
-        self.unique_guard_vectors.insert(class.clone());
         let mut newly_covered = 0usize;
         let mut arm_keys = Vec::with_capacity(active_arms.len());
-        for (record_id, arm) in active_arms {
-            let key = DagGuardArmKey::new(&class.clause_id, class.path_signature, record_id, arm);
-            if self.covered_guards.insert(key.clone()) {
+        for (coord, record_id, arm) in active_arms {
+            let bit = match arm {
+                GuardArm::Else => 1u8,
+                GuardArm::Then => 2u8,
+            };
+            if (model.covered_arms_by_coord[coord] & bit) == 0 {
+                model.covered_arms_by_coord[coord] |= bit;
+                self.covered_guards_count += 1;
                 newly_covered += 1;
             }
-            arm_keys.push(key);
+            arm_keys.push(DagGuardArmKey::new(&class.clause_id, class.path_signature, record_id, arm));
         }
+        self.covered_paths.insert(path_key);
+        self.unique_guard_vectors.insert(class.clone());
         Some((newly_covered, arm_keys))
     }
 
@@ -524,7 +538,7 @@ impl DagCoverageTracker {
 
     /// 生成当前覆盖率只读报告快照。
     pub fn report(&self) -> DagCoverageReport {
-        let covered_guards = self.covered_guards.len();
+        let covered_guards = self.covered_guards_count;
         let total_guards = self.total_guards;
         let (ratio, percentage) = compute_ratio_and_percentage(covered_guards, total_guards);
         DagCoverageReport {
@@ -612,6 +626,10 @@ impl DagCovTimeseriesSampler {
         if interval.is_zero() {
             return Err("DAG 覆盖率采样间隔必须大于 0".into());
         }
+        let started = Instant::now();
+        let first_tick = started
+            .checked_add(interval)
+            .ok_or_else(|| format!("DAG 覆盖率采样间隔过大（{interval:?}），超出时钟可表示范围"))?;
         if let Some(parent) = output_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
@@ -624,7 +642,6 @@ impl DagCovTimeseriesSampler {
             .open(&output_path)
             .map_err(|e| format!("打开 DAG 覆盖率输出文件 {} 失败：{e}", output_path.display()))?;
 
-        let started = Instant::now();
         let initial = DagCovTimeseriesPoint::from_snapshot(snapshot_fn(), 0.0);
         write_timeseries_point(&mut file, &initial)?;
 
@@ -634,20 +651,25 @@ impl DagCovTimeseriesSampler {
             .name("dag-cov-sampler".into())
             .spawn(move || -> Result<(), String> {
                 let (lock, cvar) = &*signal_clone;
-                let mut next_tick = started + interval;
+                let mut next_tick = Some(first_tick);
                 let mut last_error: Option<String> = None;
                 loop {
                     let now = Instant::now();
-                    let wait_for = next_tick.saturating_duration_since(now);
+                    let wait_for = next_tick.map(|t| t.saturating_duration_since(now));
                     let stopped = {
                         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                         if *guard {
                             true
-                        } else if !wait_for.is_zero() {
-                            let (guard, _) = cvar.wait_timeout(guard, wait_for).unwrap_or_else(|e| e.into_inner());
-                            *guard
+                        } else if let Some(wait_dur) = wait_for {
+                            if !wait_dur.is_zero() {
+                                let (guard, _) = cvar.wait_timeout(guard, wait_dur).unwrap_or_else(|e| e.into_inner());
+                                *guard
+                            } else {
+                                false
+                            }
                         } else {
-                            false
+                            let guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            *guard
                         }
                     };
                     if stopped {
@@ -660,17 +682,27 @@ impl DagCovTimeseriesSampler {
                         break;
                     }
                     let tick_now = Instant::now();
-                    if tick_now >= next_tick {
-                        let point = DagCovTimeseriesPoint::from_snapshot(
-                            snapshot_fn(),
-                            tick_now.duration_since(started).as_secs_f64(),
-                        );
-                        if let Err(err) = write_timeseries_point(&mut file, &point) {
-                            last_error.get_or_insert(err);
-                        }
-                        // 按固定节拍步进，若单次写入或调度略超时则对齐到未来最近节拍，不产生突发连发。
-                        while next_tick <= tick_now {
-                            next_tick += interval;
+                    if let Some(mut scheduled) = next_tick {
+                        if tick_now >= scheduled {
+                            let point = DagCovTimeseriesPoint::from_snapshot(
+                                snapshot_fn(),
+                                tick_now.duration_since(started).as_secs_f64(),
+                            );
+                            if let Err(err) = write_timeseries_point(&mut file, &point) {
+                                last_error.get_or_insert(err);
+                            }
+                            while scheduled <= tick_now {
+                                match scheduled.checked_add(interval) {
+                                    Some(next) => scheduled = next,
+                                    None => {
+                                        next_tick = None;
+                                        break;
+                                    }
+                                }
+                            }
+                            if next_tick.is_some() {
+                                next_tick = Some(scheduled);
+                            }
                         }
                     }
                 }
@@ -911,17 +943,23 @@ pub fn aggregate_replay_timeseries(
     }
     indexed.sort_by(|a, b| a.0.total_cmp(&b.0));
 
+    const MAX_REPLAY_BUCKETS: usize = 10_000_000;
     let max_ts = indexed.last().unwrap().0;
     let max_bucket_f = (max_ts / interval_secs).floor();
-    if !max_bucket_f.is_finite() || max_bucket_f > (usize::MAX as f64) {
-        return Err(format!("时间戳 {max_ts} 与 --interval {interval_secs} 产生的桶数超出范围"));
+    if !max_bucket_f.is_finite() || max_bucket_f < 0.0 || max_bucket_f >= (MAX_REPLAY_BUCKETS as f64) {
+        return Err(format!("时间戳 {max_ts} 与 --interval {interval_secs} 产生的桶数超出安全上限"));
     }
     let max_bucket = max_bucket_f as usize;
+    let bucket_count = max_bucket.checked_add(1).ok_or_else(|| "分桶计数溢出".to_owned())?;
+    let max_elapsed = (bucket_count as f64) * interval_secs;
+    if !max_elapsed.is_finite() {
+        return Err(format!("分桶终点时间 ({bucket_count} * {interval_secs}) 溢出为非有限值"));
+    }
 
     let mut seen_guards: BTreeSet<&str> = BTreeSet::new();
     let mut elf_count = 0usize;
     let mut cursor = 0usize;
-    let mut points = Vec::with_capacity(max_bucket + 1);
+    let mut points = Vec::with_capacity(bucket_count);
     for bucket in 0..=max_bucket {
         while cursor < indexed.len() {
             let rec_bucket = (indexed[cursor].0 / interval_secs).floor() as usize;
@@ -1065,9 +1103,9 @@ mod tests {
         assert_eq!(model.parent_by_coord, vec![None, Some((0, GuardArm::Else)), Some((0, GuardArm::Then))]);
         assert_eq!(model.record_id_by_coord, vec![10, 30, 20]);
         assert_eq!(model.total_guards, 6);
-        assert_eq!(model.extract_active_arms("010"), Some(vec![(10, GuardArm::Else), (30, GuardArm::Then)]));
+        assert_eq!(model.extract_active_arms("010"), Some(vec![(0, 10, GuardArm::Else), (1, 30, GuardArm::Then)]));
         assert_eq!(model.extract_active_arms("001"), None);
-        assert_eq!(model.extract_active_arms("101"), Some(vec![(10, GuardArm::Then), (20, GuardArm::Then)]));
+        assert_eq!(model.extract_active_arms("101"), Some(vec![(0, 10, GuardArm::Then), (2, 20, GuardArm::Then)]));
         assert_eq!(model.extract_active_arms("110"), None);
     }
 }

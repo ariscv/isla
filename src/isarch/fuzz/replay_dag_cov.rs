@@ -1,9 +1,12 @@
 //! 离线 ELF 重放预处理子命令（`isarch replay-dag-cov`）：
-//! - 调用 `spike --log-commits`（要求 Spike 构建时启用 `--enable-commitlog`）抓取逐步指令与前态；
-//! - 通过静态编码掩码快速定位候选 `clause_id` / `ResidentPath`（零 Z3 求解）；
-//! - 通过纯具体常量代入求值 `ResidentPath` 的路径断言与激活守卫树，生成规范 `DagClassKey`；
+//! - 全程零 Z3：直接从路径缓存加载 `ResidentPath` 与符号表，不初始化求解器；
+//! - 流式消费 `spike --log-commits`（要求 Spike 构建时启用 `--enable-commitlog`）stderr 输出，
+//!   维护单份滚动前态（零逐拍内存拷贝），到达 `--replay-max-steps` 或超时立即回收子进程；
+//! - 静态编码掩码快速过滤 + 绑定后完整编码校验，杜绝错误指令误命中；
+//! - 显式栈迭代纯具体常量代入求值器（防深层定义链栈溢出，不覆盖已有 `DefineConst`），
+//!   支持访存读取投影、枚举与具体前态一致性校验，排除 `ExecutionError` 终态，检测多路径歧义；
 //! - 复用 `OfflineDagCovTagger` 与 `DagCoverageTracker` 核心，保证在线与离线口径严格一致；
-//! - 对不支持的极端表达式（如浮点原语、未解释函数）或未绑定符号做显式统计记录，绝不静默误判。
+//! - 对不支持的极端表达式、未绑定符号、歧义步骤及未解析 Spike 写入做显式统计记录，绝不静默误判。
 
 use super::dag_coverage::{
     aggregate_replay_timeseries, parse_replay_manifest, DagClassKey, DagCoverageTracker, GuardArm, OfflineDagCovTagger,
@@ -12,16 +15,21 @@ use super::dag_coverage::{
 use crate::isarch::resident::ResidentPath;
 use goblin::elf::{program_header as ph, Elf};
 use isla_lib::bitvector::BV;
+use isla_lib::executor::samples::Terminal;
 use isla_lib::executor::RegionRecordOutcome;
 use isla_lib::ir::{BitsSegment, SharedState, Val};
+use isla_lib::primop_util::smt_value;
 use isla_lib::smt::smtlib::{bits64, Def, Exp};
-use isla_lib::smt::{Event, Sym};
+use isla_lib::smt::{EnumMember, Event, Sym};
+use isla_lib::source_loc::SourceLoc;
+use isla_lib::zencode;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// `isarch replay-dag-cov` 运行配置。
@@ -49,29 +57,33 @@ impl ReplayDagCovConfig {
     }
 }
 
-/// 离线求值诊断统计：明确记录不支持表达式与未绑定符号，绝不静默误判。
+/// 离线求值诊断统计：明确记录不支持表达式、未绑定符号、歧义步、未解析 Spike 写入等，绝不静默误判。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayEvalDiagnostics {
     pub total_steps: usize,
     pub matched_steps: usize,
     pub unmatched_encoding_steps: usize,
+    pub ambiguous_steps: usize,
     pub assertion_rejected_paths: usize,
     pub unsupported_expr_events: usize,
     pub unbound_symbol_events: usize,
+    pub unparsed_spike_commits: usize,
     pub spike_failures: usize,
 }
 
-/// Spike 单步执行前的具体架构状态快照。
+/// 模型无关的具体前态输入值（由架构适配层构造，核心求值器不特判具体寄存器名）。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConcreteStepPreState {
-    pub pc: u64,
-    pub privilege: u8,
+pub enum ConcreteInputVal {
+    Bits { value: u64, width: u32 },
+    EnumName(String),
+}
+
+/// 模型无关的单步具体输入状态视图（引用滚动内存镜像，零逐拍拷贝）。
+pub struct ConcreteStepInput<'a> {
     pub encoding: u32,
     pub width: u32,
-    pub xregs: [u64; 32],
-    pub fregs: [u64; 32],
-    pub csrs: BTreeMap<String, u64>,
-    pub memory: BTreeMap<u64, u8>,
+    pub registers: BTreeMap<String, ConcreteInputVal>,
+    pub memory: &'a BTreeMap<u64, u8>,
 }
 
 /// 解析单行 Spike `--log-commits` 文本后的提交事件。
@@ -92,6 +104,7 @@ pub struct SpikeCommitLine {
     pub encoding: u32,
     pub width: u32,
     pub commits: Vec<SpikeCommit>,
+    pub unparsed_commits: usize,
 }
 
 fn parse_hex_u64(token: &str) -> Option<u64> {
@@ -103,7 +116,7 @@ fn parse_hex_u64(token: &str) -> Option<u64> {
 }
 
 /// 解析 Spike `--log-commits` 单行输出：
-/// 形如 `core   0: 3 0x0000000080000000 (0x00100093) x1  0x0000000000000001`。
+/// 兼容连续格式（`x1 0x...`、`f2 0x...`）与 `%c%2d` 空格填充格式（`x 1 0x...`、`f 2 0x...`）。
 pub fn parse_spike_commit_line(line: &str) -> Option<SpikeCommitLine> {
     let trimmed = line.trim();
     let after_colon = trimmed.strip_prefix("core")?.split_once(':')?.1.trim();
@@ -119,9 +132,30 @@ pub fn parse_spike_commit_line(line: &str) -> Option<SpikeCommitLine> {
 
     let rest: Vec<&str> = tokens.collect();
     let mut commits = Vec::new();
+    let mut unparsed_commits = 0usize;
     let mut i = 0usize;
     while i < rest.len() {
         let tok = rest[i];
+        // 兼容空格填充形式：`x 1 0x...` / `f 2 0x...`
+        if (tok == "x" || tok == "f") && i + 2 < rest.len() {
+            if let Ok(reg_idx) = rest[i + 1].parse::<usize>() {
+                if reg_idx < 32 {
+                    if let Some(val) = parse_hex_u64(rest[i + 2]) {
+                        if tok == "x" {
+                            commits.push(SpikeCommit::XReg(reg_idx, val));
+                        } else {
+                            commits.push(SpikeCommit::FReg(reg_idx, val));
+                        }
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            unparsed_commits += 1;
+            i += 1;
+            continue;
+        }
+        // 连续形式：`x1 0x...` / `f12 0x...`
         if let Some(reg_idx_str) = tok.strip_prefix('x') {
             if let Ok(reg_idx) = reg_idx_str.parse::<usize>() {
                 if reg_idx < 32 {
@@ -132,7 +166,11 @@ pub fn parse_spike_commit_line(line: &str) -> Option<SpikeCommitLine> {
                     }
                 }
             }
-        } else if let Some(reg_idx_str) = tok.strip_prefix('f') {
+            unparsed_commits += 1;
+            i += 1;
+            continue;
+        }
+        if let Some(reg_idx_str) = tok.strip_prefix('f') {
             if let Ok(reg_idx) = reg_idx_str.parse::<usize>() {
                 if reg_idx < 32 {
                     if let Some(val) = rest.get(i + 1).and_then(|v| parse_hex_u64(v)) {
@@ -142,7 +180,11 @@ pub fn parse_spike_commit_line(line: &str) -> Option<SpikeCommitLine> {
                     }
                 }
             }
-        } else if tok == "mem" {
+            unparsed_commits += 1;
+            i += 1;
+            continue;
+        }
+        if tok == "mem" {
             if let Some(addr) = rest.get(i + 1).and_then(|v| parse_hex_u64(v)) {
                 if let Some(val_tok) = rest.get(i + 2) {
                     if let Some(val) = parse_hex_u64(val_tok) {
@@ -157,9 +199,13 @@ pub fn parse_spike_commit_line(line: &str) -> Option<SpikeCommitLine> {
                 i += 2;
                 continue;
             }
-        } else if let Some(rest_csr) = tok.strip_prefix('c') {
+            unparsed_commits += 1;
+            i += 1;
+            continue;
+        }
+        if let Some(rest_csr) = tok.strip_prefix('c') {
             if let Some((num_part, csr_name)) = rest_csr.split_once('_') {
-                if num_part.bytes().all(|b| b.is_ascii_digit()) && !csr_name.is_empty() {
+                if !num_part.is_empty() && num_part.bytes().all(|b| b.is_ascii_digit()) && !csr_name.is_empty() {
                     if let Some(val) = rest.get(i + 1).and_then(|v| parse_hex_u64(v)) {
                         commits.push(SpikeCommit::Csr(csr_name.to_owned(), val));
                         i += 2;
@@ -167,11 +213,16 @@ pub fn parse_spike_commit_line(line: &str) -> Option<SpikeCommitLine> {
                     }
                 }
             }
+            unparsed_commits += 1;
+            i += 1;
+            continue;
         }
+        // 其他未识别写入 token（如向量/非标准扩展输出）显式记账，避免静默忽略。
+        unparsed_commits += 1;
         i += 1;
     }
 
-    Some(SpikeCommitLine { privilege, pc, encoding, width, commits })
+    Some(SpikeCommitLine { privilege, pc, encoding, width, commits, unparsed_commits })
 }
 
 /// 从 ELF 的 `PT_LOAD` 段加载初始内存镜像（用于具体求值访存前态）。
@@ -200,60 +251,68 @@ pub fn load_elf_initial_memory(elf_path: &Path) -> Result<BTreeMap<u64, u8>, Str
     Ok(mem)
 }
 
-/// 从 Spike commitlog 文本与初始内存构建逐步执行前态序列。
-pub fn build_step_prestates(
-    commitlog: &str,
-    initial_memory: BTreeMap<u64, u8>,
-    max_steps: usize,
-) -> Vec<ConcreteStepPreState> {
-    let mut xregs = [0u64; 32];
-    let mut fregs = [0u64; 32];
-    let mut csrs = BTreeMap::new();
-    let mut memory = initial_memory;
-    let mut steps = Vec::new();
+/// Spike 滚动架构状态（单份原地更新，零逐拍内存拷贝；所有 RISC-V 寄存器/特权级命名映射均收敛在此适配层）。
+pub struct SpikeRollingState {
+    pub xlen: u32,
+    pub xregs: [u64; 32],
+    pub fregs: [u64; 32],
+    pub csrs: BTreeMap<String, u64>,
+    pub memory: BTreeMap<u64, u8>,
+}
 
-    for line in commitlog.lines() {
-        if steps.len() >= max_steps {
-            break;
-        }
-        let Some(parsed) = parse_spike_commit_line(line) else {
-            continue;
+impl SpikeRollingState {
+    pub fn new(xlen: u32, initial_memory: BTreeMap<u64, u8>) -> Self {
+        Self { xlen, xregs: [0u64; 32], fregs: [0u64; 32], csrs: BTreeMap::new(), memory: initial_memory }
+    }
+
+    /// 将当前 Spike 滚动前态投影为模型无关的 `ConcreteStepInput`（零内存拷贝）。
+    pub fn prestate_for_line(&self, line: &SpikeCommitLine) -> ConcreteStepInput<'_> {
+        let mut registers = BTreeMap::new();
+        registers.insert("PC".into(), ConcreteInputVal::Bits { value: line.pc, width: self.xlen });
+        registers.insert("pc".into(), ConcreteInputVal::Bits { value: line.pc, width: self.xlen });
+        let priv_name = match line.privilege {
+            0 => "User",
+            1 => "Supervisor",
+            3 => "Machine",
+            _ => "Machine",
         };
-        steps.push(ConcreteStepPreState {
-            pc: parsed.pc,
-            privilege: parsed.privilege,
-            encoding: parsed.encoding,
-            width: parsed.width,
-            xregs,
-            fregs,
-            csrs: csrs.clone(),
-            memory: memory.clone(),
-        });
-        for commit in parsed.commits {
+        registers.insert("cur_privilege".into(), ConcreteInputVal::EnumName(priv_name.into()));
+        for i in 0..32 {
+            registers.insert(format!("x{i}"), ConcreteInputVal::Bits { value: self.xregs[i], width: self.xlen });
+            registers.insert(format!("f{i}"), ConcreteInputVal::Bits { value: self.fregs[i], width: 64 });
+        }
+        for (name, &val) in &self.csrs {
+            registers.insert(name.clone(), ConcreteInputVal::Bits { value: val, width: self.xlen });
+        }
+        ConcreteStepInput { encoding: line.encoding, width: line.width, registers, memory: &self.memory }
+    }
+
+    /// 原地应用单条指令的提交事件，推进到下一步前态。
+    pub fn apply_commits(&mut self, commits: &[SpikeCommit]) {
+        for commit in commits {
             match commit {
                 SpikeCommit::XReg(idx, val) => {
-                    if idx != 0 && idx < 32 {
-                        xregs[idx] = val;
+                    if *idx != 0 && *idx < 32 {
+                        self.xregs[*idx] = *val;
                     }
                 }
                 SpikeCommit::FReg(idx, val) => {
-                    if idx < 32 {
-                        fregs[idx] = val;
+                    if *idx < 32 {
+                        self.fregs[*idx] = *val;
                     }
                 }
                 SpikeCommit::Csr(name, val) => {
-                    csrs.insert(name, val);
+                    self.csrs.insert(name.clone(), *val);
                 }
                 SpikeCommit::MemRead(_) => {}
                 SpikeCommit::MemWrite(addr, val, byte_len) => {
-                    for b in 0..byte_len {
-                        memory.insert(addr.wrapping_add(b as u64), ((val >> (b * 8)) & 0xff) as u8);
+                    for b in 0..*byte_len {
+                        self.memory.insert(addr.wrapping_add(b as u64), ((val >> (b * 8)) & 0xff) as u8);
                     }
                 }
             }
         }
     }
-    steps
 }
 
 /// 静态编码掩码：用于在零 Z3 下 O(1) 过滤候选 `ResidentPath`。
@@ -271,8 +330,25 @@ impl StaticEncodingMask {
     }
 }
 
-/// 从 `Exp<Sym>` 提取静态位掩码（返回 `(width, fixed_mask, fixed_value)`，低位在 LSB）。
-fn exp_encoding_mask(exp: &Exp<Sym>, defs: &HashMap<Sym, Exp<Sym>>, depth: usize) -> Option<(u32, u32, u32)> {
+#[inline]
+fn mask_u64(width: u32) -> u64 {
+    if width >= 64 {
+        u64::MAX
+    } else if width == 0 {
+        0
+    } else {
+        (1u64 << width) - 1
+    }
+}
+
+/// 从 `Exp<Sym>` 提取静态位掩码（返回 `(width, fixed_mask, fixed_value)`，全程使用 `u64` 中间值防 32 位移位溢出）。
+/// 遇到无定义但有已知位宽的声明符号时，返回 `(width, 0, 0)` 以保留同 `Concat` 内其他常量位！
+fn exp_encoding_mask(
+    exp: &Exp<Sym>,
+    defs: &HashMap<Sym, Exp<Sym>>,
+    sym_lengths: &HashMap<Sym, u32>,
+    depth: usize,
+) -> Option<(u32, u64, u64)> {
     if depth > 64 {
         return None;
     }
@@ -282,65 +358,70 @@ fn exp_encoding_mask(exp: &Exp<Sym>, defs: &HashMap<Sym, Exp<Sym>>, depth: usize
             if w == 0 || w > 32 {
                 return None;
             }
-            let mask = if w == 32 { u32::MAX } else { (1u32 << w) - 1 };
-            Some((w, mask, (bv.lower_u64() as u32) & mask))
+            let m = mask_u64(w);
+            Some((w, m, bv.lower_u64() & m))
         }
         Exp::Bits(bits) => {
             let w = bits.len() as u32;
             if w == 0 || w > 32 {
                 return None;
             }
-            let mut val = 0u32;
+            let mut val = 0u64;
             for (i, &b) in bits.iter().enumerate() {
                 if b {
-                    val |= 1u32 << i;
+                    val |= 1u64 << i;
                 }
             }
-            let mask = if w == 32 { u32::MAX } else { (1u32 << w) - 1 };
-            Some((w, mask, val))
+            Some((w, mask_u64(w), val))
         }
         Exp::Var(sym) => {
             if let Some(def) = defs.get(sym) {
-                exp_encoding_mask(def, defs, depth + 1)
+                exp_encoding_mask(def, defs, sym_lengths, depth + 1)
+            } else if let Some(&w) = sym_lengths.get(sym) {
+                if w > 0 && w <= 32 {
+                    Some((w, 0, 0))
+                } else {
+                    None
+                }
             } else {
                 None
             }
         }
         Exp::Concat(hi, lo) => {
-            let (hw, hm, hv) = exp_encoding_mask(hi, defs, depth + 1)?;
-            let (lw, lm, lv) = exp_encoding_mask(lo, defs, depth + 1)?;
-            let w = hw + lw;
-            if w > 32 {
+            let (hw, hm, hv) = exp_encoding_mask(hi, defs, sym_lengths, depth + 1)?;
+            let (lw, lm, lv) = exp_encoding_mask(lo, defs, sym_lengths, depth + 1)?;
+            let w = hw.checked_add(lw)?;
+            if w == 0 || w > 32 {
                 return None;
             }
             Some((w, (hm << lw) | lm, (hv << lw) | lv))
         }
         Exp::Extract(hi, lo, inner) => {
             let w = hi.checked_sub(*lo)?.checked_add(1)?;
-            if w > 32 {
+            if w == 0 || w > 32 {
                 return None;
             }
-            if let Some((_, im, iv)) = exp_encoding_mask(inner, defs, depth + 1) {
-                let mask = if w == 32 { u32::MAX } else { (1u32 << w) - 1 };
-                Some((w, (im >> lo) & mask, (iv >> lo) & mask))
+            if let Some((_, im, iv)) = exp_encoding_mask(inner, defs, sym_lengths, depth + 1) {
+                let m = mask_u64(w);
+                Some((w, (im >> lo) & m, (iv >> lo) & m))
             } else {
                 Some((w, 0, 0))
             }
         }
         Exp::ZeroExtend(ext, inner) => {
-            let (iw, im, iv) = exp_encoding_mask(inner, defs, depth + 1)?;
-            let w = iw + ext;
-            if w > 32 {
+            let (iw, im, iv) = exp_encoding_mask(inner, defs, sym_lengths, depth + 1)?;
+            let w = iw.checked_add(*ext)?;
+            if w == 0 || w > 32 {
                 return None;
             }
-            let ext_mask = if *ext == 32 { u32::MAX } else { ((1u32 << ext) - 1) << iw };
+            let ext_mask = if *ext == 0 { 0 } else { mask_u64(*ext) << iw };
             Some((w, im | ext_mask, iv))
         }
         _ => None,
     }
 }
 
-/// 从 `Val<B>` 与符号定义表提取静态编码掩码。
+/// 从 `Val<B>` 与符号定义表提取静态编码掩码（全程 `u64` 移位，安全支持 32 位整段）。
 pub fn extract_static_encoding_mask<B: BV>(
     val: &Val<B>,
     defs: &HashMap<Sym, Exp<Sym>>,
@@ -352,65 +433,54 @@ pub fn extract_static_encoding_mask<B: BV>(
             if w != 16 && w != 32 {
                 return None;
             }
-            let mask = if w == 32 { u32::MAX } else { (1u32 << w) - 1 };
-            Some(StaticEncodingMask { width: w, fixed_mask: mask, fixed_value: (bv.lower_u64() as u32) & mask })
+            let m = mask_u64(w);
+            Some(StaticEncodingMask { width: w, fixed_mask: m as u32, fixed_value: (bv.lower_u64() & m) as u32 })
         }
         Val::MixedBits(segments) => {
             // `MixedBits` 高位在前、低位在后。
             let mut total_w = 0u32;
-            let mut fixed_mask = 0u32;
-            let mut fixed_value = 0u32;
+            let mut fixed_mask = 0u64;
+            let mut fixed_value = 0u64;
             for seg in segments {
                 match seg {
                     BitsSegment::Concrete(bv) => {
                         let w = bv.len();
-                        if total_w + w > 32 {
+                        if w == 0 || total_w.checked_add(w)? > 32 {
                             return None;
                         }
-                        let m = if w == 32 { u32::MAX } else { (1u32 << w) - 1 };
+                        let m = mask_u64(w);
                         fixed_mask = (fixed_mask << w) | m;
-                        fixed_value = (fixed_value << w) | ((bv.lower_u64() as u32) & m);
+                        fixed_value = (fixed_value << w) | (bv.lower_u64() & m);
                         total_w += w;
                     }
                     BitsSegment::Symbolic(sym) => {
-                        if let Some((w, m, v)) = exp_encoding_mask(&Exp::Var(*sym), defs, 0) {
-                            if total_w + w > 32 {
-                                return None;
-                            }
-                            fixed_mask = (fixed_mask << w) | m;
-                            fixed_value = (fixed_value << w) | v;
-                            total_w += w;
-                        } else if let Some(&w) = sym_lengths.get(sym) {
-                            if total_w + w > 32 {
-                                return None;
-                            }
-                            fixed_mask <<= w;
-                            fixed_value <<= w;
-                            total_w += w;
-                        } else {
+                        let (w, m, v) = exp_encoding_mask(&Exp::Var(*sym), defs, sym_lengths, 0)?;
+                        if w == 0 || total_w.checked_add(w)? > 32 {
                             return None;
                         }
+                        fixed_mask = (fixed_mask << w) | m;
+                        fixed_value = (fixed_value << w) | v;
+                        total_w += w;
                     }
                 }
             }
             if total_w == 16 || total_w == 32 {
-                Some(StaticEncodingMask { width: total_w, fixed_mask, fixed_value })
+                Some(StaticEncodingMask {
+                    width: total_w,
+                    fixed_mask: fixed_mask as u32,
+                    fixed_value: fixed_value as u32,
+                })
             } else {
                 None
             }
         }
         Val::Symbolic(sym) => {
-            if let Some((w, m, v)) = exp_encoding_mask(&Exp::Var(*sym), defs, 0) {
-                if w == 16 || w == 32 {
-                    return Some(StaticEncodingMask { width: w, fixed_mask: m, fixed_value: v });
-                }
+            let (w, m, v) = exp_encoding_mask(&Exp::Var(*sym), defs, sym_lengths, 0)?;
+            if w == 16 || w == 32 {
+                Some(StaticEncodingMask { width: w, fixed_mask: m as u32, fixed_value: v as u32 })
+            } else {
+                None
             }
-            if let Some(&w) = sym_lengths.get(sym) {
-                if w == 16 || w == 32 {
-                    return Some(StaticEncodingMask { width: w, fixed_mask: 0, fixed_value: 0 });
-                }
-            }
-            None
         }
         _ => None,
     }
@@ -424,9 +494,22 @@ pub enum ConcreteEvalResult {
     Unbound(Sym),
 }
 
-/// 纯具体常量代入求值器（零 Z3）：
-/// - 递归/记忆化替换 `Exp::Var(sym)`（优先查具体绑定 `env`，再查 `DefineConst` 定义 `defs`）；
-/// - 使用 `isla-lib` 内置 `Exp::eval()` 完成位向量与布尔常折叠；
+/// 显式栈迭代求值帧（彻底防深层无环 `DefineConst` 链栈溢出）。
+enum EvalFrame<'a> {
+    Enter(&'a Exp<Sym>),
+    FinishSym(Sym),
+    FinishUnary(&'a Exp<Sym>),
+    FinishAndB(&'a Exp<Sym>),
+    FinishOrB(&'a Exp<Sym>),
+    FinishIte(&'a Exp<Sym>, &'a Exp<Sym>),
+    FinishBinLhs(&'a Exp<Sym>, &'a Exp<Sym>),
+    FinishBinRhs(&'a Exp<Sym>, Exp<Sym>),
+    FinishDistinct { remaining: &'a [Exp<Sym>], collected: Vec<Exp<Sym>> },
+}
+
+/// 纯具体常量代入求值器（零 Z3、显式堆栈迭代、记忆化缓存）：
+/// - 替换 `Exp::Var(sym)`（优先查具体输入绑定 `env`，再查 `DefineConst` 定义 `defs`）；
+/// - 完整实现 SMT-LIB 2 位向量与布尔精确语义；
 /// - 遇到浮点原语、未解释函数 `App` 或数组读写 `Select`/`Store` 时显式返回 `Unsupported`，绝不静默猜值。
 pub struct ConcreteEvaluator<'a> {
     defs: &'a HashMap<Sym, Exp<Sym>>,
@@ -446,22 +529,7 @@ impl<'a> ConcreteEvaluator<'a> {
     }
 
     pub fn eval_sym(&mut self, sym: Sym) -> ConcreteEvalResult {
-        if let Some(val) = self.env.get(&sym) {
-            return ConcreteEvalResult::Value(val.clone());
-        }
-        if let Some(cached) = self.cache.get(&sym) {
-            return cached.clone();
-        }
-        if !self.visiting.insert(sym) {
-            return ConcreteEvalResult::Unsupported("cyclic_define_const");
-        }
-        let res = match self.defs.get(&sym) {
-            Some(def) => self.eval_exp(def),
-            None => ConcreteEvalResult::Unbound(sym),
-        };
-        self.visiting.remove(&sym);
-        self.cache.insert(sym, res.clone());
-        res
+        self.eval_exp(&Exp::Var(sym))
     }
 
     pub fn eval_bool(&mut self, exp: &Exp<Sym>) -> Result<bool, ConcreteEvalResult> {
@@ -472,261 +540,339 @@ impl<'a> ConcreteEvaluator<'a> {
         }
     }
 
-    pub fn eval_exp(&mut self, exp: &Exp<Sym>) -> ConcreteEvalResult {
-        match exp {
-            Exp::Var(sym) => self.eval_sym(*sym),
-            Exp::Bits(_) | Exp::Bits64(_) | Exp::Bool(_) | Exp::Enum(_) => ConcreteEvalResult::Value(exp.clone()),
-            Exp::Not(inner) => match self.eval_exp(inner) {
-                ConcreteEvalResult::Value(v) => ConcreteEvalResult::Value(Exp::Not(Box::new(v)).eval()),
-                other => other,
-            },
-            Exp::And(a, b) => match self.eval_exp(a) {
-                ConcreteEvalResult::Value(Exp::Bool(false)) => ConcreteEvalResult::Value(Exp::Bool(false)),
-                ConcreteEvalResult::Value(va) => match self.eval_exp(b) {
-                    ConcreteEvalResult::Value(vb) => {
-                        ConcreteEvalResult::Value(Exp::And(Box::new(va), Box::new(vb)).eval())
-                    }
-                    other => other,
-                },
-                other => other,
-            },
-            Exp::Or(a, b) => match self.eval_exp(a) {
-                ConcreteEvalResult::Value(Exp::Bool(true)) => ConcreteEvalResult::Value(Exp::Bool(true)),
-                ConcreteEvalResult::Value(va) => match self.eval_exp(b) {
-                    ConcreteEvalResult::Value(vb) => {
-                        ConcreteEvalResult::Value(Exp::Or(Box::new(va), Box::new(vb)).eval())
-                    }
-                    other => other,
-                },
-                other => other,
-            },
-            Exp::Ite(c, t, e) => match self.eval_exp(c) {
-                ConcreteEvalResult::Value(Exp::Bool(true)) => self.eval_exp(t),
-                ConcreteEvalResult::Value(Exp::Bool(false)) => self.eval_exp(e),
-                ConcreteEvalResult::Value(_) => ConcreteEvalResult::Unsupported("non_bool_ite_cond"),
-                other => other,
-            },
-            Exp::App(..) => ConcreteEvalResult::Unsupported("uninterpreted_app"),
-            Exp::Select(..) | Exp::Store(..) => ConcreteEvalResult::Unsupported("smt_array_op"),
-            Exp::FPConstant(..)
-            | Exp::FPRoundingMode(..)
-            | Exp::FPUnary(..)
-            | Exp::FPRoundingUnary(..)
-            | Exp::FPBinary(..)
-            | Exp::FPRoundingBinary(..)
-            | Exp::FPfma(..) => ConcreteEvalResult::Unsupported("floating_point_op"),
-            _ => self.substitute_and_fold(exp),
-        }
-    }
+    /// 显式堆栈迭代求值，支持数千层无环 `DefineConst` 链绝不栈溢出。
+    pub fn eval_exp<'b>(&mut self, root: &'b Exp<Sym>) -> ConcreteEvalResult
+    where
+        'a: 'b,
+    {
+        let mut stack: Vec<EvalFrame<'b>> = vec![EvalFrame::Enter(root)];
+        let mut results: Vec<ConcreteEvalResult> = Vec::new();
 
-    fn substitute_and_fold(&mut self, exp: &Exp<Sym>) -> ConcreteEvalResult {
-        match exp {
-            Exp::Eq(a, b) => {
-                let va = match self.eval_exp(a) {
-                    ConcreteEvalResult::Value(v) => v,
-                    other => return other,
-                };
-                let vb = match self.eval_exp(b) {
-                    ConcreteEvalResult::Value(v) => v,
-                    other => return other,
-                };
-                match concrete_eq(&va, &vb) {
-                    Some(eq) => ConcreteEvalResult::Value(Exp::Bool(eq)),
-                    None => ConcreteEvalResult::Unsupported("incomparable_eq"),
-                }
-            }
-            Exp::Neq(a, b) => {
-                let va = match self.eval_exp(a) {
-                    ConcreteEvalResult::Value(v) => v,
-                    other => return other,
-                };
-                let vb = match self.eval_exp(b) {
-                    ConcreteEvalResult::Value(v) => v,
-                    other => return other,
-                };
-                match concrete_eq(&va, &vb) {
-                    Some(eq) => ConcreteEvalResult::Value(Exp::Bool(!eq)),
-                    None => ConcreteEvalResult::Unsupported("incomparable_neq"),
-                }
-            }
-            Exp::Bvnot(a) => self.eval_bv_unary(a, |v, w| (!v) & bv_mask(w)),
-            Exp::Bvneg(a) => self.eval_bv_unary(a, |v, w| 0u128.wrapping_sub(v) & bv_mask(w)),
-            Exp::Bvand(a, b) => self.eval_bv_bin(a, b, |x, y, w| (x & y) & bv_mask(w)),
-            Exp::Bvor(a, b) => self.eval_bv_bin(a, b, |x, y, w| (x | y) & bv_mask(w)),
-            Exp::Bvxor(a, b) => self.eval_bv_bin(a, b, |x, y, w| (x ^ y) & bv_mask(w)),
-            Exp::Bvnand(a, b) => self.eval_bv_bin(a, b, |x, y, w| (!(x & y)) & bv_mask(w)),
-            Exp::Bvnor(a, b) => self.eval_bv_bin(a, b, |x, y, w| (!(x | y)) & bv_mask(w)),
-            Exp::Bvxnor(a, b) => self.eval_bv_bin(a, b, |x, y, w| (!(x ^ y)) & bv_mask(w)),
-            Exp::Bvadd(a, b) => self.eval_bv_bin(a, b, |x, y, w| x.wrapping_add(y) & bv_mask(w)),
-            Exp::Bvsub(a, b) => self.eval_bv_bin(a, b, |x, y, w| x.wrapping_sub(y) & bv_mask(w)),
-            Exp::Bvmul(a, b) => self.eval_bv_bin(a, b, |x, y, w| x.wrapping_mul(y) & bv_mask(w)),
-            Exp::Bvudiv(a, b) => {
-                self.eval_bv_bin(a, b, |x, y, w| if y == 0 { bv_mask(w) } else { (x / y) & bv_mask(w) })
-            }
-            Exp::Bvurem(a, b) => {
-                self.eval_bv_bin(a, b, |x, y, w| if y == 0 { x & bv_mask(w) } else { (x % y) & bv_mask(w) })
-            }
-            Exp::Bvsdiv(a, b) => self.eval_bv_bin(a, b, bv_sdiv),
-            Exp::Bvsrem(a, b) => self.eval_bv_bin(a, b, bv_srem),
-            Exp::Bvsmod(a, b) => self.eval_bv_bin(a, b, bv_smod),
-            Exp::Bvult(a, b) => self.eval_bv_cmp(a, b, |x, y, _| x < y),
-            Exp::Bvule(a, b) => self.eval_bv_cmp(a, b, |x, y, _| x <= y),
-            Exp::Bvugt(a, b) => self.eval_bv_cmp(a, b, |x, y, _| x > y),
-            Exp::Bvuge(a, b) => self.eval_bv_cmp(a, b, |x, y, _| x >= y),
-            Exp::Bvslt(a, b) => self.eval_bv_cmp(a, b, |x, y, w| bv_signed(x, w) < bv_signed(y, w)),
-            Exp::Bvsle(a, b) => self.eval_bv_cmp(a, b, |x, y, w| bv_signed(x, w) <= bv_signed(y, w)),
-            Exp::Bvsgt(a, b) => self.eval_bv_cmp(a, b, |x, y, w| bv_signed(x, w) > bv_signed(y, w)),
-            Exp::Bvsge(a, b) => self.eval_bv_cmp(a, b, |x, y, w| bv_signed(x, w) >= bv_signed(y, w)),
-            Exp::Bvshl(a, b) => {
-                self.eval_bv_bin(a, b, |x, y, w| if y >= u128::from(w) { 0 } else { (x << (y as u32)) & bv_mask(w) })
-            }
-            Exp::Bvlshr(a, b) => {
-                self.eval_bv_bin(a, b, |x, y, w| if y >= u128::from(w) { 0 } else { (x >> (y as u32)) & bv_mask(w) })
-            }
-            Exp::Bvashr(a, b) => self.eval_bv_bin(a, b, |x, y, w| {
-                let s = bv_signed(x, w);
-                if y >= u128::from(w) {
-                    if s < 0 {
-                        bv_mask(w)
-                    } else {
-                        0
-                    }
-                } else {
-                    ((s >> (y as u32)) as u128) & bv_mask(w)
-                }
-            }),
-            Exp::Concat(hi, lo) => {
-                let vhi = match self.eval_exp(hi) {
-                    ConcreteEvalResult::Value(v) => v,
-                    other => return other,
-                };
-                let vlo = match self.eval_exp(lo) {
-                    ConcreteEvalResult::Value(v) => v,
-                    other => return other,
-                };
-                match (exp_to_bits_vec(&vhi), exp_to_bits_vec(&vlo)) {
-                    (Some(hi_bits), Some(mut lo_bits)) => {
-                        lo_bits.extend_from_slice(&hi_bits);
-                        ConcreteEvalResult::Value(bits_vec_to_exp(lo_bits))
-                    }
-                    _ => ConcreteEvalResult::Unsupported("non_bv_concat"),
-                }
-            }
-            Exp::Extract(hi, lo, a) => {
-                let va = match self.eval_exp(a) {
-                    ConcreteEvalResult::Value(v) => v,
-                    other => return other,
-                };
-                let Some(bits) = exp_to_bits_vec(&va) else {
-                    return ConcreteEvalResult::Unsupported("non_bv_extract");
-                };
-                let (hi, lo) = (*hi as usize, *lo as usize);
-                if lo > hi || hi >= bits.len() {
-                    return ConcreteEvalResult::Unsupported("oob_extract");
-                }
-                ConcreteEvalResult::Value(bits_vec_to_exp(bits[lo..=hi].to_vec()))
-            }
-            Exp::ZeroExtend(ext, a) => {
-                let va = match self.eval_exp(a) {
-                    ConcreteEvalResult::Value(v) => v,
-                    other => return other,
-                };
-                let Some(mut bits) = exp_to_bits_vec(&va) else {
-                    return ConcreteEvalResult::Unsupported("non_bv_zero_extend");
-                };
-                bits.resize(bits.len() + (*ext as usize), false);
-                ConcreteEvalResult::Value(bits_vec_to_exp(bits))
-            }
-            Exp::SignExtend(ext, a) => {
-                let va = match self.eval_exp(a) {
-                    ConcreteEvalResult::Value(v) => v,
-                    other => return other,
-                };
-                let Some(mut bits) = exp_to_bits_vec(&va) else {
-                    return ConcreteEvalResult::Unsupported("non_bv_sign_extend");
-                };
-                let sign = bits.last().copied().unwrap_or(false);
-                bits.resize(bits.len() + (*ext as usize), sign);
-                ConcreteEvalResult::Value(bits_vec_to_exp(bits))
-            }
-            Exp::Distinct(items) => {
-                let mut vals = Vec::with_capacity(items.len());
-                for item in items {
-                    match self.eval_exp(item) {
-                        ConcreteEvalResult::Value(v) => vals.push(v),
-                        other => return other,
-                    }
-                }
-                for i in 0..vals.len() {
-                    for j in (i + 1)..vals.len() {
-                        match concrete_eq(&vals[i], &vals[j]) {
-                            Some(true) => return ConcreteEvalResult::Value(Exp::Bool(false)),
-                            Some(false) => {}
-                            None => return ConcreteEvalResult::Unsupported("incomparable_distinct"),
+        while let Some(frame) = stack.pop() {
+            match frame {
+                EvalFrame::Enter(exp) => match exp {
+                    Exp::Var(sym) => {
+                        if let Some(val) = self.env.get(sym) {
+                            results.push(ConcreteEvalResult::Value(val.clone()));
+                        } else if let Some(cached) = self.cache.get(sym) {
+                            results.push(cached.clone());
+                        } else if !self.visiting.insert(*sym) {
+                            results.push(ConcreteEvalResult::Unsupported("cyclic_define_const"));
+                        } else if let Some(def) = self.defs.get(sym) {
+                            stack.push(EvalFrame::FinishSym(*sym));
+                            stack.push(EvalFrame::Enter(def));
+                        } else {
+                            self.visiting.remove(sym);
+                            results.push(ConcreteEvalResult::Unbound(*sym));
                         }
                     }
+                    Exp::Bits(_) | Exp::Bits64(_) | Exp::Bool(_) | Exp::Enum(_) => {
+                        results.push(ConcreteEvalResult::Value(exp.clone()));
+                    }
+                    Exp::Not(a)
+                    | Exp::Bvnot(a)
+                    | Exp::Bvneg(a)
+                    | Exp::Extract(_, _, a)
+                    | Exp::ZeroExtend(_, a)
+                    | Exp::SignExtend(_, a) => {
+                        stack.push(EvalFrame::FinishUnary(exp));
+                        stack.push(EvalFrame::Enter(a));
+                    }
+                    Exp::And(a, b) => {
+                        stack.push(EvalFrame::FinishAndB(b));
+                        stack.push(EvalFrame::Enter(a));
+                    }
+                    Exp::Or(a, b) => {
+                        stack.push(EvalFrame::FinishOrB(b));
+                        stack.push(EvalFrame::Enter(a));
+                    }
+                    Exp::Ite(c, t, e) => {
+                        stack.push(EvalFrame::FinishIte(t, e));
+                        stack.push(EvalFrame::Enter(c));
+                    }
+                    Exp::Eq(a, b)
+                    | Exp::Neq(a, b)
+                    | Exp::Bvand(a, b)
+                    | Exp::Bvor(a, b)
+                    | Exp::Bvxor(a, b)
+                    | Exp::Bvnand(a, b)
+                    | Exp::Bvnor(a, b)
+                    | Exp::Bvxnor(a, b)
+                    | Exp::Bvadd(a, b)
+                    | Exp::Bvsub(a, b)
+                    | Exp::Bvmul(a, b)
+                    | Exp::Bvudiv(a, b)
+                    | Exp::Bvsdiv(a, b)
+                    | Exp::Bvurem(a, b)
+                    | Exp::Bvsrem(a, b)
+                    | Exp::Bvsmod(a, b)
+                    | Exp::Bvult(a, b)
+                    | Exp::Bvslt(a, b)
+                    | Exp::Bvule(a, b)
+                    | Exp::Bvsle(a, b)
+                    | Exp::Bvuge(a, b)
+                    | Exp::Bvsge(a, b)
+                    | Exp::Bvugt(a, b)
+                    | Exp::Bvsgt(a, b)
+                    | Exp::Bvshl(a, b)
+                    | Exp::Bvlshr(a, b)
+                    | Exp::Bvashr(a, b)
+                    | Exp::Concat(a, b) => {
+                        stack.push(EvalFrame::FinishBinLhs(exp, b));
+                        stack.push(EvalFrame::Enter(a));
+                    }
+                    Exp::Distinct(items) => {
+                        if items.len() <= 1 {
+                            results.push(ConcreteEvalResult::Value(Exp::Bool(true)));
+                        } else {
+                            stack.push(EvalFrame::FinishDistinct {
+                                remaining: &items[1..],
+                                collected: Vec::with_capacity(items.len()),
+                            });
+                            stack.push(EvalFrame::Enter(&items[0]));
+                        }
+                    }
+                    Exp::App(..) => results.push(ConcreteEvalResult::Unsupported("uninterpreted_app")),
+                    Exp::Select(..) | Exp::Store(..) => results.push(ConcreteEvalResult::Unsupported("smt_array_op")),
+                    Exp::FPConstant(..)
+                    | Exp::FPRoundingMode(..)
+                    | Exp::FPUnary(..)
+                    | Exp::FPRoundingUnary(..)
+                    | Exp::FPBinary(..)
+                    | Exp::FPRoundingBinary(..)
+                    | Exp::FPfma(..) => results.push(ConcreteEvalResult::Unsupported("floating_point_op")),
+                },
+                EvalFrame::FinishSym(sym) => {
+                    let res = results.pop().expect("FinishSym 缺少求值结果");
+                    self.visiting.remove(&sym);
+                    self.cache.insert(sym, res.clone());
+                    results.push(res);
                 }
-                ConcreteEvalResult::Value(Exp::Bool(true))
+                EvalFrame::FinishUnary(exp) => {
+                    let res = results.pop().expect("FinishUnary 缺少求值结果");
+                    let out = match res {
+                        ConcreteEvalResult::Value(va) => eval_unary_op(exp, va),
+                        other => other,
+                    };
+                    results.push(out);
+                }
+                EvalFrame::FinishAndB(b) => {
+                    let res = results.pop().expect("FinishAndB 缺少左值结果");
+                    match res {
+                        ConcreteEvalResult::Value(Exp::Bool(false)) => {
+                            results.push(ConcreteEvalResult::Value(Exp::Bool(false)));
+                        }
+                        ConcreteEvalResult::Value(Exp::Bool(true)) => {
+                            stack.push(EvalFrame::Enter(b));
+                        }
+                        ConcreteEvalResult::Value(_) => {
+                            results.push(ConcreteEvalResult::Unsupported("non_bool_and"));
+                        }
+                        other => results.push(other),
+                    }
+                }
+                EvalFrame::FinishOrB(b) => {
+                    let res = results.pop().expect("FinishOrB 缺少左值结果");
+                    match res {
+                        ConcreteEvalResult::Value(Exp::Bool(true)) => {
+                            results.push(ConcreteEvalResult::Value(Exp::Bool(true)));
+                        }
+                        ConcreteEvalResult::Value(Exp::Bool(false)) => {
+                            stack.push(EvalFrame::Enter(b));
+                        }
+                        ConcreteEvalResult::Value(_) => {
+                            results.push(ConcreteEvalResult::Unsupported("non_bool_or"));
+                        }
+                        other => results.push(other),
+                    }
+                }
+                EvalFrame::FinishIte(t, e) => {
+                    let res = results.pop().expect("FinishIte 缺少条件结果");
+                    match res {
+                        ConcreteEvalResult::Value(Exp::Bool(true)) => stack.push(EvalFrame::Enter(t)),
+                        ConcreteEvalResult::Value(Exp::Bool(false)) => stack.push(EvalFrame::Enter(e)),
+                        ConcreteEvalResult::Value(_) => {
+                            results.push(ConcreteEvalResult::Unsupported("non_bool_ite_cond"));
+                        }
+                        other => results.push(other),
+                    }
+                }
+                EvalFrame::FinishBinLhs(exp, b) => {
+                    let res = results.pop().expect("FinishBinLhs 缺少左值结果");
+                    match res {
+                        ConcreteEvalResult::Value(va) => {
+                            stack.push(EvalFrame::FinishBinRhs(exp, va));
+                            stack.push(EvalFrame::Enter(b));
+                        }
+                        other => results.push(other),
+                    }
+                }
+                EvalFrame::FinishBinRhs(exp, va) => {
+                    let res = results.pop().expect("FinishBinRhs 缺少右值结果");
+                    let out = match res {
+                        ConcreteEvalResult::Value(vb) => eval_binary_op(exp, va, vb),
+                        other => other,
+                    };
+                    results.push(out);
+                }
+                EvalFrame::FinishDistinct { remaining, mut collected } => {
+                    let res = results.pop().expect("FinishDistinct 缺少元素结果");
+                    match res {
+                        ConcreteEvalResult::Value(v) => {
+                            collected.push(v);
+                            if let Some((next, rest)) = remaining.split_first() {
+                                stack.push(EvalFrame::FinishDistinct { remaining: rest, collected });
+                                stack.push(EvalFrame::Enter(next));
+                            } else {
+                                let mut verdict = ConcreteEvalResult::Value(Exp::Bool(true));
+                                'outer: for i in 0..collected.len() {
+                                    for j in (i + 1)..collected.len() {
+                                        match concrete_eq(&collected[i], &collected[j]) {
+                                            Some(true) => {
+                                                verdict = ConcreteEvalResult::Value(Exp::Bool(false));
+                                                break 'outer;
+                                            }
+                                            Some(false) => {}
+                                            None => {
+                                                verdict = ConcreteEvalResult::Unsupported("incomparable_distinct");
+                                                break 'outer;
+                                            }
+                                        }
+                                    }
+                                }
+                                results.push(verdict);
+                            }
+                        }
+                        other => results.push(other),
+                    }
+                }
             }
-            _ => ConcreteEvalResult::Unsupported("unhandled_exp_variant"),
         }
+        results.pop().expect("显式求值栈未产出结果")
     }
+}
 
-    fn eval_bv_unary(&mut self, a: &Exp<Sym>, op: impl FnOnce(u128, u32) -> u128) -> ConcreteEvalResult {
-        let va = match self.eval_exp(a) {
-            ConcreteEvalResult::Value(v) => v,
-            other => return other,
-        };
-        let Some((x, w)) = exp_to_u128(&va) else {
-            return ConcreteEvalResult::Unsupported("wide_or_non_bv_unary");
-        };
-        ConcreteEvalResult::Value(u128_to_exp(op(x, w), w))
-    }
-
-    fn eval_bv_bin(
-        &mut self,
-        a: &Exp<Sym>,
-        b: &Exp<Sym>,
-        op: impl FnOnce(u128, u128, u32) -> u128,
-    ) -> ConcreteEvalResult {
-        let va = match self.eval_exp(a) {
-            ConcreteEvalResult::Value(v) => v,
-            other => return other,
-        };
-        let vb = match self.eval_exp(b) {
-            ConcreteEvalResult::Value(v) => v,
-            other => return other,
-        };
-        let (Some((x, wx)), Some((y, wy))) = (exp_to_u128(&va), exp_to_u128(&vb)) else {
-            return ConcreteEvalResult::Unsupported("wide_or_non_bv_binary");
-        };
-        if wx != wy || wx == 0 {
-            return ConcreteEvalResult::Unsupported("bv_width_mismatch");
+fn eval_unary_op(exp: &Exp<Sym>, va: Exp<Sym>) -> ConcreteEvalResult {
+    match exp {
+        Exp::Not(_) => match va {
+            Exp::Bool(b) => ConcreteEvalResult::Value(Exp::Bool(!b)),
+            _ => ConcreteEvalResult::Unsupported("non_bool_not"),
+        },
+        Exp::Bvnot(_) => match exp_to_u128(&va) {
+            Some((x, w)) => ConcreteEvalResult::Value(u128_to_exp((!x) & bv_mask(w), w)),
+            None => ConcreteEvalResult::Unsupported("wide_or_non_bv_unary"),
+        },
+        Exp::Bvneg(_) => match exp_to_u128(&va) {
+            Some((x, w)) => ConcreteEvalResult::Value(u128_to_exp(0u128.wrapping_sub(x) & bv_mask(w), w)),
+            None => ConcreteEvalResult::Unsupported("wide_or_non_bv_unary"),
+        },
+        Exp::Extract(hi, lo, _) => {
+            let Some(bits) = exp_to_bits_vec(&va) else {
+                return ConcreteEvalResult::Unsupported("non_bv_extract");
+            };
+            let (hi, lo) = (*hi as usize, *lo as usize);
+            if lo > hi || hi >= bits.len() {
+                return ConcreteEvalResult::Unsupported("oob_extract");
+            }
+            ConcreteEvalResult::Value(bits_vec_to_exp(bits[lo..=hi].to_vec()))
         }
-        ConcreteEvalResult::Value(u128_to_exp(op(x, y, wx), wx))
-    }
-
-    fn eval_bv_cmp(
-        &mut self,
-        a: &Exp<Sym>,
-        b: &Exp<Sym>,
-        op: impl FnOnce(u128, u128, u32) -> bool,
-    ) -> ConcreteEvalResult {
-        let va = match self.eval_exp(a) {
-            ConcreteEvalResult::Value(v) => v,
-            other => return other,
-        };
-        let vb = match self.eval_exp(b) {
-            ConcreteEvalResult::Value(v) => v,
-            other => return other,
-        };
-        let (Some((x, wx)), Some((y, wy))) = (exp_to_u128(&va), exp_to_u128(&vb)) else {
-            return ConcreteEvalResult::Unsupported("wide_or_non_bv_cmp");
-        };
-        if wx != wy || wx == 0 {
-            return ConcreteEvalResult::Unsupported("bv_width_mismatch");
+        Exp::ZeroExtend(ext, _) => {
+            let Some(mut bits) = exp_to_bits_vec(&va) else {
+                return ConcreteEvalResult::Unsupported("non_bv_zero_extend");
+            };
+            bits.resize(bits.len() + (*ext as usize), false);
+            ConcreteEvalResult::Value(bits_vec_to_exp(bits))
         }
-        ConcreteEvalResult::Value(Exp::Bool(op(x, y, wx)))
+        Exp::SignExtend(ext, _) => {
+            let Some(mut bits) = exp_to_bits_vec(&va) else {
+                return ConcreteEvalResult::Unsupported("non_bv_sign_extend");
+            };
+            let sign = bits.last().copied().unwrap_or(false);
+            bits.resize(bits.len() + (*ext as usize), sign);
+            ConcreteEvalResult::Value(bits_vec_to_exp(bits))
+        }
+        _ => ConcreteEvalResult::Unsupported("unhandled_unary_op"),
+    }
+}
+
+fn eval_binary_op(exp: &Exp<Sym>, va: Exp<Sym>, vb: Exp<Sym>) -> ConcreteEvalResult {
+    match exp {
+        Exp::Eq(..) => match concrete_eq(&va, &vb) {
+            Some(eq) => ConcreteEvalResult::Value(Exp::Bool(eq)),
+            None => ConcreteEvalResult::Unsupported("incomparable_eq"),
+        },
+        Exp::Neq(..) => match concrete_eq(&va, &vb) {
+            Some(eq) => ConcreteEvalResult::Value(Exp::Bool(!eq)),
+            None => ConcreteEvalResult::Unsupported("incomparable_neq"),
+        },
+        Exp::Concat(..) => match (exp_to_bits_vec(&va), exp_to_bits_vec(&vb)) {
+            (Some(hi_bits), Some(mut lo_bits)) => {
+                lo_bits.extend_from_slice(&hi_bits);
+                ConcreteEvalResult::Value(bits_vec_to_exp(lo_bits))
+            }
+            _ => ConcreteEvalResult::Unsupported("non_bv_concat"),
+        },
+        _ => {
+            let (Some((x, wx)), Some((y, wy))) = (exp_to_u128(&va), exp_to_u128(&vb)) else {
+                return ConcreteEvalResult::Unsupported("wide_or_non_bv_binary");
+            };
+            if wx != wy || wx == 0 {
+                return ConcreteEvalResult::Unsupported("bv_width_mismatch");
+            }
+            let w = wx;
+            match exp {
+                Exp::Bvand(..) => ConcreteEvalResult::Value(u128_to_exp((x & y) & bv_mask(w), w)),
+                Exp::Bvor(..) => ConcreteEvalResult::Value(u128_to_exp((x | y) & bv_mask(w), w)),
+                Exp::Bvxor(..) => ConcreteEvalResult::Value(u128_to_exp((x ^ y) & bv_mask(w), w)),
+                Exp::Bvnand(..) => ConcreteEvalResult::Value(u128_to_exp((!(x & y)) & bv_mask(w), w)),
+                Exp::Bvnor(..) => ConcreteEvalResult::Value(u128_to_exp((!(x | y)) & bv_mask(w), w)),
+                Exp::Bvxnor(..) => ConcreteEvalResult::Value(u128_to_exp((!(x ^ y)) & bv_mask(w), w)),
+                Exp::Bvadd(..) => ConcreteEvalResult::Value(u128_to_exp(x.wrapping_add(y) & bv_mask(w), w)),
+                Exp::Bvsub(..) => ConcreteEvalResult::Value(u128_to_exp(x.wrapping_sub(y) & bv_mask(w), w)),
+                Exp::Bvmul(..) => ConcreteEvalResult::Value(u128_to_exp(x.wrapping_mul(y) & bv_mask(w), w)),
+                Exp::Bvudiv(..) => {
+                    let r = if y == 0 { bv_mask(w) } else { (x / y) & bv_mask(w) };
+                    ConcreteEvalResult::Value(u128_to_exp(r, w))
+                }
+                Exp::Bvurem(..) => {
+                    let r = if y == 0 { x & bv_mask(w) } else { (x % y) & bv_mask(w) };
+                    ConcreteEvalResult::Value(u128_to_exp(r, w))
+                }
+                Exp::Bvsdiv(..) => ConcreteEvalResult::Value(u128_to_exp(bv_sdiv(x, y, w), w)),
+                Exp::Bvsrem(..) => ConcreteEvalResult::Value(u128_to_exp(bv_srem(x, y, w), w)),
+                Exp::Bvsmod(..) => ConcreteEvalResult::Value(u128_to_exp(bv_smod(x, y, w), w)),
+                Exp::Bvult(..) => ConcreteEvalResult::Value(Exp::Bool(x < y)),
+                Exp::Bvule(..) => ConcreteEvalResult::Value(Exp::Bool(x <= y)),
+                Exp::Bvugt(..) => ConcreteEvalResult::Value(Exp::Bool(x > y)),
+                Exp::Bvuge(..) => ConcreteEvalResult::Value(Exp::Bool(x >= y)),
+                Exp::Bvslt(..) => ConcreteEvalResult::Value(Exp::Bool(bv_signed(x, w) < bv_signed(y, w))),
+                Exp::Bvsle(..) => ConcreteEvalResult::Value(Exp::Bool(bv_signed(x, w) <= bv_signed(y, w))),
+                Exp::Bvsgt(..) => ConcreteEvalResult::Value(Exp::Bool(bv_signed(x, w) > bv_signed(y, w))),
+                Exp::Bvsge(..) => ConcreteEvalResult::Value(Exp::Bool(bv_signed(x, w) >= bv_signed(y, w))),
+                Exp::Bvshl(..) => {
+                    let r = if y >= u128::from(w) { 0 } else { (x << (y as u32)) & bv_mask(w) };
+                    ConcreteEvalResult::Value(u128_to_exp(r, w))
+                }
+                Exp::Bvlshr(..) => {
+                    let r = if y >= u128::from(w) { 0 } else { (x >> (y as u32)) & bv_mask(w) };
+                    ConcreteEvalResult::Value(u128_to_exp(r, w))
+                }
+                Exp::Bvashr(..) => {
+                    let s = bv_signed(x, w);
+                    let r = if y >= u128::from(w) {
+                        if s < 0 {
+                            bv_mask(w)
+                        } else {
+                            0
+                        }
+                    } else {
+                        ((s >> (y as u32)) as u128) & bv_mask(w)
+                    };
+                    ConcreteEvalResult::Value(u128_to_exp(r, w))
+                }
+                _ => ConcreteEvalResult::Unsupported("unhandled_binary_op"),
+            }
+        }
     }
 }
 
@@ -872,6 +1018,7 @@ fn concrete_eq(a: &Exp<Sym>, b: &Exp<Sym>) -> Option<bool> {
     }
 }
 
+/// 将具体机器码位段绑定到 `$encoding` 表达式中真正的自由声明符号（绝不覆盖 `defs` 中的 `DefineConst`）。
 fn bind_encoding_bits<B: BV>(
     val: &Val<B>,
     encoding: u32,
@@ -879,13 +1026,21 @@ fn bind_encoding_bits<B: BV>(
     defs: &HashMap<Sym, Exp<Sym>>,
     sym_lengths: &HashMap<Sym, u32>,
     env: &mut HashMap<Sym, Exp<Sym>>,
-) {
+) -> Result<(), bool> {
     match val {
-        Val::Symbolic(sym) => {
-            env.insert(*sym, bits64(u64::from(encoding), width));
-            if let Some(def) = defs.get(sym) {
-                bind_exp_from_bits(def, u64::from(encoding), width, defs, sym_lengths, env, 0);
+        Val::Bits(bv) => {
+            if bv.len() != width || (bv.lower_u64() as u32 & (mask_u64(width) as u32)) != encoding {
+                return Err(false);
             }
+            Ok(())
+        }
+        Val::Symbolic(sym) => {
+            if let Some(def) = defs.get(sym) {
+                bind_exp_from_bits(def, u64::from(encoding), width, defs, sym_lengths, env, 0)?;
+            } else {
+                env.insert(*sym, bits64(u64::from(encoding), width));
+            }
+            Ok(())
         }
         Val::MixedBits(segments) => {
             let mut shift = width;
@@ -895,21 +1050,35 @@ fn bind_encoding_bits<B: BV>(
                     BitsSegment::Symbolic(sym) => sym_lengths
                         .get(sym)
                         .copied()
-                        .or_else(|| exp_encoding_mask(&Exp::Var(*sym), defs, 0).map(|(w, _, _)| w))
+                        .or_else(|| exp_encoding_mask(&Exp::Var(*sym), defs, sym_lengths, 0).map(|(w, _, _)| w))
                         .unwrap_or(0),
                 };
                 if seg_w == 0 || seg_w > shift {
-                    break;
+                    return Err(false);
                 }
                 shift -= seg_w;
-                if let BitsSegment::Symbolic(sym) = seg {
-                    let mask = if seg_w == 64 { u64::MAX } else { (1u64 << seg_w) - 1 };
-                    let slice = (u64::from(encoding) >> shift) & mask;
-                    env.insert(*sym, bits64(slice, seg_w));
+                let slice = (u64::from(encoding) >> shift) & mask_u64(seg_w);
+                match seg {
+                    BitsSegment::Concrete(bv) => {
+                        if (bv.lower_u64() & mask_u64(seg_w)) != slice {
+                            return Err(false);
+                        }
+                    }
+                    BitsSegment::Symbolic(sym) => {
+                        if let Some(def) = defs.get(sym) {
+                            bind_exp_from_bits(def, slice, seg_w, defs, sym_lengths, env, 0)?;
+                        } else {
+                            env.insert(*sym, bits64(slice, seg_w));
+                        }
+                    }
                 }
             }
+            if shift != 0 {
+                return Err(false);
+            }
+            Ok(())
         }
-        _ => {}
+        _ => Ok(()),
     }
 }
 
@@ -921,26 +1090,59 @@ fn bind_exp_from_bits(
     sym_lengths: &HashMap<Sym, u32>,
     env: &mut HashMap<Sym, Exp<Sym>>,
     depth: usize,
-) {
+) -> Result<(), bool> {
     if depth > 32 || width == 0 || width > 64 {
-        return;
+        return Ok(());
     }
     match exp {
+        Exp::Bits64(bv) => {
+            if bv.len() != width || (bv.lower_u64() & mask_u64(width)) != (value & mask_u64(width)) {
+                return Err(false);
+            }
+            Ok(())
+        }
+        Exp::Bits(bits) => {
+            if bits.len() as u32 != width {
+                return Err(false);
+            }
+            let mut expected = 0u64;
+            for (i, &b) in bits.iter().enumerate() {
+                if b {
+                    expected |= 1u64 << i;
+                }
+            }
+            if expected != (value & mask_u64(width)) {
+                return Err(false);
+            }
+            Ok(())
+        }
         Exp::Var(sym) => {
-            env.entry(*sym).or_insert_with(|| bits64(value, width));
+            if let Some(def) = defs.get(sym) {
+                bind_exp_from_bits(def, value, width, defs, sym_lengths, env, depth + 1)
+            } else {
+                let bound = bits64(value & mask_u64(width), width);
+                if let Some(existing) = env.get(sym) {
+                    if concrete_eq(existing, &bound) != Some(true) {
+                        return Err(false);
+                    }
+                } else {
+                    env.insert(*sym, bound);
+                }
+                Ok(())
+            }
         }
         Exp::Concat(hi, lo) => {
             let lw = exp_width(lo, defs, sym_lengths, depth + 1);
             let hw = exp_width(hi, defs, sym_lengths, depth + 1);
             if let (Some(hw), Some(lw)) = (hw, lw) {
                 if hw + lw == width {
-                    let lo_mask = if lw == 64 { u64::MAX } else { (1u64 << lw) - 1 };
-                    bind_exp_from_bits(lo, value & lo_mask, lw, defs, sym_lengths, env, depth + 1);
-                    bind_exp_from_bits(hi, value >> lw, hw, defs, sym_lengths, env, depth + 1);
+                    bind_exp_from_bits(lo, value & mask_u64(lw), lw, defs, sym_lengths, env, depth + 1)?;
+                    bind_exp_from_bits(hi, value >> lw, hw, defs, sym_lengths, env, depth + 1)?;
                 }
             }
+            Ok(())
         }
-        _ => {}
+        _ => Ok(()),
     }
 }
 
@@ -962,30 +1164,40 @@ fn exp_width(
             .or_else(|| defs.get(sym).and_then(|d| exp_width(d, defs, sym_lengths, depth + 1))),
         Exp::Extract(hi, lo, _) => hi.checked_sub(*lo)?.checked_add(1),
         Exp::Concat(a, b) => {
-            Some(exp_width(a, defs, sym_lengths, depth + 1)? + exp_width(b, defs, sym_lengths, depth + 1)?)
+            exp_width(a, defs, sym_lengths, depth + 1)?.checked_add(exp_width(b, defs, sym_lengths, depth + 1)?)
         }
-        Exp::ZeroExtend(ext, a) | Exp::SignExtend(ext, a) => Some(exp_width(a, defs, sym_lengths, depth + 1)? + *ext),
+        Exp::ZeroExtend(ext, a) | Exp::SignExtend(ext, a) => {
+            exp_width(a, defs, sym_lengths, depth + 1)?.checked_add(*ext)
+        }
         _ => None,
     }
 }
 
-/// 预处理后的可零 Z3 具体求值路径索引项。
+/// 预处理后的可零 Z3 具体求值路径索引项（完全模型无关）。
 struct CompiledResidentPath<B: BV> {
     clause_id: String,
     signature: u64,
+    is_execution_error: bool,
     encoding_mask: Option<StaticEncodingMask>,
     defs: HashMap<Sym, Exp<Sym>>,
     sym_lengths: HashMap<Sym, u32>,
+    sym_enums: HashMap<Sym, isla_lib::smt::EnumId>,
+    enum_members_by_name: HashMap<(isla_lib::smt::EnumId, String), EnumMember>,
+    enum_names_by_member: HashMap<EnumMember, String>,
     asserts: Vec<Exp<Sym>>,
     pre: BTreeMap<String, Val<B>>,
+    /// 路径内访存读取投影：`(value_sym, address_exp, guard_exp, bytes)`。
+    mem_reads: Vec<(Sym, Exp<Sym>, Exp<Sym>, u32)>,
     /// 按规范前序（与 `PathDagModel` / `MergeHistory` 一致）排列的守卫条件。
     preorder_guards: Vec<(Option<(usize, GuardArm)>, bool, Sym)>,
 }
 
 impl<B: BV> CompiledResidentPath<B> {
-    fn from_resident(path: &ResidentPath<B>) -> Self {
+    fn from_resident(path: &ResidentPath<B>, shared: Option<&SharedState<B>>) -> Self {
+        let is_execution_error = matches!(path.path.terminal, Terminal::ExecutionError { .. });
         let mut defs = HashMap::new();
         let mut sym_lengths = HashMap::new();
+        let mut sym_enums = HashMap::new();
         let mut asserts = Vec::new();
         if let Some(trace) = path.checkpoint.trace() {
             for event in trace.to_vec().into_iter().rev() {
@@ -993,6 +1205,9 @@ impl<B: BV> CompiledResidentPath<B> {
                     match def {
                         Def::DeclareConst(sym, isla_lib::smt::smtlib::Ty::BitVec(w)) => {
                             sym_lengths.insert(*sym, *w);
+                        }
+                        Def::DeclareConst(sym, isla_lib::smt::smtlib::Ty::Enum(enum_id)) => {
+                            sym_enums.insert(*sym, *enum_id);
                         }
                         Def::DefineConst(sym, exp) => {
                             defs.insert(*sym, exp.clone());
@@ -1005,8 +1220,35 @@ impl<B: BV> CompiledResidentPath<B> {
                 }
             }
         }
+
+        let mut enum_members_by_name = HashMap::new();
+        let mut enum_names_by_member = HashMap::new();
+        if let Some(shared) = shared {
+            for (&enum_name, members) in &shared.type_info.enums {
+                let enum_id = isla_lib::smt::EnumId::from_name(enum_name);
+                for (member_idx, &name_id) in members.iter().enumerate() {
+                    let member = EnumMember { enum_id, member: member_idx };
+                    let decoded = zencode::decode(shared.symtab.to_str(name_id));
+                    enum_members_by_name.insert((enum_id, decoded.clone()), member);
+                    enum_names_by_member.insert(member, decoded);
+                }
+            }
+        }
+
         let encoding_mask =
             path.path.pre.get("$encoding").and_then(|v| extract_static_encoding_mask(v, &defs, &sym_lengths));
+
+        let mut mem_reads = Vec::new();
+        for (idx, event) in path.path.memory.iter().enumerate() {
+            if let Event::ReadMem { address, value: Val::Symbolic(sym), bytes, .. } = event {
+                if *bytes > 0 && *bytes <= 16 {
+                    if let Ok(addr_exp) = smt_value(address, SourceLoc::unknown()) {
+                        let guard = path.path.memory_guards.get(&idx).cloned().unwrap_or(Exp::Bool(true));
+                        mem_reads.push((*sym, addr_exp, guard, *bytes));
+                    }
+                }
+            }
+        }
 
         // 按与 PathDagModel 严格相同的显式栈前序构造守卫评估顺序。
         let n = path.records.len();
@@ -1052,49 +1294,105 @@ impl<B: BV> CompiledResidentPath<B> {
         Self {
             clause_id: path.clause_id.clone(),
             signature: path.signature,
+            is_execution_error,
             encoding_mask,
             defs,
             sym_lengths,
+            sym_enums,
+            enum_members_by_name,
+            enum_names_by_member,
             asserts,
             pre: path.path.pre.clone(),
+            mem_reads,
             preorder_guards,
         }
     }
 
-    /// 用具体前态对当前路径求值（零 Z3）：
-    /// - 路径断言有任一求值为 `false`：返回 `Ok(None)`；
+    /// 用模型无关的具体前态对当前路径求值（零 Z3）：
+    /// - 执行错误终态或静态/具体编码或前态不匹配：返回 `Ok(None)`；
     /// - 路径断言全部为 `true` 且所有激活 live 守卫求值为具体布尔：返回 `Ok(Some(DagClassKey))`；
     /// - 遇到不支持表达式或未绑定符号：返回 `Err(ConcreteEvalResult)` 供显式记录。
-    fn evaluate_step(&self, step: &ConcreteStepPreState, xlen: u32) -> Result<Option<DagClassKey>, ConcreteEvalResult> {
+    fn evaluate_step(&self, step: &ConcreteStepInput<'_>) -> Result<Option<DagClassKey>, ConcreteEvalResult> {
+        if self.is_execution_error {
+            return Ok(None);
+        }
         let mut env = HashMap::new();
         if let Some(enc_val) = self.pre.get("$encoding") {
-            bind_encoding_bits(enc_val, step.encoding, step.width, &self.defs, &self.sym_lengths, &mut env);
+            if bind_encoding_bits(enc_val, step.encoding, step.width, &self.defs, &self.sym_lengths, &mut env).is_err()
+            {
+                return Ok(None);
+            }
         }
+
+        // 绑定并校验全部顶层前态寄存器（具体前态冲突直接拒绝）。
         for (name, val) in &self.pre {
             if name == "$encoding" || name == "$instruction" {
                 continue;
             }
-            if let Val::Symbolic(sym) = val {
-                if let Some(concrete) = lookup_prestate_register(name, step, xlen, self.sym_lengths.get(sym).copied()) {
-                    env.insert(*sym, concrete);
+            let Some(observed) = step.registers.get(name) else {
+                continue;
+            };
+            match (val, observed) {
+                (Val::Bits(expected_bv), ConcreteInputVal::Bits { value, .. }) => {
+                    let w = expected_bv.len();
+                    if (expected_bv.lower_u64() & mask_u64(w)) != (*value & mask_u64(w)) {
+                        return Ok(None);
+                    }
                 }
+                (Val::Enum(expected_enum), ConcreteInputVal::EnumName(obs_name)) => {
+                    if let Some(exp_name) = self.enum_names_by_member.get(expected_enum) {
+                        if exp_name != obs_name {
+                            return Ok(None);
+                        }
+                    }
+                }
+                (Val::Symbolic(sym), ConcreteInputVal::Bits { value, width }) => {
+                    if !self.defs.contains_key(sym) {
+                        let w = self.sym_lengths.get(sym).copied().unwrap_or(*width);
+                        env.insert(*sym, bits64(*value & mask_u64(w), w));
+                    }
+                }
+                (Val::Symbolic(sym), ConcreteInputVal::EnumName(obs_name)) => {
+                    if !self.defs.contains_key(sym) {
+                        if let Some(&enum_id) = self.sym_enums.get(sym) {
+                            if let Some(&member) = self.enum_members_by_name.get(&(enum_id, obs_name.clone())) {
+                                env.insert(*sym, Exp::Enum(member));
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
         let mut evaluator = ConcreteEvaluator::new(&self.defs, env);
-        // 单轮轻量等式传播：若 Assert(Eq(Var(s), const)) 中一侧已具体，则绑定未绑定符号。
+
+        // 验证绑定后的完整 `$encoding` 表达式确实等于实际机器码（防止部分绑定漏检固定位）。
+        if let Some(Val::Symbolic(enc_sym)) = self.pre.get("$encoding") {
+            let expected_enc = bits64(u64::from(step.encoding), step.width);
+            match evaluator.eval_sym(*enc_sym) {
+                ConcreteEvalResult::Value(actual_enc) => {
+                    if concrete_eq(&actual_enc, &expected_enc) != Some(true) {
+                        return Ok(None);
+                    }
+                }
+                other => return Err(other),
+            }
+        }
+
+        // 仅对真正无定义且未绑定的声明符号做轻量等式传播（绝不覆盖 `defs` 中已有定义！）。
         for _ in 0..2 {
             let mut progressed = false;
             for assert_exp in &self.asserts {
                 if let Exp::Eq(lhs, rhs) = assert_exp {
                     match (lhs.as_ref(), rhs.as_ref()) {
-                        (Exp::Var(sym), other) if !evaluator.env.contains_key(sym) => {
+                        (Exp::Var(sym), other) if !evaluator.env.contains_key(sym) && !self.defs.contains_key(sym) => {
                             if let ConcreteEvalResult::Value(v) = evaluator.eval_exp(other) {
                                 evaluator.bind(*sym, v);
                                 progressed = true;
                             }
                         }
-                        (other, Exp::Var(sym)) if !evaluator.env.contains_key(sym) => {
+                        (other, Exp::Var(sym)) if !evaluator.env.contains_key(sym) && !self.defs.contains_key(sym) => {
                             if let ConcreteEvalResult::Value(v) = evaluator.eval_exp(other) {
                                 evaluator.bind(*sym, v);
                                 progressed = true;
@@ -1106,6 +1404,35 @@ impl<B: BV> CompiledResidentPath<B> {
             }
             if !progressed {
                 break;
+            }
+        }
+
+        // 绑定已激活访存读取的字节值（小端序）。
+        for (val_sym, addr_exp, guard_exp, bytes) in &self.mem_reads {
+            if evaluator.env.contains_key(val_sym) || self.defs.contains_key(val_sym) {
+                continue;
+            }
+            if evaluator.eval_bool(guard_exp) != Ok(true) {
+                continue;
+            }
+            if let ConcreteEvalResult::Value(addr_val) = evaluator.eval_exp(addr_exp) {
+                if let Some((addr_u128, _)) = exp_to_u128(&addr_val) {
+                    let base = addr_u128 as u64;
+                    let mut read_val = 0u128;
+                    let mut all_present = true;
+                    for b in 0..*bytes {
+                        match step.memory.get(&base.wrapping_add(u64::from(b))) {
+                            Some(&byte) => read_val |= u128::from(byte) << (b * 8),
+                            None => {
+                                all_present = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_present {
+                        evaluator.bind(*val_sym, u128_to_exp(read_val, *bytes * 8));
+                    }
+                }
             }
         }
 
@@ -1150,144 +1477,182 @@ impl<B: BV> CompiledResidentPath<B> {
     }
 }
 
-fn lookup_prestate_register(
-    reg_name: &str,
-    step: &ConcreteStepPreState,
-    xlen: u32,
-    expected_width: Option<u32>,
-) -> Option<Exp<Sym>> {
-    let w = expected_width.unwrap_or(xlen);
-    if reg_name == "PC" || reg_name == "pc" {
-        return Some(bits64(step.pc, w));
-    }
-    if let Some(idx_str) = reg_name.strip_prefix('x') {
-        if let Ok(idx) = idx_str.parse::<usize>() {
-            if idx < 32 {
-                return Some(bits64(step.xregs[idx], w));
-            }
-        }
-    }
-    if let Some(idx_str) = reg_name.strip_prefix('f') {
-        if let Ok(idx) = idx_str.parse::<usize>() {
-            if idx < 32 {
-                return Some(bits64(step.fregs[idx], w));
-            }
-        }
-    }
-    if let Some(&val) = step.csrs.get(reg_name) {
-        return Some(bits64(val, w));
-    }
-    None
-}
-
-/// 离线具体路径评估引擎（共享于全部待打标 ELF）。
+/// 离线具体路径评估引擎（共享于全部待打标 ELF；无歧义唯一接纳，支持流式逐行消费）。
 pub struct OfflineReplayEvaluator<B: BV> {
     paths: Vec<CompiledResidentPath<B>>,
-    xlen: u32,
 }
 
 impl<B: BV> OfflineReplayEvaluator<B> {
-    pub fn new(resident_paths: &[ResidentPath<B>], xlen: u32) -> Self {
-        let paths = resident_paths.iter().map(CompiledResidentPath::from_resident).collect();
-        Self { paths, xlen }
+    pub fn new(resident_paths: &[ResidentPath<B>], shared: Option<&SharedState<B>>) -> Self {
+        let paths = resident_paths.iter().map(|p| CompiledResidentPath::from_resident(p, shared)).collect();
+        Self { paths }
     }
 
-    pub fn evaluate_steps(&self, steps: &[ConcreteStepPreState], diag: &mut ReplayEvalDiagnostics) -> Vec<DagClassKey> {
-        let mut observations = Vec::new();
-        for step in steps {
-            diag.total_steps += 1;
-            let mut any_encoding_match = false;
-            let mut matched = false;
-            for path in &self.paths {
-                if let Some(mask) = path.encoding_mask {
-                    if !mask.matches(step.encoding, step.width) {
-                        continue;
-                    }
-                }
-                any_encoding_match = true;
-                match path.evaluate_step(step, self.xlen) {
-                    Ok(Some(class_key)) => {
-                        observations.push(class_key);
-                        matched = true;
-                        break;
-                    }
-                    Ok(None) => {
-                        diag.assertion_rejected_paths += 1;
-                    }
-                    Err(ConcreteEvalResult::Unsupported(_)) => {
-                        diag.unsupported_expr_events += 1;
-                    }
-                    Err(ConcreteEvalResult::Unbound(_)) => {
-                        diag.unbound_symbol_events += 1;
-                    }
-                    Err(ConcreteEvalResult::Value(_)) => {}
+    /// 评估单步具体输入：检查全部非错误候选路径，仅唯一接纳时返回 `Some(DagClassKey)`，
+    /// 若多条路径同时接纳则显式记录 `ambiguous_steps` 且不随意择一。
+    pub fn evaluate_single_step(
+        &self,
+        step: &ConcreteStepInput<'_>,
+        diag: &mut ReplayEvalDiagnostics,
+    ) -> Option<DagClassKey> {
+        diag.total_steps += 1;
+        let mut any_encoding_match = false;
+        let mut accepted: Vec<DagClassKey> = Vec::new();
+        for path in &self.paths {
+            if path.is_execution_error {
+                continue;
+            }
+            if let Some(mask) = path.encoding_mask {
+                if !mask.matches(step.encoding, step.width) {
+                    continue;
                 }
             }
-            if matched {
-                diag.matched_steps += 1;
-            } else if !any_encoding_match {
-                diag.unmatched_encoding_steps += 1;
+            any_encoding_match = true;
+            match path.evaluate_step(step) {
+                Ok(Some(class_key)) => accepted.push(class_key),
+                Ok(None) => diag.assertion_rejected_paths += 1,
+                Err(ConcreteEvalResult::Unsupported(_)) => diag.unsupported_expr_events += 1,
+                Err(ConcreteEvalResult::Unbound(_)) => diag.unbound_symbol_events += 1,
+                Err(ConcreteEvalResult::Value(_)) => {}
             }
         }
-        observations
+        match accepted.len() {
+            1 => {
+                diag.matched_steps += 1;
+                accepted.into_iter().next()
+            }
+            0 => {
+                if !any_encoding_match {
+                    diag.unmatched_encoding_steps += 1;
+                }
+                None
+            }
+            _ => {
+                diag.ambiguous_steps += 1;
+                None
+            }
+        }
+    }
+
+    /// 流式消费 commitlog 文本并逐行更新滚动状态（零逐拍内存拷贝）。
+    pub fn evaluate_commitlog_stream<R: BufRead>(
+        &self,
+        reader: R,
+        rolling: &mut SpikeRollingState,
+        max_steps: usize,
+        diag: &mut ReplayEvalDiagnostics,
+    ) -> Result<Vec<DagClassKey>, String> {
+        let mut observations = Vec::new();
+        let mut step_count = 0usize;
+        for line_res in reader.lines() {
+            let line = line_res.map_err(|e| format!("读取 Spike commitlog 失败：{e}"))?;
+            if step_count >= max_steps {
+                break;
+            }
+            let Some(parsed) = parse_spike_commit_line(&line) else {
+                continue;
+            };
+            diag.unparsed_spike_commits += parsed.unparsed_commits;
+            let prestate = rolling.prestate_for_line(&parsed);
+            if let Some(obs) = self.evaluate_single_step(&prestate, diag) {
+                observations.push(obs);
+            }
+            rolling.apply_commits(&parsed.commits);
+            step_count += 1;
+        }
+        Ok(observations)
     }
 }
 
-/// 调用 `spike --isa=<isa> --log-commits --log=<tmp_log> <elf>` 抓取 commitlog。
-fn run_spike_commitlog(config: &ReplayDagCovConfig, elf_path: &Path) -> Result<String, String> {
-    let tmp_log = std::env::temp_dir().join(format!(
-        "isla-replay-dag-cov-spike-{}-{}.log",
-        std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
-    ));
+/// 流式调用 `spike --isa=<isa> --log-commits <elf>`，逐行消费 stderr，
+/// 并发排空防管道阻塞，到达 `max_steps` 或超时立即回收子进程并严格核验退出状态。
+fn stream_spike_and_evaluate<B: BV>(
+    config: &ReplayDagCovConfig,
+    elf_path: &Path,
+    evaluator: &OfflineReplayEvaluator<B>,
+    rolling: &mut SpikeRollingState,
+    diag: &mut ReplayEvalDiagnostics,
+) -> Result<Vec<DagClassKey>, String> {
     let mut child = Command::new(&config.spike_bin)
         .arg(format!("--isa={}", config.spike_isa))
         .arg("--log-commits")
-        .arg(format!("--log={}", tmp_log.display()))
         .arg(elf_path)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("启动 Spike ({}) 失败：{e}", config.spike_bin.display()))?;
 
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if started.elapsed() >= config.spike_timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = fs::remove_file(&tmp_log);
-                    return Err(format!("Spike 执行 {} 超时（{:?}）", elf_path.display(), config.spike_timeout));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => {
-                let _ = fs::remove_file(&tmp_log);
-                return Err(format!("等待 Spike 进程失败：{e}"));
+    let stderr = child.stderr.take().ok_or_else(|| "无法接管 Spike stderr 管道".to_owned())?;
+    let (tx, rx) = mpsc::sync_channel::<Result<String, String>>(256);
+    let reader_thread = std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines() {
+            let item = line.map_err(|e| format!("读取 Spike stderr 失败：{e}"));
+            if tx.send(item).is_err() {
+                break;
             }
         }
-    };
+    });
 
-    let content = fs::read_to_string(&tmp_log).unwrap_or_default();
-    let _ = fs::remove_file(&tmp_log);
-    if content.is_empty() && !status.success() {
-        let mut stderr_buf = String::new();
-        if let Some(stderr) = child.stderr {
-            let mut reader = BufReader::new(stderr);
-            let _ = reader.read_line(&mut stderr_buf);
+    let started = Instant::now();
+    let mut observations = Vec::new();
+    let mut step_count = 0usize;
+    let mut stopped_by_limit = false;
+    let mut read_error: Option<String> = None;
+
+    loop {
+        if step_count >= config.max_steps_per_elf {
+            stopped_by_limit = true;
+            let _ = child.kill();
+            break;
         }
-        return Err(format!("Spike 执行 {} 失败（exit={}）：{}", elf_path.display(), status, stderr_buf.trim()));
+        let remaining = config.spike_timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(rx);
+            let _ = reader_thread.join();
+            return Err(format!("Spike 执行 {} 超时（{:?}）", elf_path.display(), config.spike_timeout));
+        }
+        match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            Ok(Ok(line)) => {
+                if let Some(parsed) = parse_spike_commit_line(&line) {
+                    diag.unparsed_spike_commits += parsed.unparsed_commits;
+                    let prestate = rolling.prestate_for_line(&parsed);
+                    if let Some(obs) = evaluator.evaluate_single_step(&prestate, diag) {
+                        observations.push(obs);
+                    }
+                    rolling.apply_commits(&parsed.commits);
+                    step_count += 1;
+                }
+            }
+            Ok(Err(err)) => {
+                read_error = Some(err);
+                let _ = child.kill();
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
-    Ok(content)
+
+    drop(rx);
+    let _ = reader_thread.join();
+    let status = child.wait().map_err(|e| format!("等待 Spike 进程退出失败：{e}"))?;
+    if let Some(err) = read_error {
+        return Err(err);
+    }
+    if !stopped_by_limit && !status.success() {
+        return Err(format!("Spike 执行 {} 异常退出（{status}）", elf_path.display()));
+    }
+    Ok(observations)
 }
 
-/// `isarch replay-dag-cov` 主入口：加载清单 -> 逐 ELF 运行 Spike & 具体求值 -> 写出 JSONL（可选 `--interval` 分桶）。
+/// `isarch replay-dag-cov` 主入口（全程零 Z3）：加载清单 -> 逐 ELF 流式运行 Spike & 具体求值 -> 写出 JSONL（可选 `--interval` 分桶）。
 pub fn run_replay_dag_cov<B: BV>(
     config: &ReplayDagCovConfig,
     resident_paths: &[ResidentPath<B>],
-    _shared: &SharedState<B>,
+    shared: &SharedState<B>,
     xlen: u32,
 ) -> Result<(Vec<OfflineElfTagRecord>, ReplayEvalDiagnostics), String> {
     if let Some(interval) = config.interval_secs {
@@ -1301,7 +1666,7 @@ pub fn run_replay_dag_cov<B: BV>(
 
     let tracker = DagCoverageTracker::from_resident_paths(resident_paths)?;
     let mut tagger = OfflineDagCovTagger::new(tracker);
-    let evaluator = OfflineReplayEvaluator::new(resident_paths, xlen);
+    let evaluator = OfflineReplayEvaluator::new(resident_paths, Some(shared));
     let mut diag = ReplayEvalDiagnostics::default();
     let mut records = Vec::with_capacity(entries.len());
 
@@ -1314,22 +1679,21 @@ pub fn run_replay_dag_cov<B: BV>(
         .map_err(|e| format!("创建输出文件 {} 失败：{e}", config.output_path.display()))?;
 
     for entry in &entries {
-        let initial_mem = match load_elf_initial_memory(&entry.elf) {
-            Ok(mem) => mem,
+        let observations = match load_elf_initial_memory(&entry.elf) {
+            Ok(initial_mem) => {
+                let mut rolling = SpikeRollingState::new(xlen, initial_mem);
+                match stream_spike_and_evaluate(config, &entry.elf, &evaluator, &mut rolling, &mut diag) {
+                    Ok(obs) => obs,
+                    Err(err) => {
+                        diag.spike_failures += 1;
+                        eprintln!("警告：Spike 重放失败（{}）：{err}", entry.elf.display());
+                        Vec::new()
+                    }
+                }
+            }
             Err(err) => {
                 diag.spike_failures += 1;
-                eprintln!("警告：跳过 ELF {}（{err}）", entry.elf.display());
-                BTreeMap::new()
-            }
-        };
-        let observations = match run_spike_commitlog(config, &entry.elf) {
-            Ok(log_text) => {
-                let steps = build_step_prestates(&log_text, initial_mem, config.max_steps_per_elf);
-                evaluator.evaluate_steps(&steps, &mut diag)
-            }
-            Err(err) => {
-                diag.spike_failures += 1;
-                eprintln!("警告：Spike 重放失败（{}）：{err}", entry.elf.display());
+                eprintln!("警告：跳过无效 ELF {}（{err}）", entry.elf.display());
                 Vec::new()
             }
         };
@@ -1364,96 +1728,206 @@ pub fn run_replay_dag_cov<B: BV>(
 mod tests {
     use super::*;
     use isla_lib::bitvector::b64::B64;
-    use isla_lib::smt::smtlib::{FPUnary, Ty};
+    use isla_lib::smt::smtlib::FPUnary;
 
     #[test]
-    fn spike_commitlog_parser_extracts_gpr_csr_mem_and_rolling_prestates() {
+    fn spike_commitlog_parser_supports_contiguous_and_space_padded_registers_and_diagnoses_unparsed() {
         let log = "\
-core   0: 3 0x0000000080000000 (0x00500093) x1  0x0000000000000005
+core   0: 3 0x0000000080000000 (0x00500093) x 1 0x0000000000000005
 core   0: 3 0x0000000080000004 (0x00108133) x2  0x000000000000000a
 core   0: 3 0x0000000080000008 (0x00202023) mem 0x0000000080001000 0x0000000a
-core   0: 3 0x000000008000000c (0x30001073) c768_mstatus 0x0000000a00000000
-core   0: 3 0x0000000080000010 (0x0001) x0 0xdeadbeef
+core   0: 3 0x000000008000000c (0x30001073) c768_mstatus 0x0000000a00000000 f 3 0x00000000000000ff
+core   0: 3 0x0000000080000010 (0x0001) x0 0xdeadbeef unknown_tok
 core   0: exception trap_illegal_instruction, epc 0x0000000080000012
 ";
-        let steps = build_step_prestates(log, BTreeMap::new(), 100);
-        assert_eq!(steps.len(), 5);
-
-        // Step 0: before x1=5 commit, x1 == 0.
-        assert_eq!(steps[0].pc, 0x8000_0000);
-        assert_eq!(steps[0].privilege, 3);
-        assert_eq!(steps[0].encoding, 0x0050_0093);
-        assert_eq!(steps[0].width, 32);
-        assert_eq!(steps[0].xregs[1], 0);
-
-        // Step 1: sees x1 == 5 from step 0.
-        assert_eq!(steps[1].xregs[1], 5);
-        assert_eq!(steps[1].xregs[2], 0);
-
-        // Step 2: sees x2 == 10.
-        assert_eq!(steps[2].xregs[2], 10);
-
-        // Step 3: sees little-endian mem write 0x0000000a at 0x80001000.
-        assert_eq!(steps[3].memory.get(&0x8000_1000), Some(&0x0a));
-        assert_eq!(steps[3].memory.get(&0x8000_1001), Some(&0x00));
-
-        // Step 4: compressed 16-bit encoding, sees mstatus CSR, and x0 stays 0.
-        assert_eq!(steps[4].width, 16);
-        assert_eq!(steps[4].encoding, 0x0001);
-        assert_eq!(steps[4].csrs.get("mstatus"), Some(&0x0000_000a_0000_0000));
-        assert_eq!(steps[4].xregs[0], 0);
-    }
-
-    #[test]
-    fn static_encoding_mask_extracts_mixed_bits_and_matches_concrete_instructions() {
-        let mut sym_lengths = HashMap::new();
-        let rd = Sym::from_u32(1);
-        let imm = Sym::from_u32(2);
-        sym_lengths.insert(rd, 5);
-        sym_lengths.insert(imm, 12);
-        // ADDI-like: [imm:12][rs1=0:5][funct3=0:3][rd:5][opcode=0x13:7]
-        let val: Val<B64> = Val::MixedBits(vec![
-            BitsSegment::Symbolic(imm),
-            BitsSegment::Concrete(B64::new(0, 5)),
-            BitsSegment::Concrete(B64::new(0, 3)),
-            BitsSegment::Symbolic(rd),
-            BitsSegment::Concrete(B64::new(0x13, 7)),
-        ]);
-        let mask = extract_static_encoding_mask(&val, &HashMap::new(), &sym_lengths).unwrap();
-        assert_eq!(mask.width, 32);
-        assert_eq!(mask.fixed_mask, (0b11111u32 << 15) | (0b111u32 << 12) | 0x7fu32);
-        assert_eq!(mask.fixed_value, 0x13u32);
-        assert!(mask.matches(0x0050_0093, 32)); // addi x1, x0, 5
-        assert!(!mask.matches(0x0050_0093, 16)); // wrong width
-        assert!(!mask.matches(0x0010_8133, 32)); // add (opcode 0x33)
-    }
-
-    #[test]
-    fn concrete_evaluator_folds_bitvectors_and_explicitly_reports_unsupported_and_unbound() {
-        let s_in = Sym::from_u32(1);
-        let s_def = Sym::from_u32(2);
-        let s_missing = Sym::from_u32(99);
-        let mut defs = HashMap::new();
-        // s_def = (bvadd s_in #x0000000000000003) == #x0000000000000008
-        defs.insert(
-            s_def,
-            Exp::Eq(Box::new(Exp::Bvadd(Box::new(Exp::Var(s_in)), Box::new(bits64(3, 64)))), Box::new(bits64(8, 64))),
+        let mut rolling = SpikeRollingState::new(64, BTreeMap::new());
+        let mut lines = Vec::new();
+        for l in log.lines() {
+            if let Some(parsed) = parse_spike_commit_line(l) {
+                let pre = rolling.prestate_for_line(&parsed);
+                lines.push((parsed.clone(), pre.registers));
+                rolling.apply_commits(&parsed.commits);
+            }
+        }
+        assert_eq!(lines.len(), 5);
+        // Step 0: before x 1 = 5 commit, x1 == 0.
+        assert_eq!(lines[0].1.get("x1"), Some(&ConcreteInputVal::Bits { value: 0, width: 64 }));
+        // Step 1: space-padded `x 1 0x5` was applied -> x1 == 5!
+        assert_eq!(lines[1].1.get("x1"), Some(&ConcreteInputVal::Bits { value: 5, width: 64 }));
+        assert_eq!(lines[1].1.get("x2"), Some(&ConcreteInputVal::Bits { value: 0, width: 64 }));
+        // Step 2: x2 == 10.
+        assert_eq!(lines[2].1.get("x2"), Some(&ConcreteInputVal::Bits { value: 10, width: 64 }));
+        // Step 4: sees f 3 = 0xff, mstatus, x0 remains 0, and unparsed token is diagnosed.
+        assert_eq!(lines[4].1.get("f3"), Some(&ConcreteInputVal::Bits { value: 0xff, width: 64 }));
+        assert_eq!(
+            lines[4].1.get("mstatus"),
+            Some(&ConcreteInputVal::Bits { value: 0x0000_000a_0000_0000, width: 64 })
         );
+        assert_eq!(lines[4].1.get("x0"), Some(&ConcreteInputVal::Bits { value: 0, width: 64 }));
+        assert_eq!(lines[4].0.unparsed_commits, 1);
+        assert_eq!(rolling.memory.get(&0x8000_1000), Some(&0x0a));
+    }
+
+    #[test]
+    fn static_encoding_mask_preserves_opcode_across_symbolic_concat_and_32bit_segments() {
+        // 1. Symbolic Concat encoding for ADD (opcode 0x33, funct7=0, funct3=0) must NOT match ADDI (0x00500093)!
+        let rs2 = Sym::from_u32(1);
+        let rs1 = Sym::from_u32(2);
+        let rd = Sym::from_u32(3);
+        let enc_sym = Sym::from_u32(4);
+        let mut sym_lengths = HashMap::from([(rs2, 5u32), (rs1, 5), (rd, 5), (enc_sym, 32)]);
+        let mut defs = HashMap::new();
+        // Concat(0:7, Concat(rs2:5, Concat(rs1:5, Concat(0:3, Concat(rd:5, 0x33:7)))))
+        let add_enc = Exp::Concat(
+            Box::new(bits64(0, 7)),
+            Box::new(Exp::Concat(
+                Box::new(Exp::Var(rs2)),
+                Box::new(Exp::Concat(
+                    Box::new(Exp::Var(rs1)),
+                    Box::new(Exp::Concat(
+                        Box::new(bits64(0, 3)),
+                        Box::new(Exp::Concat(Box::new(Exp::Var(rd)), Box::new(bits64(0x33, 7)))),
+                    )),
+                )),
+            )),
+        );
+        defs.insert(enc_sym, add_enc);
+        let mask = extract_static_encoding_mask::<B64>(&Val::Symbolic(enc_sym), &defs, &sym_lengths).unwrap();
+        assert_eq!(mask.width, 32);
+        assert_eq!(mask.fixed_mask, 0xfe00_707f);
+        assert_eq!(mask.fixed_value, 0x0000_0033);
+        assert!(mask.matches(0x0010_8133, 32)); // add x2, x1, x1
+        assert!(!mask.matches(0x0050_0093, 32)); // addi x1, x0, 5 MUST NOT match ADD!
+
+        // 2. Single 32-bit MixedBits concrete segment & ZeroExtend(0, 32-bit) must never panic on shift!
+        let full_32: Val<B64> = Val::MixedBits(vec![BitsSegment::Concrete(B64::new(0x0000_0013, 32))]);
+        let m32 = extract_static_encoding_mask(&full_32, &defs, &sym_lengths).unwrap();
+        assert_eq!(m32.fixed_mask, u32::MAX);
+        assert_eq!(m32.fixed_value, 0x0000_0013);
+
+        let zext_sym = Sym::from_u32(10);
+        sym_lengths.insert(zext_sym, 32);
+        defs.insert(zext_sym, Exp::ZeroExtend(0, Box::new(bits64(0x0000_0013, 32))));
+        let mz = extract_static_encoding_mask::<B64>(&Val::Symbolic(zext_sym), &defs, &sym_lengths).unwrap();
+        assert_eq!(mz.fixed_mask, u32::MAX);
+        assert_eq!(mz.fixed_value, 0x0000_0013);
+    }
+
+    #[test]
+    fn concrete_evaluator_rejects_def_conflict_handles_deep_chain_and_reports_unsupported() {
+        // 1. Deep 5000-node acyclic DefineConst chain must evaluate iteratively without stack overflow!
+        let mut defs = HashMap::new();
+        let base = Sym::from_u32(0);
+        for i in 1..=5000u32 {
+            defs.insert(
+                Sym::from_u32(i),
+                Exp::Bvadd(Box::new(Exp::Var(Sym::from_u32(i - 1))), Box::new(bits64(1, 64))),
+            );
+        }
         let mut env = HashMap::new();
-        env.insert(s_in, bits64(5, 64));
+        env.insert(base, bits64(10, 64));
         let mut eval = ConcreteEvaluator::new(&defs, env);
+        assert_eq!(eval.eval_sym(Sym::from_u32(5000)), ConcreteEvalResult::Value(bits64(5010, 64)));
 
-        assert_eq!(eval.eval_bool(&Exp::Var(s_def)), Ok(true));
-
-        // Unbound symbol is explicitly reported, not silently false.
+        // 2. Unbound & Unsupported explicitly reported.
+        let s_missing = Sym::from_u32(99_999);
         assert_eq!(eval.eval_bool(&Exp::Var(s_missing)), Err(ConcreteEvalResult::Unbound(s_missing)));
-
-        // Unsupported FP / uninterpreted App explicitly reported.
-        let fp_exp = Exp::FPUnary(FPUnary::IsNaN, Box::new(Exp::Var(s_in)));
+        let fp_exp = Exp::FPUnary(FPUnary::IsNaN, Box::new(Exp::Var(base)));
         assert_eq!(eval.eval_bool(&fp_exp), Err(ConcreteEvalResult::Unsupported("floating_point_op")));
-
-        let app_exp = Exp::App(Sym::from_u32(5), vec![Exp::Var(s_in)]);
+        let app_exp = Exp::App(Sym::from_u32(5), vec![Exp::Var(base)]);
         assert_eq!(eval.eval_bool(&app_exp), Err(ConcreteEvalResult::Unsupported("uninterpreted_app")));
-        let _ = Ty::Bool;
+    }
+
+    #[test]
+    fn path_evaluator_rejects_def_conflict_concrete_prestate_mismatch_execution_error_and_ambiguity() {
+        // Counterexample from Astra P1 #2: x = 1, DefineConst(y, x + 1), Assert(y == 3) MUST be rejected!
+        let x = Sym::from_u32(1);
+        let y = Sym::from_u32(2);
+        let defs = HashMap::from([(y, Exp::Bvadd(Box::new(Exp::Var(x)), Box::new(bits64(1, 64))))]);
+        let compiled_conflict = CompiledResidentPath::<B64> {
+            clause_id: "CONFLICT".into(),
+            signature: 1,
+            is_execution_error: false,
+            encoding_mask: Some(StaticEncodingMask { width: 32, fixed_mask: 0x7f, fixed_value: 0x13 }),
+            defs,
+            sym_lengths: HashMap::from([(x, 64), (y, 64)]),
+            sym_enums: HashMap::new(),
+            enum_members_by_name: HashMap::new(),
+            enum_names_by_member: HashMap::new(),
+            asserts: vec![Exp::Eq(Box::new(Exp::Var(y)), Box::new(bits64(3, 64)))],
+            pre: BTreeMap::from([("x1".into(), Val::Symbolic(x))]),
+            mem_reads: Vec::new(),
+            preorder_guards: Vec::new(),
+        };
+        let empty_mem = BTreeMap::new();
+        let step = ConcreteStepInput {
+            encoding: 0x0050_0093,
+            width: 32,
+            registers: BTreeMap::from([("x1".into(), ConcreteInputVal::Bits { value: 1, width: 64 })]),
+            memory: &empty_mem,
+        };
+        assert_eq!(compiled_conflict.evaluate_step(&step), Ok(None));
+
+        // Counterexample from Astra P1 #4: concrete prestate x1=5 vs observed x1=7 MUST be rejected!
+        let compiled_concrete_pre = CompiledResidentPath::<B64> {
+            clause_id: "CONC_PRE".into(),
+            signature: 2,
+            is_execution_error: false,
+            encoding_mask: Some(StaticEncodingMask { width: 32, fixed_mask: 0x7f, fixed_value: 0x13 }),
+            defs: HashMap::new(),
+            sym_lengths: HashMap::new(),
+            sym_enums: HashMap::new(),
+            enum_members_by_name: HashMap::new(),
+            enum_names_by_member: HashMap::new(),
+            asserts: Vec::new(),
+            pre: BTreeMap::from([("x1".into(), Val::Bits(B64::new(5, 64)))]),
+            mem_reads: Vec::new(),
+            preorder_guards: Vec::new(),
+        };
+        let step_mismatch = ConcreteStepInput {
+            encoding: 0x0050_0093,
+            width: 32,
+            registers: BTreeMap::from([("x1".into(), ConcreteInputVal::Bits { value: 7, width: 64 })]),
+            memory: &empty_mem,
+        };
+        assert_eq!(compiled_concrete_pre.evaluate_step(&step_mismatch), Ok(None));
+
+        // Counterexample from Astra P1 #5: ExecutionError excluded, and ambiguous 2-path match rejected & diagnosed!
+        let p_err = CompiledResidentPath::<B64> { is_execution_error: true, ..compiled_concrete_pre };
+        let p_ok1 = CompiledResidentPath::<B64> {
+            clause_id: "OK1".into(),
+            signature: 10,
+            is_execution_error: false,
+            encoding_mask: Some(StaticEncodingMask { width: 32, fixed_mask: 0x7f, fixed_value: 0x13 }),
+            defs: HashMap::new(),
+            sym_lengths: HashMap::new(),
+            sym_enums: HashMap::new(),
+            enum_members_by_name: HashMap::new(),
+            enum_names_by_member: HashMap::new(),
+            asserts: Vec::new(),
+            pre: BTreeMap::new(),
+            mem_reads: Vec::new(),
+            preorder_guards: Vec::new(),
+        };
+        let p_ok2 = CompiledResidentPath::<B64> {
+            clause_id: "OK2".into(),
+            signature: 11,
+            is_execution_error: false,
+            encoding_mask: Some(StaticEncodingMask { width: 32, fixed_mask: 0x7f, fixed_value: 0x13 }),
+            defs: HashMap::new(),
+            sym_lengths: HashMap::new(),
+            sym_enums: HashMap::new(),
+            enum_members_by_name: HashMap::new(),
+            enum_names_by_member: HashMap::new(),
+            asserts: Vec::new(),
+            pre: BTreeMap::new(),
+            mem_reads: Vec::new(),
+            preorder_guards: Vec::new(),
+        };
+        let eval_ambig = OfflineReplayEvaluator { paths: vec![p_err, p_ok1, p_ok2] };
+        let mut diag = ReplayEvalDiagnostics::default();
+        assert_eq!(eval_ambig.evaluate_single_step(&step_mismatch, &mut diag), None);
+        assert_eq!(diag.ambiguous_steps, 1);
+        assert_eq!(diag.matched_steps, 0);
     }
 }

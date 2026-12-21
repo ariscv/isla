@@ -419,13 +419,15 @@ fn online_timer_sampler_writes_t0_ticks_while_main_blocked_and_recovers_on_finis
     ));
     let samples = Arc::new(AtomicU64::new(0));
 
-    // interval == 0 必须拒绝。
+    // interval == 0 与极大溢出间隔（u64::MAX 秒）均必须拒绝。
     let bad_path = temp_test_file("zero-interval");
-    let bad = DagCovTimeseriesSampler::start(bad_path.clone(), Duration::ZERO, {
-        let tracker = Arc::clone(&tracker);
-        move || DagCovLiveSnapshot { report: tracker.lock().unwrap().report(), samples: 0, core_hours: 0.0 }
-    });
-    assert!(bad.is_err());
+    for bad_dur in [Duration::ZERO, Duration::from_secs(u64::MAX)] {
+        let bad = DagCovTimeseriesSampler::start(bad_path.clone(), bad_dur, {
+            let tracker = Arc::clone(&tracker);
+            move || DagCovLiveSnapshot { report: tracker.lock().unwrap().report(), samples: 0, core_hours: 0.0 }
+        });
+        assert!(bad.is_err(), "非法间隔 {bad_dur:?} 必须拒绝");
+    }
     let _ = std::fs::remove_dir_all(bad_path.parent().unwrap());
 
     // 正常启动：50ms 周期，记录每次回调 (Instant, samples) 并通过 Condvar 同步确认定频节拍与更新快照均已采集。
@@ -774,6 +776,12 @@ fn offline_optional_interval_time_bucketing_discriminates_out_of_order_and_bound
         bad_rec.ts = Some(bad_ts);
         assert!(aggregate_replay_timeseries(&[bad_rec], 10.0).is_err(), "非法时间戳 ts={bad_ts:?} 必须被时间分桶拒绝");
     }
+
+    // 极大时间戳/溢出分桶拒绝（防止 OOM 或无穷大 elapsed_sec）。
+    let mut huge_rec = r_early.clone();
+    huge_rec.ts = Some(1e308);
+    assert!(aggregate_replay_timeseries(&[huge_rec.clone()], 1e308).is_err());
+    assert!(aggregate_replay_timeseries(&[huge_rec], 1.0).is_err());
 
     // 乱序双记录验证精确结果 2、4。
     let buckets = aggregate_replay_timeseries(&[r_late.clone(), r_early.clone()], 10.0).unwrap();

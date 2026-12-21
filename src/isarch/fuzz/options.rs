@@ -495,6 +495,9 @@ impl Options {
                     if secs == 0 {
                         return Err("--fuzz-dag-cov-interval 必须大于 0".into());
                     }
+                    if std::time::Instant::now().checked_add(std::time::Duration::from_secs(secs)).is_none() {
+                        return Err(format!("--fuzz-dag-cov-interval 过大（{secs} 秒），超出系统时钟范围"));
+                    }
                     secs
                 }
             },
