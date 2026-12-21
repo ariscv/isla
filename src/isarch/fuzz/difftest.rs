@@ -28,19 +28,31 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(super) static SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[derive(Clone, Debug)]
 pub struct Selection {
-    pub platform: Arc<Platform>,
-    pub workers: usize,
+    pub(super) platform: Arc<Platform>,
+    pub(super) workers: usize,
 }
 
 impl Selection {
+    /// 受校验构造入口：禁止外部绕过校验直接构造 `workers = 0`。
+    pub fn new(platform: Arc<Platform>, workers: usize) -> Result<Self, String> {
+        if workers == 0 {
+            return Err("差分执行并发数 workers 必须大于零".into());
+        }
+        Ok(Self { platform, workers })
+    }
+
+    pub fn platform(&self) -> &Arc<Platform> {
+        &self.platform
+    }
+
+    pub fn workers(&self) -> usize {
+        self.workers
+    }
+
     pub(super) fn manifest(&self) -> serde_json::Value {
         let mut manifest = self.platform.manifest().clone();
         manifest["workers"] = json!(self.workers);
         manifest
-    }
-
-    pub(super) fn workers(&self) -> usize {
-        self.workers
     }
 
     pub(super) fn supported_feedback(&self) -> Vec<&'static str> {

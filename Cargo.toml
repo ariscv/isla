@@ -81,11 +81,6 @@ name = "isarch"
 path = "src/isarch_main.rs"
 doc = false
 
-[[bin]]
-name = "fuzz-behavioral"
-path = "test/fuzz/driver.rs"
-doc = false
-
 [[test]]
 name = "smt_contract"
 path = "test/smt/contract.rs"

@@ -46,7 +46,7 @@ impl FeedbackRecord {
 }
 
 #[derive(Default)]
-pub struct PointTable {
+pub(super) struct PointTable {
     ids: HashMap<Arc<str>, u32>,
     names: Vec<Arc<str>>,
     // 首次非空观测从 0 起连续分配编号，此后基线不随字典增长。
@@ -62,7 +62,7 @@ impl PointTable {
         id
     }
 
-    pub fn load(source: &Path) -> Self {
+    pub(super) fn load(source: &Path) -> Self {
         let mut table = Self::default();
         for (id, name) in read_lines::<(u32, String)>(&source.join(DICTIONARY)) {
             assert_eq!(table.insert(&name), id, "覆盖点字典编号不连续");
@@ -70,7 +70,7 @@ impl PointTable {
         table
     }
 
-    pub fn encode(&mut self, record: &mut FeedbackRecord, points: &BTreeMap<String, u64>) -> Vec<u8> {
+    pub(super) fn encode(&mut self, record: &mut FeedbackRecord, points: &BTreeMap<String, u64>) -> Vec<u8> {
         let mut entries = Vec::new();
         let mut seen = vec![false; self.baseline.len()];
         let mut changes = Vec::new();
@@ -102,7 +102,7 @@ impl PointTable {
         entries
     }
 
-    pub fn decode(&mut self, record: &mut FeedbackRecord) -> Option<BTreeMap<String, u64>> {
+    pub(super) fn decode(&mut self, record: &mut FeedbackRecord) -> Option<BTreeMap<String, u64>> {
         if record.point_baseline.is_empty() && record.point_set.is_none() {
             assert!(record.point_drop.is_empty(), "覆盖点删除缺少差分");
             return record.points.take();
@@ -139,7 +139,7 @@ impl PointTable {
     }
 }
 
-pub struct Journal {
+pub(super) struct Journal {
     pub(super) streams: BTreeMap<&'static str, JsonLines>,
     pub(super) table: PointTable,
     file: JsonLines,
@@ -150,7 +150,7 @@ pub struct Journal {
 }
 
 impl Journal {
-    pub fn open(output: &Path, resume: bool) -> Self {
+    pub(super) fn open(output: &Path, resume: bool) -> Self {
         Self {
             streams: STREAMS
                 .iter()
@@ -180,7 +180,7 @@ impl Journal {
         self.file.record(&record);
     }
 
-    pub fn checkpoint(&mut self, output: &Path) {
+    pub(super) fn checkpoint(&mut self, output: &Path) {
         self.file.flush();
         for stream in self.streams.values_mut() {
             stream.flush();
@@ -206,7 +206,7 @@ impl Journal {
         self.file.sync();
     }
 
-    pub fn commit(
+    pub(super) fn commit(
         &mut self,
         mut record: FeedbackRecord,
         points: Option<&BTreeMap<String, u64>>,
@@ -247,7 +247,7 @@ impl Journal {
         }
     }
 
-    pub fn sync(&mut self) {
+    pub(super) fn sync(&mut self) {
         self.publish(|file, pending| {
             file.record_batch(pending);
             file.sync();
@@ -387,7 +387,7 @@ fn initial_streams(
     files
 }
 
-pub fn recover_history(source: &Path) {
+pub(in crate::isarch::fuzz) fn recover_history(source: &Path) {
     let journal = source.join(JOURNAL);
     let dictionary = source.join(DICTIONARY);
     if !journal.try_exists().unwrap() {

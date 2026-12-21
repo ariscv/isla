@@ -129,13 +129,13 @@ impl DifftestResults {
 }
 
 mod journal;
-pub use journal::{recover_history, Journal, PointTable};
-use journal::JOURNAL;
+pub(in crate::isarch::fuzz) use journal::recover_history;
+use journal::{Journal, PointTable, JOURNAL};
 
 #[derive(Default, Deserialize, Serialize)]
-pub struct FeedbackRecord {
+struct FeedbackRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sample_id: Option<u64>,
+    sample_id: Option<u64>,
     // 已接纳窗口再次执行时的增量，首次接纳的信用随语料接纳记录持久化。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chain_gain: Option<(u64, usize)>,
@@ -143,22 +143,22 @@ pub struct FeedbackRecord {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     rows: BTreeMap<String, (u64, String)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub stream_ends: BTreeMap<String, u64>,
+    stream_ends: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rows_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub point_baseline: Vec<(u32, u64)>,
+    point_baseline: Vec<(u32, u64)>,
     // Some([]) 表示确实有覆盖观测且没有新增或变更，None 表示没有观测或本条建立基线。
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub point_set: Option<Vec<(u32, u64)>>,
+    point_set: Option<Vec<(u32, u64)>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub point_drop: Vec<u32>,
+    point_drop: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<Feature>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     data_obs: Option<DataObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub points: Option<BTreeMap<String, u64>>,
+    points: Option<BTreeMap<String, u64>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     perf: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]

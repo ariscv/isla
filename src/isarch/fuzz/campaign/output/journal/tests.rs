@@ -78,9 +78,18 @@ fn snapshot(root: &Path) -> BTreeMap<&'static str, Vec<u8>> {
         .collect()
 }
 
-fn reject_unchanged(root: &Path) {
+fn reject_unchanged(root: &Path, expected_diag: &str) {
     let before = snapshot(root);
-    assert!(std::panic::catch_unwind(|| recover_history(root)).is_err());
+    let err = std::panic::catch_unwind(|| recover_history(root)).expect_err("损坏日志必须被明确完整性错误拒绝");
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.contains(expected_diag),
+        "完整性拒绝必须命中精确诊断 {expected_diag:?}，实际 panic: {msg:?}"
+    );
     assert_eq!(snapshot(root), before);
 }
 
@@ -121,26 +130,26 @@ fn compact_journal_checkpoint_and_metadata_damage_is_read_only() {
     recover_history(&root);
     let path = root.join(JOURNAL);
     let original = fs::read_to_string(&path).unwrap();
-    for (from, to) in [
-        (r#""findings.jsonl":8"#, r#""findings.jsonl":6"#),
-        (r#""findings.jsonl":8"#, r#""findings.jsonl":4"#),
-        (r#""point_set":[[0,2],[2,1]]"#, r#""point_set":[[0,9],[2,1]]"#),
-        (r#""sample_id":2"#, r#""sample_id":9"#),
-        (r#""point_baseline":[[0,1]"#, r#""point_baseline":[[0,7]"#),
-        (r#""point_drop":[1]"#, r#""point_drop":[0]"#),
-        (r#""cycles":5"#, r#""cycles":9"#),
-        ("cause:2", "cause:7"),
-        (r#""index":3"#, r#""index":7"#),
+    for (from, to, expected_diag) in [
+        (r#""findings.jsonl":8"#, r#""findings.jsonl":6"#, "findings.jsonl 提交位置不在行尾"),
+        (r#""findings.jsonl":8"#, r#""findings.jsonl":4"#, "提交 None 输出或元数据与日志不符"),
+        (r#""point_set":[[0,2],[2,1]]"#, r#""point_set":[[0,9],[2,1]]"#, "提交 Some(2) 输出或元数据与日志不符"),
+        (r#""sample_id":2"#, r#""sample_id":9"#, "提交 Some(9) 输出或元数据与日志不符"),
+        (r#""point_baseline":[[0,1]"#, r#""point_baseline":[[0,7]"#, "提交 Some(1) 输出或元数据与日志不符"),
+        (r#""point_drop":[1]"#, r#""point_drop":[0]"#, "提交 Some(2) 输出或元数据与日志不符"),
+        (r#""cycles":5"#, r#""cycles":9"#, "提交 Some(3) 输出或元数据与日志不符"),
+        ("cause:2", "cause:7", "提交 Some(3) 输出或元数据与日志不符"),
+        (r#""index":3"#, r#""index":7"#, "提交 Some(3) 输出或元数据与日志不符"),
     ] {
         assert_eq!(original.matches(from).count(), 1);
         let damaged = original.replace(from, to);
         assert_eq!(damaged.len(), original.len());
         fs::write(&path, format!("{damaged}{{")).unwrap();
-        reject_unchanged(&root);
+        reject_unchanged(&root, expected_diag);
     }
     fs::write(&path, original).unwrap();
     fs::write(root.join("findings.jsonl"), b"[9]\n[2]\n").unwrap();
-    reject_unchanged(&root);
+    reject_unchanged(&root, "提交 None 输出或元数据与日志不符");
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -157,7 +166,7 @@ fn compact_journal_validates_before_repair_and_discards_arbitrary_tail() {
         let data = &expected[name];
         fs::write(&path, [&data[..data.len() - 1], b" "].concat()).unwrap();
         fs::OpenOptions::new().append(true).open(root.join("corpus.jsonl")).unwrap().write_all(b"{").unwrap();
-        reject_unchanged(&root);
+        reject_unchanged(&root, &format!("{name} 提交位置不在行尾"));
         fs::write(path, data).unwrap();
     }
     for name in [LEDGER, DICTIONARY, JOURNAL] {

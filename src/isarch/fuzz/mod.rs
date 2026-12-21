@@ -1,16 +1,16 @@
 //! 常驻 fuzz 骨架：一次探索、corpus 认证、确定性批次与 v1 输出。
-pub mod balance;
+mod balance;
 mod campaign;
 mod classifier;
 mod corpus;
 mod dag;
-pub mod data_diversity;
+mod data_diversity;
 mod difftest;
 #[cfg(feature = "fuzz-divefuzz")]
 pub(crate) mod divefuzz;
 #[cfg(feature = "fuzz-drvfuzz")]
 pub(crate) mod drvfuzz;
-pub mod feedback;
+mod feedback;
 mod generation;
 #[cfg(feature = "fuzz-ablation")]
 pub mod generic_mut;
@@ -20,11 +20,11 @@ pub(crate) mod mab;
 mod mutator;
 mod options;
 mod oracle;
-pub mod path_jump;
+mod path_jump;
 pub mod platform;
 #[cfg(feature = "fuzz-prelude")]
 pub mod prelude;
-pub mod prior;
+mod prior;
 mod replay;
 mod report;
 #[cfg(feature = "fuzz-shadow")]
@@ -126,18 +126,13 @@ mod shadow {
 pub mod testcase;
 mod traits;
 
-pub use campaign::{
-    compute_vector_feedback_score, recover_history, FeedbackRecord, FeedbackScheduler, Journal, PointTable,
-    RoundProgress, StopProgress, COMBINED_FEEDBACK_MULT_MAX, COMBINED_FEEDBACK_MULT_MIN, MIN_PROBE_COUNT,
-};
-pub use classifier::order_lazy_seed_paths_in_scope;
-pub use corpus::{input_key_on_path, ClassIdentity, Directory};
-pub use data_diversity::{DataDiversityTracker, DataObservation};
+pub use corpus::ClassIdentity;
+pub use difftest::Selection;
 #[cfg(feature = "fuzz-divefuzz")]
 pub use divefuzz::DiveFuzzMode;
 #[cfg(feature = "fuzz-drvfuzz")]
 pub use drvfuzz::DrvFuzzMode;
-pub use feedback::{FeedbackMode, FeedbackSelection, UarchSubspace, CORE_SUBSPACE_COUNT};
+pub use feedback::{FeedbackMode, FeedbackSelection};
 use isla_lib::executor::samples::{Sample, SampleChecker};
 #[cfg(feature = "fuzz-mab")]
 pub use mab::MabMode;
@@ -146,8 +141,7 @@ pub use options::{AblationOptions, ShadowMode};
 pub use options::{KnownBugPolicy, Mode, Options, TargetScope};
 pub use oracle::ThreeWayOracle;
 pub use path_jump::PathJumpMode;
-pub use prior::{PriorTableMode, SemanticPriorClass, SemanticPriorTracker};
-pub use report::{next_sample_id, recorded_max_sample_id};
+pub use prior::PriorTableMode;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use sha2::{Digest, Sha256};

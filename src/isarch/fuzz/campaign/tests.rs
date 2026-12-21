@@ -4805,7 +4805,8 @@ sys.exit(7)
 
 #[test]
 fn unscheduled_class_decay_is_one_and_scheduled_stagnant_decays() {
-    use crate::isarch::fuzz::{FeedbackMode, UarchSubspace};
+    use super::super::feedback::UarchSubspace;
+    use crate::isarch::fuzz::FeedbackMode;
     let c0 = ClassIdentity {
         scenario_config_id: "s".into(),
         clause_id: "zLOAD".into(),
@@ -5276,4 +5277,125 @@ fn target_scope_separates_payload_from_full_auxiliary_context_pool() {
     let lazy_seeds = order_lazy_seed_paths_in_scope(&paths, None, &scope);
     assert_eq!(lazy_seeds, vec![1, 4, 5]);
     assert!(lazy_seeds.iter().all(|&idx| scope.matches_clause(&paths[idx].clause_id)));
+}
+
+#[test]
+fn round_progress_stop_progress_and_replay_scheduler_exact_boundaries() {
+    // 1. RoundProgress: 非活跃且无在途的类绝不阻塞轮次推进。
+    let mut rp = RoundProgress::new(3);
+    rp.active[2] = false;
+    rp.in_flight[2] = 0;
+    rp.complete(0);
+    assert_eq!(rp.completed, 0);
+    rp.complete(1);
+    assert_eq!(rp.completed, 1);
+    assert_eq!(rp.served, vec![false, false, false]);
+
+    // 2. StopProgress: 精确覆盖阈值前一刻、等于阈值、进度重置后。
+    let t0 = Instant::now();
+    let mut sp = StopProgress::new(t0);
+    for _ in 0..1023 {
+        sp.invalid_attempt();
+    }
+    assert_eq!(sp.reason(None, None, None, None, 0, t0), None, "1023 次连续无效不应提前熔断");
+    sp.invalid_attempt();
+    assert_eq!(sp.reason(None, None, None, None, 0, t0), Some("consecutive-invalid-attempts"));
+    // 任意有效记录清零连续无效计数
+    sp.record(false, false, t0);
+    assert_eq!(sp.consecutive_invalid, 0);
+    assert_eq!(sp.stalled, 1);
+    assert_eq!(sp.reason(None, None, Some(3), None, 0, t0), None);
+    sp.record(false, false, t0);
+    assert_eq!(sp.stalled, 2);
+    assert_eq!(sp.reason(None, None, Some(3), None, 0, t0), None, "stall=2 < 3 不得提前停机");
+    sp.record(false, false, t0);
+    assert_eq!(sp.stalled, 3);
+    assert_eq!(sp.reason(None, None, Some(3), None, 0, t0), Some("stall-samples"));
+    // 新覆盖进展清零 stall 并刷新 last_progress
+    let t1 = t0 + Duration::from_secs(5);
+    sp.record(true, false, t1);
+    assert_eq!(sp.stalled, 0);
+    assert_eq!(sp.reason(None, None, Some(3), Some(10), 0, t1 + Duration::from_secs(9)), None);
+    assert_eq!(sp.reason(None, None, Some(3), Some(10), 0, t1 + Duration::from_secs(10)), Some("stall-seconds"));
+    // max_rounds / stop_on_bugs 边界
+    assert_eq!(sp.reason(Some(2), None, None, None, 1, t1), None);
+    assert_eq!(sp.reason(Some(2), None, None, None, 2, t1), Some("max-rounds"));
+    assert_eq!(sp.reason(None, Some(1), None, None, 0, t1), None);
+    sp.record(false, true, t1);
+    assert_eq!(sp.reason(None, Some(1), None, None, 0, t1), Some("stop-on-bugs"));
+
+    // 3. ReplayScheduler: 顺序批处理、轮询与动态扩容
+    use super::super::{ReplayScheduler, Scheduler};
+    let mut seq = ReplayScheduler::new(5);
+    assert_eq!(seq.next_batch(3), vec![0, 1, 2]);
+    seq.on_batch_end(3);
+    assert_eq!(seq.next_batch(3), vec![3, 4]);
+    seq.on_batch_end(2);
+    assert_eq!(seq.next_batch(3), Vec::<usize>::new());
+
+    let mut rr = ReplayScheduler::round_robin(2);
+    assert_eq!(rr.next_batch(3), vec![0, 1, 0]);
+    rr.advance_round_robin(0);
+    assert_eq!(rr.next_batch(2), vec![1, 0]);
+    rr.grow_round_robin(3);
+    assert_eq!(rr.next_batch(3), vec![1, 2, 0]);
+}
+
+#[test]
+fn inflight_uncompleted_class_preserves_unit_decay_across_advanced_rounds_until_completion() {
+    use super::super::feedback::FeedbackState;
+    use crate::isarch::fuzz::FeedbackMode;
+
+    let c0 = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "zADD".into(),
+        path_signature: 1,
+        guard_vector: "0".into(),
+    };
+    let c1 = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "zSTORE".into(),
+        path_signature: 2,
+        guard_vector: "0".into(),
+    };
+    let mk_entry = |id: &str| {
+        CorpusEntry::new(
+            super::super::tests::example_sample(),
+            id.into(),
+            "initial",
+            ShadowSlots::Unreplayable,
+            true,
+        )
+    };
+    let fb = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
+    let mut state = Schedule::new(vec![vec![mk_entry("seed:0")], vec![mk_entry("seed:1")]], fb, true, Instant::now());
+    let directory = Directory {
+        classes: BTreeMap::from([(c0.clone(), (0, 0)), (c1.clone(), (1, 1))]),
+        entries: BTreeMap::new(),
+    };
+    state.init_classes(&[c0.clone(), c1.clone()], &directory);
+
+    // 锁定 ffcc23e8 核心不变量：
+    // 即使全局已完成 >= 7 轮且 c0 已被派发在途（selections > 0, scheduled(0) 已调用, in_flight = 1），
+    // 只要 class_completed_attempts[0] == 0（首次结果尚未完成回传），其 decay 必须精确保持 1.0。
+    state.rounds.completed = 7;
+    state.entries[0][0].selections += 1;
+    state.weighted.as_mut().unwrap().scheduled(0);
+    state.rounds.in_flight[0] = 1;
+    assert_eq!(state.class_completed_attempts[0], 0);
+    assert_eq!(state.compute_class_score(0, &c0), 1.0);
+
+    state.rounds.completed = 12;
+    assert_eq!(state.compute_class_score(0, &c0), 1.0, "在途未完成类在 completed_rounds=12 时仍不得提前衰减");
+
+    // 首次零增益完成回传后，锚定 last_vector_gain_round = 12；再推进 1 轮即精确按 exp(-0.25) 衰减。
+    state.rounds.in_flight[0] = 0;
+    state.record_class_attempt_completed(0);
+    assert_eq!(state.class_completed_attempts[0], 1);
+    assert_eq!(state.last_vector_gain_round[0], 12);
+    assert_eq!(state.compute_class_score(0, &c0), 1.0);
+
+    state.rounds.completed = 13;
+    let decayed = state.compute_class_score(0, &c0);
+    assert!((decayed - (-0.25_f64).exp()).abs() < 1e-12, "首次零增益完成并推进 1 轮后应精确衰减至 exp(-0.25)，实际={decayed}");
 }
