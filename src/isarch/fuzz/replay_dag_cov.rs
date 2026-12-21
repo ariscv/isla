@@ -433,6 +433,7 @@ impl SpikeRollingState {
                                 if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
                                     Some(vec![
                                         "mhpmcounter".into(),
+                                        "hpmcounter".into(),
                                         format!("mhpmcounter{num}"),
                                         format!("mhpmcounter{num}h"),
                                         format!("hpmcounter{num}"),
@@ -467,21 +468,21 @@ impl SpikeRollingState {
                             self.invalidated_csrs.insert("mhpmevent".into());
                         }
                     }
-                    // `sstatus` 与 `mstatus`/`mstatush` 共享特权状态位：写入任一侧时失效对侧视图，避免沿用过期共享位。
-                    match name.as_str() {
-                        "sstatus" => {
-                            for alias in ["mstatus", "mstatush"] {
-                                self.csrs.remove(alias);
-                                self.partial_csrs.remove(alias);
-                                self.invalidated_csrs.insert(alias.into());
-                            }
-                        }
-                        "mstatus" | "mstatush" => {
-                            self.csrs.remove("sstatus");
-                            self.partial_csrs.remove("sstatus");
-                            self.invalidated_csrs.insert("sstatus".into());
-                        }
-                        _ => {}
+                    // 共享位 CSR 视图（sstatus/mstatus、sie/mie、sip/mip、mideleg）：写入任一侧时失效关联视图，杜绝共享位过期。
+                    let shared_view_invalidation: &[&str] = match name.as_str() {
+                        "sstatus" => &["mstatus", "mstatush"],
+                        "mstatus" | "mstatush" => &["sstatus"],
+                        "sie" => &["mie"],
+                        "mie" => &["sie"],
+                        "sip" => &["mip"],
+                        "mip" => &["sip"],
+                        "mideleg" => &["sie", "sip"],
+                        _ => &[],
+                    };
+                    for &alias in shared_view_invalidation {
+                        self.csrs.remove(alias);
+                        self.partial_csrs.remove(alias);
+                        self.invalidated_csrs.insert(alias.into());
                     }
                     // RV32 下 Sail 的 64 位 CSR（mstatus/menvcfg/mseccfg/henvcfg/mcyclecfg/minstretcfg/stimecmp/vstimecmp/mhpmevent*）
                     // 在 Spike 中按低/高 32 位成对提交，须按高低半部累计已知位，全 64 位均观测后才提升为完整值。
@@ -782,9 +783,13 @@ fn exp_encoding_mask(
             }
             Task::FinishExtract { w, lo } => {
                 let out = match results.pop().flatten() {
-                    Some((_, im, iv)) => {
-                        let m = mask_u64(w);
-                        Some((w, (im >> lo) & m, (iv >> lo) & m))
+                    Some((iw, im, iv)) => {
+                        if lo.checked_add(w).is_some_and(|end| end <= iw) && lo < 64 {
+                            let m = mask_u64(w);
+                            Some((w, (im >> lo) & m, (iv >> lo) & m))
+                        } else {
+                            None
+                        }
                     }
                     None => Some((w, 0, 0)),
                 };
@@ -2938,6 +2943,8 @@ impl<B: BV> CompiledResidentPath<B> {
                 continue;
             }
             let Some(observed) = step.registers.get(name) else {
+                // 未观测架构寄存器前态引用的自由符号禁止通过路径断言反向推断，仅允许编码固定位与内部缩写参与传播。
+                self.collect_free_deps_from_val(unwrap_single_field_struct(val), &mut forbidden_free_syms);
                 continue;
             };
             let leaf_val = unwrap_single_field_struct(val);
@@ -5966,6 +5973,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         use isla_lib::smt::{checkpoint, Config, Context, Solver};
 
         // 1. P1 #1: 异常失效 CSR（ConcreteInputVal::Unknown）禁止被路径断言反向绑定。
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());
         let loc = SourceLoc::unknown();
         let mut solver = Solver::<B64>::new(&context);
@@ -6236,17 +6244,143 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         let mut eval_oob = ConcreteEvaluator::new(&defs_empty, HashMap::new());
         assert_eq!(eval_oob.eval_exp(&oob_nested), ConcreteEvalResult::Unsupported("oob_extract"));
 
-        // 13. r27 P1-1/P1-2/P2-3/P2-4: RV64 mhpmevent3 失效 mhpmevent；sstatus 失效 mstatus；
-        // DefineConst 包装的等式断言恢复 JAL/BTYPE 最低位 0；越界 Extract(8,8,x:8) 不写掩码并报 oob_extract。
+        // 13. r27/r28 回归：RV64 mhpmevent3/mhpmcounter3 失效原名；sstatus/sie/mideleg 共享位失效；
+        // DefineConst 包装等式断言恢复 JAL/BTYPE 最低位 0；未观测寄存器禁止被断言反向推断；越界静态/动态 Extract 诊断。
         let mut rv64_r27 = SpikeRollingState::new(64, BTreeMap::new());
         rv64_r27.apply_commits(&[
             SpikeCommit::Csr("mhpmevent3".into(), 1),
+            SpikeCommit::Csr("mhpmcounter3".into(), 1),
             SpikeCommit::Csr("mstatus".into(), 0),
             SpikeCommit::Csr("sstatus".into(), 2),
+            SpikeCommit::Csr("mideleg".into(), 0x2),
+            SpikeCommit::Csr("mie".into(), 0x2),
+            SpikeCommit::Csr("sie".into(), 0x0),
         ]);
         let pre_r27 = rv64_r27.prestate_for_line(&line);
         assert_eq!(pre_r27.registers.get("mhpmevent"), Some(&ConcreteInputVal::Unknown));
+        assert_eq!(pre_r27.registers.get("mhpmcounter"), Some(&ConcreteInputVal::Unknown));
+        assert_eq!(pre_r27.registers.get("hpmcounter"), Some(&ConcreteInputVal::Unknown));
         assert_eq!(pre_r27.registers.get("mstatus"), Some(&ConcreteInputVal::Unknown));
+        assert_eq!(pre_r27.registers.get("mie"), Some(&ConcreteInputVal::Unknown));
+
+        // 静态编码掩码越界 Extract(79, 64, bits64(0xaa, 8)) 不得移位溢出 panic，应返回 None。
+        let oob_enc_exp = Exp::Extract(79, 64, Box::new(bits64(0xaa, 8)));
+        assert_eq!(exp_encoding_mask(&oob_enc_exp, &defs_empty, &HashMap::new(), 0), None);
+
+        // DefineConst 包装等式断言恢复 BTYPE 13 位立即数最低位 0。
+        let empty_mem = BTreeMap::new();
+        let mut s_btype = Solver::<B64>::new(&context);
+        let b_imm = s_btype.declare_const(Ty::BitVec(13), loc);
+        let b_hi = s_btype.define_const(Exp::Extract(12, 1, Box::new(Exp::Var(b_imm))), loc);
+        let b_lo = s_btype.define_const(Exp::Extract(0, 0, Box::new(Exp::Var(b_imm))), loc);
+        let b_ok = s_btype.define_const(Exp::Eq(Box::new(Exp::Var(b_lo)), Box::new(bits64(0, 1))), loc);
+        s_btype.assert(Exp::Var(b_ok));
+        let res_btype = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "BTYPE_DEF_EQ".into(),
+            signature: 99,
+            checkpoint: checkpoint(&mut s_btype),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [(
+                    "$encoding".into(),
+                    Val::MixedBits(vec![BitsSegment::Symbolic(b_hi), BitsSegment::Concrete(B64::new(0x0_0063, 20))]),
+                )]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_btype = CompiledResidentPath::from_resident(&res_btype, None, true);
+        assert_eq!(
+            c_btype.evaluate_step(&ConcreteStepInput {
+                encoding: (0x004u32 << 20) | 0x0_0063,
+                width: 32,
+                registers: BTreeMap::new(),
+                relocatable_regs: BTreeSet::new(),
+                memory: &empty_mem,
+            }),
+            Ok(Some(DagClassKey::new("BTYPE_DEF_EQ", 99, "")))
+        );
+
+        // 未观测寄存器前态禁止被顶层 DefineConst 断言反向推断。
+        let mut s_unobs = Solver::<B64>::new(&context);
+        let u_ms = s_unobs.declare_const(Ty::BitVec(64), loc);
+        let u_ok = s_unobs
+            .define_const(Exp::Eq(Box::new(Exp::Extract(3, 3, Box::new(Exp::Var(u_ms)))), Box::new(bits64(1, 1))), loc);
+        s_unobs.assert(Exp::Var(u_ok));
+        let res_unobs = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "UNOBS_CSR".into(),
+            signature: 100,
+            checkpoint: checkpoint(&mut s_unobs),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0000_0013, 32))),
+                    ("mstatus".into(), Val::Symbolic(u_ms)),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_unobs = CompiledResidentPath::from_resident(&res_unobs, None, true);
+        assert_eq!(
+            c_unobs.evaluate_step(&ConcreteStepInput {
+                encoding: 0x0000_0013,
+                width: 32,
+                registers: BTreeMap::new(),
+                relocatable_regs: BTreeSet::new(),
+                memory: &empty_mem,
+            }),
+            Err(ConcreteEvalResult::Unbound(u_ms))
+        );
+
+        // 越界断言 Extract(8, 8, x:8) == #b1 不得写入部分已知位并须返回 oob_extract。
+        let mut s_oob_assert = Solver::<B64>::new(&context);
+        let x8_sym = s_oob_assert.declare_const(Ty::BitVec(8), loc);
+        let res_oob_assert = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "OOB_EXTRACT_ASSERT".into(),
+            signature: 101,
+            checkpoint: checkpoint(&mut s_oob_assert),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Bits(B64::new(0x0000_0013, 32)))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let mut c_oob_assert = CompiledResidentPath::from_resident(&res_oob_assert, None, true);
+        c_oob_assert
+            .asserts
+            .push(Exp::Eq(Box::new(Exp::Extract(8, 8, Box::new(Exp::Var(x8_sym)))), Box::new(bits64(1, 1))));
+        assert_eq!(
+            c_oob_assert.evaluate_step(&ConcreteStepInput {
+                encoding: 0x0000_0013,
+                width: 32,
+                registers: BTreeMap::new(),
+                relocatable_regs: BTreeSet::new(),
+                memory: &empty_mem,
+            }),
+            Err(ConcreteEvalResult::Unsupported("oob_extract"))
+        );
 
         let x8 = Sym::from_u32(1300);
         let x8_lens = HashMap::from([(x8, 8u32)]);

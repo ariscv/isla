@@ -1860,5 +1860,35 @@ mod tests {
             "0",
         ];
         assert!(isarch::fuzz::Options::parse(&opts.parse(zero_interval).unwrap()).is_err());
+
+        let judge_only = [
+            "--fuzz-mode",
+            "judge-only",
+            "--fuzz-scenario",
+            "S",
+            "--fuzz-output",
+            "/tmp/fuzz-out",
+            "--fuzz-corpus",
+            "/tmp/corpus.jsonl",
+            "--fuzz-inputs",
+            "/tmp/mutants.jsonl",
+            "--fuzz-dag-cov",
+        ];
+        assert!(isarch::fuzz::Options::parse(&opts.parse(judge_only).unwrap()).is_err());
+
+        let replay_log = [
+            "--fuzz-mode",
+            "replay-log",
+            "--fuzz-scenario",
+            "S",
+            "--fuzz-output",
+            "/tmp/fuzz-out",
+            "--fuzz-corpus",
+            "/tmp/corpus.jsonl",
+            "--fuzz-mutations",
+            "/tmp/mutations.json",
+            "--fuzz-dag-cov",
+        ];
+        assert!(isarch::fuzz::Options::parse(&opts.parse(replay_log).unwrap()).is_err());
     }
 }
