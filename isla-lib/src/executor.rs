@@ -1584,7 +1584,11 @@ impl<'scope, 'env, 'ir: 'scope, 'task: 'scope, 'collector: 'scope, B: BV, R: Sen
 
     fn helper_capacity(&self) -> usize {
         let permits = self.runtime.permits.lock().unwrap();
-        if self.runtime.resume_requests.load(Ordering::Acquire) == 0 {
+        // 等待者协助执行也会新建臂上下文。已登记的交付和父线程恢复不受水位限制。
+        if permits.active < self.runtime.limit
+            && self.runtime.resume_requests.load(Ordering::Acquire) == 0
+            && !crate::smt::memory_reclaim::budget_reached()
+        {
             self.runtime.limit - permits.active
         } else {
             0
@@ -1703,7 +1707,10 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
 
     fn try_reserve_thread(&self) -> bool {
         let mut permits = self.permits.lock().unwrap();
-        if permits.active == self.limit || self.resume_requests.load(Ordering::Acquire) != 0 {
+        if permits.active == self.limit
+            || self.resume_requests.load(Ordering::Acquire) != 0
+            || crate::smt::memory_reclaim::budget_reached()
+        {
             return false;
         }
         permits.active += 1;
@@ -1724,6 +1731,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
         if self.limit <= 1
             || count > self.limit.saturating_sub(permits.active + permits.queued_tasks.len())
             || self.resume_requests.load(Ordering::Acquire) != 0
+            || crate::smt::memory_reclaim::budget_reached()
         {
             return false;
         }
@@ -1913,12 +1921,9 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
             }
             // 每个普通任务都会新建上下文。水位未回落时先让在途工作归还内存，
             // 最后一个名额仍可推进队列，不能等待只有执行任务才能释放的检查点。
-            if permits.active != 0 {
-                let memory = crate::smt::SolverOptions::current().memory;
-                if memory.budget_mb != 0 && memory.under_pressure(crate::smt::memory_reclaim::estimated_bytes()) {
-                    pressure = true;
-                    break;
-                }
+            if permits.active != 0 && crate::smt::memory_reclaim::budget_reached() {
+                pressure = true;
+                break;
             }
             // 优先继续最近分叉，避免宽前沿同时驻留。
             let task = permits.queued_tasks.pop_back().unwrap();
