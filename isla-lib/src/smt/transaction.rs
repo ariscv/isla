@@ -345,18 +345,25 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     return Err(ExecError::ProgramStopped);
                 }
                 let Event::Smt(def, attrs, loc) = event else { continue };
-                match def {
+                let mapped = match def {
                     Def::DefineEnum(name, size) if self.enums.enums.contains_key(name) => {
                         self.get_enum(*name, *size);
                         continue;
                     }
-                    Def::DeclareConst(id, _) | Def::DeclareFun(id, ..) | Def::DefineConst(id, _) => {
-                        // 同一源符号的重绑定仍须引用此前的绑定。
-                        remap.symbols.entry(*id).or_insert_with(|| self.fresh());
+                    Def::DeclareConst(id, _) | Def::DeclareFun(id, ..) => {
+                        remap.symbols.insert(*id, self.fresh());
+                        remap.def(def)
                     }
-                    Def::DefineEnum(..) | Def::Assert(_) => (),
-                }
-                self.add_event(Event::Smt(remap.def(def), *attrs, *loc));
+                    Def::DefineConst(id, rhs) => {
+                        // 右侧读取旧绑定。新编号使延迟翻译的早先断言仍指向发布时的值。
+                        let rhs = remap.exp(rhs);
+                        let target = self.fresh();
+                        remap.symbols.insert(*id, target);
+                        Def::DefineConst(target, rhs)
+                    }
+                    Def::DefineEnum(..) | Def::Assert(_) => remap.def(def),
+                };
+                self.add_event(Event::Smt(mapped, *attrs, *loc));
             }
         }
         Ok(remap)

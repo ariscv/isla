@@ -512,3 +512,26 @@ fn 未写标签的两次读取也必须共享初态() {
     }
     assert!(matches!(dag.query().prepend_symbolic("P", &sample("Q", 201, Q), None), ProvenUnsat));
 }
+
+#[test]
+fn 重绑定前的断言在独立恢复与事务导入时等价() {
+    let dag = Dag::new();
+    for reads_old_binding in [false, true] {
+        let mut source = Solver::<B64>::new(&dag.context);
+        let x = source.declare_const(Ty::Bool, loc());
+        source.assert(Exp::Var(x));
+        let rhs = if reads_old_binding { Exp::Not(Box::new(Exp::Var(x))) } else { Exp::Bool(false) };
+        source.add(Def::DefineConst(x, rhs));
+        let point = checkpoint(&mut source);
+        let mut restored = Solver::from_checkpoint(&dag.context, point.clone());
+        assert_eq!(restored.check_sat(loc()), SmtResult::Sat);
+        assert_eq!(restored.check_sat_with(&Exp::Var(x), loc()), SmtResult::Unsat);
+
+        let mut joint = Solver::new(&dag.context);
+        let tx = joint.start_transaction();
+        let latest = joint.import_checkpoint(&point).unwrap().get(x);
+        assert_eq!(joint.check_sat(loc()), SmtResult::Sat);
+        assert_eq!(joint.check_sat_with(&Exp::Var(latest), loc()), SmtResult::Unsat);
+        joint.rollback_transaction(tx);
+    }
+}
