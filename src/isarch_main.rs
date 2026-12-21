@@ -583,9 +583,10 @@ fn run_replay_dag_cov_cli(matches: &getopts::Matches, program_started: std::time
         |resident_paths, shared, detected_xlen| {
             let (spike_isa, xlen) = match &cli_spike_isa {
                 Some(isa) => {
-                    let isa_xlen = if isa.starts_with("rv32") {
+                    let isa_lower = isa.to_ascii_lowercase();
+                    let isa_xlen = if isa_lower.starts_with("rv32") {
                         Some(32)
-                    } else if isa.starts_with("rv64") {
+                    } else if isa_lower.starts_with("rv64") {
                         Some(64)
                     } else {
                         None
