@@ -306,7 +306,11 @@ pub(super) fn recorded_max_sample_id(output: &Path, difftest: &Path) -> Option<u
         let name = entry.unwrap().file_name();
         name.to_str()?.strip_prefix("input-")?.parse::<u64>().ok()
     });
-    ledger.chain(disk_corpus).chain(evidence).chain(rejected_chained_sequences(output).into_keys()).max()
+    ledger
+        .chain(disk_corpus)
+        .chain(evidence)
+        .chain(rejected_chained_sequences(output).into_keys())
+        .max()
 }
 
 pub(super) fn next_sample_id(output: &Path, difftest: &Path, corpus: &[Sample], history_max: Option<u64>) -> u64 {

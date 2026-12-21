@@ -9,7 +9,9 @@ use crate::support::{
     observations::{write_jsonl, CampaignArtifacts},
     registry::ScenarioResult,
 };
-use isla::isarch::fuzz::{platform::runners::ExecutionResult, FeedbackMode, FeedbackSelection, Selection};
+use isla::isarch::fuzz::{
+    platform::runners::ExecutionResult, FeedbackMode, FeedbackSelection, Selection,
+};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -39,7 +41,10 @@ pub fn test_feedback_mode_isolation_and_corpus_admission() {
                 let idx = step_cb.fetch_add(1, Ordering::SeqCst);
                 let mut res = ExecutionResult::new(req.submit_index, agreeing_observation(sample, case));
                 res.parsed_coverage = Some(if idx == 0 {
-                    BTreeMap::from([("TOP.soc.uncore.plic.irq0".into(), 1), ("TOP.soc.debug.jtag_dtm.state".into(), 1)])
+                    BTreeMap::from([
+                        ("TOP.soc.uncore.plic.irq0".into(), 1),
+                        ("TOP.soc.debug.jtag_dtm.state".into(), 1),
+                    ])
                 } else if idx == 1 {
                     BTreeMap::from([("TOP.core.memBlock.lsq.loadQueue.enq".into(), 1)])
                 } else {
@@ -49,8 +54,11 @@ pub fn test_feedback_mode_isolation_and_corpus_admission() {
             }),
         );
 
-        let mut options =
-            default_campaign_options(output.clone(), Some(corpus_path), Some(Selection::new(platform, 1).unwrap()));
+        let mut options = default_campaign_options(
+            output.clone(),
+            Some(corpus_path),
+            Some(Selection::new(platform, 1).unwrap()),
+        );
         options.feedback = "verilator_cov".parse().unwrap();
         options.feedback_mode = FeedbackMode::VectorUarch;
         options.budget = Some(3);
@@ -59,8 +67,11 @@ pub fn test_feedback_mode_isolation_and_corpus_admission() {
         let artifacts = CampaignArtifacts::load(&output);
 
         result.assert_eq("vector_uarch::obs_count", &artifacts.feedback_observations.len(), &3usize);
-        let novelties: Vec<bool> =
-            artifacts.feedback_observations.iter().map(|o| o["novel"].as_bool().unwrap()).collect();
+        let novelties: Vec<bool> = artifacts
+            .feedback_observations
+            .iter()
+            .map(|o| o["novel"].as_bool().unwrap())
+            .collect();
         result.assert_eq("vector_uarch::exact_novelty_sequence", &novelties, &vec![false, true, false]);
         result.assert_eq("vector_uarch::corpus_added_exact_one", &artifacts.corpus_added.len(), &1usize);
     }
@@ -87,8 +98,11 @@ pub fn test_feedback_mode_isolation_and_corpus_admission() {
             }),
         );
 
-        let mut options =
-            default_campaign_options(output.clone(), Some(corpus_path), Some(Selection::new(platform, 1).unwrap()));
+        let mut options = default_campaign_options(
+            output.clone(),
+            Some(corpus_path),
+            Some(Selection::new(platform, 1).unwrap()),
+        );
         // 严格隔离变量：只启用 dut_native_perf，确保全部新颖性与准入 100% 来自被动 Δcycle！
         options.feedback = "dut_native_perf".parse().unwrap();
         options.feedback_mode = FeedbackMode::FcovData;
@@ -97,14 +111,21 @@ pub fn test_feedback_mode_isolation_and_corpus_admission() {
         run_real_campaign(&options, vec![path], &shared, 1).expect("FcovData campaign 必须成功");
         let artifacts = CampaignArtifacts::load(&output);
 
-        let novelties: Vec<bool> =
-            artifacts.feedback_observations.iter().map(|o| o["novel"].as_bool().unwrap()).collect();
+        let novelties: Vec<bool> = artifacts
+            .feedback_observations
+            .iter()
+            .map(|o| o["novel"].as_bool().unwrap())
+            .collect();
         result.assert_eq(
             "fcov_data::isolated_cycle_delta_novelty_sequence",
             &novelties,
             &vec![false, false, true, false, true],
         );
-        result.assert_eq("fcov_data::isolated_cycle_delta_corpus_added_count", &artifacts.corpus_added.len(), &2usize);
+        result.assert_eq(
+            "fcov_data::isolated_cycle_delta_corpus_added_count",
+            &artifacts.corpus_added.len(),
+            &2usize,
+        );
     }
 
     // 3. DataDiversity（独立于 Verilator 覆盖）：验证变异相对初始种子确实产生新增指纹（final > initial）与真实准入！
@@ -122,8 +143,11 @@ pub fn test_feedback_mode_isolation_and_corpus_admission() {
             }),
         );
 
-        let mut options =
-            default_campaign_options(output.clone(), Some(corpus_path), Some(Selection::new(platform, 1).unwrap()));
+        let mut options = default_campaign_options(
+            output.clone(),
+            Some(corpus_path),
+            Some(Selection::new(platform, 1).unwrap()),
+        );
         options.feedback = FeedbackSelection::All;
         options.feedback_mode = FeedbackMode::DataDiversity;
         options.budget = Some(4);

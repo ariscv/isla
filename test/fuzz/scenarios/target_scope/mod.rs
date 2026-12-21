@@ -4,8 +4,6 @@
 //!       分别比对 `corpus` / `mutations` / `ledger` 的 `(clause_id, path_signature)` 二元组与动态类注册；
 //! - (b) `#[cfg(feature = "fuzz-shadow")]` 下校验真实 `operator="S"` 样本携带完整 `ADD` 编码（`opcode=0x33, funct3=0, funct7=0`）；
 //!       默认 feature 下明确验证 0 次阴影合成。
-#[cfg(feature = "fuzz-shadow")]
-use crate::support::observations::read_required_jsonl;
 use crate::support::{
     campaign::{
         agreeing_observation, build_mock_platform, default_campaign_options, run_real_campaign, MockPlatformRunner,
@@ -18,7 +16,11 @@ use crate::support::{
     observations::{write_jsonl, CampaignArtifacts},
     registry::{discover_domain_fixtures, load_fixture, ScenarioResult},
 };
-use isla::isarch::fuzz::{platform::runners::ExecutionResult, PathJumpMode, Selection, TargetScope};
+#[cfg(feature = "fuzz-shadow")]
+use crate::support::observations::read_required_jsonl;
+use isla::isarch::fuzz::{
+    platform::runners::ExecutionResult, PathJumpMode, Selection, TargetScope,
+};
 use isla_lib::executor::samples::{Sample, Terminal};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,9 +64,10 @@ impl TerminalKind {
     fn to_terminal(self) -> Terminal {
         match self {
             Self::Normal => Terminal::Normal,
-            Self::ExecutionError => {
-                Terminal::ExecutionError { message: "injected-exec-error".into(), location: String::new() }
-            }
+            Self::ExecutionError => Terminal::ExecutionError {
+                message: "injected-exec-error".into(),
+                location: String::new(),
+            },
         }
     }
 }
@@ -76,7 +79,11 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
 
     for file in fixture_files {
         let spec: ScopeFixtureFile = load_fixture(&file).expect("解析 target_scope 夹具失败");
-        assert!(!spec.variants.is_empty(), "target_scope fixture {} 禁止包含空 variants 列表", file.display());
+        assert!(
+            !spec.variants.is_empty(),
+            "target_scope fixture {} 禁止包含空 variants 列表",
+            file.display()
+        );
         let mut result = ScenarioResult::new(spec.name);
 
         for variant in &spec.variants {
@@ -95,7 +102,9 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
             let first_target = variant
                 .paths
                 .iter()
-                .find(|p| variant.allowed_clauses.contains(&p.clause_id) && matches!(p.terminal, TerminalKind::Normal))
+                .find(|p| {
+                    variant.allowed_clauses.contains(&p.clause_id) && matches!(p.terminal, TerminalKind::Normal)
+                })
                 .expect("variant 至少应有一条正常目标路径");
             let mut initial_samples = vec![make_symbolic_seed(
                 0,
@@ -107,14 +116,24 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
                 1,
             )];
             // 样本 1：空 clause_id 但 selector 指向目标路径，认证后必须保留并解析出目标 clause_id。
-            let mut empty_clause_in_scope =
-                make_symbolic_seed(1, "", first_target.signature, first_target.selector, first_target.num_guards, 0, 2);
+            let mut empty_clause_in_scope = make_symbolic_seed(
+                1,
+                "",
+                first_target.signature,
+                first_target.selector,
+                first_target.num_guards,
+                0,
+                2,
+            );
             empty_clause_in_scope.clause_id.clear();
             initial_samples.push(empty_clause_in_scope);
 
             // 若存在范围外路径，使用高位唯一编号 100（显式范围外 clause_id）与 101（空 clause_id 但指向范围外路径），
             // 避免与 campaign 动态分配的新样本编号（2, 3, ...）混淆，精确验证两者均被剔除。
-            let has_out_of_scope = variant.paths.iter().find(|p| !variant.allowed_clauses.contains(&p.clause_id));
+            let has_out_of_scope = variant
+                .paths
+                .iter()
+                .find(|p| !variant.allowed_clauses.contains(&p.clause_id));
             if let Some(out_of_scope) = has_out_of_scope {
                 initial_samples.push(make_symbolic_seed(
                     100,
@@ -151,7 +170,8 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
 
             // 1. P1-3：显式断言样本 1（范围内空 clause_id）保留原始输入特征（selector/flags/x1）且不属于 mutations.jsonl 新增样本，
             //    同时确认范围外样本 100/101 被彻底剔除！
-            let corpus_by_id: BTreeMap<u64, &Sample> = artifacts.corpus.iter().map(|s| (s.sample_id, s)).collect();
+            let corpus_by_id: BTreeMap<u64, &Sample> =
+                artifacts.corpus.iter().map(|s| (s.sample_id, s)).collect();
             let mutation_sample_ids: BTreeSet<u64> =
                 artifacts.mutations.iter().map(|row| row["sample_id"].as_u64().unwrap()).collect();
             let s1 = corpus_by_id.get(&1);
@@ -160,8 +180,7 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
             let expected_x1 = format!("{:06b}", 2u64);
             let s1_preserved_original = s1.is_some_and(|s| {
                 s.clause_id == first_target.clause_id
-                    && s.pre_registers.get("selector").and_then(|v| v["bits"].as_str())
-                        == Some(expected_selector.as_str())
+                    && s.pre_registers.get("selector").and_then(|v| v["bits"].as_str()) == Some(expected_selector.as_str())
                     && s.pre_registers.get("flags").and_then(|v| v["bits"].as_str()) == Some(expected_flags.as_str())
                     && s.pre_registers.get("x1").and_then(|v| v["bits"].as_str()) == Some(expected_x1.as_str())
             });
@@ -172,7 +191,10 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
                     "sample 1 retained with clause={}, selector={}, flags={}, x1={} and not in mutations",
                     first_target.clause_id, expected_selector, expected_flags, expected_x1
                 ),
-                format!("preserved={s1_preserved_original}, in_mutations={}", mutation_sample_ids.contains(&1)),
+                format!(
+                    "preserved={s1_preserved_original}, in_mutations={}",
+                    mutation_sample_ids.contains(&1)
+                ),
             );
             if has_out_of_scope.is_some() {
                 result.record(
@@ -225,7 +247,11 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
                 .collect();
 
             result.assert_eq(format!("{}::corpus_clause_sig_pairs", variant.id), &corpus_pairs, &expected_pairs);
-            result.assert_eq(format!("{}::mutations_clause_sig_pairs", variant.id), &mutation_pairs, &expected_pairs);
+            result.assert_eq(
+                format!("{}::mutations_clause_sig_pairs", variant.id),
+                &mutation_pairs,
+                &expected_pairs,
+            );
             result.assert_eq(format!("{}::ledger_clause_sig_pairs", variant.id), &ledger_pairs, &expected_pairs);
 
             // 3. P1-3：完整三元组 (clause_id, path_signature, guard_vector) 独立核对动态注册集合与动态准入集合：
@@ -270,10 +296,12 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
                 .filter(|triple| !initial_triples.contains(triple))
                 .collect();
 
-            let registered_all_in_scope =
-                dynamic_registered_triples.iter().all(|(c, s, _)| expected_pairs.contains(&(c.clone(), *s)));
-            let admitted_all_in_scope =
-                dynamic_admitted_triples.iter().all(|(c, s, _)| expected_pairs.contains(&(c.clone(), *s)));
+            let registered_all_in_scope = dynamic_registered_triples
+                .iter()
+                .all(|(c, s, _)| expected_pairs.contains(&(c.clone(), *s)));
+            let admitted_all_in_scope = dynamic_admitted_triples
+                .iter()
+                .all(|(c, s, _)| expected_pairs.contains(&(c.clone(), *s)));
 
             result.assert_eq(
                 format!("{}::initial_semantic_classes_exact", variant.id),
@@ -322,8 +350,8 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
             write_jsonl(&corpus_path, &[make_symbolic_seed(0, "zLOAD", 10, 1, 1, 0, 1)]);
             let mut options = default_campaign_options(output, Some(corpus_path), None);
             options.target_scope = TargetScope::parse_raw(&["LOAD,NONEXISTENT_CLAUSE".into()]).unwrap();
-            let err =
-                run_real_campaign(&options, paths, &shared, 1).expect_err("包含不存在目标项时必须 fail-fast 报错");
+            let err = run_real_campaign(&options, paths, &shared, 1)
+                .expect_err("包含不存在目标项时必须 fail-fast 报错");
             result.record(
                 "negative::valid_plus_nonexistent_target_fails_fast",
                 err.contains("NONEXISTENT_CLAUSE"),
@@ -344,7 +372,8 @@ pub fn test_target_scope_isolation_and_negative_inputs() {
             write_jsonl(&corpus_path, &[make_symbolic_seed(0, "zMUL", 20, 2, 1, 0, 1)]);
             let mut options = default_campaign_options(output, Some(corpus_path), None);
             options.target_scope = TargetScope::parse_raw(&["LOAD".into()]).unwrap();
-            let err = run_real_campaign(&options, paths, &shared, 1).expect_err("外部 corpus 过滤后为空必须报错");
+            let err = run_real_campaign(&options, paths, &shared, 1)
+                .expect_err("外部 corpus 过滤后为空必须报错");
             result.record(
                 "negative::external_corpus_all_out_of_scope_rejected",
                 err.contains("过滤后为空"),
@@ -376,8 +405,11 @@ pub fn test_target_scope_vs_real_shadow_aux_pool() {
         }),
     );
 
-    let mut options =
-        default_campaign_options(output.clone(), Some(corpus_path), Some(Selection::new(platform, 1).unwrap()));
+    let mut options = default_campaign_options(
+        output.clone(),
+        Some(corpus_path),
+        Some(Selection::new(platform, 1).unwrap()),
+    );
     options.target_scope = TargetScope::parse_raw(&["LOAD".into()]).unwrap();
     options.shadow_prob = Some(100);
     options.budget = Some(8);
@@ -428,8 +460,12 @@ pub fn test_target_scope_vs_real_shadow_aux_pool() {
         let mut verified_add_samples = 0usize;
         for sample in mutants.iter().filter(|s| shadow_sample_ids.contains(&s.sample_id)) {
             let shadow = sample.shadow.as_ref().expect("operator='S' 样本必须携带 shadow");
-            let has_exact_add =
-                shadow.fallthrough.iter().chain(&shadow.untaken_target).chain(&shadow.prelude).any(|bytes| {
+            let has_exact_add = shadow
+                .fallthrough
+                .iter()
+                .chain(&shadow.untaken_target)
+                .chain(&shadow.prelude)
+                .any(|bytes| {
                     if bytes.len() != 4 {
                         return false;
                     }

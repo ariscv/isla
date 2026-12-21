@@ -5350,12 +5350,20 @@ fn inflight_uncompleted_class_preserves_unit_decay_across_advanced_rounds_until_
         guard_vector: "0".into(),
     };
     let mk_entry = |id: &str| {
-        CorpusEntry::new(super::super::tests::example_sample(), id.into(), "initial", ShadowSlots::Unreplayable, true)
+        CorpusEntry::new(
+            super::super::tests::example_sample(),
+            id.into(),
+            "initial",
+            ShadowSlots::Unreplayable,
+            true,
+        )
     };
     let fb = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
     let mut state = Schedule::new(vec![vec![mk_entry("seed:0")], vec![mk_entry("seed:1")]], fb, true, Instant::now());
-    let directory =
-        Directory { classes: BTreeMap::from([(c0.clone(), (0, 0)), (c1.clone(), (1, 1))]), entries: BTreeMap::new() };
+    let directory = Directory {
+        classes: BTreeMap::from([(c0.clone(), (0, 0)), (c1.clone(), (1, 1))]),
+        entries: BTreeMap::new(),
+    };
     state.init_classes(&[c0.clone(), c1.clone()], &directory);
 
     // 锁定 ffcc23e8 核心不变量：
@@ -5380,8 +5388,5 @@ fn inflight_uncompleted_class_preserves_unit_decay_across_advanced_rounds_until_
 
     state.rounds.completed = 13;
     let decayed = state.compute_class_score(0, &c0);
-    assert!(
-        (decayed - (-0.25_f64).exp()).abs() < 1e-12,
-        "首次零增益完成并推进 1 轮后应精确衰减至 exp(-0.25)，实际={decayed}"
-    );
+    assert!((decayed - (-0.25_f64).exp()).abs() < 1e-12, "首次零增益完成并推进 1 轮后应精确衰减至 exp(-0.25)，实际={decayed}");
 }

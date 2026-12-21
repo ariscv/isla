@@ -78,8 +78,11 @@ pub fn test_real_campaign_antistarvation_and_probe_lifecycle() {
             }),
         );
 
-        let mut options =
-            default_campaign_options(output.clone(), Some(corpus_path), Some(Selection::new(platform, 1).unwrap()));
+        let mut options = default_campaign_options(
+            output.clone(),
+            Some(corpus_path),
+            Some(Selection::new(platform, 1).unwrap()),
+        );
         // 仅启用 verilator_cov + Near75Far25：两条 6 守卫位热路径迅速产生 >> 32 个动态类，
         // 同时两条 3 守卫位冷路径在近/远跳均停留在冷路径内部，严格验证冷父类全程零增益。
         options.feedback = "verilator_cov".parse().unwrap();
@@ -107,8 +110,11 @@ pub fn test_real_campaign_antistarvation_and_probe_lifecycle() {
             );
             parent_by_sample.insert(sid, (p_clause, p_key));
         }
-        let obs_by_sample: BTreeMap<u64, &serde_json::Value> =
-            artifacts.feedback_observations.iter().map(|row| (row["sample_id"].as_u64().unwrap(), row)).collect();
+        let obs_by_sample: BTreeMap<u64, &serde_json::Value> = artifacts
+            .feedback_observations
+            .iter()
+            .map(|row| (row["sample_id"].as_u64().unwrap(), row))
+            .collect();
 
         // 2. 从 corpus-added.jsonl 提取每个动态准入语义类首次进入语料池的 sample_id，
         //    证明活跃类不仅在 ledger 出现，而且已真实准入并激活于调度器。
@@ -152,8 +158,9 @@ pub fn test_real_campaign_antistarvation_and_probe_lifecycle() {
 
         for (ledger_pos, row) in artifacts.ledger.iter().enumerate() {
             let sid = row["sample_id"].as_u64().unwrap();
-            let (p_clause, p_key) =
-                parent_by_sample.get(&sid).unwrap_or_else(|| panic!("ledger sample_id={sid} 缺失于 mutations.jsonl"));
+            let (p_clause, p_key) = parent_by_sample
+                .get(&sid)
+                .unwrap_or_else(|| panic!("ledger sample_id={sid} 缺失于 mutations.jsonl"));
             if p_clause == "zADD" || p_clause == "zLUI" {
                 let obs = obs_by_sample
                     .get(&sid)
@@ -306,16 +313,20 @@ pub fn test_real_campaign_antistarvation_and_probe_lifecycle() {
                         *gate_cb.cold_first_sample_id.lock().unwrap() = Some(sample.sample_id);
                         gate_cb.cold_currently_inflight.store(true, Ordering::SeqCst);
                         let released = gate_cb.cold_released.lock().unwrap();
-                        let (_guard, wait_res) =
-                            gate_cb.cold_cv.wait_timeout_while(released, Duration::from_secs(5), |r| !*r).unwrap();
+                        let (_guard, wait_res) = gate_cb
+                            .cold_cv
+                            .wait_timeout_while(released, Duration::from_secs(5), |r| !*r)
+                            .unwrap();
                         gate_cb.cold_currently_inflight.store(false, Ordering::SeqCst);
                         assert!(!wait_res.timed_out(), "InFlightGate 发生超时，不允许靠超时解除阻塞");
                     }
                     res.parsed_coverage = Some(BTreeMap::new());
                 } else {
                     let n = gate_cb.hot_seq.fetch_add(1, Ordering::SeqCst);
-                    res.parsed_coverage =
-                        Some(BTreeMap::from([(format!("TOP.core.memBlock.lsq.inflight_hot_{n}"), 1)]));
+                    res.parsed_coverage = Some(BTreeMap::from([(
+                        format!("TOP.core.memBlock.lsq.inflight_hot_{n}"),
+                        1,
+                    )]));
                     // 仅在冷任务确实处于在途阻塞状态时计数；第 2 个热任务进入执行时，第 1 个热任务已发送至结果通道，
                     // 此时唤醒冷任务即可确定性保证冷任务首次完成前已有热任务得分记录落盘。
                     if gate_cb.cold_currently_inflight.load(Ordering::SeqCst) {
@@ -330,8 +341,11 @@ pub fn test_real_campaign_antistarvation_and_probe_lifecycle() {
             }),
         );
 
-        let mut options =
-            default_campaign_options(output.clone(), Some(corpus_path), Some(Selection::new(platform, 2).unwrap()));
+        let mut options = default_campaign_options(
+            output.clone(),
+            Some(corpus_path),
+            Some(Selection::new(platform, 2).unwrap()),
+        );
         options.feedback = "verilator_cov".parse().unwrap();
         options.feedback_mode = FeedbackMode::VectorUarch;
         options.path_jump_mode = PathJumpMode::Off;
@@ -383,8 +397,12 @@ pub fn test_real_campaign_antistarvation_and_probe_lifecycle() {
                 )
             })
             .collect();
-        let ledger_pos_by_sample: BTreeMap<u64, usize> =
-            artifacts.ledger.iter().enumerate().map(|(pos, row)| (row["sample_id"].as_u64().unwrap(), pos)).collect();
+        let ledger_pos_by_sample: BTreeMap<u64, usize> = artifacts
+            .ledger
+            .iter()
+            .enumerate()
+            .map(|(pos, row)| (row["sample_id"].as_u64().unwrap(), pos))
+            .collect();
         let cold_key = ("zADD".to_owned(), 30u64, "0".to_owned());
         let first_cold_ledger_pos = artifacts
             .ledger
@@ -465,7 +483,8 @@ pub fn test_real_campaign_path_jump_75_25_and_guided_throttle() {
         options.path_jump_mode = mode;
         options.feedback = FeedbackSelection::None;
 
-        run_real_campaign(&options, paths, &shared, 1).unwrap_or_else(|e| panic!("path_jump mode {tag} 运行失败：{e}"));
+        run_real_campaign(&options, paths, &shared, 1)
+            .unwrap_or_else(|e| panic!("path_jump mode {tag} 运行失败：{e}"));
         CampaignArtifacts::load(&output)
     };
 

@@ -413,7 +413,9 @@ mod tests {
 
         // 3. 前态寄存器保持键集结构不变、仅修改已有值，必须改变输入键
         let mut pre_reg_changed = base.clone();
-        pre_reg_changed.pre_registers.insert("x1".into(), json!({"bits": format!("{:064b}", 0x1234_5678u64)}));
+        pre_reg_changed
+            .pre_registers
+            .insert("x1".into(), json!({"bits": format!("{:064b}", 0x1234_5678u64)}));
         assert_eq!(pre_reg_changed.pre_registers.len(), base.pre_registers.len());
         assert_ne!(input_key_on_path(&pre_reg_changed, 777), k_base);
 

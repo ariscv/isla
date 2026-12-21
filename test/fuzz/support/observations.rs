@@ -33,9 +33,10 @@ pub fn read_json(path: &Path) -> Value {
 
 pub fn read_optional_json(path: &Path) -> Option<Value> {
     match File::open(path) {
-        Ok(file) => {
-            Some(serde_json::from_reader(file).unwrap_or_else(|e| panic!("解析 {} JSON 失败：{e}", path.display())))
-        }
+        Ok(file) => Some(
+            serde_json::from_reader(file)
+                .unwrap_or_else(|e| panic!("解析 {} JSON 失败：{e}", path.display())),
+        ),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => panic!("打开可选产物 {} 失败（非 NotFound）：{e}", path.display()),
     }

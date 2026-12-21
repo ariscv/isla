@@ -67,7 +67,11 @@ fn registry_rejects_empty_checks_unknown_fields_and_zero_workers() {
     // 3. 使用真实 ScopeFixtureFile 与 load_fixture 验证 #[serde(deny_unknown_fields)] 拒绝未知字段
     let tmp = support::campaign::TempDirGuard::new("registry-unknown-field");
     let bad_path = tmp.child("bad_scope.json");
-    std::fs::write(&bad_path, r#"{"name": "bad", "variants": [], "typo_field": 123}"#).unwrap();
+    std::fs::write(
+        &bad_path,
+        r#"{"name": "bad", "variants": [], "typo_field": 123}"#,
+    )
+    .unwrap();
     let err = support::registry::load_fixture::<scenarios::target_scope::ScopeFixtureFile>(&bad_path)
         .expect_err("真实 ScopeFixtureFile 必须通过 deny_unknown_fields 拒绝未知字段");
     assert!(err.contains("unknown field"), "unexpected error: {err}");

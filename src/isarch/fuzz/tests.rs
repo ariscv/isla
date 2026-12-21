@@ -1140,8 +1140,14 @@ fn target_scope_cli_parsing_prefix_matching_and_fail_fast_validation() {
     }
 
     // 1. 缺省为空：全部子句均在被测范围内。
-    let base_args =
-        ["--fuzz-mode", "campaign", "--fuzz-scenario", "scope-cli", "--fuzz-output", "/tmp/target-scope-cli-test"];
+    let base_args = [
+        "--fuzz-mode",
+        "campaign",
+        "--fuzz-scenario",
+        "scope-cli",
+        "--fuzz-output",
+        "/tmp/target-scope-cli-test",
+    ];
     let parsed_default = Options::parse(&opts.parse(&base_args).unwrap()).unwrap();
     assert!(parsed_default.target_scope.is_empty());
     assert!(parsed_default.target_scope.matches_clause("zLOAD"));

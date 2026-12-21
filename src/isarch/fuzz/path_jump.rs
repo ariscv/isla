@@ -527,6 +527,7 @@ pub fn inherit_compatible_shadow(parent: &Sample, child: &mut Sample, isa: Optio
     true
 }
 
+
 /// 回放需要完整的执行结局和后态。校验通过后再同步提交输入与两档判定。
 pub(super) fn inherit_judged_shadow(
     parent: &Sample,
@@ -696,7 +697,8 @@ mod tests {
         let mut only_128_129_exhausted = vec![true; paths.len()];
         only_128_129_exhausted[5] = false;
         only_128_129_exhausted[6] = false;
-        let far_boundary = catalog.plan_far_jump(&parent, &path_hits, &only_128_129_exhausted, &empty, &mut rng);
+        let far_boundary =
+            catalog.plan_far_jump(&parent, &path_hits, &only_128_129_exhausted, &empty, &mut rng);
         assert!(
             matches!(far_boundary[0], PathJumpStep::CrossResidentPath { path_index: 6, .. }),
             "128 守卫轻路径 (idx=6) 必须严格优先于 129 守卫重路径 (idx=5)：{far_boundary:?}"
