@@ -142,7 +142,7 @@ fn main() {
         }
     }));
     let code = isla_main();
-    if !std::env::args().any(|arg| arg == "replay-dag-cov") {
+    if !OFFLINE_NO_Z3_MODE.load(std::sync::atomic::Ordering::Relaxed) {
         unsafe { isla_lib::smt::finalize_solver() };
     }
     exit(code)
@@ -526,6 +526,8 @@ fn program_timeout(cli: Option<String>, config: Option<&toml::Value>) -> Result<
     Ok(parse_duration_arg("--program-timeout", cli.or(configured).as_deref(), true)?.unwrap_or_default())
 }
 
+static OFFLINE_NO_Z3_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn run_replay_dag_cov_cli(matches: &getopts::Matches, program_started: std::time::Instant) -> i32 {
     let cache_opts = isarch::path_cache::Options::parse(matches);
     let encoding = cache_opts.encoding.unwrap_or(isarch::path_cache::Encoding::Bin);
@@ -580,7 +582,23 @@ fn run_replay_dag_cov_cli(matches: &getopts::Matches, program_started: std::time
         &stages,
         |resident_paths, shared, detected_xlen| {
             let (spike_isa, xlen) = match &cli_spike_isa {
-                Some(isa) => (isa.clone(), if isa.starts_with("rv32") { 32 } else { detected_xlen }),
+                Some(isa) => {
+                    let isa_xlen = if isa.starts_with("rv32") {
+                        Some(32)
+                    } else if isa.starts_with("rv64") {
+                        Some(64)
+                    } else {
+                        None
+                    };
+                    if let Some(explicit_xlen) = isa_xlen {
+                        if explicit_xlen != detected_xlen {
+                            return Err(format!(
+                                "--spike-isa={isa}（XLEN={explicit_xlen}）与路径缓存检测到的 XLEN={detected_xlen} 不一致"
+                            ));
+                        }
+                    }
+                    (isa.clone(), detected_xlen)
+                }
                 None => {
                     let default_isa = if detected_xlen == 32 { "rv32imac" } else { "rv64gc" };
                     (default_isa.to_owned(), detected_xlen)
@@ -819,21 +837,17 @@ fn isla_main() -> i32 {
     if std::env::args().any(|arg| arg == "--help" || arg == "-h") {
         print_usage(&opts, 0);
     }
-    // `replay-dag-cov` 必须全程零 Z3：跳过会调用 `configure_solver` 的 `opts::parse_matches`。
-    if std::env::args().skip(1).any(|arg| arg == "replay-dag-cov") {
-        let raw_args: Vec<String> = std::env::args().skip(1).collect();
-        let matches = match opts.parse(&raw_args) {
-            Ok(m) => m,
-            Err(error) => {
-                eprintln!("参数解析失败：{error}");
+    // 先纯 CLI 解析子命令位置参数（不初始化 Z3）：仅当子命令位置 `free[0] == "replay-dag-cov"` 时走零 Z3 离线路径。
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Ok(pre_matches) = opts.parse(&raw_args) {
+        if pre_matches.free.first().map(String::as_str) == Some("replay-dag-cov") {
+            OFFLINE_NO_Z3_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Err(error) = parse_subcommand(&pre_matches) {
+                eprintln!("Error: {error}");
                 return 1;
             }
-        };
-        if let Err(error) = parse_subcommand(&matches) {
-            eprintln!("Error: {error}");
-            return 1;
+            return run_replay_dag_cov_cli(&pre_matches, program_started);
         }
-        return run_replay_dag_cov_cli(&matches, program_started);
     }
     let mut hasher = Sha256::new();
     let matches = opts::parse_matches(&opts);

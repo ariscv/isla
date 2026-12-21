@@ -287,8 +287,10 @@ impl SpikeRollingState {
     /// 将当前 Spike 滚动前态投影为模型无关的 `ConcreteStepInput`（零内存拷贝）。
     pub fn prestate_for_line(&self, line: &SpikeCommitLine) -> ConcreteStepInput<'_> {
         let mut registers = BTreeMap::new();
+        let next_pc = line.pc.wrapping_add(u64::from(line.width / 8));
         registers.insert("PC".into(), ConcreteInputVal::Bits { value: line.pc, width: self.xlen });
         registers.insert("pc".into(), ConcreteInputVal::Bits { value: line.pc, width: self.xlen });
+        registers.insert("nextPC".into(), ConcreteInputVal::Bits { value: next_pc, width: self.xlen });
         let priv_name = match line.privilege {
             0 => "User",
             1 => "Supervisor",
@@ -541,25 +543,37 @@ pub struct ConcreteEvaluator<'a> {
     defs: &'a HashMap<Sym, Exp<Sym>>,
     env: HashMap<Sym, Exp<Sym>>,
     memory: Option<&'a BTreeMap<u64, u8>>,
+    array_val_bits: Option<&'a HashMap<Sym, u32>>,
     cache: HashMap<Sym, ConcreteEvalResult>,
     visiting: HashSet<Sym>,
 }
 
 impl<'a> ConcreteEvaluator<'a> {
     pub fn new(defs: &'a HashMap<Sym, Exp<Sym>>, env: HashMap<Sym, Exp<Sym>>) -> Self {
-        Self { defs, env, memory: None, cache: HashMap::new(), visiting: HashSet::new() }
+        Self { defs, env, memory: None, array_val_bits: None, cache: HashMap::new(), visiting: HashSet::new() }
     }
 
     pub fn with_memory(
         defs: &'a HashMap<Sym, Exp<Sym>>,
         env: HashMap<Sym, Exp<Sym>>,
         memory: &'a BTreeMap<u64, u8>,
+        array_val_bits: &'a HashMap<Sym, u32>,
     ) -> Self {
-        Self { defs, env, memory: Some(memory), cache: HashMap::new(), visiting: HashSet::new() }
+        Self {
+            defs,
+            env,
+            memory: Some(memory),
+            array_val_bits: Some(array_val_bits),
+            cache: HashMap::new(),
+            visiting: HashSet::new(),
+        }
     }
 
     /// 求值默认数组内存模型中的 `Select(arr, idx)`：
-    /// 沿 `Store(prev, waddr, wval)` 链逆序匹配写入地址，回退到底层数组时从具体内存镜像按字节读取。
+    /// - 沿 `Store(prev, waddr, wval)` 链逆序匹配写入索引；
+    /// - 回退到底层声明数组时，依据 `DeclareConst(sym, Array(BitVec(_), BitVec(val_bits)))` 的元素位宽确定步长
+    ///   （如 `sequential.rs` 的 64 位字数组步长为 8 字节、`byte_base = idx * 8`；8 位字节数组步长为 1 字节），
+    ///   对 1 位 tag 等不支持数组类型显式返回 `Unsupported`。
     fn eval_array_select<'b>(&mut self, mut array_exp: &'b Exp<Sym>, idx_exp: &'b Exp<Sym>) -> ConcreteEvalResult
     where
         'a: 'b,
@@ -568,10 +582,10 @@ impl<'a> ConcreteEvaluator<'a> {
             ConcreteEvalResult::Value(v) => v,
             other => return other,
         };
-        let Some((addr_u128, _)) = exp_to_u128(&idx_val) else {
+        let Some((idx_u128, _)) = exp_to_u128(&idx_val) else {
             return ConcreteEvalResult::Unsupported("non_bv_select_index");
         };
-        let target_addr = addr_u128 as u64;
+        let target_idx = idx_u128 as u64;
         for _ in 0..256 {
             match array_exp {
                 Exp::Store(prev, waddr_exp, wval_exp) => {
@@ -582,7 +596,7 @@ impl<'a> ConcreteEvaluator<'a> {
                     let Some((wa, _)) = exp_to_u128(&waddr_val) else {
                         return ConcreteEvalResult::Unsupported("non_bv_store_index");
                     };
-                    if (wa as u64) == target_addr {
+                    if (wa as u64) == target_idx {
                         return self.eval_exp(wval_exp);
                     }
                     array_exp = prev;
@@ -590,11 +604,28 @@ impl<'a> ConcreteEvaluator<'a> {
                 Exp::Var(sym) => {
                     if let Some(def) = self.defs.get(sym) {
                         array_exp = def;
-                    } else if let Some(mem) = self.memory {
-                        return match mem.get(&target_addr) {
-                            Some(&byte) => ConcreteEvalResult::Value(bits64(u64::from(byte), 8)),
-                            None => ConcreteEvalResult::Unbound(*sym),
+                    } else if let (Some(mem), Some(arr_bits_map)) = (self.memory, self.array_val_bits) {
+                        let Some(&val_bits) = arr_bits_map.get(sym) else {
+                            return ConcreteEvalResult::Unsupported("undeclared_array_select");
                         };
+                        if !matches!(val_bits, 8 | 16 | 32 | 64) {
+                            return ConcreteEvalResult::Unsupported("unsupported_array_val_width");
+                        }
+                        let stride = u64::from(val_bits / 8);
+                        let Some(byte_base) = target_idx.checked_mul(stride) else {
+                            return ConcreteEvalResult::Unsupported("array_addr_overflow");
+                        };
+                        let mut word = 0u64;
+                        for b in 0..stride {
+                            let Some(addr) = byte_base.checked_add(b) else {
+                                return ConcreteEvalResult::Unsupported("array_addr_overflow");
+                            };
+                            match mem.get(&addr) {
+                                Some(&byte) => word |= u64::from(byte) << (b * 8),
+                                None => return ConcreteEvalResult::Unbound(*sym),
+                            }
+                        }
+                        return ConcreteEvalResult::Value(bits64(word, val_bits));
                     } else {
                         return ConcreteEvalResult::Unsupported("smt_array_op");
                     }
@@ -1327,22 +1358,109 @@ fn verify_bound_encoding<B: BV>(
     }
 }
 
+/// 步内有序访存事件（支持写后读字节前递，对齐 `isla-lib` 样本判定语义）。
+#[derive(Clone)]
+enum CompiledMemEvent {
+    Read { val_sym: Sym, addr_exp: Exp<Sym>, guard_exp: Exp<Sym>, bytes: u32 },
+    Write { data_exp: Exp<Sym>, addr_exp: Exp<Sym>, guard_exp: Exp<Sym>, bytes: u32 },
+}
+
+/// 迭代检查 `Exp<Sym>` 是否包含指定字面量集合中的任意常量（用于保守证明路径 PC 无关性）。
+fn exp_mentions_literal(root: &Exp<Sym>, targets: &[(u64, u32)]) -> bool {
+    let mut stack = vec![root];
+    while let Some(exp) = stack.pop() {
+        match exp {
+            Exp::Bits64(bv) => {
+                let v = bv.lower_u64() & mask_u64(bv.len());
+                if targets.iter().any(|&(tv, tw)| tw == bv.len() && tv == v) {
+                    return true;
+                }
+            }
+            Exp::Not(a)
+            | Exp::Bvnot(a)
+            | Exp::Bvneg(a)
+            | Exp::Extract(_, _, a)
+            | Exp::ZeroExtend(_, a)
+            | Exp::SignExtend(_, a)
+            | Exp::FPUnary(_, a) => stack.push(a),
+            Exp::Eq(a, b)
+            | Exp::Neq(a, b)
+            | Exp::And(a, b)
+            | Exp::Or(a, b)
+            | Exp::Bvand(a, b)
+            | Exp::Bvor(a, b)
+            | Exp::Bvxor(a, b)
+            | Exp::Bvnand(a, b)
+            | Exp::Bvnor(a, b)
+            | Exp::Bvxnor(a, b)
+            | Exp::Bvadd(a, b)
+            | Exp::Bvsub(a, b)
+            | Exp::Bvmul(a, b)
+            | Exp::Bvudiv(a, b)
+            | Exp::Bvsdiv(a, b)
+            | Exp::Bvurem(a, b)
+            | Exp::Bvsrem(a, b)
+            | Exp::Bvsmod(a, b)
+            | Exp::Bvult(a, b)
+            | Exp::Bvslt(a, b)
+            | Exp::Bvule(a, b)
+            | Exp::Bvsle(a, b)
+            | Exp::Bvuge(a, b)
+            | Exp::Bvsge(a, b)
+            | Exp::Bvugt(a, b)
+            | Exp::Bvsgt(a, b)
+            | Exp::Bvshl(a, b)
+            | Exp::Bvlshr(a, b)
+            | Exp::Bvashr(a, b)
+            | Exp::Concat(a, b)
+            | Exp::Select(a, b)
+            | Exp::FPRoundingUnary(_, a, b)
+            | Exp::FPBinary(_, a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            Exp::Ite(a, b, c) | Exp::Store(a, b, c) | Exp::FPRoundingBinary(_, a, b, c) => {
+                stack.push(a);
+                stack.push(b);
+                stack.push(c);
+            }
+            Exp::FPfma(a, b, c, d) => {
+                stack.push(a);
+                stack.push(b);
+                stack.push(c);
+                stack.push(d);
+            }
+            Exp::App(_, args) | Exp::Distinct(args) => {
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            Exp::Var(_) | Exp::Bits(_) | Exp::Enum(_) | Exp::Bool(_) | Exp::FPConstant(..) | Exp::FPRoundingMode(_) => {
+            }
+        }
+    }
+    false
+}
+
 /// 预处理后的可零 Z3 具体求值路径索引项（完全模型无关）。
 #[derive(Clone)]
 struct CompiledResidentPath<B: BV> {
     clause_id: String,
     signature: u64,
     is_execution_error: bool,
+    /// 保守静态证明：路径是否与具体入口 PC 无关（仅当为 true 时允许对可重定位 PC 寄存器放行不同地址）。
+    pc_independent: bool,
     encoding_mask: Option<StaticEncodingMask>,
     defs: HashMap<Sym, Exp<Sym>>,
     sym_lengths: HashMap<Sym, u32>,
     sym_enums: HashMap<Sym, isla_lib::smt::EnumId>,
+    sym_array_val_bits: HashMap<Sym, u32>,
     enum_members_by_name: HashMap<(isla_lib::smt::EnumId, String), EnumMember>,
     enum_names_by_member: HashMap<EnumMember, String>,
     asserts: Vec<Exp<Sym>>,
     pre: BTreeMap<String, Val<B>>,
-    /// 路径内访存读取投影：`(value_sym, address_exp, guard_exp, bytes)`。
-    mem_reads: Vec<(Sym, Exp<Sym>, Exp<Sym>, u32)>,
+    /// 路径内有序访存读写事件（支持步内写后读前递）。
+    mem_events: Vec<CompiledMemEvent>,
     /// 按规范前序（与 `PathDagModel` / `MergeHistory` 一致）排列的守卫条件。
     preorder_guards: Vec<(Option<(usize, GuardArm)>, bool, Sym)>,
 }
@@ -1353,6 +1471,7 @@ impl<B: BV> CompiledResidentPath<B> {
         let mut defs = HashMap::new();
         let mut sym_lengths = HashMap::new();
         let mut sym_enums = HashMap::new();
+        let mut sym_array_val_bits = HashMap::new();
         let mut asserts = Vec::new();
         if let Some(trace) = path.checkpoint.trace() {
             for event in trace.to_vec().into_iter().rev() {
@@ -1363,6 +1482,11 @@ impl<B: BV> CompiledResidentPath<B> {
                         }
                         Def::DeclareConst(sym, isla_lib::smt::smtlib::Ty::Enum(enum_id)) => {
                             sym_enums.insert(*sym, *enum_id);
+                        }
+                        Def::DeclareConst(sym, isla_lib::smt::smtlib::Ty::Array(_, val_ty)) => {
+                            if let isla_lib::smt::smtlib::Ty::BitVec(val_bits) = val_ty.as_ref() {
+                                sym_array_val_bits.insert(*sym, *val_bits);
+                            }
                         }
                         Def::DefineConst(sym, exp) => {
                             defs.insert(*sym, exp.clone());
@@ -1393,17 +1517,59 @@ impl<B: BV> CompiledResidentPath<B> {
         let encoding_mask =
             path.path.pre.get("$encoding").and_then(|v| extract_static_encoding_mask(v, &defs, &sym_lengths));
 
-        let mut mem_reads = Vec::new();
+        let mut mem_events = Vec::new();
         for (idx, event) in path.path.memory.iter().enumerate() {
-            if let Event::ReadMem { address, value: Val::Symbolic(sym), bytes, .. } = event {
-                if *bytes > 0 && *bytes <= 16 {
+            let guard_exp = path.path.memory_guards.get(&idx).cloned().unwrap_or(Exp::Bool(true));
+            match event {
+                Event::ReadMem { address, value: Val::Symbolic(sym), bytes, .. } if *bytes > 0 && *bytes <= 16 => {
                     if let Ok(addr_exp) = smt_value(address, SourceLoc::unknown()) {
-                        let guard = path.path.memory_guards.get(&idx).cloned().unwrap_or(Exp::Bool(true));
-                        mem_reads.push((*sym, addr_exp, guard, *bytes));
+                        mem_events.push(CompiledMemEvent::Read { val_sym: *sym, addr_exp, guard_exp, bytes: *bytes });
                     }
                 }
+                Event::WriteMem { address, data, bytes, .. } if *bytes > 0 && *bytes <= 16 => {
+                    if let (Ok(addr_exp), Ok(data_exp)) =
+                        (smt_value(address, SourceLoc::unknown()), smt_value(data, SourceLoc::unknown()))
+                    {
+                        mem_events.push(CompiledMemEvent::Write { data_exp, addr_exp, guard_exp, bytes: *bytes });
+                    }
+                }
+                _ => {}
             }
         }
+
+        // 保守证明 PC 无关性：仅当具体入口 PC / nextPC 字面量未出现在任何断言、定义或访存地址中，
+        // 且 `old_next - old_pc == insn_bytes` 时允许重定位（防止误接纳 AUIPC 等 PC 相关路径）。
+        let pc_independent = match (
+            path.path.pre.get("PC").or_else(|| path.path.pre.get("pc")),
+            path.path.pre.get("nextPC"),
+            encoding_mask,
+        ) {
+            (Some(Val::Bits(old_pc)), Some(Val::Bits(old_next)), Some(mask)) => {
+                let w = old_pc.len();
+                let insn_bytes = u64::from(mask.width / 8);
+                let pc_v = old_pc.lower_u64() & mask_u64(w);
+                let next_v = old_next.lower_u64() & mask_u64(w);
+                if old_next.len() != w || next_v.checked_sub(pc_v) != Some(insn_bytes) {
+                    false
+                } else {
+                    let targets = [(pc_v, w), (next_v, w)];
+                    let used_in_defs = defs.values().any(|e| exp_mentions_literal(e, &targets));
+                    let used_in_asserts = asserts.iter().any(|e| exp_mentions_literal(e, &targets));
+                    let used_in_mem = mem_events.iter().any(|ev| match ev {
+                        CompiledMemEvent::Read { addr_exp, guard_exp, .. } => {
+                            exp_mentions_literal(addr_exp, &targets) || exp_mentions_literal(guard_exp, &targets)
+                        }
+                        CompiledMemEvent::Write { addr_exp, data_exp, guard_exp, .. } => {
+                            exp_mentions_literal(addr_exp, &targets)
+                                || exp_mentions_literal(data_exp, &targets)
+                                || exp_mentions_literal(guard_exp, &targets)
+                        }
+                    });
+                    !used_in_defs && !used_in_asserts && !used_in_mem
+                }
+            }
+            _ => false,
+        };
 
         // 按与 PathDagModel 严格相同的显式栈前序构造守卫评估顺序。
         let n = path.records.len();
@@ -1450,15 +1616,17 @@ impl<B: BV> CompiledResidentPath<B> {
             clause_id: path.clause_id.clone(),
             signature: path.signature,
             is_execution_error,
+            pc_independent,
             encoding_mask,
             defs,
             sym_lengths,
             sym_enums,
+            sym_array_val_bits,
             enum_members_by_name,
             enum_names_by_member,
             asserts,
             pre: path.path.pre.clone(),
-            mem_reads,
+            mem_events,
             preorder_guards,
         }
     }
@@ -1479,8 +1647,9 @@ impl<B: BV> CompiledResidentPath<B> {
             return Ok(None);
         }
 
-        // 绑定并校验全部顶层前态寄存器（支持 Sail 单字段 bitfield 结构体、PC 无关重定位、共享符号冲突与派生定义校验）。
+        // 绑定并校验全部顶层前态寄存器（支持 Sail 单字段 bitfield 结构体、已证明 PC 无关重定位、共享符号冲突与派生定义校验）。
         let mut derived_pre_checks: Vec<(Sym, Exp<Sym>)> = Vec::new();
+        let mut derived_enum_checks: Vec<(Sym, String)> = Vec::new();
         for (name, val) in &self.pre {
             if name == "$encoding" || name == "$instruction" {
                 continue;
@@ -1492,8 +1661,8 @@ impl<B: BV> CompiledResidentPath<B> {
             match (leaf_val, observed) {
                 (Val::Bits(expected_bv), ConcreteInputVal::Bits { value, width }) => {
                     let w = expected_bv.len();
-                    if step.relocatable_regs.contains(name) {
-                        // 允许 PC 无关路径在相同位宽下重定位（对齐在线 chain.rs 的 resolve_pc_mode 语义）。
+                    if self.pc_independent && step.relocatable_regs.contains(name) {
+                        // 仅当路径已被静态证明 PC 无关时，允许同位宽可重定位 PC 寄存器在不同地址执行。
                         if w != *width {
                             return Ok(None);
                         }
@@ -1522,12 +1691,13 @@ impl<B: BV> CompiledResidentPath<B> {
                     }
                 }
                 (Val::Symbolic(sym), ConcreteInputVal::EnumName(obs_name)) => {
-                    if let Some(&enum_id) = self.sym_enums.get(sym) {
+                    if self.defs.contains_key(sym) {
+                        // 派生枚举符号不在 sym_enums 声明表中，单独记录并在求值后按枚举名核对。
+                        derived_enum_checks.push((*sym, obs_name.clone()));
+                    } else if let Some(&enum_id) = self.sym_enums.get(sym) {
                         if let Some(&member) = self.enum_members_by_name.get(&(enum_id, obs_name.clone())) {
                             let bound = Exp::Enum(member);
-                            if self.defs.contains_key(sym) {
-                                derived_pre_checks.push((*sym, bound));
-                            } else if let Some(existing) = env.get(sym) {
+                            if let Some(existing) = env.get(sym) {
                                 if concrete_eq(existing, &bound) != Some(true) {
                                     return Ok(None);
                                 }
@@ -1541,9 +1711,9 @@ impl<B: BV> CompiledResidentPath<B> {
             }
         }
 
-        let mut evaluator = ConcreteEvaluator::with_memory(&self.defs, env, step.memory);
+        let mut evaluator = ConcreteEvaluator::with_memory(&self.defs, env, step.memory, &self.sym_array_val_bits);
 
-        // 校验派生寄存器前态（已有 DefineConst 的寄存器符号必须与实际观测值一致）。
+        // 校验派生寄存器前态（位向量与枚举）。
         for (sym, expected) in &derived_pre_checks {
             match evaluator.eval_sym(*sym) {
                 ConcreteEvalResult::Value(actual) => {
@@ -1551,6 +1721,17 @@ impl<B: BV> CompiledResidentPath<B> {
                         return Ok(None);
                     }
                 }
+                other => return Err(other),
+            }
+        }
+        for (sym, obs_name) in &derived_enum_checks {
+            match evaluator.eval_sym(*sym) {
+                ConcreteEvalResult::Value(Exp::Enum(actual_member)) => {
+                    if self.enum_names_by_member.get(&actual_member).is_some_and(|n| n != obs_name) {
+                        return Ok(None);
+                    }
+                }
+                ConcreteEvalResult::Value(_) => return Err(ConcreteEvalResult::Unsupported("non_enum_derived_pre")),
                 other => return Err(other),
             }
         }
@@ -1562,38 +1743,68 @@ impl<B: BV> CompiledResidentPath<B> {
             Err(err) => return Err(err),
         }
 
-        // 收集全部访存读取符号：先从真实内存绑定，且严禁等式传播覆盖访存读取符号（防止断言绕过真实内存前态）。
-        let mem_read_syms: HashSet<Sym> = self.mem_reads.iter().map(|(sym, ..)| *sym).collect();
-        for (val_sym, addr_exp, guard_exp, bytes) in &self.mem_reads {
-            if evaluator.env.contains_key(val_sym) || self.defs.contains_key(val_sym) {
-                continue;
-            }
-            match evaluator.eval_bool(guard_exp) {
-                Ok(false) => continue,
-                Ok(true) => {}
-                Err(err) => return Err(err),
-            }
-            let addr_val = match evaluator.eval_exp(addr_exp) {
-                ConcreteEvalResult::Value(v) => v,
-                other => return Err(other),
-            };
-            let Some((addr_u128, _)) = exp_to_u128(&addr_val) else {
-                return Err(ConcreteEvalResult::Unsupported("non_bv_mem_read_addr"));
-            };
-            let base = addr_u128 as u64;
-            let mut read_val = 0u128;
-            let mut all_present = true;
-            for b in 0..*bytes {
-                match step.memory.get(&base.wrapping_add(u64::from(b))) {
-                    Some(&byte) => read_val |= u128::from(byte) << (b * 8),
-                    None => {
-                        all_present = false;
-                        break;
+        // 按顺序执行步内访存事件（支持写后读字节前递），并禁止后续等式传播覆盖访存读取符号。
+        let mut mem_read_syms: HashSet<Sym> = HashSet::new();
+        let mut local_writes: BTreeMap<u64, u8> = BTreeMap::new();
+        for ev in &self.mem_events {
+            match ev {
+                CompiledMemEvent::Write { data_exp, addr_exp, guard_exp, bytes } => {
+                    match evaluator.eval_bool(guard_exp) {
+                        Ok(false) => continue,
+                        Ok(true) => {}
+                        Err(err) => return Err(err),
+                    }
+                    let addr_val = match evaluator.eval_exp(addr_exp) {
+                        ConcreteEvalResult::Value(v) => v,
+                        other => return Err(other),
+                    };
+                    let data_val = match evaluator.eval_exp(data_exp) {
+                        ConcreteEvalResult::Value(v) => v,
+                        other => return Err(other),
+                    };
+                    let (Some((addr_u128, _)), Some((data_u128, _))) = (exp_to_u128(&addr_val), exp_to_u128(&data_val))
+                    else {
+                        return Err(ConcreteEvalResult::Unsupported("non_bv_mem_write"));
+                    };
+                    let base = addr_u128 as u64;
+                    for b in 0..*bytes {
+                        local_writes.insert(base.wrapping_add(u64::from(b)), ((data_u128 >> (b * 8)) & 0xff) as u8);
                     }
                 }
-            }
-            if all_present {
-                evaluator.bind(*val_sym, u128_to_exp(read_val, *bytes * 8));
+                CompiledMemEvent::Read { val_sym, addr_exp, guard_exp, bytes } => {
+                    mem_read_syms.insert(*val_sym);
+                    if evaluator.env.contains_key(val_sym) || self.defs.contains_key(val_sym) {
+                        continue;
+                    }
+                    match evaluator.eval_bool(guard_exp) {
+                        Ok(false) => continue,
+                        Ok(true) => {}
+                        Err(err) => return Err(err),
+                    }
+                    let addr_val = match evaluator.eval_exp(addr_exp) {
+                        ConcreteEvalResult::Value(v) => v,
+                        other => return Err(other),
+                    };
+                    let Some((addr_u128, _)) = exp_to_u128(&addr_val) else {
+                        return Err(ConcreteEvalResult::Unsupported("non_bv_mem_read_addr"));
+                    };
+                    let base = addr_u128 as u64;
+                    let mut read_val = 0u128;
+                    let mut all_present = true;
+                    for b in 0..*bytes {
+                        let byte_addr = base.wrapping_add(u64::from(b));
+                        match local_writes.get(&byte_addr).or_else(|| step.memory.get(&byte_addr)) {
+                            Some(&byte) => read_val |= u128::from(byte) << (b * 8),
+                            None => {
+                                all_present = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_present {
+                        evaluator.bind(*val_sym, u128_to_exp(read_val, *bytes * 8));
+                    }
+                }
             }
         }
 
@@ -1874,14 +2085,50 @@ fn stream_spike_and_evaluate<B: BV>(
     Ok(observations)
 }
 
+/// 将可能尚不存在的路径规范化（规范化最近已存在祖先目录 + 拼接剩余分量），用于识别相对/绝对别名冲突。
+fn normalize_path_for_collision(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(path)
+    };
+    let mut existing = abs.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            break;
+        }
+        match existing.parent() {
+            Some(p) => existing = p,
+            None => break,
+        }
+    }
+    let mut base = existing.canonicalize().unwrap_or_else(|_| existing.to_path_buf());
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    base
+}
+
 fn paths_collide(a: &Path, b: &Path) -> bool {
-    if a == b {
+    if a == b || normalize_path_for_collision(a) == normalize_path_for_collision(b) {
         return true;
     }
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
     }
+    false
 }
 
 /// `isarch replay-dag-cov` 主入口（全程零 Z3）：加载清单 -> 逐 ELF 流式运行 Spike & 具体求值 -> 写出 JSONL（可选 `--interval` 分桶）。
@@ -1891,7 +2138,7 @@ pub fn run_replay_dag_cov<B: BV>(
     shared: &SharedState<B>,
     xlen: u32,
 ) -> Result<(Vec<OfflineElfTagRecord>, ReplayEvalDiagnostics), String> {
-    if let Some(interval) = config.interval_secs {
+    let ts_path_opt = if let Some(interval) = config.interval_secs {
         if !interval.is_finite() || interval <= 0.0 {
             return Err(format!("--interval 必须为有限正数，收到 {interval}"));
         }
@@ -1905,13 +2152,27 @@ pub fn run_replay_dag_cov<B: BV>(
         if paths_collide(&config.manifest_path, &ts_path) {
             return Err(format!("时间序列输出路径不得覆盖输入清单 {}", config.manifest_path.display()));
         }
-    }
+        Some(ts_path)
+    } else {
+        None
+    };
     if paths_collide(&config.manifest_path, &config.output_path) {
         return Err(format!("--replay-output 不得覆盖输入清单 {}", config.manifest_path.display()));
     }
     let manifest_text = fs::read_to_string(&config.manifest_path)
         .map_err(|e| format!("读取重放清单 {} 失败：{e}", config.manifest_path.display()))?;
     let entries = parse_replay_manifest(&manifest_text)?;
+    // 创建输出文件前校验绝不覆盖清单中的任何输入 ELF。
+    for entry in &entries {
+        if paths_collide(&entry.elf, &config.output_path) {
+            return Err(format!("--replay-output 不得覆盖输入 ELF {}", entry.elf.display()));
+        }
+        if let Some(ts_path) = &ts_path_opt {
+            if paths_collide(&entry.elf, ts_path) {
+                return Err(format!("时间序列输出路径不得覆盖输入 ELF {}", entry.elf.display()));
+            }
+        }
+    }
 
     let tracker = DagCoverageTracker::from_resident_paths(resident_paths)?;
     let mut tagger = OfflineDagCovTagger::new(tracker);
@@ -2098,15 +2359,17 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             clause_id: "CONFLICT".into(),
             signature: 1,
             is_execution_error: false,
+            pc_independent: false,
             encoding_mask: Some(StaticEncodingMask { width: 32, fixed_mask: 0x7f, fixed_value: 0x13 }),
             defs,
             sym_lengths: HashMap::from([(x, 64), (y, 64)]),
             sym_enums: HashMap::new(),
+            sym_array_val_bits: HashMap::new(),
             enum_members_by_name: HashMap::new(),
             enum_names_by_member: HashMap::new(),
             asserts: vec![Exp::Eq(Box::new(Exp::Var(y)), Box::new(bits64(3, 64)))],
             pre: BTreeMap::from([("$encoding".into(), enc_fixed.clone()), ("x1".into(), Val::Symbolic(x))]),
-            mem_reads: Vec::new(),
+            mem_events: Vec::new(),
             preorder_guards: Vec::new(),
         };
         let empty_mem = BTreeMap::new();
@@ -2124,15 +2387,17 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             clause_id: "CONC_PRE".into(),
             signature: 2,
             is_execution_error: false,
+            pc_independent: false,
             encoding_mask: Some(StaticEncodingMask { width: 32, fixed_mask: 0x7f, fixed_value: 0x13 }),
             defs: HashMap::new(),
             sym_lengths: HashMap::new(),
             sym_enums: HashMap::new(),
+            sym_array_val_bits: HashMap::new(),
             enum_members_by_name: HashMap::new(),
             enum_names_by_member: HashMap::new(),
             asserts: Vec::new(),
             pre: BTreeMap::from([("$encoding".into(), enc_fixed.clone()), ("x1".into(), Val::Bits(B64::new(5, 64)))]),
-            mem_reads: Vec::new(),
+            mem_events: Vec::new(),
             preorder_guards: Vec::new(),
         };
         let step_mismatch = ConcreteStepInput {
@@ -2157,30 +2422,34 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             clause_id: "OK1".into(),
             signature: 10,
             is_execution_error: false,
+            pc_independent: false,
             encoding_mask: Some(StaticEncodingMask { width: 32, fixed_mask: 0x7f, fixed_value: 0x13 }),
             defs: HashMap::new(),
             sym_lengths: HashMap::new(),
             sym_enums: HashMap::new(),
+            sym_array_val_bits: HashMap::new(),
             enum_members_by_name: HashMap::new(),
             enum_names_by_member: HashMap::new(),
             asserts: Vec::new(),
             pre: BTreeMap::from([("$encoding".into(), enc_fixed.clone())]),
-            mem_reads: Vec::new(),
+            mem_events: Vec::new(),
             preorder_guards: Vec::new(),
         };
         let p_ok2 = CompiledResidentPath::<B64> {
             clause_id: "OK2".into(),
             signature: 11,
             is_execution_error: false,
+            pc_independent: false,
             encoding_mask: Some(StaticEncodingMask { width: 32, fixed_mask: 0x7f, fixed_value: 0x13 }),
             defs: HashMap::new(),
             sym_lengths: HashMap::new(),
             sym_enums: HashMap::new(),
+            sym_array_val_bits: HashMap::new(),
             enum_members_by_name: HashMap::new(),
             enum_names_by_member: HashMap::new(),
             asserts: Vec::new(),
             pre: BTreeMap::from([("$encoding".into(), enc_fixed)]),
-            mem_reads: Vec::new(),
+            mem_events: Vec::new(),
             preorder_guards: Vec::new(),
         };
         let eval_ambig = OfflineReplayEvaluator { paths: vec![p_err, p_ok1, p_ok2] };
@@ -2230,43 +2499,59 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
     }
 
     #[test]
-    fn array_select_memory_read_and_pc_relocation_work_without_z3() {
-        let mem_arr = Sym::from_u32(10);
+    fn array_select_word_stride_store_forwarding_and_pc_relocation_work_without_z3() {
+        let word_arr = Sym::from_u32(10);
+        let tag_arr = Sym::from_u32(12);
         let read_sym = Sym::from_u32(11);
         let defs = HashMap::new();
-        let mem = BTreeMap::from([(0x8000_1000u64, 0x42u8)]);
-        // 1. Concrete Select + Store evaluation against real memory bytes.
-        let mut eval = ConcreteEvaluator::with_memory(&defs, HashMap::new(), &mem);
-        let sel_base = Exp::Select(Box::new(Exp::Var(mem_arr)), Box::new(bits64(0x8000_1000, 64)));
-        assert_eq!(eval.eval_exp(&sel_base), ConcreteEvalResult::Value(bits64(0x42, 8)));
-        let sel_stored = Exp::Select(
-            Box::new(Exp::Store(
-                Box::new(Exp::Var(mem_arr)),
-                Box::new(bits64(0x8000_1000, 64)),
-                Box::new(bits64(0x99, 8)),
-            )),
-            Box::new(bits64(0x8000_1000, 64)),
-        );
-        assert_eq!(eval.eval_exp(&sel_stored), ConcreteEvalResult::Value(bits64(0x99, 8)));
+        // 1. 生产 sequential.rs 64-bit word 数组（索引为 address >> 3）：8 字节小端 0x0102030405060708 位于 0x80001000。
+        let mut mem = BTreeMap::new();
+        let expected_word: u64 = 0x0102_0304_0506_0708;
+        for b in 0..8u64 {
+            mem.insert(0x8000_1000 + b, ((expected_word >> (b * 8)) & 0xff) as u8);
+        }
+        let arr_bits = HashMap::from([(word_arr, 64u32), (tag_arr, 1u32)]);
+        let mut eval = ConcreteEvaluator::with_memory(&defs, HashMap::new(), &mem, &arr_bits);
+        let word_idx = bits64(0x8000_1000u64 >> 3, 61);
+        let sel_word = Exp::Select(Box::new(Exp::Var(word_arr)), Box::new(word_idx.clone()));
+        assert_eq!(eval.eval_exp(&sel_word), ConcreteEvalResult::Value(bits64(expected_word, 64)));
+        // 1-bit tag 数组必须返回 Unsupported，绝不误判。
+        let sel_tag = Exp::Select(Box::new(Exp::Var(tag_arr)), Box::new(bits64(0x8000_1000, 64)));
+        assert_eq!(eval.eval_exp(&sel_tag), ConcreteEvalResult::Unsupported("unsupported_array_val_width"));
 
-        // 2. ReadMem bound BEFORE equality propagation: Assert(read_sym == 1) with actual mem=0x42 MUST reject!
+        // 2. 步内写后读字节前递（WriteMem -> ReadMem）+ PC 相关路径拒绝重定位 + PC 无关路径允许重定位。
         let enc_fixed: Val<B64> = Val::Bits(B64::new(0x0050_0093, 32));
-        let path_mem_reject = CompiledResidentPath::<B64> {
-            clause_id: "LOAD".into(),
+        let path_pc_dep = CompiledResidentPath::<B64> {
+            clause_id: "AUIPC".into(),
             signature: 1,
             is_execution_error: false,
+            pc_independent: false,
             encoding_mask: Some(StaticEncodingMask { width: 32, fixed_mask: 0x7f, fixed_value: 0x13 }),
             defs: HashMap::new(),
             sym_lengths: HashMap::from([(read_sym, 8)]),
             sym_enums: HashMap::new(),
+            sym_array_val_bits: arr_bits.clone(),
             enum_members_by_name: HashMap::new(),
             enum_names_by_member: HashMap::new(),
-            asserts: vec![Exp::Eq(Box::new(Exp::Var(read_sym)), Box::new(bits64(1, 8)))],
+            asserts: vec![Exp::Eq(Box::new(Exp::Var(read_sym)), Box::new(bits64(0xaa, 8)))],
             pre: BTreeMap::from([
                 ("$encoding".into(), enc_fixed.clone()),
                 ("PC".into(), Val::Bits(B64::new(0x8000_0000, 64))),
             ]),
-            mem_reads: vec![(read_sym, bits64(0x8000_1000, 64), Exp::Bool(true), 1)],
+            mem_events: vec![
+                CompiledMemEvent::Write {
+                    data_exp: bits64(0xaa, 8),
+                    addr_exp: bits64(0x8000_1000, 64),
+                    guard_exp: Exp::Bool(true),
+                    bytes: 1,
+                },
+                CompiledMemEvent::Read {
+                    val_sym: read_sym,
+                    addr_exp: bits64(0x8000_1000, 64),
+                    guard_exp: Exp::Bool(true),
+                    bytes: 1,
+                },
+            ],
             preorder_guards: Vec::new(),
         };
         let step_reloc = ConcreteStepInput {
@@ -2276,13 +2561,11 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             relocatable_regs: BTreeSet::from(["PC".into()]),
             memory: &mem,
         };
-        assert_eq!(path_mem_reject.evaluate_step(&step_reloc), Ok(None));
+        // PC 相关路径（pc_independent = false）在不同 PC 下必须拒绝！
+        assert_eq!(path_pc_dep.evaluate_step(&step_reloc), Ok(None));
 
-        // 3. Same path with matching Select assertion & relocated PC (0x8000_0040 != 0x8000_0000) MUST succeed!
-        let path_mem_accept = CompiledResidentPath::<B64> {
-            asserts: vec![Exp::Eq(Box::new(Exp::Var(read_sym)), Box::new(sel_base))],
-            ..path_mem_reject
-        };
-        assert_eq!(path_mem_accept.evaluate_step(&step_reloc), Ok(Some(DagClassKey::new("LOAD", 1, ""))));
+        // PC 无关路径（pc_independent = true）在同一条件下通过步内写后读前递（0xaa）成功命中！
+        let path_pc_indep = CompiledResidentPath::<B64> { pc_independent: true, ..path_pc_dep };
+        assert_eq!(path_pc_indep.evaluate_step(&step_reloc), Ok(Some(DagClassKey::new("AUIPC", 1, ""))));
     }
 }
