@@ -17,9 +17,29 @@ use std::time::Instant;
 #[path = "resident_fast.rs"]
 mod fast;
 
+/// 未声明位置语义的旧缓存仅可按原入口解释。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PathPositionSemantics {
+    #[default]
+    EntryOnly,
+    Fixed {
+        pc: u64,
+    },
+    Independent,
+}
+
+/// 子句的编码探索范围独立于每条路径的检查点，空编码域也占一项。
+#[derive(Clone)]
+pub struct ClausePositionCoverage<B: BV> {
+    pub coverage: ClauseCoverage,
+    pub entry: BTreeMap<String, isla_lib::ir::Val<B>>,
+}
+
 /// 与每条路径一起搬移，合并多个缓存时不能借用首个子句的完整性。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClauseCoverage {
+    #[serde(default)]
+    pub position: PathPositionSemantics,
     pub complete: bool,
     pub filtered: bool,
     pub source_matches: bool,
@@ -29,7 +49,14 @@ pub struct ClauseCoverage {
 
 impl ClauseCoverage {
     pub fn complete(path_count: usize) -> Self {
-        Self { complete: true, filtered: false, source_matches: true, path_count, entry_events: 0 }
+        Self {
+            position: PathPositionSemantics::EntryOnly,
+            complete: true,
+            filtered: false,
+            source_matches: true,
+            path_count,
+            entry_events: 0,
+        }
     }
 
     pub fn permits(self, count: usize) -> bool {

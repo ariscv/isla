@@ -616,7 +616,7 @@ mod tests {
                     memory_reads: vec![],
                 })
                 .collect(),
-            facts: Facts { guard_unique: true, post_unique: true, simple_pre: true },
+            facts: Facts { proof_version: Some(2), guard_unique: true, post_unique: true, simple_pre: true },
             pure_definitions: vec![],
         };
         PathValidator::validate_read(&names, &[], &[], &[segment], &[path]);

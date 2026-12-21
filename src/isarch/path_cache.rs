@@ -155,7 +155,7 @@ mod tests {
             &options,
             "generic",
             &paths,
-            &[Facts { guard_unique: false, post_unique: false, simple_pre: false }.into()],
+            &[Facts { proof_version: Some(2), guard_unique: false, post_unique: false, simple_pre: false }.into()],
             &shared,
             &RV64::default(),
             None,
@@ -231,7 +231,7 @@ mod tests {
             &options,
             "generic",
             &paths,
-            &[Facts { guard_unique: false, post_unique: false, simple_pre: false }.into()],
+            &[Facts { proof_version: Some(2), guard_unique: false, post_unique: false, simple_pre: false }.into()],
             &shared,
             &RV64::default(),
             None,
@@ -273,7 +273,7 @@ mod tests {
             &candidate_options,
             "generic",
             &paths,
-            &[Facts { guard_unique: false, post_unique: false, simple_pre: false }.into()],
+            &[Facts { proof_version: Some(2), guard_unique: false, post_unique: false, simple_pre: false }.into()],
             &shared,
             &RV64::default(),
             None,
@@ -363,7 +363,12 @@ mod tests {
             .join(format!("output/reapply-cache-filter-{}", std::process::id()));
         let directory = root.join("source");
         let facts: Vec<Facts> = (0..4)
-            .map(|index| Facts { guard_unique: index == 0, post_unique: index == 3, simple_pre: false })
+            .map(|index| Facts {
+                proof_version: Some(2),
+                guard_unique: index == 0,
+                post_unique: index == 3,
+                simple_pre: false,
+            })
             .collect();
         let stages = Stages::new(None, Instant::now());
         let source = json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}});
@@ -468,7 +473,8 @@ mod tests {
             },
             records: Vec::new().into(),
         }];
-        let facts = vec![Facts { guard_unique: true, post_unique: true, simple_pre: true }.into()];
+        let facts =
+            vec![Facts { proof_version: Some(2), guard_unique: true, post_unique: true, simple_pre: true }.into()];
         let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
             "output/path-cache/unit-{}-{}",
             std::process::id(),
@@ -536,7 +542,21 @@ mod tests {
 
         let current_json = fs::read(directory.join("segments.json")).unwrap();
         let current_bin = fs::read(directory.join("segments.bin")).unwrap();
+        let paths_json = fs::read(directory.join("paths.json")).unwrap();
+        let paths_bin = fs::read(directory.join("paths.bin")).unwrap();
+        let unversioned: Envelope<CachedPath<B64, dto::PathData<B64>, dto::LegacyFacts>> =
+            serde_json::from_slice(&paths_json).unwrap();
+        fs::write(directory.join("paths.json"), serde_json::to_vec(&unversioned).unwrap()).unwrap();
+        fs::write(directory.join("paths.bin"), bincode::serialize(&unversioned).unwrap()).unwrap();
         let mut previous = original.clone();
+        previous["encoding_schema_version"] = json!(2);
+        fs::write(directory.join("manifest.json"), serde_json::to_vec(&previous).unwrap()).unwrap();
+        for encoding in [Encoding::Json, Encoding::Bin] {
+            let loaded =
+                load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
+            assert_eq!(loaded.facts[0].proof_version, None);
+            assert!(loaded.facts[0].post_unique);
+        }
         previous["encoding_schema_version"] = json!(1);
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&previous).unwrap()).unwrap();
         for encoding in [Encoding::Json, Encoding::Bin] {
@@ -547,9 +567,8 @@ mod tests {
         }
         // 写出两种真实旧版布局，验证按清单版本选择二进制解码。
         let legacy_segments: Envelope<LegacyLinkedSegment<B64>> = serde_json::from_slice(&current_json).unwrap();
-        let paths_json = fs::read(directory.join("paths.json")).unwrap();
-        let paths_bin = fs::read(directory.join("paths.bin")).unwrap();
-        let legacy_paths: Envelope<CachedPath<B64, LegacyPathData<B64>>> = serde_json::from_slice(&paths_json).unwrap();
+        let legacy_paths: Envelope<CachedPath<B64, LegacyPathData<B64>, dto::LegacyFacts>> =
+            serde_json::from_slice(&paths_json).unwrap();
         fs::write(directory.join("paths.json"), serde_json::to_vec(&legacy_paths).unwrap()).unwrap();
         fs::write(directory.join("paths.bin"), bincode::serialize(&legacy_paths).unwrap()).unwrap();
         let mut legacy = original;
@@ -612,7 +631,9 @@ mod tests {
             assert_eq!(loaded.paths.len(), 1);
             assert_eq!(loaded.paths[0].signature, 42);
             assert_eq!(loaded.paths[0].path.result, Val::Bits(B64::new(7, 8)));
-            assert_eq!(loaded.facts, json.facts);
+            let mut expected = json.facts.clone();
+            expected[0].proof_version = None;
+            assert_eq!(loaded.facts, expected);
             let mut rv = RV64::<B64>::default();
             rv.platform = RiscvPlatformConfig::from_merged_toml(
                 &"[[pma_regions]]\nname='ram.first'\nbase=0\nsize='symbolic'\nattr='ram'".parse().unwrap(),
@@ -690,6 +711,11 @@ mod tests {
         let loaded = load(&directory, Encoding::Bin, true, &shared, "generic", &stages);
         assert!(loaded.manifest.model_bindings.is_empty());
         assert!(loaded.paths.is_empty());
+        assert_eq!(loaded.clauses["generic"].coverage.path_count, 0);
+        assert_eq!(
+            loaded.clauses["generic"].coverage.position,
+            super::super::resident::PathPositionSemantics::EntryOnly
+        );
         let mut restored = RV64::<B64>::default();
         restored.platform = target.platform;
         restore_target(&loaded.manifest, &mut restored);
@@ -1011,6 +1037,7 @@ mod tests {
                 filtered: false,
                 source_matches: true,
                 path_count: 2,
+                position: Default::default(),
                 entry_events: 1,
             },
         };
@@ -1480,7 +1507,10 @@ mod tests {
     }
 }
 
-use super::{resident::ResidentPath, target::Target};
+use super::{
+    resident::{ClauseCoverage, ClausePositionCoverage, ResidentPath},
+    target::Target,
+};
 use isla_lib::{
     bitvector::BV,
     executor::{
@@ -1495,6 +1525,7 @@ use isla_lib::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::{
     fs::{self, File},
     io::Write,
@@ -1536,7 +1567,7 @@ impl Stages {
 
 // schema 10 移除模型异常过滤统计，分片格式沿用既有布局。
 pub(super) const CACHE_SCHEMA_VERSION: u32 = 12;
-const ENCODING_SCHEMA_VERSION: u32 = 2;
+const ENCODING_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encoding {
@@ -1890,6 +1921,9 @@ pub fn validate_multi_cache_memory_layouts(
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Manifest<B> {
+    /// 不依赖路径条数的编码探索覆盖，旧清单只保留原入口语义。
+    #[serde(default)]
+    pub position_coverage: Option<ClauseCoverage>,
     /// 旧缓存没有入口事件边界和异常过滤记录，仍可回放主指令。
     #[serde(default)]
     pub clause_coverage: Vec<super::resident::ClauseCoverage>,
@@ -1940,7 +1974,44 @@ pub struct Timing {
     pub segments: usize,
     pub unshared_segments: u64,
 }
+/// 磁盘加载和内存构造共用同一组驻留路径、证明与子句目录。
+#[derive(Clone)]
+pub struct ResidentCache<B: BV> {
+    pub paths: Vec<ResidentPath<B>>,
+    pub facts: Vec<Facts>,
+    pub clauses: BTreeMap<String, ClausePositionCoverage<B>>,
+}
+
+impl<B: BV> ResidentCache<B> {
+    pub fn from_clause(
+        clause: String,
+        position: ClausePositionCoverage<B>,
+        paths: Vec<ResidentPath<B>>,
+        facts: Vec<Facts>,
+    ) -> Self {
+        assert!(paths.iter().all(|path| path.clause_id == clause), "驻留路径子句不一致");
+        assert_eq!(paths.len(), facts.len(), "缓存路径与证明数量不同");
+        Self { paths, facts, clauses: BTreeMap::from([(clause, position)]) }
+    }
+
+    pub fn merge(caches: impl IntoIterator<Item = Self>) -> Self {
+        let mut clauses = BTreeMap::new();
+        let mut pairs = Vec::new();
+        for cache in caches {
+            for (name, position) in cache.clauses {
+                assert!(clauses.insert(name.clone(), position).is_none(), "多子句缓存重复加载子句 {name}");
+            }
+            assert_eq!(cache.paths.len(), cache.facts.len(), "缓存路径与证明数量不同");
+            pairs.extend(cache.paths.into_iter().zip(cache.facts));
+        }
+        pairs.sort_by(|(a, _), (b, _)| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
+        let (paths, facts) = pairs.into_iter().unzip();
+        Self { paths, facts, clauses }
+    }
+}
+
 pub struct Loaded<B: BV> {
+    pub clauses: BTreeMap<String, ClausePositionCoverage<B>>,
     /// 当前策略下保留的路径清单；manifest 继续保留缓存原始来源记录。
     pub path_signatures: Vec<u64>,
     pub paths: Vec<ResidentPath<B>>,
@@ -1955,6 +2026,9 @@ impl<B: BV> Loaded<B> {
         shared: &SharedState<B>,
     ) -> super::solve_summary::SolveSummary {
         let mut summary = restored_summary(&self.manifest.errors);
+        for clause in self.clauses.values_mut() {
+            clause.coverage.filtered |= !names.is_empty();
+        }
         for path in &mut self.paths {
             path.coverage.filtered |= !names.is_empty();
         }
@@ -2362,11 +2436,26 @@ fn load_inner<B: BV>(
     let segments = read_segments(encoding);
     let read_paths = |encoding| -> Vec<CachedPath<B>> {
         match manifest.encoding_schema_version {
-            0 => read_data::<CachedPath<B, LegacyPathData<B>>>(dir, &manifest.paths, encoding, &manifest.batch_id)
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-            1 | ENCODING_SCHEMA_VERSION => read_data(dir, &manifest.paths, encoding, &manifest.batch_id),
+            0 => read_data::<CachedPath<B, LegacyPathData<B>, dto::LegacyFacts>>(
+                dir,
+                &manifest.paths,
+                encoding,
+                &manifest.batch_id,
+            )
+            .into_iter()
+            .map(CachedPath::<B, LegacyPathData<B>>::from)
+            .map(Into::into)
+            .collect(),
+            1 | 2 => read_data::<CachedPath<B, dto::PathData<B>, dto::LegacyFacts>>(
+                dir,
+                &manifest.paths,
+                encoding,
+                &manifest.batch_id,
+            )
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+            ENCODING_SCHEMA_VERSION => read_data(dir, &manifest.paths, encoding, &manifest.batch_id),
             version => panic!("缓存编码格式版本 {version} 不兼容，请重新生成缓存"),
         }
     };
@@ -2437,6 +2526,16 @@ fn load_inner<B: BV>(
     let mut facts = Vec::new();
     let current_inputs = super::solve_summary::input_manifest();
     let source_matches = source_matches(&manifest.source, &current_inputs["inputs"]);
+    let complete = manifest.completeness == "complete"
+        && !manifest.errors.uncertified
+        && manifest.errors.stop_reason.is_none()
+        && manifest.errors.assertion_filtered_paths == 0
+        && manifest.errors.sampled_paths == 0
+        && manifest.errors.pending_batches == 0
+        && manifest.errors.omitted_cases == 0
+        && manifest.errors.execution_timeouts == 0
+        && manifest.errors.smt_timeouts == 0
+        && manifest.errors.model_query_timeouts == 0;
     let restored_paths: Vec<ResidentPath<B>> = paths
         .iter()
         .enumerate()
@@ -2444,20 +2543,11 @@ fn load_inner<B: BV>(
             facts.push(p.facts.clone());
             let mut coverage = manifest.clause_coverage.get(index).copied().unwrap_or_default();
             coverage.source_matches &= source_matches;
-            coverage.complete &= manifest.clause_coverage.len() == paths.len()
-                && manifest.completeness == "complete"
+            coverage.complete &= complete
+                && manifest.clause_coverage.len() == paths.len()
                 && manifest.errors.status == "finished"
-                && manifest.errors.stop_reason.is_none()
-                && !manifest.errors.uncertified
-                && manifest.errors.assertion_filtered_paths == 0
-                && manifest.errors.sampled_paths == 0
-                && manifest.errors.pending_batches == 0
-                && manifest.errors.omitted_cases == 0
-                && manifest.errors.execution_timeouts == 0
-                && manifest.errors.smt_timeouts == 0
-                && manifest.errors.model_query_timeouts == 0
                 && manifest.schema_version == CACHE_SCHEMA_VERSION
-                && manifest.encoding_schema_version == ENCODING_SCHEMA_VERSION;
+                && matches!(manifest.encoding_schema_version, 2 | ENCODING_SCHEMA_VERSION);
             ResidentPath {
                 coverage,
                 clause_id: manifest.clause.clone(),
@@ -2498,7 +2588,23 @@ fn load_inner<B: BV>(
         timing.rebuild_seconds,
         json!({"dto_equal":true,"paths":paths.len(),"segments":segments.len()}),
     );
-    Loaded { path_signatures: manifest.path_signatures.clone(), paths: restored_paths, facts, manifest, timing }
+    let entry = manifest
+        .pre_state
+        .iter()
+        .map(|(name, val)| {
+            (isla_lib::zencode::decode(&manifest.names.symbols[name.as_u32() as usize]), val.clone().into())
+        })
+        .collect();
+    let mut coverage = manifest.position_coverage.unwrap_or_else(|| ClauseCoverage::complete(restored_paths.len()));
+    coverage.source_matches &= source_matches;
+    coverage.complete &= complete;
+    let ResidentCache { paths, facts, clauses } = ResidentCache::from_clause(
+        manifest.clause.clone(),
+        ClausePositionCoverage { coverage, entry },
+        restored_paths,
+        facts,
+    );
+    Loaded { path_signatures: manifest.path_signatures.clone(), paths, facts, clauses, manifest, timing }
 }
 
 pub fn restore_target<B: BV>(manifest: &Manifest<B>, target: &mut dyn Target<B>) {

@@ -5,6 +5,7 @@ use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 #[derive(Clone, Serialize)]
 pub struct FastFacts {
+    proof_version: Option<u32>,
     pub(super) guard_unique: bool,
     pub(super) post_unique: bool,
     simple_pre: bool,
@@ -126,6 +127,7 @@ fn simple<B: BV>(value: &Val<B>) -> bool {
 }
 
 impl FastFacts {
+    pub const PROOF_VERSION: u32 = 2;
     pub fn is_complete(&self) -> bool {
         self.guard_unique && self.post_unique && self.simple_pre
     }
@@ -137,7 +139,12 @@ impl FastFacts {
     ) -> Result<Self, ExecError> {
         assert_eq!(solver.transaction_depth(), 0);
         if matches!(path.terminal, super::Terminal::ExecutionError { .. }) {
-            return Ok(Self { guard_unique: false, post_unique: false, simple_pre: false });
+            return Ok(Self {
+                proof_version: Some(Self::PROOF_VERSION),
+                guard_unique: false,
+                post_unique: false,
+                simple_pre: false,
+            });
         }
         let simple_pre = path.pre.values().all(simple);
         let mut dependencies = Dependencies {
@@ -202,7 +209,12 @@ impl FastFacts {
             }
         };
         let result = prove(guard_condition).and_then(|guard_unique| {
-            prove(post_condition).map(|post_unique| Self { guard_unique, post_unique, simple_pre })
+            prove(post_condition).map(|post_unique| Self {
+                proof_version: Some(Self::PROOF_VERSION),
+                guard_unique,
+                post_unique,
+                simple_pre,
+            })
         });
         solver.rollback_transaction(transaction);
         result
@@ -357,12 +369,22 @@ impl<B: BV> SamplePath<B> {
 
 impl From<FastFacts> for crate::executor::path_cache::Facts {
     fn from(value: FastFacts) -> Self {
-        Self { guard_unique: value.guard_unique, post_unique: value.post_unique, simple_pre: value.simple_pre }
+        Self {
+            proof_version: value.proof_version,
+            guard_unique: value.guard_unique,
+            post_unique: value.post_unique,
+            simple_pre: value.simple_pre,
+        }
     }
 }
 impl From<crate::executor::path_cache::Facts> for FastFacts {
     fn from(value: crate::executor::path_cache::Facts) -> Self {
-        Self { guard_unique: value.guard_unique, post_unique: value.post_unique, simple_pre: value.simple_pre }
+        Self {
+            proof_version: value.proof_version,
+            guard_unique: value.guard_unique,
+            post_unique: value.post_unique,
+            simple_pre: value.simple_pre,
+        }
     }
 }
 

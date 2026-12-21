@@ -1572,8 +1572,13 @@ mod tests {
         );
         assert_eq!(solver.transaction_depth(), 0);
         assert_eq!(checker.report()["samples"][0]["accepted_paths"], 0);
-        let facts: fast::FastFacts =
-            crate::executor::path_cache::Facts { guard_unique: true, post_unique: true, simple_pre: true }.into();
+        let facts: fast::FastFacts = crate::executor::path_cache::Facts {
+            proof_version: Some(2),
+            guard_unique: true,
+            post_unique: true,
+            simple_pre: true,
+        }
+        .into();
         assert!(path
             .classify(&mut solver, &shared, &checker.samples[0], &[], 1, &facts, |_, _| panic!("失败叶子不得具体化"))
             .unwrap()

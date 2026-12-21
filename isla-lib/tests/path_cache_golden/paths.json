@@ -92,6 +92,7 @@
       }
     ],
     "facts":{
+      "proof_version":2,
       "guard_unique":true,
       "post_unique":false,
       "simple_pre":false
@@ -120,6 +121,7 @@
     },
     "records":[],
     "facts":{
+      "proof_version":2,
       "guard_unique":false,
       "post_unique":true,
       "simple_pre":true

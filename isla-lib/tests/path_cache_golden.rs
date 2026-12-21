@@ -164,14 +164,16 @@ fn fixture() -> (SharedState<'static, B64>, Vec<Path>) {
                 checkpoint: empty,
                 path,
                 records,
-                facts: Facts { guard_unique: true, post_unique: false, simple_pre: false }.into(),
+                facts: Facts { proof_version: Some(2), guard_unique: true, post_unique: false, simple_pre: false }
+                    .into(),
             },
             Path {
                 signature: 22,
                 checkpoint: branch,
                 path: small,
                 records: vec![],
-                facts: Facts { guard_unique: false, post_unique: true, simple_pre: true }.into(),
+                facts: Facts { proof_version: Some(2), guard_unique: false, post_unique: true, simple_pre: true }
+                    .into(),
             },
         ],
     )

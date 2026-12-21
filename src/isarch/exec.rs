@@ -1427,7 +1427,7 @@ pub fn solve_state_main<'ir, B: BV>(
         let mut cache = super::path_cache::Run::new(&samples.path_cache, "multi", session.output());
         let encoding = samples.path_cache.encoding.unwrap();
         let mut seen_clauses = std::collections::BTreeSet::new();
-        let mut combined_pairs = Vec::new();
+        let mut caches = Vec::new();
         let mut first_loaded: Option<super::path_cache::Loaded<B>> = None;
         let mut total_summary = super::solve_summary::SolveSummary::default();
         let current_memory_layout = super::path_cache::build_manifest_memory_layout(target, initial_memory.as_ref());
@@ -1494,10 +1494,12 @@ pub fn solve_state_main<'ir, B: BV>(
                 total_summary.path_count.add_path(path.records.iter());
             }
             total_summary.model_exception_paths += summary.model_exception_paths;
-            combined_pairs.extend(loaded.paths.into_iter().zip(loaded.facts));
+            caches.push(super::path_cache::ResidentCache {
+                paths: std::mem::take(&mut loaded.paths),
+                facts: std::mem::take(&mut loaded.facts),
+                clauses: std::mem::take(&mut loaded.clauses),
+            });
             if first_loaded.is_none() {
-                loaded.paths = Vec::new();
-                loaded.facts = Vec::new();
                 first_loaded = Some(loaded);
             }
         }
@@ -1509,13 +1511,14 @@ pub fn solve_state_main<'ir, B: BV>(
                 seen_clauses
             );
         }
-        combined_pairs.sort_by(|(a, _), (b, _)| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
-        let (mut paths, facts): (Vec<_>, Vec<_>) = combined_pairs.into_iter().unzip();
+        let super::path_cache::ResidentCache { mut paths, facts, clauses } =
+            super::path_cache::ResidentCache::merge(caches);
         let memory_layout = session.difftest_memory_layout();
         super::path_cache::adapt_paths_to_target(&mut paths, shared_state, target, memory_layout.as_ref());
         let mut master = first_loaded.expect("多子句缓存至少包含两项");
         master.path_signatures = paths.iter().map(|p| p.signature).collect();
         master.facts = facts;
+        master.clauses = clauses;
         eprintln!("[PATH_COUNT] {}", total_summary.path_count.json(false));
         cache.summary = total_summary;
         cache.loaded = Some(master);
@@ -3543,8 +3546,13 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             paths
                 .iter()
                 .map(|_| {
-                    isla_lib::executor::path_cache::Facts { guard_unique: false, post_unique: false, simple_pre: false }
-                        .into()
+                    isla_lib::executor::path_cache::Facts {
+                        proof_version: Some(2),
+                        guard_unique: false,
+                        post_unique: false,
+                        simple_pre: false,
+                    }
+                    .into()
                 })
                 .collect()
         } else {
@@ -3795,8 +3803,13 @@ mod tests {
             },
             clause,
             &paths,
-            &[isla_lib::executor::path_cache::Facts { guard_unique: false, post_unique: false, simple_pre: false }
-                .into()],
+            &[isla_lib::executor::path_cache::Facts {
+                proof_version: Some(2),
+                guard_unique: false,
+                post_unique: false,
+                simple_pre: false,
+            }
+            .into()],
             &shared,
             &target,
             path_cache::build_manifest_memory_layout(&target, None),
