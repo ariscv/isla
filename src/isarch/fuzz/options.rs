@@ -261,6 +261,8 @@ pub struct Options {
     pub dag_cov_enabled: bool,
     pub dag_cov_interval_secs: u64,
     pub dag_cov_output: Option<PathBuf>,
+    /// 在线 `--fuzz-dag-cov-output` 禁止碰撞的命令行输入文件与缓存目录文件（如 `-A`、`-C`、`--path-cache-read`）。
+    pub dag_cov_protected_paths: Vec<PathBuf>,
     pub difftest: Option<Selection>,
 }
 impl Options {
@@ -502,6 +504,49 @@ impl Options {
                 }
             },
             dag_cov_output: option("fuzz-dag-cov-output").map(PathBuf::from),
+            dag_cov_protected_paths: {
+                let mut protected = Vec::new();
+                for flag in [
+                    "A",
+                    "C",
+                    "S",
+                    "path-merge-config",
+                    "execution-limits-config",
+                    "difftest-known-bugs",
+                    "difftest-allowed-mismatches",
+                    "testcase-compiler",
+                    "difftest-observer",
+                    "difftest-scheduler",
+                    "difftest-scheduler-config",
+                ] {
+                    if let Some(p) = option(flag) {
+                        protected.push(PathBuf::from(p));
+                    }
+                }
+                if matches.opt_defined("path-cache-read") {
+                    for raw in matches.opt_strs("path-cache-read") {
+                        let dir = PathBuf::from(raw);
+                        protected.push(dir.clone());
+                        for name in [
+                            "manifest.json",
+                            "paths.bin",
+                            "paths.json",
+                            "segments.bin",
+                            "segments.json",
+                            "provenance.json",
+                            "path-cache-stages.jsonl",
+                        ] {
+                            protected.push(dir.join(name));
+                        }
+                        if let Ok(entries) = std::fs::read_dir(&dir) {
+                            for entry in entries.flatten() {
+                                protected.push(entry.path());
+                            }
+                        }
+                    }
+                }
+                protected
+            },
             difftest: match (executor.as_deref(), unified) {
                 (None | Some("difftest"), Some(config)) => {
                     let host = match option("difftest-host").as_deref() {

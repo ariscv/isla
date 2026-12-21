@@ -1820,19 +1820,29 @@ fn validate_dag_cov_output_path(options: &Options, dag_cov_output: &Path) -> Res
         "reconfirm.json",
         "seed-map.json",
         "path-cache-timing.json",
+        "path-cache-stages.jsonl",
+        "runtime-control.toml",
         "timing.json",
         "control-input-audit.json",
         "input-audit.json",
         "judge-batches.json",
     ];
-    for name in RESERVED_FILES.iter().chain(super::report::STREAMS.iter()) {
-        let reserved = options.output.join(name);
-        if super::replay_dag_cov::paths_collide(dag_cov_output, &reserved) {
-            return Err(format!(
-                "--fuzz-dag-cov-output（{}）不得与 campaign 保留文件 {} 冲突",
-                dag_cov_output.display(),
-                reserved.display()
-            ));
+    let mut dirs_to_protect: Vec<&Path> = vec![options.output.as_path()];
+    if let Some(corpus_dir) = options.corpus.as_deref().and_then(Path::parent) {
+        if !corpus_dir.as_os_str().is_empty() {
+            dirs_to_protect.push(corpus_dir);
+        }
+    }
+    for dir in dirs_to_protect {
+        for name in RESERVED_FILES.iter().chain(super::report::STREAMS.iter()) {
+            let reserved = dir.join(name);
+            if super::replay_dag_cov::paths_collide(dag_cov_output, &reserved) {
+                return Err(format!(
+                    "--fuzz-dag-cov-output（{}）不得与 campaign 保留文件 {} 冲突",
+                    dag_cov_output.display(),
+                    reserved.display()
+                ));
+            }
         }
     }
     for (label, input_path) in [
@@ -1849,6 +1859,15 @@ fn validate_dag_cov_output_path(options: &Options, dag_cov_output: &Path) -> Res
                     p.display()
                 ));
             }
+        }
+    }
+    for protected in &options.dag_cov_protected_paths {
+        if super::replay_dag_cov::paths_collide(dag_cov_output, protected) {
+            return Err(format!(
+                "--fuzz-dag-cov-output（{}）不得与受保护的输入路径 {} 冲突",
+                dag_cov_output.display(),
+                protected.display()
+            ));
         }
     }
     Ok(())
@@ -2216,6 +2235,9 @@ pub(super) fn run_with_chain_classes<B: BV>(
     // Start the campaign timer right before the producer/consumer fuzzing loop so every arm
     // receives its full `--fuzz-time-limit` budget regardless of ShadowCatalog/corpus startup.
     let started = Instant::now();
+    if let Some(balancer) = &auto_balancer {
+        balancer.reset_core_hours_clock(started);
+    }
     writer.reset_campaign_started(started);
     state.progress.last_progress = started;
     let dag_cov_live = options
@@ -2225,21 +2247,22 @@ pub(super) fn run_with_chain_classes<B: BV>(
         let dag_cov_out = options.dag_cov_output_path();
         prepare_and_validate_dag_cov_output_path(options, &dag_cov_out)?;
         writer.attach_dag_cov_live(Arc::clone(live));
-        let active_cores = options
+        let static_active_cores = options
             .fuzz_core_budget
             .unwrap_or_else(|| if options.difftest.is_some() { producer_threads + workers } else { producer_threads })
             .max(1) as f64;
+        let balancer_for_sampler = auto_balancer.clone();
         let live_reader = Arc::clone(live);
         let sampler = super::dag_coverage::DagCovTimeseriesSampler::start(
             dag_cov_out,
             Duration::from_secs(options.dag_cov_interval_secs),
             move || {
                 let (report, samples) = live_reader.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                super::dag_coverage::DagCovLiveSnapshot {
-                    report,
-                    samples,
-                    core_hours: started.elapsed().as_secs_f64() * active_cores / 3600.0,
-                }
+                let core_hours = balancer_for_sampler.as_ref().map_or_else(
+                    || started.elapsed().as_secs_f64() * static_active_cores / 3600.0,
+                    |b| b.elapsed_core_hours(),
+                );
+                super::dag_coverage::DagCovLiveSnapshot { report, samples, core_hours }
             },
         )?;
         Some(sampler)

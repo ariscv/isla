@@ -1998,13 +1998,13 @@ impl<B: BV> CompiledResidentPath<B> {
                             }
                         }
                     }
+                    if !all_present {
+                        return Err(ConcreteEvalResult::Unsupported("missing_mem_read_bytes"));
+                    }
                     match value {
                         CompiledMemReadValue::Symbolic(val_sym) => {
                             let already_known = evaluator.env.contains_key(val_sym) || self.defs.contains_key(val_sym);
                             if already_known {
-                                if !all_present {
-                                    return Err(ConcreteEvalResult::Unsupported("missing_bound_mem_read_bytes"));
-                                }
                                 let actual_exp = u128_to_exp(read_val, *bytes * 8);
                                 let expected_val = match evaluator.eval_sym(*val_sym) {
                                     ConcreteEvalResult::Value(v) => v,
@@ -2015,16 +2015,13 @@ impl<B: BV> CompiledResidentPath<B> {
                                     Some(false) => return Ok(None),
                                     None => return Err(ConcreteEvalResult::Unsupported("non_bv_bound_mem_read")),
                                 }
-                            } else if all_present {
+                            } else {
                                 evaluator.bind(*val_sym, u128_to_exp(read_val, *bytes * 8));
                                 // 步内读取产生新绑定后立即传播依赖等式（如后续访存的守卫缩写引用本次 ReadMem 结果）。
                                 self.propagate_free_equalities(&mut evaluator, &mem_read_syms);
                             }
                         }
                         CompiledMemReadValue::Expected(expected_exp) => {
-                            if !all_present {
-                                return Err(ConcreteEvalResult::Unsupported("missing_concrete_mem_read_bytes"));
-                            }
                             let actual_exp = u128_to_exp(read_val, *bytes * 8);
                             let expected_val = match evaluator.eval_exp(expected_exp) {
                                 ConcreteEvalResult::Value(v) => v,
@@ -2385,64 +2382,83 @@ fn stream_spike_and_evaluate<B: BV>(
     Ok(observations)
 }
 
-/// 将可能尚不存在的路径规范化（迭代展开悬空符号链接、词法消解 `.` / `..`，再规范化最近已存在祖先目录并拼接剩余分量），
-/// 用于识别含 `new/../input.elf`、悬空符号链接或相对/绝对别名冲突的路径。
+/// 按 POSIX 逐分量语义规范化可能尚不存在的路径（先逐分量展开符号链接再处理 `..`，支持悬空符号链接与 `/a/link/../target`），
+/// 用于精确识别相对/绝对路径、符号链接及尚不存在目标文件的碰撞。
 fn normalize_path_for_collision(path: &Path) -> PathBuf {
-    let mut current = if path.is_absolute() {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(path)
     };
-    for _ in 0..40 {
-        if let Ok(canon) = current.canonicalize() {
-            return canon;
+    let mut queue: std::collections::VecDeque<std::ffi::OsString> = std::collections::VecDeque::new();
+    let mut resolved = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::RootDir => resolved.push(comp.as_os_str()),
+            std::path::Component::Prefix(p) => resolved.push(p.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => queue.push_back(std::ffi::OsString::from("..")),
+            std::path::Component::Normal(name) => queue.push_back(name.to_os_string()),
         }
-        let mut lexical = PathBuf::new();
-        for comp in current.components() {
-            match comp {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    lexical.pop();
-                }
-                other => lexical.push(other.as_os_str()),
-            }
-        }
-        if let Ok(canon) = lexical.canonicalize() {
-            return canon;
-        }
-        // 即使目标文件尚不存在，若路径本身是悬空符号链接，仍须展开其目标继续规范化。
-        if let Ok(meta) = fs::symlink_metadata(&lexical) {
-            if meta.file_type().is_symlink() {
-                if let Ok(target) = fs::read_link(&lexical) {
-                    current = if target.is_absolute() {
-                        target
-                    } else {
-                        lexical.parent().unwrap_or_else(|| Path::new("/")).join(target)
-                    };
-                    continue;
-                }
-            }
-        }
-        let mut existing = lexical.as_path();
-        let mut tail = Vec::new();
-        while !existing.exists() {
-            if let Some(name) = existing.file_name() {
-                tail.push(name.to_os_string());
-            } else {
-                break;
-            }
-            match existing.parent() {
-                Some(p) => existing = p,
-                None => break,
-            }
-        }
-        let mut base = existing.canonicalize().unwrap_or_else(|_| existing.to_path_buf());
-        for part in tail.into_iter().rev() {
-            base.push(part);
-        }
-        return base;
     }
-    current
+    let mut symlink_hops = 0usize;
+    while let Some(part) = queue.pop_front() {
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            if let Ok(canon) = resolved.canonicalize() {
+                resolved = canon;
+            }
+            resolved.pop();
+            continue;
+        }
+        resolved.push(&part);
+        if symlink_hops < 40 {
+            if let Ok(meta) = fs::symlink_metadata(&resolved) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(target) = fs::read_link(&resolved) {
+                        symlink_hops += 1;
+                        if target.is_absolute() {
+                            resolved = PathBuf::new();
+                            let mut front = Vec::new();
+                            for c in target.components() {
+                                match c {
+                                    std::path::Component::RootDir => resolved.push(c.as_os_str()),
+                                    std::path::Component::Prefix(p) => resolved.push(p.as_os_str()),
+                                    std::path::Component::CurDir => {}
+                                    std::path::Component::ParentDir => front.push(std::ffi::OsString::from("..")),
+                                    std::path::Component::Normal(n) => front.push(n.to_os_string()),
+                                }
+                            }
+                            for item in front.into_iter().rev() {
+                                queue.push_front(item);
+                            }
+                        } else {
+                            resolved.pop();
+                            let mut front = Vec::new();
+                            for c in target.components() {
+                                match c {
+                                    std::path::Component::CurDir => {}
+                                    std::path::Component::ParentDir => front.push(std::ffi::OsString::from("..")),
+                                    std::path::Component::Normal(n) => front.push(n.to_os_string()),
+                                    _ => {}
+                                }
+                            }
+                            for item in front.into_iter().rev() {
+                                queue.push_front(item);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+    }
+    resolved.canonicalize().unwrap_or(resolved)
 }
 
 pub(crate) fn paths_collide(a: &Path, b: &Path) -> bool {
@@ -2470,8 +2486,13 @@ fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // 与内核 execvp 一致：使用 access(X_OK) 按当前进程真实 uid/gid/补充组/ACL 判定可执行权限。
+        unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
     }
     #[cfg(not(unix))]
     {
@@ -3531,7 +3552,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         assert!(err.contains("Spike"), "覆盖 spike 可执行文件必须被拒绝：{err}");
         assert_eq!(fs::read(&fake_spike).unwrap(), b"#!/bin/sh\nexit 0\n");
 
-        // 5. r8 P2 #2: 悬空符号链接指向尚不存在的目标文件时必须识别碰撞。
+        // 5. r8 P2 #2 + r9 P2 #2: 悬空符号链接及 `/a/link/../campaign-stop.json` 组合路径必须识别碰撞。
         #[cfg(unix)]
         {
             let non_existent_target = dir.join("campaign-stop.json");
@@ -3541,8 +3562,60 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 paths_collide(&dangling_link, &non_existent_target),
                 "悬空符号链接必须被识别为与尚未创建的目标文件碰撞"
             );
+            let sub_dir = dir.join("sub");
+            let other_dir = dir.join("other");
+            fs::create_dir_all(&sub_dir).unwrap();
+            fs::create_dir_all(&other_dir).unwrap();
+            let dir_link = other_dir.join("link");
+            std::os::unix::fs::symlink(&sub_dir, &dir_link).unwrap();
+            let via_link_dotdot = dir_link.join("..").join("campaign-stop.json");
+            assert!(
+                paths_collide(&via_link_dotdot, &non_existent_target),
+                "经由符号链接 + `..` 指向尚不存在的目标文件必须识别碰撞"
+            );
         }
         let _ = fs::remove_dir_all(&dir);
+
+        // 5b. r9 P1 #4: 未绑定的活跃 ReadMem 缺少内存字节时必须返回 Unsupported，绝不误接纳。
+        let mut solver_missing = Solver::<B64>::new(&context);
+        let r_free = solver_missing.declare_const(Ty::BitVec(8), loc);
+        let res_missing = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "FREE_READ_MISS".into(),
+            signature: 7,
+            checkpoint: checkpoint(&mut solver_missing),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Bits(B64::new(0x0050_0093, 32)))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: vec![Event::ReadMem {
+                    value: Val::Symbolic(r_free),
+                    read_kind: Val::Unit,
+                    address: Val::Bits(B64::new(0x2000, 64)),
+                    bytes: 1,
+                    tag_value: None,
+                    opts: ReadOpts::default(),
+                    region: "ram",
+                }],
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_missing = CompiledResidentPath::from_resident(&res_missing, Some(&shared), true);
+        assert_eq!(
+            c_missing.evaluate_step(&ConcreteStepInput {
+                encoding: 0x0050_0093,
+                width: 32,
+                registers: BTreeMap::new(),
+                relocatable_regs: BTreeSet::new(),
+                memory: &empty_mem,
+            }),
+            Err(ConcreteEvalResult::Unsupported("missing_mem_read_bytes")),
+            "活跃自由 ReadMem 缺少内存字节时必须返回 Unsupported，不得误命中"
+        );
 
         // 6. r8 P1 #3: DefineConst 已定义的 ReadMem 符号必须仍与实际内存比对 + >16 字节访存返回 Unsupported。
         let mut solver_def_read = Solver::<B64>::new(&context);

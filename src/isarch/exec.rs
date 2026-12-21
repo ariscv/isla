@@ -3867,6 +3867,7 @@ mod tests {
                 dag_cov_enabled: false,
                 dag_cov_interval_secs: 120,
                 dag_cov_output: None,
+                dag_cov_protected_paths: Vec::new(),
                 difftest: None,
             }),
             ..Default::default()
