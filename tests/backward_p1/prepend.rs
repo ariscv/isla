@@ -1,8 +1,10 @@
 use super::fixture::*;
-use isla::isarch::fuzz::{backward::BackwardChainOutcome, Classification, DagClassKey};
+use isla::isarch::fuzz::{
+    backward::BackwardChainOutcome, input_key, prepare_chain_submission, Classification, DagClassKey,
+};
 use isla_lib::{
     executor::{
-        samples::{ShadowSpec, Terminal},
+        samples::{CertifyOutcome, JudgedSample, Sample, ShadowSpec, Terminal},
         RegionMergeRecord, RegionRecordOutcome,
     },
     ir::{regions::RegionPoint, Val, TOP_LEVEL_LET},
@@ -121,8 +123,7 @@ fn a05_sd_给_ld_前递八字节而不固定初始内存() {
     assert_eq!(chain.checks.written_memory, BTreeSet::from([A, A + 1, A + 2, A + 3, A + 4, A + 5, A + 6, A + 7]));
 }
 
-#[test]
-fn a06_前插重组主指令身份后缀守卫类和累计后态() {
+fn guarded_chain() -> (Dag, Sample) {
     let mut dag = Dag::new();
     for (clause, sig, word, reg, addr, byte, id, guard) in [
         ("P", 101, P, "x5", A, 0x11, 7, true),
@@ -165,6 +166,7 @@ fn a06_前插重组主指令身份后缀守卫类和累计后态() {
         ..Default::default()
     });
     qr.post_registers = BTreeMap::from([
+        ("$encoding".into(), json!({"bits": format!("{Q:032b}")})),
         ("PC".into(), bits(PC + 4)),
         ("nextPC".into(), bits(PC + 8)),
         ("x6".into(), bits(0x22)),
@@ -174,34 +176,70 @@ fn a06_前插重组主指令身份后缀守卫类和累计后态() {
     qr.post_memory = cells(A + 1, &[Some(0x22), Some(0x33)]);
     qr.checks.written_registers = BTreeSet::from(["x6".into(), "x7".into()]);
     qr.checks.written_memory = BTreeSet::from([A + 1, A + 2]);
+    (dag, qr)
+}
+
+fn check_submission(dag: &Dag, judged: &JudgedSample, steps: &[DagClassKey]) {
+    let mut claimed = None;
+    let submitted = prepare_chain_submission(&dag.directory, "test", judged, steps, |candidate, signature| {
+        claimed = Some((signature, input_key(candidate)));
+        true
+    })
+    .expect("首次提交必须认领成功");
+    assert_eq!(claimed, Some((101, input_key(&submitted.sample))));
+    assert_eq!(submitted.identity, dag.directory.entries[&101]);
+    assert_eq!(submitted.certificate["path_signature"], 101);
+    assert_eq!(submitted.certificate["sample"], serde_json::to_value(&submitted.sample).unwrap());
+    assert_eq!(submitted.certificate["chain_step_classes"], serde_json::to_value(steps).unwrap());
+    let sample = &submitted.sample;
+    assert_eq!((sample.clause_id.as_str(), sample.path_signature, sample.class_id), ("P", 101, Some(7)));
+    assert_eq!(sample.pre_registers["$encoding"], json!({"bits": format!("{P:032b}")}));
+    assert_eq!(sample.post_registers["$encoding"], sample.pre_registers["$encoding"]);
+    let spec = sample.shadow.as_ref().unwrap();
+    assert!(spec.chain_is_certified());
+    assert_eq!(spec.chained_suffix, [Q.to_le_bytes(), R.to_le_bytes()]);
+    assert_eq!(submitted.payload_chain_classes, [DagClassKey::new("Q", 201, "0"), DagClassKey::new("R", 301, "1")]);
+    assert_eq!(
+        submitted.payload_classes(),
+        [DagClassKey::new("P", 101, "1"), DagClassKey::new("Q", 201, "0"), DagClassKey::new("R", 301, "1")]
+    );
+}
+
+fn check_external(dag: &Dag, chain: &Sample) {
+    let external = serde_json::from_slice(&serde_json::to_vec(chain).unwrap()).unwrap();
+    let CertifyOutcome::Accepted((row, steps)) =
+        dag.query().certify_with_steps(&external, Classification::ExternalCorpus).unwrap()
+    else {
+        panic!("三步外部链应通过重验")
+    };
+    assert_eq!((row.sample.clause_id.as_str(), row.path_signature, row.guard_vector.as_str()), ("P", 101, "1"));
+    assert_eq!(row.sample.class_id, Some(7));
+    assert_eq!(steps, [DagClassKey::new("Q", 201, "0"), DagClassKey::new("R", 301, "1")]);
+    assert_eq!(row.sample.post_registers, chain.post_registers);
+    assert_eq!(memory(&row.sample.post_memory), memory(&chain.post_memory));
+    assert_eq!(row.sample.post_tags, chain.post_tags);
+    assert_eq!(serde_json::to_value(&row.sample.checks).unwrap(), serde_json::to_value(&chain.checks).unwrap());
+    check_submission(dag, &row, &steps);
+}
+
+#[test]
+fn a06_前插重组主指令身份后缀守卫类和累计后态() {
+    let (dag, qr) = guarded_chain();
     let mut query = dag.query();
     assert!(query.catalog.signature_for("P", 101).is_some());
     let proof = sat(query.prepend("P", &qr, None));
-    let (identity, entry) = query.corpus_entry(&proof.judged, &proof.chain_step_classes);
-    assert_eq!(identity, dag.directory.entries[&101]);
-    assert_eq!(entry.sample.pre_registers["$encoding"], json!({"bits": format!("{P:032b}")}));
-    assert_eq!(
-        (entry.sample.clause_id.as_str(), entry.sample.path_signature, entry.sample.class_id),
-        ("P", 101, Some(7))
-    );
-    let spec = entry.sample.shadow.as_ref().unwrap();
-    assert!(spec.chain_is_certified());
-    assert_eq!(spec.chained_suffix, [Q.to_le_bytes(), R.to_le_bytes()]);
-    assert_eq!(entry.chain_step_classes, [DagClassKey::new("Q", 201, "0"), DagClassKey::new("R", 301, "1")]);
-    assert_eq!(
-        entry.payload_classes(&identity),
-        [DagClassKey::new("P", 101, "1"), DagClassKey::new("Q", 201, "0"), DagClassKey::new("R", 301, "1")]
-    );
+    check_submission(&dag, &proof.judged, &proof.chain_step_classes);
     assert_eq!(proof.judged.path_signature, 101);
     assert_eq!(proof.judged.guard_vector, "1");
     let chain = proof.judged.sample;
     assert_eq!((chain.clause_id.as_str(), chain.path_signature, chain.class_id), ("P", 101, Some(7)));
     assert_eq!(chain.pre_registers["$encoding"], json!({"bits":format!("{P:032b}")}));
-    assert_eq!(chain.shadow.unwrap().chained_suffix, [Q.to_le_bytes(), R.to_le_bytes()]);
+    assert_eq!(chain.shadow.as_ref().unwrap().chained_suffix, [Q.to_le_bytes(), R.to_le_bytes()]);
     assert_eq!(proof.chain_step_classes, [DagClassKey::new("Q", 201, "0"), DagClassKey::new("R", 301, "1")]);
     assert_eq!(
         chain.post_registers,
         BTreeMap::from([
+            ("$encoding".into(), json!({"bits": format!("{P:032b}")})),
             ("PC".into(), bits(PC + 8)),
             ("nextPC".into(), bits(PC + 12)),
             ("x5".into(), bits(0x11)),
@@ -212,6 +250,35 @@ fn a06_前插重组主指令身份后缀守卫类和累计后态() {
     assert_eq!(memory(&chain.post_memory), vec![(A, 1, Some(0x11)), (A + 1, 1, Some(0x22)), (A + 2, 1, Some(0x33))]);
     assert_eq!(chain.checks.written_registers, BTreeSet::from(["x5".into(), "x6".into(), "x7".into()]));
     assert_eq!(chain.checks.written_memory, BTreeSet::from([A, A + 1, A + 2]));
+    check_external(&dag, &chain);
+}
+
+#[test]
+fn a06_独立三步外部链验证提交身份和覆盖归属() {
+    let (dag, qr) = guarded_chain();
+    let mut pqr = chain(6);
+    pqr.mode = "merge".into();
+    pqr.class_id = Some(7);
+    pqr.shadow.as_mut().unwrap().chained_suffix.push(R.to_le_bytes().to_vec());
+    pqr.post_registers.extend([
+        ("PC".into(), bits(PC + 8)),
+        ("nextPC".into(), bits(PC + 12)),
+        ("x5".into(), bits(0x11)),
+        ("x6".into(), bits(0x22)),
+        ("x7".into(), bits(0x33)),
+    ]);
+    pqr.pre_memory = cells(A, &[None; 3]);
+    pqr.post_memory = cells(A, &[Some(0x11), Some(0x22), Some(0x33)]);
+    pqr.checks.written_registers = BTreeSet::from(["x5".into(), "x6".into(), "x7".into()]);
+    pqr.checks.written_memory = BTreeSet::from([A, A + 1, A + 2]);
+    let CertifyOutcome::Accepted((q, suffix)) =
+        dag.query().certify_with_steps(&qr, Classification::ExternalCorpus).unwrap()
+    else {
+        panic!("双步锚点应通过重验")
+    };
+    assert_eq!(q.sample.post_registers, qr.post_registers);
+    assert_eq!(suffix, [DagClassKey::new("R", 301, "1")]);
+    check_external(&dag, &pqr);
 }
 
 #[test]
@@ -224,6 +291,7 @@ fn a06_整链已有六条时拒绝前插() {
         chained_suffix: vec![Q.to_le_bytes().to_vec(); 5],
         ..Default::default()
     });
+    q.post_registers.insert("$encoding".into(), q.pre_registers["$encoding"].clone());
     q.post_registers.insert("PC".into(), bits(PC + 20));
     q.post_registers.insert("nextPC".into(), bits(PC + 24));
     assert!(matches!(dag.query().prepend("P", &q, None), BackwardChainOutcome::ProvenUnsat));
@@ -239,6 +307,7 @@ fn a06_已有五条可前插至六条() {
         chained_suffix: vec![Q.to_le_bytes().to_vec(); 4],
         ..Default::default()
     });
+    q.post_registers.insert("$encoding".into(), q.pre_registers["$encoding"].clone());
     q.post_registers.insert("PC".into(), bits(PC + 16));
     q.post_registers.insert("nextPC".into(), bits(PC + 20));
     let proof = sat(dag.query().prepend("P", &q, None));

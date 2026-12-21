@@ -401,6 +401,42 @@ impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
     }
 }
 
+/// 提交线程实际使用的认证结果。主路径与后缀都来自同一份整链证明。
+pub struct ChainSubmission {
+    pub identity: ClassIdentity,
+    pub sample: Sample,
+    pub certificate: Value,
+    pub payload_chain_classes: Vec<super::DagClassKey>,
+}
+
+impl ChainSubmission {
+    pub fn payload_classes(&self) -> Vec<super::DagClassKey> {
+        super::dag_coverage::collect_payload_classes(Some(&self.identity), &self.payload_chain_classes)
+    }
+}
+
+/// 消费整链判定及有序后缀类。认领与提交共用绑定后的样本和主路径签名。
+pub fn prepare_chain_submission(
+    directory: &Directory,
+    scenario: &str,
+    judged: &isla_lib::executor::samples::JudgedSample,
+    classes: &[super::DagClassKey],
+    claim: impl FnOnce(&Sample, u64) -> bool,
+) -> Option<ChainSubmission> {
+    let mut sample = judged.sample.clone();
+    assert!(judged.guard_unique && judged.post_unique, "整链证明缺少唯一性");
+    assert_eq!(judged.path_signature, sample.path_signature, "整链主路径签名不一致");
+    let spec = sample.shadow.as_ref().expect("整链证明缺少后缀");
+    assert!(spec.chain_is_certified(), "提交的整链必须已认证并可安装");
+    assert_eq!(spec.chained_suffix.len(), classes.len(), "整链后缀和载荷类数量不同");
+    let mut certificate = super::classifier::classification_row(judged, &sample.clause_id, classes);
+    let identity = bind_class(directory, scenario, &mut sample, &mut certificate);
+    if !claim(&sample, identity.path_signature) {
+        return None;
+    }
+    Some(ChainSubmission { identity, sample, certificate, payload_chain_classes: classes.to_vec() })
+}
+
 fn bind_class(directory: &Directory, scenario: &str, sample: &mut Sample, row: &mut Value) -> ClassIdentity {
     let identity = directory.identity(scenario, row);
     sample.class_id = directory.classes.get(&identity).map(|(id, _)| *id);
@@ -3226,10 +3262,74 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     );
                                     continue;
                                 }
-                                if schedule.claim_candidate(&candidate, identity.path_signature) {
-                                    claimed = Some((candidate, spec, rematerialized, window, proof));
-                                    break;
-                                }
+                                let submission = if matches!(slots, ShadowAttempt::Chained) {
+                                    // 前向追加保留已认证主指令，窗口仅记录本次新增的步。
+                                    let inherited = {
+                                        let state = schedule.state.lock().unwrap();
+                                        state.entries[parent_entry.0][parent_entry.1].chain_step_classes.clone()
+                                    };
+                                    let steps = super::dag_coverage::assemble_chained_payload_classes(
+                                        &inherited,
+                                        &window,
+                                        spec.chained_suffix.len(),
+                                    );
+                                    let judged = isla_lib::executor::samples::JudgedSample {
+                                        schema_version: 1,
+                                        sample_id: candidate.sample_id,
+                                        path_signature: candidate.path_signature,
+                                        guard_order: Vec::new(),
+                                        guard_vector: identity.guard_vector.clone(),
+                                        guard_assignment: BTreeMap::new(),
+                                        guard_unique: true,
+                                        post_unique: true,
+                                        sample: candidate,
+                                    };
+                                    let Some(submission) = prepare_chain_submission(
+                                        directory,
+                                        &options.scenario,
+                                        &judged,
+                                        &steps,
+                                        |sample, signature| schedule.claim_candidate(sample, signature),
+                                    ) else {
+                                        continue;
+                                    };
+                                    submission
+                                } else {
+                                    if !schedule.claim_candidate(&candidate, identity.path_signature) {
+                                        continue;
+                                    }
+                                    let (actual_identity, row) = if let Some(mut row) = proof {
+                                        let actual_identity =
+                                            bind_class(directory, &options.scenario, &mut candidate, &mut row);
+                                        (actual_identity, row)
+                                    } else {
+                                        let class_id = directory.classes.get(&identity).map(|(id, _)| *id);
+                                        candidate.class_id = class_id;
+                                        let mut row = serde_json::to_value(isla_lib::executor::samples::JudgedSample {
+                                            schema_version: 1,
+                                            sample_id: candidate.sample_id,
+                                            path_signature: identity.path_signature,
+                                            guard_order: Vec::new(),
+                                            guard_vector: identity.guard_vector.clone(),
+                                            guard_assignment: BTreeMap::new(),
+                                            guard_unique: true,
+                                            post_unique: true,
+                                            sample: candidate.clone(),
+                                        })
+                                        .unwrap();
+                                        row["clause_id"] = json!(identity.clause_id);
+                                        super::io::canonical_coordinates(&mut row);
+                                        (identity.clone(), row)
+                                    };
+                                    ChainSubmission {
+                                        identity: actual_identity,
+                                        sample: candidate,
+                                        certificate: row,
+                                        payload_chain_classes: Vec::new(),
+                                    }
+                                };
+                                claimed = Some((submission, spec, rematerialized, window));
+                                break;
                             }
                             preparation.mutate.record(generate_started.elapsed());
                             if synth_cancelled {
@@ -3247,7 +3347,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 );
                                 continue;
                             }
-                            let Some((mut candidate, spec, rematerialized, window, proof)) = claimed else {
+                            let Some((submission, spec, rematerialized, window)) = claimed else {
                                 {
                                     let mut state = schedule.state.lock().unwrap();
                                     let (p_idx, e_idx) = parent_entry;
@@ -3266,29 +3366,12 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 let mut state = schedule.state.lock().unwrap();
                                 *state.entries[parent_entry.0][parent_entry.1].failures(slots) = 0;
                             }
-                            let (actual_identity, row) = if let Some(mut row) = proof {
-                                let actual_identity =
-                                    bind_class(directory, &options.scenario, &mut candidate, &mut row);
-                                (actual_identity, row)
-                            } else {
-                                let class_id = directory.classes.get(&identity).map(|(id, _)| *id);
-                                candidate.class_id = class_id;
-                                let mut row = serde_json::to_value(isla_lib::executor::samples::JudgedSample {
-                                    schema_version: 1,
-                                    sample_id: candidate.sample_id,
-                                    path_signature: identity.path_signature,
-                                    guard_order: Vec::new(),
-                                    guard_vector: identity.guard_vector.clone(),
-                                    guard_assignment: BTreeMap::new(),
-                                    guard_unique: true,
-                                    post_unique: true,
-                                    sample: candidate.clone(),
-                                })
-                                .unwrap();
-                                row["clause_id"] = json!(identity.clause_id);
-                                super::io::canonical_coordinates(&mut row);
-                                (identity.clone(), row)
-                            };
+                            let ChainSubmission {
+                                identity: actual_identity,
+                                sample: candidate,
+                                certificate: row,
+                                payload_chain_classes,
+                            } = submission;
                             job.record["main_certified"] = json!(true);
                             job.record["chain_certified"] = json!(spec.is_chained());
                             job.record["installed"] = json!(true);
@@ -3304,25 +3387,6 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 )
                             });
                             let extraction = extraction_started.elapsed();
-                            let payload_chain_classes = if matches!(slots, ShadowAttempt::Chained) {
-                                let inherited = {
-                                    let state = schedule.state.lock().unwrap();
-                                    state
-                                        .entries
-                                        .get(parent_entry.0)
-                                        .and_then(|v| v.get(parent_entry.1))
-                                        .expect("链式父本条目必须存在于语料库中")
-                                        .chain_step_classes
-                                        .clone()
-                                };
-                                super::dag_coverage::assemble_chained_payload_classes(
-                                    &inherited,
-                                    &window,
-                                    spec.chained_suffix.len(),
-                                )
-                            } else {
-                                Vec::new()
-                            };
                             let input = Prepared {
                                 judged_sample: Some(candidate.clone()),
                                 sample: candidate,
