@@ -146,6 +146,7 @@ fn r09_无证明版本的旧缓存不能免除纯标签写唯一性() {
 #[test]
 fn r09_新版确定标签写的证明可往返并命中快档() {
     let (mut dag, input) = tag_store(false);
+    supply_v2(&mut dag);
     let saved = serde_json::to_vec(&dag.caches[0].facts[0]).unwrap();
     let restored: Facts = serde_json::from_slice(&saved).unwrap();
     assert_eq!(restored.proof_version, Some(2));
@@ -153,6 +154,19 @@ fn r09_新版确定标签写的证明可往返并命中快档() {
     dag.caches[0].facts[0] = restored;
     let CertifyOutcome::Accepted(row) = fast(&dag, &input, 1).unwrap() else { panic!("确定标签应被接纳") };
     assert_eq!(row.sample.post_tags, BTreeMap::from([(A, true)]));
+}
+
+// 消费端显式提供新版证明，只替换版本，三个证明条件仍来自真实分析器。
+fn supply_v2(dag: &mut Dag) {
+    for fact in dag.caches.iter_mut().flat_map(|cache| &mut cache.facts) {
+        fact.proof_version = Some(FastFacts::PROOF_VERSION);
+    }
+}
+
+#[test]
+fn r09_旧分析器不得提前签发新版证明() {
+    let (dag, _) = tag_store(true);
+    assert_eq!(dag.caches[0].facts[0].proof_version, None);
 }
 
 fn fast(dag: &Dag, input: &Sample, calls: u64) -> CertifyResult<JudgedSample> {
@@ -309,6 +323,7 @@ fn competing_load(mode: Classification, expected: u64) -> CertifyResult<JudgedSa
         }),
     ]);
     if mode == Classification::Fast {
+        supply_v2(&mut dag);
         fast(&dag, &load_input(), 2)
     } else {
         dag.query().certify(&load_input(), mode)
@@ -382,6 +397,7 @@ fn r26_竞争读取显式空初值安装时的反码() {
     let mut input = load_input();
     input.pre_memory = cells(A, &[None]);
     input.checks.written_memory.insert(A);
+    supply_v2(&mut dag);
     reject(fast(&dag, &input, 2), JudgeReject::AmbiguousCrossPath);
 }
 

@@ -127,6 +127,7 @@ fn simple<B: BV>(value: &Val<B>) -> bool {
 }
 
 impl FastFacts {
+    /// 版本 2 要求证明标签唯一性，当前分析器仍只产生无版本的旧证明。
     pub const PROOF_VERSION: u32 = 2;
     pub fn is_complete(&self) -> bool {
         self.guard_unique && self.post_unique && self.simple_pre
@@ -140,7 +141,7 @@ impl FastFacts {
         assert_eq!(solver.transaction_depth(), 0);
         if matches!(path.terminal, super::Terminal::ExecutionError { .. }) {
             return Ok(Self {
-                proof_version: Some(Self::PROOF_VERSION),
+                proof_version: None,
                 guard_unique: false,
                 post_unique: false,
                 simple_pre: false,
@@ -210,7 +211,7 @@ impl FastFacts {
         };
         let result = prove(guard_condition).and_then(|guard_unique| {
             prove(post_condition).map(|post_unique| Self {
-                proof_version: Some(Self::PROOF_VERSION),
+                proof_version: None,
                 guard_unique,
                 post_unique,
                 simple_pre,
