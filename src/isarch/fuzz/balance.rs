@@ -430,6 +430,7 @@ pub(super) struct BalancerCore {
     hot_reloads: u64,
     /// 按预算分段累计的核秒数（热更新核数时自动结算前一段）。
     budget_core_seconds: f64,
+    producer_core_seconds: f64,
     budget_last_ts: Instant,
 }
 
@@ -531,6 +532,7 @@ impl BalancerCore {
             rebalances: 0,
             hot_reloads: 0,
             budget_core_seconds: 0.0,
+            producer_core_seconds: 0.0,
             budget_last_ts: Instant::now(),
         }
     }
@@ -557,6 +559,7 @@ impl BalancerCore {
             rebalances: 0,
             hot_reloads: 0,
             budget_core_seconds: 0.0,
+            producer_core_seconds: 0.0,
             budget_last_ts: Instant::now(),
         }
     }
@@ -564,6 +567,7 @@ impl BalancerCore {
     fn settle_budget_core_seconds(&mut self, now: Instant) {
         let dt = now.saturating_duration_since(self.budget_last_ts).as_secs_f64();
         self.budget_core_seconds += dt * (self.user_budget.max(1) as f64);
+        self.producer_core_seconds += dt * (self.target_producers.max(1) as f64);
         self.budget_last_ts = now;
     }
 
@@ -683,6 +687,7 @@ impl BalancerCore {
                     (Some(tp), Some(te)) => split_for_rates(self.effective_budget, tp, te, c_p, c_w),
                     _ => split_for_rates(self.effective_budget, 1.0, 1.0, c_p, c_w),
                 };
+                self.settle_budget_core_seconds(Instant::now());
                 self.target_producers = next_p;
                 self.target_workers = next_w;
                 self.obs_since_rebalance = 0;
@@ -747,6 +752,7 @@ impl BalancerCore {
         if next_p == self.target_producers && next_w == self.target_workers {
             return None;
         }
+        self.settle_budget_core_seconds(Instant::now());
         self.target_producers = next_p;
         self.target_workers = next_w;
         self.rebalances += 1;
@@ -972,6 +978,7 @@ impl AutoBalancer {
     pub(super) fn reset_core_hours_clock(&self, started: Instant) {
         let mut core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
         core.budget_core_seconds = 0.0;
+        core.producer_core_seconds = 0.0;
         core.budget_last_ts = started;
     }
 
@@ -980,6 +987,13 @@ impl AutoBalancer {
         let mut core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
         core.settle_budget_core_seconds(Instant::now());
         core.budget_core_seconds / 3600.0
+    }
+
+    /// 返回自起点以来按生产者目标并发度分段累计的 `core_hours`（纯模型模式不计未创建的差分线程池）。
+    pub(super) fn elapsed_producer_core_hours(&self) -> f64 {
+        let mut core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
+        core.settle_budget_core_seconds(Instant::now());
+        core.producer_core_seconds / 3600.0
     }
 
     /// 初始每侧常驻线程池上限；自动平衡模式至少覆盖 `user_budget - 1` 与初始目标值，手动模式取当前目标值。

@@ -2261,11 +2261,11 @@ pub(super) fn run_with_chain_classes<B: BV>(
         .then(|| Arc::new(Mutex::new((state.dag_coverage.report(), state.progress.completed as u64))));
     let dag_cov_sampler = if let (Some(live), Some(dag_cov_out)) = (&dag_cov_live, dag_cov_out_opt) {
         writer.attach_dag_cov_live(Arc::clone(live));
-        let static_active_cores = options
-            .fuzz_core_budget
-            .unwrap_or_else(|| if options.difftest.is_some() { producer_threads + workers } else { producer_threads })
-            .max(1) as f64;
-        let balancer_for_sampler = if options.difftest.is_some() { auto_balancer.clone() } else { None };
+        let is_difftest = options.difftest.is_some();
+        let static_active_cores =
+            if is_difftest { options.fuzz_core_budget.unwrap_or(producer_threads + workers) } else { producer_threads }
+                .max(1) as f64;
+        let balancer_for_sampler = auto_balancer.clone();
         let live_reader = Arc::clone(live);
         let sampler = super::dag_coverage::DagCovTimeseriesSampler::start_with_origin(
             dag_cov_out,
@@ -2275,7 +2275,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                 let (report, samples) = live_reader.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let core_hours = balancer_for_sampler.as_ref().map_or_else(
                     || started.elapsed().as_secs_f64() * static_active_cores / 3600.0,
-                    |b| b.elapsed_core_hours(),
+                    |b| if is_difftest { b.elapsed_core_hours() } else { b.elapsed_producer_core_hours() },
                 );
                 super::dag_coverage::DagCovLiveSnapshot { report, samples, core_hours }
             },

@@ -346,9 +346,20 @@ impl SpikeRollingState {
             registers.insert(format!("f{i}"), ConcreteInputVal::Bits { value: self.fregs[i], width: 64 });
         }
         fn csr_bit_width(name: &str, xlen: u32) -> u32 {
+            if let Some(rest) = name.strip_prefix("mhpmevent") {
+                if let Some(num) = rest.strip_suffix('h') {
+                    if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                        return 32;
+                    }
+                } else if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                    return 64;
+                }
+            }
             match name {
-                "mstatus" | "menvcfg" | "mseccfg" | "henvcfg" => 64,
-                "mstatush" | "menvcfgh" | "mseccfgh" | "henvcfgh" | "fcsr" => 32,
+                "mstatus" | "menvcfg" | "mseccfg" | "henvcfg" | "mcyclecfg" | "minstretcfg" | "stimecmp"
+                | "vstimecmp" => 64,
+                "mstatush" | "menvcfgh" | "mseccfgh" | "henvcfgh" | "mcyclecfgh" | "minstretcfgh" | "stimecmph"
+                | "vstimecmph" | "fcsr" => 32,
                 "fflags" => 5,
                 "frm" => 3,
                 "vcsr" => 3,
@@ -405,49 +416,79 @@ impl SpikeRollingState {
                 }
                 SpikeCommit::Csr(name, val) => {
                     // 硬件计数类 CSR（mcycle/minstret/time/mhpmcounter* 等）在每条指令执行时隐式递增而 Spike 不逐拍记录 commitlog；
-                    // 一旦观测到显式写入，立即标记为 Unknown 避免后续指令沿用过期计数值。
-                    fn is_volatile_counter_csr(csr: &str) -> bool {
-                        matches!(
-                            csr,
-                            "mcycle"
-                                | "mcycleh"
-                                | "cycle"
-                                | "cycleh"
-                                | "minstret"
-                                | "minstreth"
-                                | "instret"
-                                | "instreth"
-                                | "time"
-                                | "timeh"
-                        ) || csr.starts_with("mhpmcounter")
-                            || csr.starts_with("hpmcounter")
-                    }
-                    if is_volatile_counter_csr(name) {
-                        self.csrs.remove(name);
-                        self.partial_csrs.remove(name);
-                        self.invalidated_csrs.insert(name.clone());
+                    // 一旦观测到任意别名或高半部（如 mcycleh/cycle/instret）写入，统一失效该计数器及其 Sail 底层寄存器。
+                    let counter_group: Option<Vec<String>> = match name.as_str() {
+                        "mcycle" | "mcycleh" | "cycle" | "cycleh" => {
+                            Some(vec!["mcycle".into(), "mcycleh".into(), "cycle".into(), "cycleh".into()])
+                        }
+                        "minstret" | "minstreth" | "instret" | "instreth" => {
+                            Some(vec!["minstret".into(), "minstreth".into(), "instret".into(), "instreth".into()])
+                        }
+                        "time" | "timeh" | "mtime" => Some(vec!["time".into(), "timeh".into(), "mtime".into()]),
+                        other => {
+                            let rest = other.strip_prefix("mhpmcounter").or_else(|| other.strip_prefix("hpmcounter"));
+                            rest.and_then(|r| {
+                                let num = r.strip_suffix('h').unwrap_or(r);
+                                if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                                    Some(vec![
+                                        format!("mhpmcounter{num}"),
+                                        format!("mhpmcounter{num}h"),
+                                        format!("hpmcounter{num}"),
+                                        format!("hpmcounter{num}h"),
+                                    ])
+                                } else {
+                                    None
+                                }
+                            })
+                        }
+                    };
+                    if let Some(group) = counter_group {
+                        for alias in group {
+                            self.csrs.remove(&alias);
+                            self.partial_csrs.remove(&alias);
+                            self.invalidated_csrs.insert(alias);
+                        }
                         continue;
                     }
-                    // RV32 下 Sail 的 64 位 CSR（mstatus/menvcfg/mseccfg/henvcfg）在 Spike 中按低/高 32 位成对提交，
-                    // 须按高低半部累计已知位，全 64 位均观测后才提升为完整值。
-                    let rv32_split = if self.xlen == 32 {
+                    // RV32 下 Sail 的 64 位 CSR（mstatus/menvcfg/mseccfg/henvcfg/mcyclecfg/minstretcfg/stimecmp/vstimecmp/mhpmevent*）
+                    // 在 Spike 中按低/高 32 位成对提交，须按高低半部累计已知位，全 64 位均观测后才提升为完整值。
+                    let rv32_split: Option<(String, bool)> = if self.xlen == 32 {
                         match name.as_str() {
-                            "mstatus" => Some(("mstatus", false)),
-                            "mstatush" => Some(("mstatus", true)),
-                            "menvcfg" => Some(("menvcfg", false)),
-                            "menvcfgh" => Some(("menvcfg", true)),
-                            "mseccfg" => Some(("mseccfg", false)),
-                            "mseccfgh" => Some(("mseccfg", true)),
-                            "henvcfg" => Some(("henvcfg", false)),
-                            "henvcfgh" => Some(("henvcfg", true)),
-                            _ => None,
+                            "mstatus" => Some(("mstatus".into(), false)),
+                            "mstatush" => Some(("mstatus".into(), true)),
+                            "menvcfg" => Some(("menvcfg".into(), false)),
+                            "menvcfgh" => Some(("menvcfg".into(), true)),
+                            "mseccfg" => Some(("mseccfg".into(), false)),
+                            "mseccfgh" => Some(("mseccfg".into(), true)),
+                            "henvcfg" => Some(("henvcfg".into(), false)),
+                            "henvcfgh" => Some(("henvcfg".into(), true)),
+                            "mcyclecfg" => Some(("mcyclecfg".into(), false)),
+                            "mcyclecfgh" => Some(("mcyclecfg".into(), true)),
+                            "minstretcfg" => Some(("minstretcfg".into(), false)),
+                            "minstretcfgh" => Some(("minstretcfg".into(), true)),
+                            "stimecmp" => Some(("stimecmp".into(), false)),
+                            "stimecmph" => Some(("stimecmp".into(), true)),
+                            "vstimecmp" => Some(("vstimecmp".into(), false)),
+                            "vstimecmph" => Some(("vstimecmp".into(), true)),
+                            other => other.strip_prefix("mhpmevent").and_then(|r| {
+                                if let Some(num) = r.strip_suffix('h') {
+                                    if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                                        Some((format!("mhpmevent{num}"), true))
+                                    } else {
+                                        None
+                                    }
+                                } else if !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()) {
+                                    Some((other.to_owned(), false))
+                                } else {
+                                    None
+                                }
+                            }),
                         }
                     } else {
                         None
                     };
                     if let Some((base, is_high)) = rv32_split {
                         if is_high {
-                            // 高 32 位独立名（如 mstatush/menvcfgh）本身仍可直接记录完整 32 位值。
                             self.csrs.insert(name.clone(), *val & 0xffff_ffff);
                             self.invalidated_csrs.remove(name);
                         }
@@ -456,17 +497,17 @@ impl SpikeRollingState {
                         } else {
                             (0x0000_0000_ffff_ffffu64, *val & 0xffff_ffff)
                         };
-                        if let Some(old) = self.csrs.get(base).copied() {
-                            self.csrs.insert(base.to_owned(), (old & !half_mask) | shifted);
+                        if let Some(old) = self.csrs.get(&base).copied() {
+                            self.csrs.insert(base, (old & !half_mask) | shifted);
                         } else {
-                            let entry = self.partial_csrs.entry(base.to_owned()).or_insert((0, 0));
+                            let entry = self.partial_csrs.entry(base.clone()).or_insert((0, 0));
                             entry.0 |= half_mask;
                             entry.1 = (entry.1 & !half_mask) | shifted;
                             if entry.0 == u64::MAX {
                                 let full = entry.1;
-                                self.partial_csrs.remove(base);
-                                self.csrs.insert(base.to_owned(), full);
-                                self.invalidated_csrs.remove(base);
+                                self.partial_csrs.remove(&base);
+                                self.csrs.insert(base.clone(), full);
+                                self.invalidated_csrs.remove(&base);
                             }
                         }
                         continue;
@@ -938,6 +979,8 @@ impl<'a> ConcreteEvaluator<'a> {
     /// 绑定声明位宽表（供 `infer_bv_width` 推断未绑定自由符号位宽，避免跨段 Concat 退化为整值求值）。
     pub fn set_sym_lengths(&mut self, sym_lengths: &'a HashMap<Sym, u32>) {
         self.sym_lengths = Some(sym_lengths);
+        self.cache.clear();
+        self.slice_cache.clear();
     }
 
     /// 同步部分已知位域约束（供 `ExtractSlice` 在已知掩码完整覆盖目标位段时安全求值，不猜测未知位）。
@@ -1386,9 +1429,24 @@ impl<'a> ConcreteEvaluator<'a> {
                         if ilo <= ihi {
                             let inner_w = ihi - ilo + 1;
                             if hi < inner_w {
-                                if let (Some(new_hi), Some(new_lo)) = (hi.checked_add(*ilo), lo.checked_add(*ilo)) {
-                                    stack.push(EvalFrame::ExtractSlice { exp: inner, hi: new_hi, lo: new_lo });
-                                    continue;
+                                match self.infer_bv_width(inner) {
+                                    Some(src_w) if *ihi >= src_w => {
+                                        results.push(ConcreteEvalResult::Unsupported("oob_extract"));
+                                        continue;
+                                    }
+                                    Some(_) => {
+                                        if let (Some(new_hi), Some(new_lo)) =
+                                            (hi.checked_add(*ilo), lo.checked_add(*ilo))
+                                        {
+                                            stack.push(EvalFrame::ExtractSlice { exp: inner, hi: new_hi, lo: new_lo });
+                                            continue;
+                                        }
+                                    }
+                                    None => {
+                                        stack.push(EvalFrame::FinishExtract { hi, lo });
+                                        stack.push(EvalFrame::Enter(exp));
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -2014,6 +2072,7 @@ fn bind_encoding_bits<B: BV>(
     defs: &HashMap<Sym, Exp<Sym>>,
     sym_lengths: &HashMap<Sym, u32>,
     env: &mut HashMap<Sym, Exp<Sym>>,
+    partial_enc: &mut HashMap<Sym, (u64, u64)>,
 ) -> Result<(), Option<&'static str>> {
     match val {
         Val::Bits(bv) => {
@@ -2024,8 +2083,7 @@ fn bind_encoding_bits<B: BV>(
         }
         Val::Symbolic(sym) => {
             if let Some(def) = defs.get(sym) {
-                let mut partial_enc = HashMap::new();
-                bind_exp_from_bits(def, u64::from(encoding), width, defs, sym_lengths, env, &mut partial_enc)
+                bind_exp_from_bits(def, u64::from(encoding), width, defs, sym_lengths, env, partial_enc)
                     .map_err(|_| None)?;
             } else {
                 env.insert(*sym, bits64(u64::from(encoding), width));
@@ -2034,7 +2092,6 @@ fn bind_encoding_bits<B: BV>(
         }
         Val::MixedBits(segments) => {
             let mut shift = width;
-            let mut partial_enc: HashMap<Sym, (u64, u64)> = HashMap::new();
             for seg in segments {
                 let seg_w = match seg {
                     BitsSegment::Concrete(bv) => bv.len(),
@@ -2056,7 +2113,7 @@ fn bind_encoding_bits<B: BV>(
                     }
                     BitsSegment::Symbolic(sym) => {
                         if let Some(def) = defs.get(sym) {
-                            bind_exp_from_bits(def, slice, seg_w, defs, sym_lengths, env, &mut partial_enc)
+                            bind_exp_from_bits(def, slice, seg_w, defs, sym_lengths, env, partial_enc)
                                 .map_err(|_| None)?;
                         } else {
                             env.insert(*sym, bits64(slice, seg_w));
@@ -2146,42 +2203,67 @@ fn bind_exp_from_bits(
                         }
                     }
                     Exp::Extract(hi, lo, inner) => {
-                        // 拆分立即数（如 STORE/BRANCH/JAL 的 `hi = Extract(11,5,imm)`, `lo = Extract(4,0,imm)`）：
-                        // 按源自由符号累计已知位并检测重叠冲突，全位观测齐备后立即绑定。
-                        if hi >= lo && (hi - lo + 1) == width && *hi < 64 {
+                        // 拆分立即数（含嵌套 Extract 与 DefineConst 别名链，如 STORE/BRANCH/JAL）：
+                        // 合并内外切片偏移，按源自由符号累计已知位并检测重叠冲突，全位齐备后立即绑定。
+                        if hi >= lo && (hi - lo + 1) == width {
+                            let mut eff_lo = *lo;
+                            let mut eff_hi = *hi;
                             let mut cur = inner.as_ref();
                             let mut seen = HashSet::new();
-                            while let Exp::Var(s) = cur {
-                                if !seen.insert(*s) {
-                                    break;
-                                }
-                                if let Some(def) = defs.get(s) {
-                                    cur = def;
-                                } else {
-                                    break;
+                            let mut ok_chain = true;
+                            loop {
+                                match cur {
+                                    Exp::Var(s) => {
+                                        if !seen.insert(*s) {
+                                            ok_chain = false;
+                                            break;
+                                        }
+                                        if let Some(def) = defs.get(s) {
+                                            cur = def;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    Exp::Extract(ihi, ilo, next) => {
+                                        if ilo <= ihi && eff_hi < (ihi - ilo + 1) {
+                                            if let (Some(nhi), Some(nlo)) =
+                                                (eff_hi.checked_add(*ilo), eff_lo.checked_add(*ilo))
+                                            {
+                                                eff_hi = nhi;
+                                                eff_lo = nlo;
+                                                cur = next.as_ref();
+                                                continue;
+                                            }
+                                        }
+                                        ok_chain = false;
+                                        break;
+                                    }
+                                    _ => break,
                                 }
                             }
-                            if let Exp::Var(sym) = cur {
-                                if !defs.contains_key(sym) {
-                                    let seg_mask = mask_u64(width) << lo;
-                                    let seg_val = (value & mask_u64(width)) << lo;
-                                    let entry = partial_enc.entry(*sym).or_insert((0, 0));
-                                    let overlap = entry.0 & seg_mask;
-                                    if (entry.1 & overlap) != (seg_val & overlap) {
-                                        return Err(false);
-                                    }
-                                    entry.0 |= seg_mask;
-                                    entry.1 = (entry.1 & !seg_mask) | seg_val;
-                                    if let Some(&decl_w) = sym_lengths.get(sym) {
-                                        let full_mask = mask_u64(decl_w);
-                                        if decl_w > 0 && decl_w <= 64 && (entry.0 & full_mask) == full_mask {
-                                            let bound = bits64(entry.1 & full_mask, decl_w);
-                                            if let Some(existing) = env.get(sym) {
-                                                if concrete_eq(existing, &bound) != Some(true) {
-                                                    return Err(false);
+                            if ok_chain && eff_hi < 64 {
+                                if let Exp::Var(sym) = cur {
+                                    if !defs.contains_key(sym) {
+                                        let seg_mask = mask_u64(width) << eff_lo;
+                                        let seg_val = (value & mask_u64(width)) << eff_lo;
+                                        let entry = partial_enc.entry(*sym).or_insert((0, 0));
+                                        let overlap = entry.0 & seg_mask;
+                                        if (entry.1 & overlap) != (seg_val & overlap) {
+                                            return Err(false);
+                                        }
+                                        entry.0 |= seg_mask;
+                                        entry.1 = (entry.1 & !seg_mask) | seg_val;
+                                        if let Some(&decl_w) = sym_lengths.get(sym) {
+                                            let full_mask = mask_u64(decl_w);
+                                            if decl_w > 0 && decl_w <= 64 && (entry.0 & full_mask) == full_mask {
+                                                let bound = bits64(entry.1 & full_mask, decl_w);
+                                                if let Some(existing) = env.get(sym) {
+                                                    if concrete_eq(existing, &bound) != Some(true) {
+                                                        return Err(false);
+                                                    }
+                                                } else {
+                                                    env.insert(*sym, bound);
                                                 }
-                                            } else {
-                                                env.insert(*sym, bound);
                                             }
                                         }
                                     }
@@ -2756,7 +2838,16 @@ impl<B: BV> CompiledResidentPath<B> {
             return Err(ConcreteEvalResult::Unsupported("missing_encoding_prestate"));
         };
         let mut env = HashMap::new();
-        match bind_encoding_bits(enc_val, step.encoding, step.width, &self.defs, &self.sym_lengths, &mut env) {
+        let mut partial_sym_known: HashMap<Sym, (u64, u64)> = HashMap::new();
+        match bind_encoding_bits(
+            enc_val,
+            step.encoding,
+            step.width,
+            &self.defs,
+            &self.sym_lengths,
+            &mut env,
+            &mut partial_sym_known,
+        ) {
             Ok(()) => {}
             Err(None) => return Ok(None),
             Err(Some(reason)) => return Err(ConcreteEvalResult::Unsupported(reason)),
@@ -2770,8 +2861,6 @@ impl<B: BV> CompiledResidentPath<B> {
         let mut forbidden_free_syms: HashSet<Sym> = HashSet::new();
         // 异常失效 CSR 直接引用的自由符号：若同时被其他真实观测寄存器绑定，等价于断言未知 CSR 等于该寄存器值，须报 Unsupported。
         let mut unknown_direct_syms: Vec<Sym> = Vec::new();
-        // 每个符号累计的部分已知位约束 `(known_mask, known_val)`：同符号重叠位冲突立即拒绝，全位已知时直接绑定自由符号。
-        let mut partial_sym_known: HashMap<Sym, (u64, u64)> = HashMap::new();
         let record_partial_sym = |sym: Sym,
                                   seg_mask: u64,
                                   seg_val: u64,
@@ -3412,6 +3501,54 @@ impl<B: BV> CompiledResidentPath<B> {
                             {
                                 evaluator.bind(sym, v);
                                 progressed = true;
+                            } else {
+                                // 支持 `Extract(hi, lo, Var(sym)) == const`（如 JAL/BTYPE 固定最低位 0）与编码累计位拼接成完整符号。
+                                let try_extract_pin = |ext_side: &Exp<Sym>,
+                                                       val_side: &Exp<Sym>,
+                                                       eval: &mut ConcreteEvaluator<'_>|
+                                 -> Option<(Sym, u64, u64)> {
+                                    let Exp::Extract(hi, lo, inner) = ext_side else {
+                                        return None;
+                                    };
+                                    let Exp::Var(sym) = inner.as_ref() else {
+                                        return None;
+                                    };
+                                    if !can_bind(*sym, eval) || hi < lo || *hi >= 64 {
+                                        return None;
+                                    }
+                                    let ConcreteEvalResult::Value(v) = eval.eval_exp(val_side) else {
+                                        return None;
+                                    };
+                                    let (bits, w) = exp_to_u128(&v)?;
+                                    if w != hi - lo + 1 || w > 64 {
+                                        return None;
+                                    }
+                                    Some((*sym, mask_u64(w) << lo, ((bits as u64) & mask_u64(w)) << lo))
+                                };
+                                if let Some((sym, seg_mask, seg_val)) =
+                                    try_extract_pin(l, r, evaluator).or_else(|| try_extract_pin(r, l, evaluator))
+                                {
+                                    if let Some(&decl_w) = self.sym_lengths.get(&sym) {
+                                        if decl_w > 0 && decl_w <= 64 {
+                                            let prev = evaluator.partial_sym_known.get(&sym).copied().unwrap_or((0, 0));
+                                            let overlap = prev.0 & seg_mask;
+                                            if (prev.1 & overlap) == (seg_val & overlap) {
+                                                let new_mask = prev.0 | seg_mask;
+                                                let new_val = (prev.1 & !seg_mask) | seg_val;
+                                                if new_mask != prev.0 {
+                                                    evaluator.partial_sym_known.insert(sym, (new_mask, new_val));
+                                                    evaluator.cache.clear();
+                                                    evaluator.slice_cache.clear();
+                                                    let full_mask = mask_u64(decl_w);
+                                                    if (new_mask & full_mask) == full_mask {
+                                                        evaluator.bind(sym, bits64(new_val & full_mask, decl_w));
+                                                    }
+                                                    progressed = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     },
@@ -5969,7 +6106,28 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             BitsSegment::Concrete(B64::new(0x23, 7)),
         ]);
         let mut enc_env = HashMap::new();
-        assert_eq!(bind_encoding_bits(&enc_val, 0x0020_a223, 32, &enc_defs, &enc_lens, &mut enc_env), Ok(()));
+        let mut enc_partial = HashMap::new();
+        assert_eq!(
+            bind_encoding_bits(&enc_val, 0x0020_a223, 32, &enc_defs, &enc_lens, &mut enc_env, &mut enc_partial),
+            Ok(())
+        );
         assert_eq!(enc_env.get(&imm_sym), Some(&bits64(4, 12)));
+
+        // 12. r25 P1-1/P1-2/P2-2/P2-3: mcycleh 同步失效 mcycle；mcyclecfg/mcyclecfgh 合并；嵌套 Extract 不掩盖内层越界；set_sym_lengths 清缓存。
+        let mut rv32_r25 = SpikeRollingState::new(32, BTreeMap::new());
+        rv32_r25.apply_commits(&[
+            SpikeCommit::Csr("mcycleh".into(), 1),
+            SpikeCommit::Csr("mcyclecfg".into(), 0),
+            SpikeCommit::Csr("mcyclecfgh".into(), 0x4000_0000),
+        ]);
+        let pre_r25 = rv32_r25.prestate_for_line(&line);
+        assert_eq!(pre_r25.registers.get("mcycle"), Some(&ConcreteInputVal::Unknown));
+        assert_eq!(
+            pre_r25.registers.get("mcyclecfg"),
+            Some(&ConcreteInputVal::Bits { value: 0x4000_0000_0000_0000, width: 64 })
+        );
+        let oob_nested = Exp::Extract(7, 0, Box::new(Exp::Extract(15, 0, Box::new(bits64(0xaa, 8)))));
+        let mut eval_oob = ConcreteEvaluator::new(&defs_empty, HashMap::new());
+        assert_eq!(eval_oob.eval_exp(&oob_nested), ConcreteEvalResult::Unsupported("oob_extract"));
     }
 }
