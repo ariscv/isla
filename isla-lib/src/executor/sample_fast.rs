@@ -140,12 +140,7 @@ impl FastFacts {
     ) -> Result<Self, ExecError> {
         assert_eq!(solver.transaction_depth(), 0);
         if matches!(path.terminal, super::Terminal::ExecutionError { .. }) {
-            return Ok(Self {
-                proof_version: None,
-                guard_unique: false,
-                post_unique: false,
-                simple_pre: false,
-            });
+            return Ok(Self { proof_version: None, guard_unique: false, post_unique: false, simple_pre: false });
         }
         let simple_pre = path.pre.values().all(simple);
         let mut dependencies = Dependencies {
@@ -210,12 +205,7 @@ impl FastFacts {
             }
         };
         let result = prove(guard_condition).and_then(|guard_unique| {
-            prove(post_condition).map(|post_unique| Self {
-                proof_version: None,
-                guard_unique,
-                post_unique,
-                simple_pre,
-            })
+            prove(post_condition).map(|post_unique| Self { proof_version: None, guard_unique, post_unique, simple_pre })
         });
         solver.rollback_transaction(transaction);
         result
