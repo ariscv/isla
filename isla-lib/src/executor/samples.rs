@@ -804,6 +804,24 @@ impl<B: BV> SamplePath<B> {
         Ok((conjunction(constraints), conjunction(covered)))
     }
 
+    /// 在同一入口约束下检查是否可能发生跨步禁读，查询不污染随后进行的认证。
+    pub fn permits_read(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        input: &Sample,
+        read: Exp<Sym>,
+    ) -> Result<bool, ExecError> {
+        if read == Exp::Bool(false) {
+            return Ok(false);
+        }
+        let tx = solver.start_transaction();
+        solver.assert(read);
+        let outcome = self.bind_input(solver, shared, input, true);
+        solver.rollback_transaction(tx);
+        Ok(outcome? != Some(false))
+    }
+
     /// 在调用方的事务中绑定前态；与 J1 共用完全相同的读取绑定和可满足性检查。
     fn bind(&self, solver: &mut Solver<B>, shared: &SharedState<B>, sample: &Sample) -> Result<bool, ExecError> {
         Ok(self.bind_input(solver, shared, sample, false)? == Some(true))
@@ -1182,6 +1200,9 @@ impl<B: BV> SamplePath<B> {
             checks.push((None, if written { guard.clone() } else { Exp::Not(Box::new(guard.clone())).eval() }));
         }
         for (name, value) in &sample.post_registers {
+            if self.register_write_guards.contains_key(name) && !written_registers.contains(name) {
+                continue;
+            }
             if self.pre.get(name) == self.post.get(name) && sample.pre_registers.get(name) == Some(value) {
                 continue;
             }

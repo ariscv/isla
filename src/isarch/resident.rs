@@ -76,6 +76,78 @@ pub struct ResidentPath<B: BV> {
 }
 
 impl<B: BV> ResidentPath<B> {
+    /// 返回首次有效覆盖之前读取指定寄存器的条件。入口初始化事件不属于指令体。
+    pub(super) fn reads_before_write(
+        &self,
+        shared: &SharedState<B>,
+        names: &std::collections::BTreeSet<String>,
+    ) -> isla_lib::smt::smtlib::Exp<isla_lib::smt::Sym> {
+        use isla_lib::{
+            smt::{
+                smtlib::{Def, Exp},
+                Event,
+            },
+            zencode,
+        };
+        if names.is_empty() {
+            return Exp::Bool(false);
+        }
+        let mut written = BTreeMap::new();
+        let mut conflict = Exp::Bool(false);
+        let mut untraced = names.clone();
+        let trace = self.checkpoint.trace();
+        let events = trace.iter().flat_map(|t| t.events_with_guards_rev()).collect::<Vec<_>>();
+        if self.coverage.entry_events > events.len() {
+            return Exp::Bool(true);
+        }
+        for &(event, guard) in events.iter().rev().skip(self.coverage.entry_events) {
+            let (id, write) = match event {
+                Event::WriteReg(id, ..) => (id, true),
+                Event::ReadReg(id, ..) | Event::AssumeReg(id, ..) => (id, false),
+                _ => continue,
+            };
+            let name = zencode::decode(shared.symtab.to_str(*id));
+            if !names.contains(&name) {
+                continue;
+            }
+            let active = guard.cloned().unwrap_or(Exp::Bool(true));
+            let covered = written.entry(*id).or_insert(Exp::Bool(false));
+            if write {
+                *covered = Exp::Or(Box::new(std::mem::replace(covered, Exp::Bool(false))), Box::new(active)).eval();
+            } else {
+                untraced.remove(&name);
+                let read = Exp::And(Box::new(active), Box::new(Exp::Not(Box::new(covered.clone()))));
+                conflict = Exp::Or(Box::new(conflict), Box::new(read)).eval();
+            }
+        }
+        // 部分检查点仅保存 SMT 定义。对没有读事件的键检查实际输出依赖，单纯保留原值不算读取。
+        let mut used = std::collections::HashSet::new();
+        for (name, value) in &self.path.post {
+            if self.path.pre.get(name) != Some(value) {
+                used.extend(value.symbolic_variables());
+            }
+        }
+        used.extend(self.path.result.symbolic_variables());
+        for guard in self.path.register_write_guards.values().chain(self.path.memory_guards.values()) {
+            used.extend(guard.variables());
+        }
+        for (event, _) in events {
+            if let Event::Smt(Def::DefineConst(sym, exp), ..) = event {
+                if used.contains(sym) {
+                    used.extend(exp.variables());
+                }
+            }
+        }
+        if untraced
+            .iter()
+            .filter_map(|name| self.path.pre.get(name))
+            .any(|v| v.symbolic_variables().iter().any(|s| used.contains(s)))
+        {
+            return Exp::Bool(true);
+        }
+        conflict
+    }
+
     pub(super) fn pc_independent(&self, shared: &SharedState<B>, isa: &dyn super::isa::Isa) -> bool {
         use isla_lib::{
             smt::{smtlib::Exp, Event},

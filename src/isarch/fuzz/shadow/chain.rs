@@ -614,7 +614,9 @@ impl ChainState {
                 .pre_registers
                 .iter()
                 .chain(parent.post_registers.iter().filter(|(name, _)| {
-                    !parent.checks.preserved_registers.contains(*name)
+                    (parent.checks.written_registers.contains(*name)
+                        || name.as_str() == pc_name
+                        || name.as_str() == next_name)
                         && !matches!(name.as_str(), "$encoding" | "$instruction")
                 }))
                 .map(|(k, v)| (k.clone(), v.clone()))
@@ -677,11 +679,8 @@ impl ChainState {
                 }
             }
         }
-        // 校验本步不读取前步遗留的非确定寄存器，且前态寄存器与 current_regs 严格一致。
+        // 禁读由驻留事件验证。校验前态寄存器与 current_regs 严格一致。
         for (name, val) in &step_sample.pre_registers {
-            if self.nondeterministic_registers.contains(name) {
-                return Err(MergeReject::StateConflict);
-            }
             if matches!(name.as_str(), "$instruction" | "$encoding")
                 || name == pc_name
                 || name == next_name
@@ -746,7 +745,7 @@ impl ChainState {
             }
         }
         for (name, val) in &step_sample.post_registers {
-            if (name != pc_name && name != next_name && step_sample.checks.preserved_registers.contains(name))
+            if (name != pc_name && name != next_name && !step_sample.checks.written_registers.contains(name))
                 || matches!(name.as_str(), "$instruction" | "$encoding")
             {
                 continue;
@@ -864,9 +863,7 @@ fn solve_next_step<B: BV>(
 ) -> StepSolveOutcome {
     let resident = &paths[path_index];
     let profile = &profiles[path_index];
-    if resident.path.pre.keys().any(|name| state.nondeterministic_registers.contains(name)) {
-        return StepSolveOutcome::Unsat;
-    }
+
     let Some(enc_bits) = sig.encoding_bits else { return StepSolveOutcome::Unsat };
     if enc_bits % 8 != 0 {
         return StepSolveOutcome::Unsat;
@@ -890,6 +887,10 @@ fn solve_next_step<B: BV>(
         assert_eq!(solver.transaction_depth(), 0, "链式步骤求解必须在顶层事务外发起");
         let tx = solver.start_transaction();
         let outcome = (|| -> StepSolveOutcome {
+            let conflict = resident.reads_before_write(shared, &state.nondeterministic_registers);
+            if conflict != Exp::Bool(false) {
+                solver.assert(Exp::Not(Box::new(conflict)));
+            }
             // 1. 绑定入口 PC / nextPC（符号 PC 直接约束，常量 PC 在 pc_independent 下后置平移）。
             if matches!(pc_mode, PcMode::Exact) {
                 let pc_val = u64_to_json_bits(state.current_pc, state.pc_width);
@@ -1334,7 +1335,11 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
             Rejected(r) => return Ok(Rejected(r)),
             Unknown(r) => return Ok(Unknown(r)),
         };
-        let sample = row.sample;
+        let mut sample = row.sample;
+        // 保留实际槽位入口，即使该路径没有读取某个锚点寄存器。
+        for (name, value) in &step.pre_registers {
+            sample.pre_registers.entry(name.clone()).or_insert_with(|| value.clone());
+        }
         step_classes.push(super::super::DagClassKey::new(&sample.clause_id, sample.path_signature, row.guard_vector));
         match state.try_merge_step(input, &sample, bytes.clone(), pc_name, next_name, shared, isa) {
             Ok(()) => (),
@@ -1369,6 +1374,14 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
     }
     let mut final_sample = state.finalize(&base, pc_name, next_name);
     final_sample.shadow = input.shadow.clone();
+    // 空初值字节按最终写入值取反。后缀平移可能使认证时排除的竞争路径重新可达。
+    let actual = installed_input(&final_sample, Some(isa));
+    let cells = |cell: &MemoryCell| (cell.address, cell.bytes, cell.value);
+    if !actual.pre_memory.iter().map(cells).eq(installed.pre_memory.iter().map(cells))
+        || actual.pre_tags != installed.pre_tags
+    {
+        return Ok(Unknown(UnknownReason::StateConflict));
+    }
     if external_corpus {
         if input.terminal != final_sample.terminal
             || input.result != final_sample.result

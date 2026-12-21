@@ -69,3 +69,129 @@ fn 零字节标签写缺失提交条件寄存器时不能使用快档证明() {
         assert!(matches!(dag.query().certify(&input, mode), Ok(CertifyOutcome::Unknown(UnknownReason::MissingInput))));
     }
 }
+
+#[test]
+fn 前插后同址覆盖写改变反码时拒绝旧安装入口的证明() {
+    use isla_lib::smt::{
+        smtlib::{bits64, Exp},
+        Event,
+    };
+    let mut dag = Dag::new();
+    dag.add(vec![dag.path("P", 101, P, |solver, path| write(solver, path, A, 1, 0x11, None))]);
+    dag.add(vec![dag.path("Q", 201, Q, |solver, path| {
+        let low = solver.define_const(Exp::Extract(7, 0, Box::new(Exp::Var(sym(path, "PC")))), loc());
+        write(solver, path, A, 1, 0, None);
+        let Event::WriteMem { data, .. } = &mut path.memory[0] else { unreachable!() };
+        *data = Val::Symbolic(low);
+    })]);
+    dag.add(vec![dag.path("other", 301, P, |solver, path| {
+        let byte = read(solver, path, bv(A), 1, None);
+        solver.assert_eq(Exp::Var(byte), bits64(0xfb, 8));
+    })]);
+    let mut q = sample("Q", 201, Q);
+    q.pre_memory = cells(A, &[None]);
+    q.post_memory = cells(A, &[Some(0)]);
+    q.checks.written_memory.insert(A);
+    assert!(matches!(dag.query().prepend("P", &q, None), BackwardChainOutcome::Unknown(UnknownReason::StateConflict)));
+    let mut external = chain(31);
+    external.pre_memory = q.pre_memory;
+    external.post_memory = q.post_memory;
+    external.checks.written_memory.insert(A);
+    assert!(matches!(
+        dag.query().certify(&external, Classification::ExternalCorpus),
+        Ok(CertifyOutcome::Unknown(UnknownReason::StateConflict))
+    ));
+    external.post_memory = cells(A, &[Some(4)]);
+    assert!(matches!(
+        dag.query().certify(&external, Classification::ExternalCorpus),
+        Ok(CertifyOutcome::Rejected(JudgeReject::AmbiguousCrossPath))
+    ));
+}
+
+#[test]
+fn 缺少前态键且写守卫为假时保留锚点输入() {
+    let mut dag = Dag::new();
+    let q = dag.anchor();
+    dag.add(vec![dag.path("P", 101, P, |_, path| {
+        path.post.insert("x5".into(), bv(1));
+        path.register_write_guards.insert("x5".into(), isla_lib::smt::smtlib::Exp::Bool(false));
+    })]);
+    let BackwardChainOutcome::Sat(proof) = dag.query().prepend("P", &q, None) else {
+        panic!("未提交写不应改变入口")
+    };
+    assert_eq!(proof.steps[1].pre_registers["x5"], bits(0x4000));
+    assert_eq!(proof.judged.sample.post_registers["x5"], bits(0x4000));
+}
+
+#[test]
+fn 非确定寄存器按真实读取和覆盖次序连接() {
+    use isla_lib::smt::Event;
+    for (events, allowed) in [("", true), ("wr", true), ("rw", false), ("r", false)] {
+        let mut dag = Dag::new();
+        let name = dag.shared.symtab.lookup(&isla_lib::zencode::encode("x5"));
+        dag.add(vec![dag.path("P", 101, P, |solver, path| {
+            put(path, "x5", Val::Symbolic(solver.declare_bitvector(64, loc())));
+        })]);
+        dag.add(vec![dag.path("Q", 201, Q, |solver, path| {
+            let x = Val::Symbolic(solver.declare_bitvector(64, loc()));
+            if events != "r" {
+                path.pre.insert("x5".into(), x.clone());
+                path.post.insert("x5".into(), x.clone());
+                path.register_write_guards.insert("x5".into(), isla_lib::smt::smtlib::Exp::Bool(false));
+            }
+            for event in events.chars() {
+                if event == 'w' {
+                    solver.add_event(Event::WriteReg(name, vec![], bv(8)));
+                    put(path, "x5", bv(8));
+                } else {
+                    solver.add_event(Event::ReadReg(
+                        name,
+                        vec![],
+                        path.post.get("x5").cloned().unwrap_or_else(|| x.clone()),
+                    ));
+                }
+            }
+        })]);
+        let result = dag.query().certify(&chain(1), Classification::Certified);
+        if allowed {
+            let Ok(CertifyOutcome::Accepted(row)) = result else { panic!("应接纳事件序列 {events}") };
+            assert_eq!(row.sample.checks.nondeterministic_registers.contains("x5"), events.is_empty());
+        } else {
+            assert!(matches!(result, Ok(CertifyOutcome::Unknown(UnknownReason::StateConflict))));
+        }
+    }
+}
+
+#[test]
+fn 前导缺少位置字段为未决() {
+    let mut dag = Dag::new();
+    let q = dag.anchor();
+    dag.add(vec![dag.path("P", 101, P, |_, path| {
+        path.post.remove("nextPC");
+    })]);
+    assert!(matches!(dag.query().prepend("P", &q, None), BackwardChainOutcome::Unknown(UnknownReason::StateConflict)));
+}
+
+#[test]
+fn 并行停止优先于早先未决且不提交隔离() {
+    use isla::isarch::fuzz::certify_corpus_parallel;
+    use isla_lib::executor::samples::CertifyFatal;
+    let mut corpus = vec![chain(1), chain(2), chain(3)];
+    let mut rejected = BTreeMap::new();
+    let result = certify_corpus_parallel::<(), _, _, _>(
+        &mut corpus,
+        true,
+        &mut rejected,
+        2,
+        || (),
+        |_, input| match input.sample_id {
+            1 => Ok(CertifyOutcome::Rejected(JudgeReject::PostStateMismatch)),
+            2 => Ok(CertifyOutcome::Unknown(UnknownReason::SoftTimeout)),
+            3 => Err(CertifyFatal::Stopped),
+            _ => unreachable!(),
+        },
+    );
+    assert!(matches!(result, BackwardChainOutcome::CancelledOrError(CertifyFatal::Stopped)));
+    assert_eq!(corpus.iter().map(|c| c.sample_id).collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(rejected.len(), 0);
+}

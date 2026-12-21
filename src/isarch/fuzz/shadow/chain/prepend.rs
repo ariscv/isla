@@ -50,7 +50,7 @@ impl<B: BV> ShadowCatalog<B> {
             return Unknown(UnknownReason::Relocation);
         };
         let Some(pc) = isa.chain_start_pc(anchor) else {
-            return ProvenUnsat;
+            return Unknown(UnknownReason::Relocation);
         };
         let Some(main) = encoding_bytes_from_sample(anchor, isa) else {
             return ProvenUnsat;
@@ -106,16 +106,18 @@ impl<B: BV> ShadowCatalog<B> {
                     slot = end;
                 }
             }
+            if !path.path.pre.contains_key(pc_name)
+                || !path.path.pre.contains_key(next_name)
+                || !path.path.post.contains_key(next_name)
+            {
+                unknown = Some(UnknownReason::StateConflict);
+                continue;
+            }
             let candidate = ctx.with_solver(&path.checkpoint, |solver| -> Result<Option<Sample>, ExecError> {
                 let p = &path.path;
                 let retire = retirement(&p.result, shared, isa, solver);
                 solver.assert(retire);
-                for (reg, address) in
-                    [(p.pre.get(pc_name), pc), (p.pre.get(next_name), next), (p.post.get(next_name), next)]
-                {
-                    let Some(reg) = reg else {
-                        return Ok(None);
-                    };
+                for (reg, address) in [(&p.pre[pc_name], pc), (&p.pre[next_name], next), (&p.post[next_name], next)] {
                     let condition = equal(reg, &u64_to_json_bits(address, width), shared, solver)?;
                     solver.assert(condition);
                 }
@@ -192,6 +194,11 @@ impl<B: BV> ShadowCatalog<B> {
                         || proof.judged.sample.clause_id != path.clause_id
                         || proof.steps[1].path_signature != anchor.path_signature
                         || proof.steps[1].clause_id != anchor.clause_id
+                        || anchor.pre_registers.iter().any(|(name, value)| {
+                            !matches!(name.as_str(), "$encoding" | "$instruction")
+                                && !isa.is_program_counter_register(name)
+                                && proof.steps[1].pre_registers.get(name) != Some(value)
+                        })
                     {
                         unknown = Some(UnknownReason::StateConflict);
                         continue;

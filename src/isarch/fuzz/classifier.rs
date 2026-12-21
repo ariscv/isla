@@ -891,11 +891,17 @@ pub(super) fn classify_step<B: BV>(
         if !pre_state_may_match(path, &local, shared) {
             continue;
         }
-        if forbidden.is_some_and(|set| path.path.pre.keys().any(|name| set.contains(name))) {
-            unknown = Some(UnknownReason::StateConflict);
-            continue;
-        }
         let visit = |solver: &mut Solver<B>| {
+            if let Some(names) = forbidden.filter(|set| !set.is_empty()) {
+                let read = path.reads_before_write(shared, names);
+                if read != isla_lib::smt::smtlib::Exp::Bool(false) {
+                    let mut known = local.as_ref().clone();
+                    known.pre_registers.retain(|name, _| !names.contains(name));
+                    if path.path.permits_read(solver, shared, &known, read)? {
+                        return Ok(Unknown(UnknownReason::StateConflict));
+                    }
+                }
+            }
             let mut tag_writes_allowed = true;
             let consume = |sample: &mut Sample, model: &mut isla_lib::smt::Model<B>| {
                 if let Some(platform) = isa.and_then(|isa| isa.installation()) {
@@ -1115,9 +1121,12 @@ where
             return BackwardChainOutcome::CancelledOrError(result.take().unwrap().err().unwrap());
         }
     }
+    if outcomes.iter().any(|result| matches!(result, None | Some(Err(CertifyFatal::Stopped)))) {
+        return BackwardChainOutcome::CancelledOrError(CertifyFatal::Stopped);
+    }
     let mut outcomes = outcomes.into_iter();
     certify_corpus_with(corpus, isolate_chained, rejected, |_| {
-        outcomes.next().expect("认证结果与语料行数不一致").unwrap_or(Err(CertifyFatal::Stopped))
+        outcomes.next().expect("认证结果与语料行数不一致").expect("已检查全部工作线程结果")
     })
 }
 
