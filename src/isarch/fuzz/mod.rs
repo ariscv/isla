@@ -128,7 +128,7 @@ mod traits;
 
 pub use campaign::{
     compute_vector_feedback_score, recover_history, FeedbackRecord, FeedbackScheduler, Journal, PointTable,
-    RoundProgress, StopProgress, COMBINED_FEEDBACK_MULT_MAX, COMBINED_FEEDBACK_MULT_MIN,
+    RoundProgress, StopProgress, COMBINED_FEEDBACK_MULT_MAX, COMBINED_FEEDBACK_MULT_MIN, MIN_PROBE_COUNT,
 };
 pub use classifier::order_lazy_seed_paths_in_scope;
 pub use corpus::{input_key_on_path, ClassIdentity, Directory};
