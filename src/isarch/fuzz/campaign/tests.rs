@@ -4951,7 +4951,7 @@ fn in_place_resume_with_narrower_target_scope_never_reuses_filtered_sample_ids()
 #[test]
 fn combined_score_multiplier_is_bounded_and_scheduler_never_starves_after_grow() {
     use crate::isarch::fuzz::FeedbackMode;
-    // 1. 验证合成反馈倍率严格钳制在 [0.25, 16.0]，防止极端热类产生 200-300x 马太效应。
+    // 1. 验证合成反馈倍率严格钳制在 [0.25, 32.0]，防止极端热类产生失控马太效应，同时为热点留足长程预算空间。
     let hot = ClassIdentity {
         scenario_config_id: "s".into(),
         clause_id: "zSTORE".into(),
@@ -5004,7 +5004,8 @@ fn combined_score_multiplier_is_bounded_and_scheduler_never_starves_after_grow()
     assert_eq!(cold_score, 1.0, "未调度冷类不应被误罚");
     assert!(hot_score / cold_score <= COMBINED_FEEDBACK_MULT_MAX + 1e-9);
 
-    // 2. 验证动态 grow() 扩类数百次后，FeedbackScheduler 仍保持缓存同步且所有初始冷类均被调度（无一饿死）。
+    // 2. 验证动态 grow() 扩类数百次后，FeedbackScheduler 仍保持缓存同步且所有初始冷类均被探底（无一饿死），
+    //    且完成 MIN_PROBE_COUNT=2 次探底后退回常规窗口，不再反复插队抢占热点预算。
     let assert_matches_full_sort = |scheduler: &FeedbackScheduler| {
         let mut expected: Vec<usize> = (0..scheduler.counts.len()).collect();
         expected.sort_by(|&a, &b| scheduler.cmp_classes(a, b));
@@ -5033,14 +5034,138 @@ fn combined_score_multiplier_is_bounded_and_scheduler_never_starves_after_grow()
     assert_eq!(
         scheduler.initial_overdue_window(),
         64,
-        "动态扩类 300 次后初始类过期窗口应锚定在 64，而非膨胀到 2*312=624"
+        "动态扩类 300 次后初始类探底窗口应锚定在 64，而非膨胀到 2*312=624"
     );
     for cold_idx in 2..initial_len {
         assert!(
             scheduler.counts[cold_idx] >= 1,
             "初始冷门类 {cold_idx} 在 250 步调度后仍被饿死（counts == 0）"
         );
+        assert!(
+            scheduler.counts[cold_idx] <= MIN_PROBE_COUNT,
+            "初始冷门类 {cold_idx} 完成 {MIN_PROBE_COUNT} 次探底后不应持续插队，实际 counts={}",
+            scheduler.counts[cold_idx]
+        );
+        if scheduler.counts[cold_idx] >= MIN_PROBE_COUNT {
+            assert_eq!(scheduler.overdue_threshold(cold_idx), 2 * scheduler.counts.len());
+        }
     }
+}
+
+#[test]
+fn vector_mode_three_factor_scoring_omits_flush_boost_and_sliding_prior() {
+    use crate::isarch::fuzz::FeedbackMode;
+    let make_class = |clause: &str, sig: u64| ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: clause.into(),
+        path_signature: sig,
+        guard_vector: "0".into(),
+    };
+    let c_flush = make_class("zBTYPE", 20);
+    let c_plain = make_class("zADD", 21);
+
+    let entry_flush = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "seed:flush".into(),
+        "initial",
+        ShadowSlots::FlushSlots(super::super::FlushSlots {
+            fallthrough: true,
+            untaken_target: false,
+            is_sync_trap: false,
+        }),
+        true,
+    );
+    let entry_plain = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "seed:plain".into(),
+        "initial",
+        ShadowSlots::Unreplayable,
+        true,
+    );
+
+    let fb = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
+    let mut state = Schedule::new(vec![vec![entry_flush], vec![entry_plain]], fb, true, Instant::now());
+    let directory = Directory {
+        classes: BTreeMap::from([(c_flush.clone(), (0, 0)), (c_plain.clone(), (1, 1))]),
+        entries: BTreeMap::new(),
+    };
+    state.init_classes(&[c_flush.clone(), c_plain.clone()], &directory);
+    state.shadow_enabled = true;
+    state.dead_enabled = true;
+    state.entries[0][0].configure_shadow(true, 0, None);
+    state.class_priors = vec![SemanticPriorClass::ExceptionTrap, SemanticPriorClass::PlainAlu];
+
+    // 1. prior_tracker 关闭时：向量模式不叠加 flush_boost（两类无能量增益时均精确等于 1.0）。
+    state.prior_tracker.set_enabled(false);
+    assert_eq!(state.compute_class_score(0, &c_flush), 1.0, "向量模式不应叠加重复 flush_boost");
+    assert_eq!(state.compute_class_score(1, &c_plain), 1.0);
+
+    // 2. prior_tracker 开启时：向量模式仅使用静态 cat.prior_weight()，不与滑窗效率乘子双重叠乘。
+    state.prior_tracker.set_enabled(true);
+    assert_eq!(state.compute_class_score(0, &c_flush), SemanticPriorClass::ExceptionTrap.prior_weight());
+    assert_eq!(state.compute_class_score(1, &c_plain), SemanticPriorClass::PlainAlu.prior_weight());
+
+    // 即使向滑窗写入大量观测改变了 tracker.weight(cat)，向量模式静态先验部分仍保持稳定。
+    for _ in 0..8 {
+        state.prior_tracker.record(SemanticPriorClass::ExceptionTrap, 0.0);
+        state.prior_tracker.record(SemanticPriorClass::PlainAlu, 1.0);
+    }
+    assert_ne!(state.prior_tracker.weight(SemanticPriorClass::ExceptionTrap), SemanticPriorClass::ExceptionTrap.prior_weight());
+    assert_eq!(
+        state.compute_class_score(0, &c_flush),
+        SemanticPriorClass::ExceptionTrap.prior_weight(),
+        "向量模式应使用静态 prior_weight，不与 vec_mult*decay 发生双重动态叠乘"
+    );
+    assert_eq!(
+        state.compute_class_score(1, &c_plain),
+        SemanticPriorClass::PlainAlu.prior_weight()
+    );
+
+    // 3. 合成倍率上限放宽至 32.0。
+    state.class_vector_gain[0] = [1_000_000.0; CORE_SUBSPACE_COUNT];
+    let capped = state.compute_class_score(0, &c_flush);
+    assert!((capped - COMBINED_FEEDBACK_MULT_MAX).abs() < 1e-9);
+    assert_eq!(COMBINED_FEEDBACK_MULT_MAX, 32.0);
+}
+
+#[test]
+fn feedback_scheduler_probe_threshold_transition_stays_in_sync_and_protects_hot_budget() {
+    let assert_matches_full_sort = |scheduler: &FeedbackScheduler| {
+        let mut expected: Vec<usize> = (0..scheduler.counts.len()).collect();
+        expected.sort_by(|&a, &b| scheduler.cmp_classes(a, b));
+        assert_eq!(scheduler.order(), expected);
+    };
+
+    // 2 个高分热类 + 2 个低分冷类，随后动态扩充 100 个类使常规窗口 2*104 = 208 >> 64。
+    let mut scheduler = FeedbackScheduler::new(vec![32.0, 32.0, 0.25, 0.25]);
+    assert_matches_full_sort(&scheduler);
+    for _ in 0..100 {
+        scheduler.grow(4.0);
+        assert_matches_full_sort(&scheduler);
+    }
+    assert_eq!(scheduler.initial_overdue_window(), 64);
+    assert_eq!(scheduler.overdue_threshold(2), 64);
+    assert_eq!(scheduler.overdue_threshold(3), 64);
+
+    let mut saw_transition_1_to_2 = [false; 2];
+    for _ in 0..260 {
+        let next = scheduler.order()[0];
+        let prev_cnt = scheduler.count(next);
+        scheduler.scheduled(next);
+        assert_matches_full_sort(&scheduler);
+        if (next == 2 || next == 3) && prev_cnt == 1 {
+            assert_eq!(scheduler.count(next), MIN_PROBE_COUNT);
+            assert_eq!(
+                scheduler.overdue_threshold(next),
+                2 * scheduler.len(),
+                "跨过 MIN_PROBE_COUNT 后必须立即退回常规窗口 2*len"
+            );
+            saw_transition_1_to_2[next - 2] = true;
+        }
+    }
+    assert_eq!(saw_transition_1_to_2, [true, true]);
+    assert_eq!(scheduler.count(2), MIN_PROBE_COUNT);
+    assert_eq!(scheduler.count(3), MIN_PROBE_COUNT);
 }
 
 #[test]

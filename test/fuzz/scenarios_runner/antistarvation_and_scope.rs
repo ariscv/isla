@@ -18,12 +18,17 @@ pub struct AntistarvationScenario {
     pub expectations: AntistarvationExpectations,
 }
 
+fn default_one() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct VirtualNode {
     pub id: String,
     pub clause: String,
     pub role: String,
     pub base_score: f64,
+    #[serde(default = "default_one")]
     pub flush_boost: f64,
     pub dag_boost: f64,
     pub prior_boost: f64,
@@ -35,9 +40,14 @@ pub struct VirtualNode {
 #[derive(Debug, Deserialize)]
 pub struct AntistarvationExpectations {
     pub min_cold_schedules_each: usize,
+    #[serde(default)]
+    pub max_cold_schedules_each: Option<usize>,
     pub require_unscheduled_decay_eq_one: bool,
     pub max_hot_score_multiplier: f64,
-    pub max_hot_to_cold_schedule_ratio: f64,
+    #[serde(default)]
+    pub min_hot_schedule_share: Option<f64>,
+    #[serde(default)]
+    pub max_hot_to_cold_schedule_ratio: Option<f64>,
     pub max_overdue_window_after_grow: usize,
 }
 
@@ -187,12 +197,14 @@ pub fn run_antistarvation(spec: &AntistarvationScenario, simulate_broken: bool) 
             let n = &nodes[i];
             let sched_cnt = if simulate_broken { broken_sched.counts[i] } else { prod_sched.count(i) };
             let (score, decay) = if simulate_broken {
+                // 旧版反例基线：叠加重复 flush_boost(2.5x)、无倍率上限、未调度冷类被误衰减、过期窗口随 grow 膨胀。
+                let legacy_flush = if n.role == "hot" { 2.5 } else { n.flush_boost };
                 LegacyBrokenScheduler::legacy_score(
                     n.base_score,
                     completed_rounds,
                     last_gain_round[i],
                     energy[i],
-                    n.flush_boost,
+                    legacy_flush,
                     n.dag_boost,
                     n.prior_boost,
                 )
@@ -203,7 +215,6 @@ pub fn run_antistarvation(spec: &AntistarvationScenario, simulate_broken: bool) 
                     completed_rounds,
                     last_gain_round[i],
                     energy[i],
-                    n.flush_boost,
                     n.dag_boost,
                     n.prior_boost,
                 )
@@ -257,7 +268,7 @@ pub fn run_antistarvation(spec: &AntistarvationScenario, simulate_broken: bool) 
                     clause: nodes[selected].clause.clone(),
                     role: "dyn".into(),
                     base_score: 1.0,
-                    flush_boost: 2.0,
+                    flush_boost: 1.0,
                     dag_boost: 2.0,
                     prior_boost: 1.5,
                     energy_per_hit: 20.0,
@@ -325,12 +336,14 @@ pub fn run_antistarvation(spec: &AntistarvationScenario, simulate_broken: bool) 
     });
 
     let mut total_hot_hits = 0usize;
+    let mut total_cold_hits = 0usize;
     let mut min_cold_hits = usize::MAX;
     for i in 0..initial_len {
         let hits = count_of(i);
         if nodes[i].role == "hot" {
             total_hot_hits += hits;
         } else if nodes[i].role == "cold" {
+            total_cold_hits += hits;
             min_cold_hits = min_cold_hits.min(hits);
             checks.push(CheckRow {
                 rule: format!("cold_target_hits[{}]", nodes[i].clause),
@@ -338,19 +351,39 @@ pub fn run_antistarvation(spec: &AntistarvationScenario, simulate_broken: bool) 
                 actual: format!("{hits}"),
                 passed: hits >= exp.min_cold_schedules_each,
             });
+            if let Some(max_cold) = exp.max_cold_schedules_each {
+                checks.push(CheckRow {
+                    rule: format!("cold_target_hits_cap[{}]", nodes[i].clause),
+                    expected: format!("<= {max_cold}"),
+                    actual: format!("{hits}"),
+                    passed: hits <= max_cold,
+                });
+            }
         }
     }
-    let ratio = if min_cold_hits == 0 {
-        f64::INFINITY
-    } else {
-        (total_hot_hits as f64) / (min_cold_hits as f64)
-    };
-    checks.push(CheckRow {
-        rule: "hot_to_min_cold_schedule_ratio".into(),
-        expected: format!("<= {:.1}", exp.max_hot_to_cold_schedule_ratio),
-        actual: if ratio.is_finite() { format!("{ratio:.2}") } else { "INF (starved)".into() },
-        passed: ratio <= exp.max_hot_to_cold_schedule_ratio,
-    });
+    if let Some(min_hot_share) = exp.min_hot_schedule_share {
+        let productive_hits = spec.steps.saturating_sub(total_cold_hits);
+        let hot_share = (productive_hits as f64) / (spec.steps.max(1) as f64);
+        checks.push(CheckRow {
+            rule: "hot_schedule_share".into(),
+            expected: format!(">= {:.2}", min_hot_share),
+            actual: format!("{hot_share:.4} ({productive_hits}/{})", spec.steps),
+            passed: hot_share >= min_hot_share,
+        });
+    }
+    if let Some(max_ratio) = exp.max_hot_to_cold_schedule_ratio {
+        let ratio = if min_cold_hits == 0 {
+            f64::INFINITY
+        } else {
+            (total_hot_hits as f64) / (min_cold_hits as f64)
+        };
+        checks.push(CheckRow {
+            rule: "hot_to_min_cold_schedule_ratio".into(),
+            expected: format!("<= {:.1}", max_ratio),
+            actual: if ratio.is_finite() { format!("{ratio:.2}") } else { "INF (starved)".into() },
+            passed: ratio <= max_ratio,
+        });
+    }
     checks.push(CheckRow {
         rule: "overdue_floor_triggered_for_cold".into(),
         expected: "true".into(),

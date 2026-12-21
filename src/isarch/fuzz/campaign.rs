@@ -94,6 +94,10 @@ pub(super) fn certify_rematerialized_on_path<'a, 'ctx, 'ir, B: BV>(
     }
 }
 
+/// 任何类（含初始冷门类与动态新类）享受紧凑 `overdue` 保底窗口的最大探底次数。
+/// 完成前 2 次探底后自动退回常规低频窗口 `2 * counts.len()`，防止零增益冷类在长跑中反复插队抢占热点预算。
+pub const MIN_PROBE_COUNT: usize = 2;
+
 pub struct FeedbackScheduler {
     initial_len: usize,
     counts: Vec<usize>,
@@ -118,7 +122,8 @@ impl FeedbackScheduler {
         sched
     }
 
-    /// 锚定初始类数的饥饿保底窗口，防止动态 `grow()` 将类数撑大后稀释初始冷门类与未访问类的保底触发。
+    /// 锚定初始类数的紧凑探底保底窗口，仅用于尚未完成 `MIN_PROBE_COUNT` 次探底的类，
+    /// 防止动态 `grow()` 将类数撑大后稀释冷门类的首次探底触发。
     #[inline]
     pub fn initial_overdue_window(&self) -> usize {
         (2 * self.initial_len).max(64).min(2 * self.counts.len().max(1))
@@ -126,7 +131,7 @@ impl FeedbackScheduler {
 
     #[inline]
     pub fn overdue_threshold(&self, class: usize) -> usize {
-        if class < self.initial_len || self.counts[class] == 0 {
+        if self.counts[class] < MIN_PROBE_COUNT {
             self.initial_overdue_window()
         } else {
             2 * self.counts.len()
@@ -257,18 +262,19 @@ impl FeedbackScheduler {
 }
 
 pub const COMBINED_FEEDBACK_MULT_MIN: f64 = 0.25;
-pub const COMBINED_FEEDBACK_MULT_MAX: f64 = 16.0;
+pub const COMBINED_FEEDBACK_MULT_MAX: f64 = 32.0;
 
-/// 向量反馈模式下的统一类得分与停滞衰减计算（供 `Schedule::compute_class_score` 与外部行为测试共用）。
+/// 向量反馈模式下的统一三要素类得分与停滞衰减计算（供 `Schedule::compute_class_score` 与外部行为测试共用）：
+/// 1. 单一动态反馈：`vec_mult * decay`（per-class 能量对数增益 × 停滞衰减）
+/// 2. 轻量拓扑引导：`dag_boost`（DAG 稀有度/邻近度引导）
+/// 3. 静态语义先验：`prior_boost`（模型无关 7 级先验权重，不再叠加滑窗动态乘子与重复 `flush_boost`）
 /// 返回 `(final_score, decay)`。
-#[allow(clippy::too_many_arguments)]
 pub fn compute_vector_feedback_score(
     base_score: f64,
     scheduled_count: usize,
     completed_rounds: usize,
     last_gain_round: usize,
     combined_energy: f64,
-    flush_boost: f64,
     dag_boost: f64,
     prior_boost: f64,
 ) -> (f64, f64) {
@@ -284,8 +290,8 @@ pub fn compute_vector_feedback_score(
             1.0
         }
     };
-    let combined_mult = (vec_mult * decay * flush_boost * dag_boost * prior_boost)
-        .clamp(COMBINED_FEEDBACK_MULT_MIN, COMBINED_FEEDBACK_MULT_MAX);
+    let combined_mult =
+        (vec_mult * decay * dag_boost * prior_boost).clamp(COMBINED_FEEDBACK_MULT_MIN, COMBINED_FEEDBACK_MULT_MAX);
     (base_score * combined_mult, decay)
 }
 
@@ -1060,24 +1066,17 @@ impl Schedule {
             let sim_mult = 1.0;
             base * mult * sim_mult
         };
-        let flush_boost = if !simfuzz_only
-            && !drvfuzz_only
-            && !divefuzz_only
-            && self.shadow_enabled
-            && self.entries[index].iter().any(|e| e.shadow_choices() != (false, false))
-        {
-            2.5
-        } else {
-            1.0
-        };
         let dag_boost = self.dag_rarity_proximity_multiplier(index, class);
-        let prior_boost = if !simfuzz_only && !divefuzz_only && !drvfuzz_only {
-            let cat = self.class_priors.get(index).copied().unwrap_or_default();
-            self.prior_tracker.weight(cat)
-        } else {
-            1.0
-        };
         if self.feedback.mode.is_vector() && !simfuzz_only && !divefuzz_only && !drvfuzz_only {
+            // 向量模式收口为清晰三要素：
+            // 1. 单一动态反馈 vec_mult * decay；
+            // 2. 轻量拓扑引导 dag_boost；
+            // 3. 静态语义先验 cat.prior_weight()（不再叠加滑窗动态乘子与重复 flush_boost）。
+            let static_prior_boost = if self.prior_tracker.is_enabled() {
+                self.class_priors.get(index).copied().unwrap_or_default().prior_weight()
+            } else {
+                1.0
+            };
             let w = self.feedback.dim_weights();
             let direct_energy: f64 = w.iter().zip(&self.class_vector_gain[index]).map(|(wd, gd)| wd * gd).sum();
             let entry_energy: f64 = self.entries[index]
@@ -1094,12 +1093,27 @@ impl Schedule {
                 self.rounds.completed,
                 self.last_vector_gain_round[index],
                 combined_energy,
-                flush_boost,
                 dag_boost,
-                prior_boost,
+                static_prior_boost,
             );
             final_score
         } else {
+            let flush_boost = if !simfuzz_only
+                && !drvfuzz_only
+                && !divefuzz_only
+                && self.shadow_enabled
+                && self.entries[index].iter().any(|e| e.shadow_choices() != (false, false))
+            {
+                2.5
+            } else {
+                1.0
+            };
+            let prior_boost = if !simfuzz_only && !divefuzz_only && !drvfuzz_only {
+                let cat = self.class_priors.get(index).copied().unwrap_or_default();
+                self.prior_tracker.weight(cat)
+            } else {
+                1.0
+            };
             let reward = self.entries[index]
                 .iter()
                 .map(|entry| entry.children_novel_buckets + entry.children_new_disagreements)
