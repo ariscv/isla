@@ -241,20 +241,33 @@ fn invalid_observations_never_pollute_any_report_field_and_never_prelight_arms()
     let mut tracker = DagCoverageTracker::new([
         DagPathSpec::new("ADD", 10, vec![root(5)]),
         DagPathSpec::new("SUB", 20, vec![root(1), child(2, 1, GuardArm::Then)]),
+        DagPathSpec::new(
+            "DEAD_TREE",
+            30,
+            vec![
+                root(0),
+                dead_child(10, 0, GuardArm::Then),
+                child(20, 10, GuardArm::Then),
+                child(30, 20, GuardArm::Else),
+            ],
+        ),
     ])
     .unwrap();
-    assert_eq!(tracker.total_guards(), 6);
+    assert_eq!(tracker.total_guards(), 8);
 
     let invalid_cases = [
         class_key("UNKNOWN_CLAUSE", 10, "0"),
-        class_key("ADD", 999, "0"),  // 已知子句 + 未知签名
-        class_key("ADD", 10, ""),    // 有守卫路径传空向量（过短）
-        class_key("ADD", 10, "01"),  // 过长
-        class_key("SUB", 20, "0"),   // 非空但过短
-        class_key("SUB", 20, "000"), // 过长
-        class_key("SUB", 20, "1x"),  // 非法字符
-        class_key("SUB", 20, "20"),  // 非法数字字符
-        class_key("SUB", 20, "01"),  // 非激活子节点置 '1'
+        class_key("ADD", 999, "0"),         // 已知子句 + 未知签名
+        class_key("ADD", 10, ""),           // 有守卫路径传空向量（过短）
+        class_key("ADD", 10, "01"),         // 过长
+        class_key("SUB", 20, "0"),          // 非空但过短
+        class_key("SUB", 20, "000"),        // 过长
+        class_key("SUB", 20, "1x"),         // 非法字符
+        class_key("SUB", 20, "20"),         // 非法数字字符
+        class_key("SUB", 20, "01"),         // 非激活子节点置 '1'
+        class_key("DEAD_TREE", 30, "1100"), // dead 子节点置 '1'
+        class_key("DEAD_TREE", 30, "1010"), // dead 子树子代置 '1'
+        class_key("DEAD_TREE", 30, "1001"), // dead 子树孙代置 '1'
     ];
 
     for (idx, bad) in invalid_cases.iter().enumerate() {
@@ -265,6 +278,8 @@ fn invalid_observations_never_pollute_any_report_field_and_never_prelight_arms()
         assert_eq!(after.total_guards(), before.total_guards());
         assert_eq!(after.fraction(), before.fraction());
         assert_eq!(after.ratio(), before.ratio());
+        assert_eq!(after.percentage(), before.percentage());
+        assert_eq!(after.percentage_formatted(), before.percentage_formatted());
         assert_eq!(after.covered_paths(), before.covered_paths());
         assert_eq!(after.total_paths(), before.total_paths());
         assert_eq!(after.unique_guard_vectors(), before.unique_guard_vectors());
@@ -277,10 +292,12 @@ fn invalid_observations_never_pollute_any_report_field_and_never_prelight_arms()
     assert_eq!(tracker.record_class(&class_key("SUB", 20, "00")), Some(1));
     assert_eq!(tracker.record_class(&class_key("SUB", 20, "10")), Some(2));
     assert_eq!(tracker.record_class(&class_key("SUB", 20, "11")), Some(1));
+    assert_eq!(tracker.record_class(&class_key("DEAD_TREE", 30, "0000")), Some(1));
+    assert_eq!(tracker.record_class(&class_key("DEAD_TREE", 30, "1000")), Some(1));
     let final_report = tracker.report();
-    assert_eq!(final_report.covered_guards(), 6);
-    assert_eq!(final_report.total_guards(), 6);
-    assert_eq!(final_report.covered_paths(), 2);
+    assert_eq!(final_report.covered_guards(), 8);
+    assert_eq!(final_report.total_guards(), 8);
+    assert_eq!(final_report.covered_paths(), 3);
     assert_eq!(final_report.rejected_observations(), invalid_cases.len());
 }
 
@@ -411,9 +428,9 @@ fn online_timer_sampler_writes_t0_ticks_while_main_blocked_and_recovers_on_finis
     assert!(bad.is_err());
     let _ = std::fs::remove_dir_all(bad_path.parent().unwrap());
 
-    // 正常启动：50ms 周期，通过 Condvar 同步确认 t=0 后的周期节拍在主线程等待期间持续触发且采集更新状态。
+    // 正常启动：50ms 周期，记录每次回调 Instant 并通过 Condvar 同步确认定频节拍在主线程等待期间按期触发。
     let out_path = temp_test_file("periodic");
-    let tick_sync = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let tick_sync = Arc::new((Mutex::new(Vec::<Instant>::new()), Condvar::new()));
     let sampler = DagCovTimeseriesSampler::start(out_path.clone(), Duration::from_millis(50), {
         let tracker = Arc::clone(&tracker);
         let samples = Arc::clone(&samples);
@@ -426,8 +443,8 @@ fn online_timer_sampler_writes_t0_ticks_while_main_blocked_and_recovers_on_finis
                 core_hours: (s as f64) * 0.01,
             };
             let (lock, cvar) = &*tick_sync;
-            let mut count = lock.lock().unwrap();
-            *count += 1;
+            let mut stamps = lock.lock().unwrap();
+            stamps.push(Instant::now());
             cvar.notify_all();
             snap
         }
@@ -461,40 +478,49 @@ fn online_timer_sampler_writes_t0_ticks_while_main_blocked_and_recovers_on_finis
     assert_eq!(t0_point.samples, 0);
     assert_eq!(t0_point.core_hours, 0.0);
 
-    // 更新状态并模拟主线程阻塞，等待至少 3 次 t=0 之后的周期节拍（总回调 >= 4，限 1s 内完成）。
+    // 更新状态并模拟主线程阻塞：50ms 周期下 3 次周期节拍应在 450ms 内完成（排除 250ms 等慢速假实现）。
     tracker.lock().unwrap().record_class(&class_key("C0", 1, "10"));
     samples.store(5, Ordering::Relaxed);
-    {
+    let recorded_stamps = {
         let (lock, cvar) = &*tick_sync;
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let mut count = lock.lock().unwrap();
-        while *count < 4 {
+        let deadline = Instant::now() + Duration::from_millis(450);
+        let mut stamps = lock.lock().unwrap();
+        while stamps.len() < 4 {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "50ms 周期采样器在 1s 内未能触发 3 次周期节拍（仅 {} 次回调）", *count);
-            let (guard, _) = cvar.wait_timeout(count, remaining).unwrap();
-            count = guard;
+            assert!(
+                !remaining.is_zero(),
+                "50ms 周期采样器在 450ms 内未能触发 3 次周期节拍（仅 {} 次回调）",
+                stamps.len()
+            );
+            let (guard, _) = cvar.wait_timeout(stamps, remaining).unwrap();
+            stamps = guard;
         }
-    }
-    // 给后台线程微小余量把第 4 次回调落盘（或直接推进到 finish() 再统一读盘校验周期帧）。
-    std::thread::sleep(Duration::from_millis(30));
-    let mid_points: Vec<DagCovTimeseriesPoint> =
-        std::fs::read_to_string(&out_path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    let periodic_frames = &mid_points[1..];
-    assert!(periodic_frames.len() >= 3, "排除 t=0 首帧后应至少有 3 条周期帧，实际 {}", periodic_frames.len());
+        stamps.clone()
+    };
+    let span_3_ticks = recorded_stamps[3].saturating_duration_since(recorded_stamps[0]);
     assert!(
-        periodic_frames.iter().any(|p| p.covered_guards == 2 && p.samples == 5 && (p.core_hours - 0.05).abs() < 1e-9),
-        "周期帧必须采集到更新后的 covered_guards=2, samples=5, core_hours=0.05"
+        span_3_ticks >= Duration::from_millis(120) && span_3_ticks <= Duration::from_millis(450),
+        "3 次 50ms 周期节拍跨度应落在合理频率窗口 [120ms, 450ms]，实际 {:?}",
+        span_3_ticks
     );
-    assert!(periodic_frames.last().unwrap().elapsed_sec > 0.0, "周期帧 elapsed_sec 必须大于 0.0，禁止恒为 0");
 
-    // 退出前再次更新状态，finish() 必须立即刷出终帧。
+    // 退出前再次更新状态，finish() 同步 join 后台线程并刷出终帧（无固定 sleep 落盘竞态）。
     tracker.lock().unwrap().record_class(&class_key("C1", 2, "1"));
     samples.store(9, Ordering::Relaxed);
     sampler.finish().unwrap();
 
     let points: Vec<DagCovTimeseriesPoint> =
         std::fs::read_to_string(&out_path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert!(points.len() > mid_points.len(), "finish() 必须追加终帧");
+    assert!(points.len() >= 5, "应包含 t=0 首帧 + 至少 3 条周期帧 + finish 终帧，实际 {}", points.len());
+    let periodic_frames = &points[1..points.len() - 1];
+    assert!(periodic_frames.len() >= 3);
+    for frame in periodic_frames {
+        assert!(frame.elapsed_sec > 0.0, "每条周期帧的 elapsed_sec 必须大于 0.0");
+    }
+    assert!(
+        periodic_frames.iter().any(|p| p.covered_guards == 2 && p.samples == 5 && (p.core_hours - 0.05).abs() < 1e-9),
+        "周期帧必须采集到更新后的 covered_guards=2, samples=5, core_hours=0.05"
+    );
     for pair in points.windows(2) {
         assert!(pair[1].elapsed_sec >= pair[0].elapsed_sec);
         assert!(pair[1].covered_guards >= pair[0].covered_guards);
@@ -530,18 +556,18 @@ fn online_timer_sampler_writes_t0_ticks_while_main_blocked_and_recovers_on_finis
     // 验证隐式 Drop 契约：长周期（60s）直接释放采样器，必须 < 1s 回收、刷出终帧，且释放后不再触发回调。
     let drop_path = temp_test_file("drop-exit");
     let drop_calls = Arc::new(AtomicUsize::new(0));
-    {
-        let _scoped = DagCovTimeseriesSampler::start(drop_path.clone(), Duration::from_secs(60), {
-            let tracker = Arc::clone(&tracker);
-            let drop_calls = Arc::clone(&drop_calls);
-            move || {
-                drop_calls.fetch_add(1, Ordering::SeqCst);
-                DagCovLiveSnapshot { report: tracker.lock().unwrap().report(), samples: 9, core_hours: 0.09 }
-            }
-        })
-        .unwrap();
-    }
-    let drop_done = Instant::now();
+    let scoped = DagCovTimeseriesSampler::start(drop_path.clone(), Duration::from_secs(60), {
+        let tracker = Arc::clone(&tracker);
+        let drop_calls = Arc::clone(&drop_calls);
+        move || {
+            drop_calls.fetch_add(1, Ordering::SeqCst);
+            DagCovLiveSnapshot { report: tracker.lock().unwrap().report(), samples: 9, core_hours: 0.09 }
+        }
+    })
+    .unwrap();
+    let drop_started = Instant::now();
+    drop(scoped);
+    assert!(drop_started.elapsed() < Duration::from_secs(1), "Drop 必须立即唤醒并回收后台线程，不得阻塞 60s");
     let calls_at_drop = drop_calls.load(Ordering::SeqCst);
     assert_eq!(calls_at_drop, 2, "Drop 应恰好触发 t=0 首帧与退出终帧两次回调");
     let drop_lines: Vec<DagCovTimeseriesPoint> =
@@ -549,7 +575,6 @@ fn online_timer_sampler_writes_t0_ticks_while_main_blocked_and_recovers_on_finis
     assert_eq!(drop_lines.len(), 2);
     std::thread::sleep(Duration::from_millis(80));
     assert_eq!(drop_calls.load(Ordering::SeqCst), calls_at_drop, "Drop 完成后不得再触发任何回调");
-    assert!(drop_done.elapsed() < Duration::from_secs(1));
     let _ = std::fs::remove_dir_all(drop_path.parent().unwrap());
 }
 
@@ -664,8 +689,8 @@ fn offline_tagger_literal_hit_guards_non_circular_class_hash_and_online_parity()
     assert_eq!(r1.new_guards, 5);
     assert_eq!(r1.cum_covered, 5);
     assert_eq!(r1.total_guards, 8);
-    assert_eq!(r1.class_hash.len(), 64);
-    assert!(r1.class_hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    // 独立计算的规范 SHA-256 期望值（验证域前缀、u64 小端长度前缀及字典序编码）。
+    assert_eq!(r1.class_hash, "c2f5db4898073b26baf0367628517e1dd24f4a1223b534d16009d8bfe9419c69");
 
     // 乱序 + 重复命中相同集合 -> class_hash 严格相等，new_guards = 0。
     assert_eq!(r2.hit_guards, r1.hit_guards);
@@ -681,11 +706,12 @@ fn offline_tagger_literal_hit_guards_non_circular_class_hash_and_online_parity()
     assert_eq!(r3.new_guards, 2);
     assert_eq!(r4.new_guards, 1);
 
-    // 空 hit_guards（0 守卫线性路径）应生成确定性非空 64 位 hex 哈希，且与非空集合不同。
+    // 空 hit_guards（0 守卫线性路径）应严格匹配空集合独立 SHA-256 期望值，且与非空集合不同。
+    let expected_empty_hash = "f50af8bb8aa2240495a04bf83560672b6318659ddf527870e6667217369769bf";
     assert_eq!(r5.hit_paths, vec!["NOP:30"]);
     assert!(r5.hit_guards.is_empty());
-    assert_eq!(r5.class_hash.len(), 64);
-    assert_eq!(r5.class_hash, compute_guard_class_hash(&[]));
+    assert_eq!(r5.class_hash, expected_empty_hash);
+    assert_eq!(compute_guard_class_hash(&[]), expected_empty_hash);
     assert_ne!(r5.class_hash, r3.class_hash);
     assert_eq!(r5.new_guards, 0);
     assert_eq!(r5.cum_covered, 8);
@@ -728,8 +754,13 @@ fn offline_optional_interval_time_bucketing_discriminates_out_of_order_and_bound
         assert!(aggregate_replay_timeseries(&[r_early.clone()], bad_iv).is_err());
     }
 
-    // 缺少 ts 的记录传入时间分桶时拒绝。
+    // 缺少 ts 或非法 ts（负数、NaN、正负无穷）的记录传入时间分桶时拒绝。
     assert!(aggregate_replay_timeseries(&[r_early.clone(), r_no_ts], 10.0).is_err());
+    for bad_ts in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut bad_rec = r_early.clone();
+        bad_rec.ts = Some(bad_ts);
+        assert!(aggregate_replay_timeseries(&[bad_rec], 10.0).is_err(), "非法时间戳 ts={bad_ts:?} 必须被时间分桶拒绝");
+    }
 
     // 乱序双记录验证精确结果 2、4。
     let buckets = aggregate_replay_timeseries(&[r_late.clone(), r_early.clone()], 10.0).unwrap();
