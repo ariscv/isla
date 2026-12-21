@@ -1686,6 +1686,42 @@ fn prepared_capacity(workers: usize, producers: usize) -> usize {
     workers.max(producers).max(1)
 }
 
+/// 单路径求解只提供见证。正式签发前对同一安装入口执行完整竞争认证。
+fn certify_candidate<B: BV>(
+    sample: &Sample,
+    record: &mut Value,
+    view: super::classifier::ResidentView<'_, B>,
+    context: &mut ManagedContext,
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+    replay: Option<&dyn crate::isarch::isa::Isa>,
+) -> Result<Option<(Value, Sample)>, ExecError> {
+    use super::classifier::{certify_input, Classification};
+    use isla_lib::executor::samples::{CertifyFatal, CertifyOutcome};
+    record["actual_certified"] = json!(false);
+    match certify_input(
+        sample,
+        Classification::Certified,
+        view,
+        context,
+        shared,
+        target,
+        replay,
+        true,
+        None,
+        |row, _, value| (value, row.sample),
+    ) {
+        Ok(CertifyOutcome::Accepted(proof)) => {
+            record["actual_certified"] = json!(true);
+            Ok(Some(proof))
+        }
+        Ok(CertifyOutcome::Rejected(_) | CertifyOutcome::Unknown(_)) => Ok(None),
+        Err(CertifyFatal::Stopped) => Err(ExecError::ProgramStopped),
+        Err(CertifyFatal::Internal(error)) => Err(error),
+        Err(CertifyFatal::InvalidCorpus(_)) => unreachable!("内部候选不导入语料"),
+    }
+}
+
 fn until_program_stop<T>(result: Result<T, ExecError>, operation: &str) -> Option<T> {
     match result {
         Ok(value) => Some(value),
@@ -3413,8 +3449,32 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     );
                                     preparation.certify.record(started.elapsed());
                                     match certified {
-                                        RematerializeCertifyOutcome::Certified(row, sample) => {
-                                            candidate = sample;
+                                        RematerializeCertifyOutcome::Certified(witness, sample) => {
+                                            let checked = certify_candidate(
+                                                &sample,
+                                                &mut job.record,
+                                                view,
+                                                &mut context,
+                                                shared,
+                                                target,
+                                                replay_isa,
+                                            );
+                                            let Some(proof) = until_program_stop(checked, "重求解候选竞争认证失败")
+                                            else {
+                                                synth_cancelled = true;
+                                                break;
+                                            };
+                                            let Some((row, actual)) = proof else {
+                                                preparation.chain_certify_rejected += 1;
+                                                continue;
+                                            };
+                                            if witness["guard_vector"] != row["guard_vector"]
+                                                || actual.path_signature != sample.path_signature
+                                                || actual.clause_id != sample.clause_id
+                                            {
+                                                continue;
+                                            }
+                                            candidate = actual;
                                             Some(row)
                                         }
                                         RematerializeCertifyOutcome::Rejected(reason) => {
@@ -3832,7 +3892,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         #[cfg(feature = "fuzz-mab")]
                         let mut chosen_mab_arm: Option<super::mab::MutationArm> = None;
                         let mut shadow_parent = None;
-                        let mut already_certified = false;
+                        let lazy_candidate = matches!(scheduled, Scheduled::LazyPrestate { .. });
                         let (mut sample, mut record, parent_entry, in_place_judged) = match scheduled {
                             Scheduled::Shadow { .. } => unreachable!("Shadow 分支已提前处理"),
                             Scheduled::LazyPrestate { path_index, sample_id_hint, is_retry } => {
@@ -3902,38 +3962,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 sample.sample_id = sample_id_hint;
                                                 sample
                                             };
-                                            // 直接在已恢复的同一求解器上完成认证（证明 guard_unique 与 post_unique），
-                                            // 避免把已确定归属路径的样本再送回全子句逐路径重放检查点。
-                                            let certified_row = if !options.certify_all {
-                                                let consume = |s: &mut Sample, model: &mut isla_lib::smt::Model<B>| {
-                                                    s.clause_id.clone_from(&resident.clause_id);
-                                                    s.isa_state =
-                                                        crate::isarch::samples::isa_state(target, s, model, shared)?;
-                                                    Ok(())
-                                                };
-                                                use isla_lib::executor::samples::CertifyOutcome;
-                                                let input = super::classifier::installed_input(&sample, isa);
-                                                match resident.path.judge_typed(
-                                                    &mut solver,
-                                                    shared,
-                                                    &input,
-                                                    &resident.records,
-                                                    resident.signature,
-                                                    None,
-                                                    consume,
-                                                )? {
-                                                    CertifyOutcome::Accepted(row) => Some(row),
-                                                    CertifyOutcome::Rejected(reason) => {
-                                                        return Ok(Err(MutationMiss::Rejected(reason)))
-                                                    }
-                                                    CertifyOutcome::Unknown(reason) => {
-                                                        return Ok(Err(MutationMiss::Unknown(reason)))
-                                                    }
-                                                }
-                                            } else {
-                                                None
-                                            };
-                                            Ok(Ok((sample, certified_row)))
+                                            Ok(Ok(sample))
                                         })
                                     })
                                 };
@@ -3968,7 +3997,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         }
                                         continue;
                                     }
-                                    Attempt::Generated((sample, certified_row)) => {
+                                    Attempt::Generated(sample) => {
                                         if !schedule.claim_candidate(&sample, resident.signature) {
                                             preparation.lazy_prestate.duplicates += 1;
                                             preparation.duplicates += 1;
@@ -3979,7 +4008,6 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         if is_retry {
                                             preparation.lazy_prestate.retry_succeeded += 1;
                                         }
-                                        already_certified = certified_row.is_some();
                                         let record = json!({
                                             "sample_id": sample_id_hint,
                                             "operator": "lazy_prestate",
@@ -3991,7 +4019,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                             "target_identity": Value::Null,
                                             "changes": [{"lazy_prestate": true}],
                                         });
-                                        (sample, record, None, certified_row)
+                                        (sample, record, None, None)
                                     }
                                 }
                             }
@@ -4410,21 +4438,29 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         if schedule.producer_stop.requested() || difftest::cancelled_requested() {
                             break;
                         }
-                        let (mut judged, mut judged_sample, direct_certified) = if let Some(in_place) = in_place_judged
+                        let (mut judged, mut judged_sample, pool_certified) = if lazy_candidate
+                            || in_place_judged.is_some()
                         {
-                            let prelude_isa = replay_isa.or_else(|| target.sample_isa());
-                            super::corpus::validate_sample_prelude(&sample, prelude_isa, true)
-                                .expect("原地认证样本前导校验失败");
-                            let typed_sample = in_place.sample.clone();
-                            let mut row = serde_json::to_value(in_place).unwrap();
-                            row["clause_id"] = json!(&sample.clause_id);
-                            super::io::canonical_coordinates(&mut row);
-                            (Some(row), Some(typed_sample), !options.certify_all)
+                            let started = Instant::now();
+                            let result =
+                                certify_candidate(&sample, &mut record, view, &mut context, shared, target, replay_isa);
+                            preparation.certify.record(started.elapsed());
+                            let Some(proof) = until_program_stop(result, "候选竞争认证失败") else { break };
+                            let Some((row, typed_sample)) = proof else { continue };
+                            if let Some(witness) = in_place_judged {
+                                if witness.path_signature != typed_sample.path_signature
+                                    || witness.sample.clause_id != typed_sample.clause_id
+                                    || row["guard_vector"] != witness.guard_vector
+                                {
+                                    continue;
+                                }
+                            }
+                            (Some(row), Some(typed_sample), true)
                         } else {
-                            let direct_certified = options.difftest.is_some() && !options.certify_all;
+                            let certified = options.difftest.is_some() && !options.certify_all;
                             let classification_started = Instant::now();
-                            let judged = until_program_stop(classify(&sample, direct_certified), "fuzz 判定失败");
-                            if direct_certified {
+                            let judged = until_program_stop(classify(&sample, certified), "fuzz 判定失败");
+                            if certified {
                                 preparation.certify.record(classification_started.elapsed());
                             } else {
                                 preparation.fast_seconds += classification_started.elapsed().as_secs_f64();
@@ -4434,7 +4470,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             };
                             let typed_sample =
                                 judged.as_ref().map(|j| serde_json::from_value::<Sample>(j["sample"].clone()).unwrap());
-                            (judged, typed_sample, direct_certified)
+                            (judged, typed_sample, certified)
                         };
                         let actual = judged.as_ref().map(|row| directory.identity(&options.scenario, row));
                         record["actual_identity"] = json!(actual);
@@ -4483,33 +4519,27 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 || drvfuzz_needs_cert
                                 || divefuzz_needs_cert
                                 || simfuzz_needs_cert);
-                        let mut certificate = if already_certified {
-                            record["actual_certified"] = json!(true);
+                        let mut certificate = if pool_certified {
                             judged.clone()
                         } else if needs_certificate {
-                            let certified = if direct_certified {
-                                judged.clone()
-                            } else {
-                                let started = Instant::now();
-                                let certified = until_program_stop(classify(&sample, true), "fuzz 认证判定失败");
-                                preparation.certify.record(started.elapsed());
-                                let Some(certified) = certified else {
-                                    break;
-                                };
-                                if let (Some(fast), Some(proof)) = (&mut judged, &certified) {
-                                    assert!(
-                                        corpus::align_nondeterministic_registers(&mut fast["sample"], &proof["sample"]),
-                                        "快档与认证档结果不同"
-                                    );
-                                }
-                                assert_eq!(judged, certified, "快档与认证档结果不同");
-                                certified
+                            let started = Instant::now();
+                            let certified = until_program_stop(classify(&sample, true), "fuzz 认证判定失败");
+                            preparation.certify.record(started.elapsed());
+                            let Some(certified) = certified else {
+                                break;
                             };
-                            record["actual_certified"] = json!(true);
+                            if let (Some(fast), Some(proof)) = (&mut judged, &certified) {
+                                assert!(
+                                    corpus::align_nondeterministic_registers(&mut fast["sample"], &proof["sample"]),
+                                    "快档与认证档结果不同"
+                                );
+                            }
+                            assert_eq!(judged, certified, "快档与认证档结果不同");
                             certified
                         } else {
                             None
                         };
+                        record["actual_certified"] = json!(certificate.is_some());
                         if certificate.is_some() {
                             super::classifier::record_chain_proof(&mut sample, replay_isa.is_some());
                         }

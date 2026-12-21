@@ -639,7 +639,7 @@ fn classify_with<B: BV>(
 }
 
 /// 语料导入和倒接重验共用同一分类、校验及错误边界。
-fn certify_input<B: BV, T>(
+pub(super) fn certify_input<B: BV, T>(
     input: &Sample,
     mode: Classification,
     view: ResidentView<'_, B>,

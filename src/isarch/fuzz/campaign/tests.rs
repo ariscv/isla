@@ -591,6 +591,68 @@ fn campaign_mutators_and_classifiers_keep_three_clauses_with_one_signature() {
     }
 }
 
+#[test]
+fn 默认调度拒绝懒生成和原地变异的双路径见证() {
+    use isla_lib::{bitvector::BV, executor::samples::CertifyOutcome, smt::Model};
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let options = test_options(&std::env::temp_dir());
+    assert!(!options.certify_all);
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let ctx = Context::new(Config::for_model());
+    let mut solver = Solver::new(&ctx);
+    let x = solver.declare_bitvector(8, SourceLoc::unknown());
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([("$encoding".into(), Val::Bits(B64::new(0x13, 32))), ("x".into(), Val::Symbolic(x))]),
+        post: Default::default(),
+        result: Val::Symbolic(x),
+        memory: vec![],
+        memory_guards: Default::default(),
+        register_write_guards: Default::default(),
+    };
+    let fact = FastFacts::analyze(&path, &mut solver, &[]).unwrap();
+    let point = checkpoint(&mut solver);
+    let paths = [1, 2].map(|signature| ResidentPath {
+        coverage: crate::isarch::resident::ClauseCoverage::complete(2),
+        clause_id: "C".into(),
+        signature,
+        checkpoint: point.clone(),
+        path: path.clone(),
+        records: Default::default(),
+        pure_definitions: vec![],
+    });
+    let facts = [fact.clone(), fact.clone()];
+    let clauses = super::super::classifier::live_clauses(&paths, &shared, &target);
+    let view = super::super::classifier::ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let mut context = ManagedContext::new(Config::for_model());
+    for lazy in [true, false] {
+        assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat);
+        let mut sample = path.materialize(&mut Model::new(&solver), &shared, "fork", 1, None).unwrap();
+        sample.clause_id = "C".into();
+        let witness = if lazy {
+            path.judge_typed(&mut solver, &shared, &sample, &[], 1, None, |_, _| Ok(())).unwrap()
+        } else {
+            path.certify_materialized_typed(
+                &mut solver,
+                &shared,
+                sample.clone(),
+                String::new(),
+                &[],
+                1,
+                Some(&fact),
+                |_, _| Ok(()),
+            )
+            .unwrap()
+        };
+        assert!(matches!(witness, CertifyOutcome::Accepted(_)));
+        let mut record = json!({"operator":if lazy {"lazy_prestate"}else{"smt"}});
+        let certified = certify_candidate(&sample, &mut record, view, &mut context, &shared, &target, None).unwrap();
+        assert!(certified.is_none());
+        assert_eq!(record["actual_certified"], false);
+    }
+}
+
 fn wait_until(mut ready: impl FnMut() -> bool, message: &str) {
     let started = Instant::now();
     while !ready() {
@@ -5350,20 +5412,12 @@ fn inflight_uncompleted_class_preserves_unit_decay_across_advanced_rounds_until_
         guard_vector: "0".into(),
     };
     let mk_entry = |id: &str| {
-        CorpusEntry::new(
-            super::super::tests::example_sample(),
-            id.into(),
-            "initial",
-            ShadowSlots::Unreplayable,
-            true,
-        )
+        CorpusEntry::new(super::super::tests::example_sample(), id.into(), "initial", ShadowSlots::Unreplayable, true)
     };
     let fb = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
     let mut state = Schedule::new(vec![vec![mk_entry("seed:0")], vec![mk_entry("seed:1")]], fb, true, Instant::now());
-    let directory = Directory {
-        classes: BTreeMap::from([(c0.clone(), (0, 0)), (c1.clone(), (1, 1))]),
-        entries: BTreeMap::new(),
-    };
+    let directory =
+        Directory { classes: BTreeMap::from([(c0.clone(), (0, 0)), (c1.clone(), (1, 1))]), entries: BTreeMap::new() };
     state.init_classes(&[c0.clone(), c1.clone()], &directory);
 
     // 锁定 ffcc23e8 核心不变量：
@@ -5388,5 +5442,8 @@ fn inflight_uncompleted_class_preserves_unit_decay_across_advanced_rounds_until_
 
     state.rounds.completed = 13;
     let decayed = state.compute_class_score(0, &c0);
-    assert!((decayed - (-0.25_f64).exp()).abs() < 1e-12, "首次零增益完成并推进 1 轮后应精确衰减至 exp(-0.25)，实际={decayed}");
+    assert!(
+        (decayed - (-0.25_f64).exp()).abs() < 1e-12,
+        "首次零增益完成并推进 1 轮后应精确衰减至 exp(-0.25)，实际={decayed}"
+    );
 }
