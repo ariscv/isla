@@ -925,13 +925,19 @@ pub(super) fn classify_step<B: BV>(
             continue;
         }
         let visit = |solver: &mut Solver<B>| {
+            let mut partial_writes = Vec::new();
             if let Some(names) = forbidden.filter(|set| !set.is_empty()) {
-                let read = path.reads_before_write(shared, names);
-                if read != isla_lib::smt::smtlib::Exp::Bool(false) {
+                let (read, partial) = path.register_access_conditions(shared, names);
+                if read != isla_lib::smt::smtlib::Exp::Bool(false) || !partial.is_empty() {
                     let mut known = local.as_ref().clone();
                     known.pre_registers.retain(|name, _| !names.contains(name));
                     if path.path.permits_read(solver, shared, &known, read)? {
                         return Ok(Unknown(UnknownReason::StateConflict));
+                    }
+                    for (name, uncovered) in partial {
+                        if path.path.permits_read(solver, shared, &known, uncovered)? {
+                            partial_writes.push(name);
+                        }
                     }
                 }
             }
@@ -955,6 +961,10 @@ pub(super) fn classify_step<B: BV>(
                 consume,
             )?;
             if let Accepted(row) = &mut outcome {
+                let checks = &mut row.sample.checks;
+                checks
+                    .nondeterministic_registers
+                    .extend(partial_writes.into_iter().filter(|name| checks.written_registers.contains(name)));
                 if !tag_writes_allowed {
                     return Ok(Rejected(JudgeReject::UninstallableLayout));
                 }

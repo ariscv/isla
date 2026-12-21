@@ -706,7 +706,7 @@ fn solve_next_step<B: BV>(
         assert_eq!(solver.transaction_depth(), 0, "链式步骤求解必须在顶层事务外发起");
         let tx = solver.start_transaction();
         let outcome = (|| -> StepSolveOutcome {
-            let conflict = resident.reads_before_write(shared, &state.nondeterministic_registers);
+            let (conflict, partial) = resident.register_access_conditions(shared, &state.nondeterministic_registers);
             if conflict != Exp::Bool(false) {
                 solver.assert(Exp::Not(Box::new(conflict)));
             }
@@ -862,6 +862,11 @@ fn solve_next_step<B: BV>(
                             continue;
                         }
                         let mut sample = sample;
+                        for (name, uncovered) in &partial {
+                            if *uncovered != Exp::Bool(false) && sample.checks.written_registers.contains(name) {
+                                sample.checks.nondeterministic_registers.insert(name.clone());
+                            }
+                        }
                         apply_pc_translation(&mut sample, pc_name, next_name, pc_mode);
                         let stl_hit = sample
                             .pre_memory

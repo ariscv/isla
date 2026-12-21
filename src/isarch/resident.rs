@@ -4,7 +4,7 @@ use isla_lib::bitvector::BV;
 use isla_lib::executor::samples::{profile, SampleChecker, SamplePath};
 use isla_lib::executor::MergeHistory;
 use isla_lib::ir::SharedState;
-use isla_lib::smt::{Checkpoint, Config, Context, Solver};
+use isla_lib::smt::{smtlib::Exp, Checkpoint, Config, Context, Solver, Sym};
 use isla_lib::timing::thread_cpu_time;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -98,34 +98,32 @@ pub struct ResidentPath<B: BV> {
 }
 
 impl<B: BV> ResidentPath<B> {
-    /// 返回首次有效覆盖之前读取指定寄存器的条件。入口初始化事件不属于指令体。
-    pub(super) fn reads_before_write(
+    /// 返回覆盖前读取的条件，以及发生字段写的寄存器未被整体覆盖的条件。
+    pub(super) fn register_access_conditions(
         &self,
         shared: &SharedState<B>,
         names: &std::collections::BTreeSet<String>,
-    ) -> isla_lib::smt::smtlib::Exp<isla_lib::smt::Sym> {
+    ) -> (Exp<Sym>, BTreeMap<String, Exp<Sym>>) {
         use isla_lib::{
-            smt::{
-                smtlib::{Def, Exp},
-                Event,
-            },
+            smt::{smtlib::Def, Event},
             zencode,
         };
+        let mut partial = BTreeMap::new();
         if names.is_empty() {
-            return Exp::Bool(false);
+            return (Exp::Bool(false), partial);
         }
-        let mut written = BTreeMap::new();
+        let mut written = std::collections::HashMap::new();
         let mut conflict = Exp::Bool(false);
         let mut untraced = names.clone();
         let trace = self.checkpoint.trace();
         let events = trace.iter().flat_map(|t| t.events_with_guards_rev()).collect::<Vec<_>>();
         if self.coverage.entry_events > events.len() {
-            return Exp::Bool(true);
+            return (Exp::Bool(true), partial);
         }
         for &(event, guard) in events.iter().rev().skip(self.coverage.entry_events) {
-            let (id, write) = match event {
-                Event::WriteReg(id, ..) => (id, true),
-                Event::ReadReg(id, ..) | Event::AssumeReg(id, ..) => (id, false),
+            let (id, fields, write) = match event {
+                Event::WriteReg(id, fields, _) => (id, fields, true),
+                Event::ReadReg(id, fields, _) | Event::AssumeReg(id, fields, _) => (id, fields, false),
                 _ => continue,
             };
             let name = zencode::decode(shared.symtab.to_str(*id));
@@ -133,31 +131,54 @@ impl<B: BV> ResidentPath<B> {
                 continue;
             }
             let active = guard.cloned().unwrap_or(Exp::Bool(true));
-            let covered = written.entry(*id).or_insert(Exp::Bool(false));
             if write {
+                let covered = written.entry((*id, fields.as_slice())).or_insert(Exp::Bool(false));
                 *covered = Exp::Or(Box::new(std::mem::replace(covered, Exp::Bool(false))), Box::new(active)).eval();
             } else {
                 untraced.remove(&name);
-                let read = Exp::And(Box::new(active), Box::new(Exp::Not(Box::new(covered.clone()))));
+                // 执行器按从内到外的次序记录读字段，写字段则从根开始。只有祖先或同一字段的写能覆盖读。
+                let path: Vec<_> = fields.iter().rev().cloned().collect();
+                let covered = (0..=path.len())
+                    .filter_map(|len| written.get(&(*id, &path[..len])))
+                    .fold(Exp::Bool(false), |acc, guard| Exp::Or(Box::new(acc), Box::new(guard.clone())).eval());
+                let read = Exp::And(Box::new(active), Box::new(Exp::Not(Box::new(covered))));
                 conflict = Exp::Or(Box::new(conflict), Box::new(read)).eval();
             }
         }
-        // 部分检查点仅保存 SMT 定义。对没有读事件的键检查实际输出依赖，单纯保留原值不算读取。
-        let mut used = std::collections::HashSet::new();
-        for (name, value) in &self.path.post {
-            if self.path.pre.get(name) != Some(value) {
-                used.extend(value.symbolic_variables());
+        // 后续步骤只保存寄存器级的非确定集合。一次字段写不能清除其他字段的非确定性。
+        for &(id, fields) in written.keys() {
+            if !fields.is_empty() {
+                let whole = written.get(&(id, &[][..])).cloned().unwrap_or(Exp::Bool(false));
+                partial.insert(zencode::decode(shared.symtab.to_str(id)), Exp::Not(Box::new(whole)).eval());
             }
         }
-        used.extend(self.path.result.symbolic_variables());
-        for guard in self.path.register_write_guards.values().chain(self.path.memory_guards.values()) {
-            used.extend(guard.variables());
+        if untraced.is_empty() {
+            return (conflict, partial);
         }
-        for (event, _) in events {
-            if let Event::Smt(Def::DefineConst(sym, exp), ..) = event {
-                if used.contains(sym) {
-                    used.extend(exp.variables());
+        // 部分检查点仅保存 SMT 定义。无读事件时还须追溯访存和路径可达性，单纯保留原值不算读取。
+        let mut used = self.path.result.symbolic_variables();
+        for (name, value) in &self.path.post {
+            if self.path.pre.get(name) != Some(value) {
+                value.collect_symbolic_variables(&mut used);
+            }
+        }
+        for event in &self.path.memory {
+            event.collect_memory_symbolic_variables(&mut used);
+        }
+        for guard in self.path.register_write_guards.values().chain(self.path.memory_guards.values()) {
+            guard.collect_variables(&mut used);
+        }
+        // 逆序扫描保证先看到使用点，再沿定义回溯到入口符号。
+        for (event, guard) in events {
+            match event {
+                Event::Smt(Def::Assert(exp), ..) => {
+                    exp.collect_variables(&mut used);
+                    if let Some(guard) = guard {
+                        guard.collect_variables(&mut used);
+                    }
                 }
+                Event::Smt(Def::DefineConst(sym, exp), ..) if used.contains(sym) => exp.collect_variables(&mut used),
+                _ => (),
             }
         }
         if untraced
@@ -165,9 +186,9 @@ impl<B: BV> ResidentPath<B> {
             .filter_map(|name| self.path.pre.get(name))
             .any(|v| v.symbolic_variables().iter().any(|s| used.contains(s)))
         {
-            return Exp::Bool(true);
+            return (Exp::Bool(true), partial);
         }
-        conflict
+        (conflict, partial)
     }
 
     pub(super) fn pc_independent(&self, shared: &SharedState<B>, isa: &dyn super::isa::Isa) -> bool {

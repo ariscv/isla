@@ -357,3 +357,86 @@ fn 单指令保留显式写前字节并复核安装标签() {
         Ok(CertifyOutcome::Unknown(UnknownReason::StateConflict))
     ));
 }
+
+#[test]
+fn 非确定寄存器字段写仅覆盖同一字段() {
+    use isla_lib::smt::{Accessor, Event};
+    for same_field in [false, true] {
+        let mut dag = Dag::new();
+        let id = |name| dag.shared.symtab.lookup(&isla_lib::zencode::encode(name));
+        let (reg, a, b) = (id("x5"), id("x6"), id("x7"));
+        let pair = |x, y| Val::Struct([(a, x), (b, y)].into_iter().collect());
+        dag.add(vec![dag.path("P", 101, P, |s, p| {
+            put(p, "x5", pair(bv(0), Val::Symbolic(s.declare_bitvector(64, loc()))));
+        })]);
+        dag.add(vec![dag.path("Q", 201, Q, |s, p| {
+            let y = Val::Symbolic(s.declare_bitvector(64, loc()));
+            p.pre.insert("x5".into(), pair(bv(0), y.clone()));
+            let post = pair(bv(8), y);
+            s.add_event(Event::WriteReg(reg, vec![Accessor::Field(a)], post.clone()));
+            s.add_event(Event::ReadReg(reg, vec![Accessor::Field(if same_field { a } else { b })], post.clone()));
+            put(p, "x5", post);
+        })]);
+        let result = dag.query().certify(&chain(1), Classification::Certified);
+        if same_field {
+            assert!(matches!(result, Ok(CertifyOutcome::Accepted(_))));
+            dag.add(vec![dag.path("R", 301, R, |s, _| {
+                s.add_event(Event::ReadReg(reg, vec![Accessor::Field(b)], pair(bv(8), bv(0))));
+            })]);
+            let mut three = chain(2);
+            three.shadow.as_mut().unwrap().chained_suffix.push(R.to_le_bytes().to_vec());
+            assert!(matches!(
+                dag.query().certify(&three, Classification::Certified),
+                Ok(CertifyOutcome::Unknown(UnknownReason::StateConflict))
+            ));
+        } else {
+            assert!(matches!(result, Ok(CertifyOutcome::Unknown(UnknownReason::StateConflict))));
+        }
+    }
+}
+
+#[test]
+fn 缺少读事件时不得用非确定寄存器决定访存或路径() {
+    use isla_lib::smt::{
+        smtlib::{bits64, Exp},
+        Event,
+    };
+    for usage in ["数据", "地址", "标签", "断言"] {
+        let mut dag = Dag::new();
+        dag.add(vec![dag.path("P", 101, P, |s, p| {
+            put(p, "x5", Val::Symbolic(s.declare_bitvector(64, loc())));
+        })]);
+        dag.add(vec![dag.path("Q", 201, Q, |s, p| {
+            let x = s.declare_bitvector(64, loc());
+            p.pre.insert("x5".into(), Val::Symbolic(x));
+            let low = s.define_const(Exp::Extract(7, 0, Box::new(Exp::Var(x))), loc());
+            if usage == "断言" {
+                s.assert_eq(Exp::Var(low), bits64(0, 8));
+                return;
+            }
+            write(s, p, A, 1, 0, None);
+            let Event::WriteMem { address, data, tag_value, .. } = &mut p.memory[0] else { unreachable!() };
+            match usage {
+                "数据" => *data = Val::Symbolic(low),
+                "地址" => *address = Val::Symbolic(x),
+                "标签" => {
+                    *tag_value = Some(Val::Symbolic(s.define_const(Exp::Extract(0, 0, Box::new(Exp::Var(low))), loc())))
+                }
+                _ => unreachable!(),
+            }
+        })]);
+        let mut input = chain(1);
+        if usage != "断言" {
+            input.pre_memory = cells(A, &[None]);
+            input.post_memory = cells(A, &[Some(0)]);
+            input.checks.written_memory.insert(A);
+        }
+        assert!(
+            matches!(
+                dag.query().certify(&input, Classification::Certified),
+                Ok(CertifyOutcome::Unknown(UnknownReason::StateConflict))
+            ),
+            "{usage}"
+        );
+    }
+}
