@@ -94,7 +94,9 @@ fn 矛盾分支回滚撤销声明定义和断言() {
     let tx = s.start_transaction();
     let map = s.import_checkpoint(&bad).unwrap();
     assert_eq!(s.check_sat(loc()), SmtResult::Unsat);
+    assert!(s.is_sail_bitvector(map.get(x)));
     s.rollback_transaction(tx);
+    assert!(!s.is_sail_bitvector(map.get(x)));
     assert_eq!(s.length(map.get(x)), None);
     assert_eq!(s.length(map.get(y)), None);
     let tx = s.start_transaction();
@@ -313,4 +315,200 @@ fn 非末步下一地址见证满足顺序等式仍须证明唯一() {
         dag.query().prepend_symbolic("P", &sample("Q", 201, Q), None),
         Unknown(UnknownReason::StateConflict)
     ));
+}
+
+#[test]
+fn 前导失败后重新导入同一枚举且静态淘汰不计预算() {
+    let mut dag = Dag::new();
+    let q = dag.anchor();
+    let mut paths = vec![dag.path("P", 100, P, |_, p| {
+        p.result = Val::Ctor(dag.exception, Box::new(Val::Unit));
+        preserve(p, "x1", 100);
+    })];
+    for (sig, member) in [(101, 0), (102, 1)] {
+        paths.push(dag.path("P", sig, P, |s, p| {
+            preserve(p, "x1", sig);
+            let enum_id = s.get_enum(Name::from_u32(73), 2);
+            let x = s.declare_const(Ty::Enum(enum_id), loc());
+            s.assert_eq(Exp::Var(x), Exp::Enum(EnumMember { enum_id, member }));
+            let choice = Exp::Eq(Box::new(Exp::Var(x)), Box::new(Exp::Enum(EnumMember { enum_id, member: 1 })));
+            let value = s.define_bitvector(
+                Exp::Ite(Box::new(choice), Box::new(bits64(0x4000, 64)), Box::new(bits64(0, 64))),
+                loc(),
+            );
+            put(p, "x5", Val::Symbolic(value));
+        }));
+    }
+    dag.add(paths);
+    let mut query = dag.query();
+    assert!(matches!(query.prepend_symbolic("P", &q, Some(1)), BudgetExhausted { had_unknown: false }));
+    let proof = sat(query.prepend_symbolic("P", &q, Some(2)));
+    assert_eq!(proof.judged.path_signature, 102);
+    assert_eq!(proof.steps[0].post_registers["x5"], bits(0x4000));
+}
+
+#[test]
+fn 三步链按末步要求反推前导且保留主编码() {
+    use isla_lib::executor::samples::ShadowSpec;
+    let mut dag = Dag::new();
+    dag.add(vec![dag.path("P", 101, P, |s, p| {
+        let source = s.declare_bitvector(64, loc());
+        p.pre.insert("x1".into(), Val::Symbolic(source));
+        put(p, "x5", Val::Symbolic(source));
+    })]);
+    dag.add(vec![dag.path("Q", 201, Q, |s, p| {
+        let x = s.declare_bitvector(64, loc());
+        p.pre.insert("x5".into(), Val::Symbolic(x));
+        let data = s.define_bitvector(Exp::Bvadd(Box::new(Exp::Var(x)), Box::new(bits64(1, 64))), loc());
+        put(p, "x6", Val::Symbolic(data));
+    })]);
+    dag.add(vec![dag.path("R", 301, R, |_, p| preserve(p, "x6", 0x42))]);
+    let mut q = sample("Q", 201, Q);
+    q.shadow = Some(ShadowSpec {
+        topology: "chained_sequence".into(),
+        chained_suffix: vec![R.to_le_bytes().to_vec()],
+        ..Default::default()
+    });
+    let proof = sat(dag.query().prepend_symbolic("P", &q, None));
+    assert_eq!(proof.chain_step_classes, [DagClassKey::new("Q", 201, ""), DagClassKey::new("R", 301, "")]);
+    assert_eq!(proof.judged.sample.pre_registers["x1"], bits(0x41));
+    assert_eq!(proof.judged.sample.post_registers["x6"], bits(0x42));
+    assert_eq!(proof.judged.sample.post_registers["nextPC"], bits(PC + 12));
+    assert_eq!(proof.judged.sample.post_registers["$encoding"], sample("P", 101, P).pre_registers["$encoding"]);
+}
+
+#[test]
+fn 独占写成功条件和访存守卫共同控制数据与标签() {
+    use isla_lib::smt::WriteOpts;
+    for (success, enabled) in [(false, true), (true, false)] {
+        let mut dag = Dag::new();
+        dag.add(vec![dag.path("P", 101, P, |s, p| {
+            let tag = s.declare_bitvector(1, loc());
+            let byte = read(s, p, bv(A), 1, Some(tag));
+            s.assert_eq(Exp::Var(tag), bits64(0, 1));
+            s.assert_eq(Exp::Var(byte), bits64(0x11, 8));
+            let one = s.define_bitvector(bits64(1, 1), loc());
+            write(s, p, A, 1, 0x22, Some(Val::Symbolic(one)));
+            let Event::WriteMem { value, opts, .. } = &mut p.memory[1] else { unreachable!() };
+            *opts = WriteOpts::exclusive();
+            *value = s.define_const(Exp::Bool(success), loc());
+            p.memory_guards.insert(1, Exp::Var(s.define_const(Exp::Bool(enabled), loc())));
+        })]);
+        dag.add(vec![dag.path("Q", 201, Q, |s, p| {
+            let tag = s.declare_bitvector(1, loc());
+            let data = read(s, p, bv(A), 1, Some(tag));
+            s.assert_eq(Exp::Var(tag), bits64(0, 1));
+            s.assert_eq(Exp::Var(data), bits64(0x11, 8));
+        })]);
+        let proof = sat(dag.query().prepend_symbolic("P", &sample("Q", 201, Q), None));
+        assert_eq!(proof.judged.sample.post_tags[&A], false);
+        assert_eq!(memory(&proof.judged.sample.post_memory), [(A, 1, Some(0x11))]);
+        assert!(proof.judged.sample.checks.written_memory.is_empty());
+    }
+}
+
+#[test]
+fn 末步异常竞争路径缺少初值不能凭联合见证接纳() {
+    let mut dag = Dag::new();
+    let q = dag.anchor();
+    dag.add(vec![dag.producer(101, 0x4000)]);
+    dag.add(vec![dag.path("other", 301, Q, |s, p| {
+        preserve(p, "x5", 0x4000);
+        let data = read(s, p, bv(A), 1, None);
+        s.assert_eq(Exp::Var(data), bits64(0x11, 8));
+        p.result = Val::Ctor(dag.exception, Box::new(Val::Unit));
+    })]);
+    assert!(matches!(dag.query().prepend_symbolic("P", &q, None), Unknown(UnknownReason::MissingInput)));
+}
+
+#[test]
+fn 不可重定位的候选先未决再按预算或命中聚合() {
+    use isla::isarch::resident::PathPositionSemantics;
+    let mut dag = Dag::new();
+    let q = dag.anchor();
+    // 旧路径的具体入口与第二条互斥，认证可以在重定位前安全排除它。
+    let legacy = dag.path("P", 101, P, |_, p| {
+        preserve(p, "x1", 101);
+        put(p, "x5", bv(0x4000));
+    });
+    dag.add(vec![legacy, dag.producer(102, 0x4000)]);
+    dag.caches[1].paths[0].coverage.position = PathPositionSemantics::Fixed { pc: PC + 4 };
+    let mut query = dag.query();
+    assert!(matches!(query.prepend_symbolic("P", &q, Some(1)), BudgetExhausted { had_unknown: true }));
+    assert_eq!(sat(query.prepend_symbolic("P", &q, None)).judged.path_signature, 102);
+}
+
+#[test]
+fn 无法排除的旧路径仍参与认证() {
+    use isla::isarch::resident::PathPositionSemantics;
+    let mut dag = Dag::new();
+    let q = dag.anchor();
+    dag.add(vec![dag.producer(101, 0x4000), dag.producer(102, 0x4000)]);
+    dag.caches[1].paths[0].coverage.position = PathPositionSemantics::Fixed { pc: PC + 4 };
+    assert!(matches!(dag.query().prepend_symbolic("P", &q, None), Unknown(UnknownReason::Relocation)));
+}
+
+#[test]
+fn 非确定字段只能在被覆盖后读取() {
+    use isla_lib::smt::Accessor;
+    let mut dag = Dag::new();
+    let id = |name| dag.shared.symtab.lookup(&isla_lib::zencode::encode(name));
+    let (reg, a, b) = (id("x5"), id("x6"), id("x7"));
+    let pair = |x, y| Val::Struct([(a, x), (b, y)].into_iter().collect());
+    dag.add(vec![dag.path("P", 101, P, |s, p| {
+        put(p, "x5", pair(bv(0), Val::Symbolic(s.declare_bitvector(64, loc()))));
+    })]);
+    for (field, signature, word) in [(a, 201, Q), (b, 301, R)] {
+        let clause = if field == a { "Q" } else { "R" };
+        dag.add(vec![dag.path(clause, signature, word, |s, p| {
+            let y = Val::Symbolic(s.declare_bitvector(64, loc()));
+            p.pre.insert("x5".into(), pair(bv(0), y.clone()));
+            let post = pair(bv(8), y);
+            s.add_event(Event::WriteReg(reg, vec![Accessor::Field(a)], post.clone()));
+            s.add_event(Event::ReadReg(reg, vec![Accessor::Field(field)], post.clone()));
+            put(p, "x5", post);
+        })]);
+    }
+    let mut query = dag.query();
+    assert_eq!(sat(query.prepend_symbolic("P", &sample("Q", 201, Q), None)).steps[1].path_signature, 201);
+    assert!(matches!(query.prepend_symbolic("P", &sample("R", 301, R), None), Unknown(UnknownReason::StateConflict)));
+}
+
+#[test]
+fn 退休谓词和有效下一地址共用重命名后的守卫() {
+    let mut dag = Dag::new();
+    let q = dag.anchor();
+    dag.add(vec![dag.path("P", 101, P, |s, p| {
+        let x = s.declare_bitvector(64, loc());
+        p.pre.insert("x1".into(), Val::Symbolic(x));
+        let success = s.define_const(Exp::Eq(Box::new(Exp::Var(x)), Box::new(bits64(7, 64))), loc());
+        let tag = s.define_const(
+            Exp::Ite(Box::new(Exp::Var(success)), Box::new(dag.success.to_smt()), Box::new(dag.exception.to_smt())),
+            loc(),
+        );
+        p.result = Val::SymbolicCtor(tag, [(dag.success, Val::Unit), (dag.exception, Val::Unit)].into_iter().collect());
+        p.post.insert("nextPC".into(), bv(PC + 16));
+        p.register_write_guards.insert("nextPC".into(), Exp::Not(Box::new(Exp::Var(success))));
+        p.post.insert("x5".into(), bv(0x4000));
+        p.register_write_guards.insert("x5".into(), Exp::Var(success));
+    })]);
+    let proof = sat(dag.query().prepend_symbolic("P", &q, None));
+    assert_eq!(proof.steps[0].pre_registers["x1"], bits(7));
+    assert_eq!(proof.steps[0].post_registers["nextPC"], bits(PC + 4));
+    assert_eq!(proof.steps[0].result["ctor"], "Retire_Success");
+    assert_eq!(proof.steps[1].pre_registers["x5"], bits(0x4000));
+}
+
+#[test]
+fn 未写标签的两次读取也必须共享初态() {
+    let mut dag = Dag::new();
+    for (name, id, word, bit) in [("P", 101, P, 0), ("Q", 201, Q, 1)] {
+        dag.add(vec![dag.path(name, id, word, |s, p| {
+            let tag = s.declare_bitvector(1, loc());
+            let byte = read(s, p, bv(A), 1, Some(tag));
+            s.assert_eq(Exp::Var(tag), bits64(bit, 1));
+            s.assert_eq(Exp::Var(byte), bits64(0x11, 8));
+        })]);
+    }
+    assert!(matches!(dag.query().prepend_symbolic("P", &sample("Q", 201, Q), None), ProvenUnsat));
 }
