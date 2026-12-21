@@ -116,7 +116,7 @@ pub(super) fn register_fields<B: BV>(value: &Val<B>) -> impl Iterator<Item = (Ve
 }
 
 impl<B: BV> ResidentPath<B> {
-    /// 返回覆盖前读取的条件，以及部分写入时各叶字段仍保留入口值的条件。
+    /// 返回覆盖前读取的条件，以及写回时各叶字段仍保留入口值的条件。
     pub(super) fn register_access_conditions(
         &self,
         shared: &SharedState<B>,
@@ -177,11 +177,18 @@ impl<B: BV> ResidentPath<B> {
             }
             let Some(entry) = entry else { continue };
             let reads = traced.get(name);
+            let post: BTreeMap<_, _> = match self.path.register_write_guards.get(name) {
+                None | Some(Exp::Bool(false)) => BTreeMap::new(),
+                Some(_) => self.path.post.get(name).into_iter().flat_map(register_fields).collect(),
+            };
             for (path, value) in register_fields(entry) {
                 if !reads.is_some_and(|reads| reads.iter().any(|read| path.starts_with(read))) {
                     value.collect_symbolic_variables(&mut untraced);
                 }
-                if let Some(writes) = writes {
+                // 整寄存器写也可能原样带回入口符号。跳过这类依赖时，见证必须沿用原步骤的表达式。
+                if post.get(&path) == Some(&value) && value.is_symbolic() {
+                    partial.entry(name.clone()).or_default().insert(path, Exp::Bool(true));
+                } else if let Some(writes) = writes {
                     let uncovered = Exp::Not(Box::new(covered(writes, &path))).eval();
                     partial.entry(name.clone()).or_default().insert(path, uncovered);
                 }

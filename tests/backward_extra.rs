@@ -539,3 +539,45 @@ fn 部分写入后未覆盖字段仍须与同源寄存器联合验证() {
         Ok(CertifyOutcome::Rejected(JudgeReject::PostStateMismatch))
     ));
 }
+
+#[test]
+fn 整寄存器写回后原值字段仍须与同源寄存器联合验证() {
+    use isla_lib::smt::Event;
+    let mut dag = Dag::new();
+    let id = |name| dag.shared.symtab.lookup(&isla_lib::zencode::encode(name));
+    let (reg, a, b) = (id("x5"), id("x6"), id("x7"));
+    let pair = |x, y| Val::Struct([(a, x), (b, y)].into_iter().collect());
+    dag.add(vec![dag.path("P", 101, P, |s, p| {
+        let t = Val::Symbolic(s.declare_bitvector(64, loc()));
+        put(p, "x5", pair(bv(0), t.clone()));
+        put(p, "x1", t);
+    })]);
+    dag.add(vec![dag.path("Q", 201, Q, |s, p| {
+        let y = Val::Symbolic(s.declare_bitvector(64, loc()));
+        p.pre.insert("x5".into(), pair(bv(0), y.clone()));
+        let post = pair(Val::Symbolic(s.declare_bitvector(64, loc())), y);
+        s.add_event(Event::WriteReg(reg, vec![], post.clone()));
+        put(p, "x5", post);
+    })]);
+    let mut query = dag.query();
+    let Ok(CertifyOutcome::Accepted(first)) = query.certify(&sample("P", 101, P), Classification::Certified) else {
+        panic!("前导应产生同源见证")
+    };
+    assert_eq!(first.sample.post_registers["x1"], bits(0));
+    assert_eq!(first.sample.post_registers["x5"]["struct"]["x7"], bits(0));
+    let mut input = chain(1);
+    input.checks.written_registers = ["x5".into(), "x1".into()].into();
+    input.checks.nondeterministic_registers = input.checks.written_registers.clone();
+    input.post_registers.insert("x5".into(), serde_json::json!({"struct":{"x6":bits(8),"x7":bits(0)}}));
+    input.post_registers.insert("x1".into(), bits(1));
+    assert!(matches!(
+        query.certify(&input, Classification::ExternalCorpus),
+        Ok(CertifyOutcome::Rejected(JudgeReject::PostStateMismatch))
+    ));
+    input.post_registers.get_mut("x5").unwrap()["struct"]["x7"] = bits(1);
+    let Ok(CertifyOutcome::Accepted(row)) = query.certify(&input, Classification::ExternalCorpus) else {
+        panic!("整寄存器写回应允许两个同源字段同时取 1")
+    };
+    assert_eq!(row.sample.post_registers["x5"], input.post_registers["x5"]);
+    assert_eq!(row.sample.post_registers["x1"], bits(1));
+}
