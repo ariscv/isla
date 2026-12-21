@@ -1075,14 +1075,14 @@ mod tests {
     }
 
     #[test]
-    fn adapt_paths_constrains_symbolic_pc_to_payload_addr() {
+    fn adapt_paths_keeps_symbolic_pc_available_for_each_slot() {
         use isla_lib::{
             executor::samples::{SamplePath, Terminal},
             ir::{SharedState, Val},
             smt::{
                 checkpoint,
                 smtlib::{Exp, Ty},
-                Config, Model,
+                Config,
             },
             source_loc::SourceLoc,
         };
@@ -1123,9 +1123,10 @@ mod tests {
 
         let mut replayed = Solver::<B64>::from_checkpoint(&ctx, paths[0].checkpoint.clone());
         assert!(replayed.check_sat(SourceLoc::unknown()).is_sat().unwrap());
-        let mut model = Model::new(&replayed);
-        model.set_complete_model(true);
-        assert_eq!(model.get_var(pc_sym).unwrap().unwrap_exp(), Exp::Bits64(B64::new(0x8000_1000, 64)));
+        for pc in [0x8000_1000, 0x8000_1004] {
+            let at = Exp::Eq(Box::new(Exp::Var(pc_sym)), Box::new(Exp::Bits64(B64::new(pc, 64))));
+            assert!(replayed.check_sat_with(&at, SourceLoc::unknown()).is_sat().unwrap());
+        }
     }
 
     #[test]
@@ -2158,10 +2159,15 @@ pub fn current_source() -> Value {
     let image = Path::new("/proc/self/exe");
     #[cfg(not(target_os = "linux"))]
     let image = executable.as_path();
-    let bytes = fs::read(image).expect("读取可执行文件失败");
-    let mut digest = Sha256::new();
-    digest.input(bytes);
-    source["binary"] = json!({"path":executable,"sha256":format!("{:x}",digest.result())});
+    // 同一进程发布多个子句时运行镜像不变，各子句的模型、配置输入仍逐次核对。
+    static BINARY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let hash = BINARY.get_or_init(|| {
+        let bytes = fs::read(image).expect("读取可执行文件失败");
+        let mut digest = Sha256::new();
+        digest.input(bytes);
+        format!("{:x}", digest.result())
+    });
+    source["binary"] = json!({"path":executable,"sha256":hash});
     source
 }
 
@@ -2709,7 +2715,7 @@ pub fn memory_layout_assertions(
     Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(valid))
 }
 
-/// 将从通用缓存读回的路径按当前目标配置的 `payload_addr` 完成入口 PC 重定位或符号 PC 约束注入，
+/// 将从通用缓存读回的路径按当前目标配置的 `payload_addr` 处理可证明独立的具体入口。符号位置只在查询时绑定，
 /// 为当前目标 `[symbolic_registers]` 中带有 `pin_mask != 0` 的符号寄存器注入位级固定约束，
 /// 并在启用 `difftest`（提供 `memory_layout`）时为活跃访存事件注入 `commit => memory_layout_ok` 约束。
 /// 完全基于通用 IR/事件流数据流无关性，不硬编码任何 ISA 指令名或寄存器名。
@@ -2740,20 +2746,21 @@ pub fn adapt_paths_to_target<B: BV>(
         (None, None, false)
     };
     let mut relocated_concrete_pc = 0usize;
-    let mut constrained_symbolic_pc = 0usize;
     let mut constrained_symbolic_registers = 0usize;
     let mut constrained_ram_events = 0usize;
 
     for resident in paths.iter_mut() {
         let mut concrete_pc_candidate: Option<(u64, u32)> = None;
-        let mut symbolic_pc: Option<Sym> = None;
 
         if let Some((ref entry, target_pc)) = pc_entry {
             match resident.path.pre.get(entry.pc) {
-                Some(Val::Symbolic(sym)) => {
-                    symbolic_pc = Some(*sym);
-                }
-                Some(Val::Bits(old_pc)) if old_pc.lower_u64() != target_pc => {
+                Some(Val::Bits(old_pc))
+                    if old_pc.lower_u64() != target_pc
+                        && !matches!(
+                            resident.coverage.position,
+                            super::resident::PathPositionSemantics::Fixed { .. }
+                        ) =>
+                {
                     if let Some(Val::Bits(old_next)) = resident.path.pre.get(entry.next_pc) {
                         let width = old_pc.len();
                         let post_pc_unchanged = resident
@@ -2818,16 +2825,11 @@ pub fn adapt_paths_to_target<B: BV>(
         }
 
         let ram_mem_events = if memory_layout.is_some() { resident.path.active_memory_events() } else { Vec::new() };
-        if concrete_pc_candidate.is_none()
-            && symbolic_pc.is_none()
-            && pinned_targets.is_empty()
-            && ram_mem_events.is_empty()
-        {
+        if concrete_pc_candidate.is_none() && pinned_targets.is_empty() && ram_mem_events.is_empty() {
             continue;
         }
 
         let mut pc_touched_in_body = concrete_pc_candidate.is_some() && !can_trace_pc;
-        let mut symbolic_pc_width: Option<u32> = None;
         let mut pinned_widths: Vec<Option<u32>> = vec![None; pinned_targets.len()];
         if let Some(trace) = resident.checkpoint.trace() {
             let events = trace.to_vec();
@@ -2835,13 +2837,11 @@ pub fn adapt_paths_to_target<B: BV>(
             if concrete_pc_candidate.is_some() && entry_events > events.len() {
                 pc_touched_in_body = true;
             }
-            for (idx, event) in events.iter().rev().enumerate() {
-                if concrete_pc_candidate.is_some() && !pc_touched_in_body && idx >= entry_events {
+            for event in events.iter().rev() {
+                if concrete_pc_candidate.is_some() && !pc_touched_in_body {
                     if let (Some(pc_id), Some(next_pc_id)) = (pc_id, next_pc_id) {
                         match event {
-                            isla_lib::smt::Event::ReadReg(name, ..)
-                            | isla_lib::smt::Event::WriteReg(name, ..)
-                            | isla_lib::smt::Event::AssumeReg(name, ..)
+                            isla_lib::smt::Event::ReadReg(name, ..) | isla_lib::smt::Event::AssumeReg(name, ..)
                                 if *name == pc_id || *name == next_pc_id =>
                             {
                                 pc_touched_in_body = true;
@@ -2855,9 +2855,6 @@ pub fn adapt_paths_to_target<B: BV>(
                     ..,
                 ) = event
                 {
-                    if symbolic_pc == Some(*sym) {
-                        symbolic_pc_width = Some(*w);
-                    }
                     for ((_, target_sym), width_slot) in pinned_targets.iter().zip(pinned_widths.iter_mut()) {
                         if *sym == *target_sym {
                             *width_slot = Some(*w);
@@ -2886,11 +2883,6 @@ pub fn adapt_paths_to_target<B: BV>(
         }
 
         let mut extra_assertions: Vec<Exp<Sym>> = Vec::new();
-        if let (Some((_, target_pc)), Some(pc_sym), Some(width)) = (&pc_entry, symbolic_pc, symbolic_pc_width) {
-            extra_assertions
-                .push(Exp::Eq(Box::new(Exp::Var(pc_sym)), Box::new(isla_lib::smt::smtlib::bits64(*target_pc, width))));
-            constrained_symbolic_pc += 1;
-        }
         for ((csr, sym), width_opt) in pinned_targets.into_iter().zip(pinned_widths.into_iter()) {
             let Some(width) = width_opt else {
                 continue;
@@ -2919,17 +2911,12 @@ pub fn adapt_paths_to_target<B: BV>(
         }
     }
 
-    if relocated_concrete_pc > 0
-        || constrained_symbolic_pc > 0
-        || constrained_symbolic_registers > 0
-        || constrained_ram_events > 0
-    {
+    if relocated_concrete_pc > 0 || constrained_symbolic_registers > 0 || constrained_ram_events > 0 {
         eprintln!(
             "[PATH_CACHE_ADAPT] {}",
             json!({
                 "paths": paths.len(),
                 "relocated_concrete_pc": relocated_concrete_pc,
-                "constrained_symbolic_pc": constrained_symbolic_pc,
                 "constrained_symbolic_registers": constrained_symbolic_registers,
                 "constrained_ram_events": constrained_ram_events,
             })
@@ -2949,6 +2936,32 @@ fn capture_path<B: BV>(path: &ResidentPath<B>, checkpoint: dto::CheckpointData, 
         records: path.records.iter().cloned().map(Into::into).collect(),
         facts,
     }
+}
+
+pub(super) fn restored_facts<B: BV>(paths: &[ResidentPath<B>], saved: &[Facts]) -> Vec<FastFacts> {
+    assert_eq!(paths.len(), saved.len());
+    let mut context = ManagedContext::new(Config::for_model());
+    paths
+        .iter()
+        .zip(saved)
+        .map(|(path, fact)| {
+            if fact.proof_version != Some(FastFacts::PROOF_VERSION)
+                && path.path.memory.iter().any(|event| {
+                    matches!(
+                        event,
+                        isla_lib::smt::Event::ReadMem { tag_value: Some(_), .. }
+                            | isla_lib::smt::Event::WriteMem { tag_value: Some(_), .. }
+                    )
+                })
+            {
+                context.with_solver(&path.checkpoint, |solver| {
+                    FastFacts::analyze(&path.path, solver, &path.records).expect("缓存标签证明重新分析失败")
+                })
+            } else {
+                fact.clone().into()
+            }
+        })
+        .collect()
 }
 
 pub fn analyze<B: BV>(paths: &[ResidentPath<B>], timing: &mut Timing) -> Vec<FastFacts> {
@@ -2978,6 +2991,9 @@ pub(super) fn recompute_facts<B: BV>(
     // false 表示未证明，允许读回后取得更强证明；缓存声称已证明的条件仍须逐项核对。
     assert_eq!(saved_facts.len(), verified.len(), "缓存静态事实条目数变化");
     for (saved, current) in saved_facts.iter().zip(&verified) {
+        if saved.proof_version != Some(FastFacts::PROOF_VERSION) {
+            continue;
+        }
         assert!(!saved.guard_unique || current.guard_unique, "缓存守卫唯一性证明重新分析不一致");
         assert!(!saved.post_unique || current.post_unique, "缓存后态唯一性证明重新分析不一致");
         assert!(!saved.simple_pre || current.simple_pre, "缓存前态形状证明重新分析不一致");

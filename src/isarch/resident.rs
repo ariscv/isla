@@ -75,6 +75,51 @@ pub struct ResidentPath<B: BV> {
     pub pure_definitions: Vec<(u32, u32)>,
 }
 
+impl<B: BV> ResidentPath<B> {
+    pub(super) fn pc_independent(&self, shared: &SharedState<B>, isa: &dyn super::isa::Isa) -> bool {
+        use isla_lib::{
+            smt::{smtlib::Exp, Event},
+            zencode,
+        };
+        let path = &self.path;
+        let decode = |name| zencode::decode(shared.symtab.to_str(name));
+        let mut reads_pc = false;
+        let has_trace = if let Some(trace) = self.checkpoint.trace() {
+            let events: Vec<_> = trace.events_with_guards_rev().collect();
+            if self.coverage.entry_events <= events.len() {
+                for (event, _) in events.into_iter().rev() {
+                    if let Event::ReadReg(name, ..) | Event::AssumeReg(name, ..) = event {
+                        if isa.is_program_counter_register(&decode(*name)) {
+                            reads_pc = true;
+                            break;
+                        }
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let reg_traced = |name: &str| {
+            shared.symtab.get(&zencode::encode(name)).is_some_and(|n| !shared.untraced_registers.contains(&n))
+        };
+        let guard_inactive = |name: &str| matches!(path.register_write_guards.get(name), None | Some(Exp::Bool(false)));
+        let pc_preserved = isa.chain_entry_registers().is_some_and(|(pc_name, next_name)| {
+            reg_traced(pc_name)
+                && reg_traced(next_name)
+                && path.pre.get(pc_name).is_some()
+                && path.post.get(pc_name) == path.pre.get(pc_name)
+                && guard_inactive(pc_name)
+                && path.pre.get(next_name).is_some()
+                && path.post.get(next_name) == path.pre.get(next_name)
+                && guard_inactive(next_name)
+        });
+        has_trace && !reads_pc && pc_preserved
+    }
+}
+
 fn thread_cpu_seconds() -> f64 {
     thread_cpu_time().as_secs_f64()
 }

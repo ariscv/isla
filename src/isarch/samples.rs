@@ -200,6 +200,16 @@ impl SampleSession {
 }
 
 /// 从真实完成检查点导出，现场帧和缓存使用同一守卫枚举器。
+/// 具体样本的生成器独占此求解器，驻留检查点保留模型自身的所有位置约束。
+pub(super) fn bind_payload<B: BV>(path: &SamplePath<B>, target: &dyn Target<B>, solver: &mut Solver<B>) {
+    if let Some(entry) = target.instruction_entry_registers() {
+        if let (Some(pc), Some(Val::Symbolic(symbol))) = (entry.payload_addr, path.pre.get(entry.pc)) {
+            let width = solver.length(*symbol).expect("入口地址必须为位向量");
+            solver.assert_eq(isla_lib::smt::smtlib::Exp::Var(*symbol), isla_lib::smt::smtlib::bits64(pc, width));
+        }
+    }
+}
+
 pub fn export_cached_path<B: BV>(
     path: &super::resident::ResidentPath<B>,
     solver: &mut Solver<B>,
@@ -218,6 +228,7 @@ pub fn export_cached_path<B: BV>(
         })?;
     }
     let Some(writer) = writer else { return Ok(None) };
+    bind_payload(&path.path, target, solver);
     let output_path = writer.start_path(path.signature);
     let complete = |class, metadata: &serde_json::Value| {
         writer.finish_class(output_path, Some(class), metadata);
