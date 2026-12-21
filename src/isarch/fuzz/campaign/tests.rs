@@ -5121,11 +5121,16 @@ fn vector_mode_three_factor_scoring_omits_flush_boost_and_sliding_prior() {
         SemanticPriorClass::PlainAlu.prior_weight()
     );
 
-    // 3. 合成倍率上限放宽至 32.0。
+    // 3. 合成倍率上限放宽至 32.0，且对 NaN / 负能量 / Inf 能量做防御性归零而不透传 NaN。
     state.class_vector_gain[0] = [1_000_000.0; CORE_SUBSPACE_COUNT];
     let capped = state.compute_class_score(0, &c_flush);
     assert!((capped - COMBINED_FEEDBACK_MULT_MAX).abs() < 1e-9);
     assert_eq!(COMBINED_FEEDBACK_MULT_MAX, 32.0);
+    for bad_energy in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY, -10.0] {
+        let (s, d) = compute_vector_feedback_score(1.0, 0, 5, 0, bad_energy, 1.0, 1.0);
+        assert!(s.is_finite() && (s - 1.0).abs() < 1e-12, "bad_energy={bad_energy:?} -> score={s}");
+        assert_eq!(d, 1.0);
+    }
 }
 
 #[test]

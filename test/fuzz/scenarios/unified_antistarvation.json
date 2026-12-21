@@ -1,8 +1,8 @@
 {
   "name": "unified_antistarvation",
   "kind": "antistarvation",
-  "description": "Bidirectional scheduler spec (200 steps): 2 hot multi-path targets (high feedback + dynamic grow) vs 2 cold single-path targets (zero feedback). Verifies both anti-starvation (cold hits >= 1, unscheduled decay == 1.0, bounded 3-factor multiplier <= 32.0, anchored probe window <= 64) and hot-budget protection (after MIN_PROBE_COUNT=2 probes, zero-gain cold targets stop preempting: cold hits <= 3 and hot schedule share >= 0.80).",
-  "steps": 200,
+  "description": "Bidirectional scheduler spec (300 steps): 2 hot multi-path targets (high feedback + dynamic grow) vs 2 cold single-path targets (zero feedback). Verifies both anti-starvation (cold hits >= 1, unscheduled decay == 1.0, bounded 3-factor multiplier <= 32.0, anchored probe window <= 64) and hot-budget protection (after MIN_PROBE_COUNT=2 probes, zero-gain cold targets stop preempting: cold hits <= 2 over 300 steps and non-cold hot+dyn schedule share >= 0.80).",
+  "steps": 300,
   "rounds_per_step": 1,
   "initial_nodes": [
     {
@@ -52,7 +52,7 @@
   ],
   "expectations": {
     "min_cold_schedules_each": 1,
-    "max_cold_schedules_each": 3,
+    "max_cold_schedules_each": 2,
     "require_unscheduled_decay_eq_one": true,
     "max_hot_score_multiplier": 32.0,
     "min_hot_schedule_share": 0.80,

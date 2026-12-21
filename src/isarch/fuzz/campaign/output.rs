@@ -816,7 +816,7 @@ impl<'a> CampaignOutput<'a> {
             }
             let global_score_changed = state.rounds.completed != prev_round
                 || was_new_dynamic_class
-                || (effective && state.prior_tracker.is_enabled())
+                || (effective && !state.feedback.mode.is_vector() && state.prior_tracker.is_enabled())
                 || (new_coverage != 0 && state.feedback.mode.is_vector())
                 || (new_coverage != 0 && state.feedback.model.is_some());
             if global_score_changed {

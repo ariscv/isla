@@ -362,6 +362,7 @@ pub fn run_antistarvation(spec: &AntistarvationScenario, simulate_broken: bool) 
         }
     }
     if let Some(min_hot_share) = exp.min_hot_schedule_share {
+        // 统计非冷类（`hot + dyn`，即热点目标及其动态派生子类）合计占总调度步数的比例。
         let productive_hits = spec.steps.saturating_sub(total_cold_hits);
         let hot_share = (productive_hits as f64) / (spec.steps.max(1) as f64);
         checks.push(CheckRow {

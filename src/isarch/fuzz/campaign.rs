@@ -278,7 +278,8 @@ pub fn compute_vector_feedback_score(
     dag_boost: f64,
     prior_boost: f64,
 ) -> (f64, f64) {
-    let vec_mult = 1.0 + (1.0 + combined_energy).ln();
+    let safe_energy = if combined_energy.is_finite() { combined_energy.max(0.0) } else { 0.0 };
+    let vec_mult = 1.0 + (1.0 + safe_energy).ln();
     let decay = if scheduled_count == 0 {
         // 从未被调度过的冷门类绝不施加停滞衰减，避免未跑即被 4x 误罚。
         1.0
