@@ -259,7 +259,7 @@ impl FastFacts {
                 post_condition = and(post_condition, dependencies.exp(guard)?);
             }
             // 地址、活动条件、数据全部确定，便确定完整触碰范围与按事件顺序覆盖后的内存。
-            for (address, data, commit, _) in path.accesses().into_iter().chain(path.tag_accesses()) {
+            for (address, data, commit, _) in path.accesses()?.into_iter().chain(path.tag_accesses()?) {
                 let active = and(dependencies.exp(&address)?, dependencies.exp(&data)?);
                 post_condition = and(post_condition, and(dependencies.exp(&commit)?, implies(commit, active)));
             }

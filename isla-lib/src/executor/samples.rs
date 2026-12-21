@@ -392,7 +392,8 @@ pub fn equal<B: BV>(
     smt_value(&eq_anything(left.clone(), right, solver, SourceLoc::unknown())?, SourceLoc::unknown())
 }
 
-fn bytes<B: BV>(event: &Event<B>) -> Vec<(Exp<Sym>, Exp<Sym>, Exp<Sym>, bool)> {
+type MemoryAccess = (Exp<Sym>, Exp<Sym>, Exp<Sym>, bool);
+fn bytes<B: BV>(event: &Event<B>) -> Result<Vec<MemoryAccess>, ExecError> {
     let info = SourceLoc::unknown();
     let (address, value, count, commit, read) = match event {
         Event::ReadMem { address, value, bytes, .. } => (address, value, *bytes, Exp::Bool(true), true),
@@ -402,18 +403,21 @@ fn bytes<B: BV>(event: &Event<B>) -> Vec<(Exp<Sym>, Exp<Sym>, Exp<Sym>, bool)> {
         _ => panic!("只允许访存事件"),
     };
     if count == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let address = smt_value(address, info).unwrap();
-    let value = smt_value(value, info).unwrap();
+    let address = smt_value(address, info)?;
+    let value = smt_value(value, info)?;
     (0..count)
         .map(|i| {
-            (
+            if i % 32 == 0 && super::program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
+            Ok((
                 Exp::Bvadd(Box::new(address.clone()), Box::new(Exp::Bits64(B64::new(i as u64, 64)))),
                 Exp::Extract(8 * i + 7, 8 * i, Box::new(value.clone())),
                 commit.clone(),
                 read,
-            )
+            ))
         })
         .collect()
 }
@@ -438,7 +442,7 @@ impl<B: BV> SamplePath<B> {
         let next_tags =
             successor.into_iter().flat_map(|s| &s.pre_tags).map(|(&a, &v)| (a, u64::from(v))).collect::<Vec<_>>();
         for (events, initial, next, width) in
-            [(self.accesses(), known_data, next_data, 8), (self.tag_accesses(), known_tags, next_tags, 1)]
+            [(self.accesses()?, known_data, next_data, 8), (self.tag_accesses()?, known_tags, next_tags, 1)]
         {
             let mut history = initial
                 .into_iter()
@@ -523,52 +527,52 @@ impl<B: BV> SamplePath<B> {
         out
     }
 
-    fn accesses(&self) -> Vec<(Exp<Sym>, Exp<Sym>, Exp<Sym>, bool)> {
+    fn accesses(&self) -> Result<Vec<MemoryAccess>, ExecError> {
         for index in self.memory_guards.keys() {
             assert!(self.memory.get(*index).expect("访存条件的序号必须存在").is_memory_read_or_write());
         }
-        self.memory
-            .iter()
-            .enumerate()
-            .flat_map(|(index, event)| {
-                bytes(event).into_iter().map(move |(address, value, commit, read)| {
-                    let commit = match self.memory_guards.get(&index) {
-                        Some(guard) => Exp::And(Box::new(guard.clone()), Box::new(commit)),
-                        None => commit,
-                    };
-                    (address, value, commit, read)
-                })
-            })
-            .collect()
+        let mut accesses = Vec::new();
+        for (index, event) in self.memory.iter().enumerate() {
+            if index % 32 == 0 && super::program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
+            for (address, value, commit, read) in bytes(event)? {
+                let commit = match self.memory_guards.get(&index) {
+                    Some(guard) => Exp::And(Box::new(guard.clone()), Box::new(commit)),
+                    None => commit,
+                };
+                accesses.push((address, value, commit, read));
+            }
+        }
+        Ok(accesses)
     }
 
-    fn tag_accesses(&self) -> Vec<(Exp<Sym>, Exp<Sym>, Exp<Sym>, bool)> {
-        self.memory
-            .iter()
-            .enumerate()
-            .filter_map(|(index, event)| {
-                let (address, tag, read, commit) = match event {
-                    Event::ReadMem { address, tag_value: Some(tag), .. } => (address, tag, true, Exp::Bool(true)),
-                    Event::WriteMem { address, tag_value: Some(tag), value, opts, .. } => {
-                        (address, tag, false, if opts.is_exclusive() { Exp::Var(*value) } else { Exp::Bool(true) })
-                    }
-                    _ => return None,
-                };
-                let guard = self.memory_guards.get(&index).cloned().unwrap_or(Exp::Bool(true));
-                let loc = SourceLoc::unknown();
-                Some((
-                    smt_value(address, loc).unwrap(),
-                    smt_value(tag, loc).unwrap(),
-                    conjunction([guard, commit]),
-                    read,
-                ))
-            })
-            .collect()
+    fn tag_accesses(&self) -> Result<Vec<MemoryAccess>, ExecError> {
+        let mut tags = Vec::new();
+        for (index, event) in self.memory.iter().enumerate() {
+            if index % 32 == 0 && super::program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
+            let (address, tag, read, commit) = match event {
+                Event::ReadMem { address, tag_value: Some(tag), .. } => (address, tag, true, Exp::Bool(true)),
+                Event::WriteMem { address, tag_value: Some(tag), value, opts, .. } => {
+                    (address, tag, false, if opts.is_exclusive() { Exp::Var(*value) } else { Exp::Bool(true) })
+                }
+                _ => continue,
+            };
+            let guard = self.memory_guards.get(&index).cloned().unwrap_or(Exp::Bool(true));
+            let loc = SourceLoc::unknown();
+            tags.push((smt_value(address, loc)?, smt_value(tag, loc)?, conjunction([guard, commit]), read));
+        }
+        Ok(tags)
     }
 
     /// 以实际提交条件查询标签写。前后标签相同也要按写访问检查平台权限。
     pub fn tag_writes_allowed(&self, model: &mut Model<B>, allowed: impl Fn(u64) -> bool) -> Result<bool, ExecError> {
-        for (address, _, commit, read) in self.tag_accesses() {
+        for (address, _, commit, read) in self.tag_accesses()? {
+            if super::program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
             if read || !model.concretize_guard(&commit)? {
                 continue;
             }
@@ -629,12 +633,18 @@ impl<B: BV> SamplePath<B> {
             values.iter().map(|(name, value)| Ok((name.clone(), materialized(value, model, shared)?))).collect()
         };
         let pre_registers = registers(&self.pre)?;
-        // 绝大多数寄存器在路径上未被改写，复用同一模型的前态物化字节。
+        let mut checks = self.concretize_register_checks(model)?;
+        // 未提交的写保留前态，不能将未选中分支的值发布为后态。
         let post_registers = self
             .post
             .iter()
+            .filter(|(name, _)| {
+                !self.register_write_guards.contains_key(*name)
+                    || checks.written_registers.contains(*name)
+                    || checks.preserved_registers.contains(*name)
+            })
             .map(|(name, value)| {
-                let value = if self.pre.get(name) == Some(value) {
+                let value = if checks.preserved_registers.contains(name) || self.pre.get(name) == Some(value) {
                     pre_registers[name].clone()
                 } else {
                     materialized(value, model, shared)?
@@ -642,7 +652,6 @@ impl<B: BV> SamplePath<B> {
                 Ok((name.clone(), value))
             })
             .collect::<Result<BTreeMap<_, _>, ExecError>>()?;
-        let mut checks = self.concretize_register_checks(model)?;
         let mut pre_tags = BTreeMap::new();
         let mut post_tags = BTreeMap::new();
         let mut pre = BTreeMap::new();
@@ -757,7 +766,7 @@ impl<B: BV> SamplePath<B> {
             .filter_map(|cell| cell.value.map(|v| (cell.address, u64::from(v))))
             .collect::<Vec<_>>();
         let tags = input.pre_tags.iter().map(|(&a, &v)| (a, u64::from(v))).collect::<Vec<_>>();
-        for (events, initial, width) in [(self.accesses(), data, 8), (self.tag_accesses(), tags, 1)] {
+        for (events, initial, width) in [(self.accesses()?, data, 8), (self.tag_accesses()?, tags, 1)] {
             let mut writes = Vec::new();
             for (address, value, active, read) in events {
                 if super::program_control::stopping() {
@@ -909,7 +918,10 @@ impl<B: BV> SamplePath<B> {
         sample.sample_id = sample_id;
         let mut guards = super::merge_record::model_guards(&mut model, records, &order)?;
         // 即使同值写没有改变最终标签，提交与否仍决定是否需要写权限。
-        for (address, _, commit, read) in self.tag_accesses() {
+        for (address, _, commit, read) in self.tag_accesses()? {
+            if super::program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
             if read {
                 continue;
             }
@@ -963,8 +975,10 @@ impl<B: BV> SamplePath<B> {
         if !matches!(self.terminal, Terminal::ExecutionError { .. })
             && facts.is_some_and(fast::FastFacts::is_complete)
             && self.inputs_bound(&sample)
-            && self.tag_accesses().is_empty()
-            && !self.memory.iter().any(Event::is_memory_read)
+            && !self
+                .memory
+                .iter()
+                .any(|event| matches!(event, Event::ReadMem { .. } | Event::WriteMem { tag_value: Some(_), .. }))
         {
             let order = super::merge_record::guard_order(records);
             assert_eq!(guard_vector.len(), order.len(), "原地认证守卫向量长度与路径记录不匹配");
@@ -1180,7 +1194,7 @@ impl<B: BV> SamplePath<B> {
         nondeterministic: &mut BTreeSet<String>,
     ) -> Result<bool, ExecError> {
         let timing = profile::Span::new("post_prepare");
-        let accesses = self.accesses();
+        let accesses = self.accesses()?;
         let mut checks = Vec::new();
         checks.push((None, Exp::Bool(self.terminal == sample.terminal)));
         checks.push((None, equal(&self.result, &sample.result, shared, solver)?));
@@ -1201,6 +1215,9 @@ impl<B: BV> SamplePath<B> {
         }
         for (name, value) in &sample.post_registers {
             if self.register_write_guards.contains_key(name) && !written_registers.contains(name) {
+                if sample.pre_registers.get(name) != Some(value) {
+                    return Ok(false);
+                }
                 continue;
             }
             if self.pre.get(name) == self.post.get(name) && sample.pre_registers.get(name) == Some(value) {
@@ -1216,7 +1233,10 @@ impl<B: BV> SamplePath<B> {
             let mut written = Exp::Bool(false);
             let mut seen = Exp::Bool(false);
             let mut final_value = Exp::Bits64(B64::new(0, 8));
-            for (address, value, commit, read) in &accesses {
+            for (index, (address, value, commit, read)) in accesses.iter().enumerate() {
+                if index % 32 == 0 && super::program_control::stopping() {
+                    return Err(ExecError::ProgramStopped);
+                }
                 let hit = Exp::And(
                     Box::new(commit.clone()),
                     Box::new(Exp::Eq(Box::new(address.clone()), Box::new(Exp::Bits64(B64::new(cell.address, 64))))),
@@ -1243,6 +1263,9 @@ impl<B: BV> SamplePath<B> {
         }
         // 后置足迹也必须相等；额外触碰样本之外的字节不能被漏报为一致。
         for (address, _, commit, _) in &accesses {
+            if super::program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
             let covered = sample.post_memory.iter().fold(Exp::Bool(false), |covered, cell| {
                 Exp::Or(
                     Box::new(covered),
@@ -1251,11 +1274,14 @@ impl<B: BV> SamplePath<B> {
             });
             checks.push((None, Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(covered))));
         }
-        let tags = self.tag_accesses();
+        let tags = self.tag_accesses()?;
         for (&a, &bit) in &sample.post_tags {
             let mut seen = Exp::Bool(false);
             let mut last = Exp::Bool(false);
-            for (address, value, commit, _) in &tags {
+            for (index, (address, value, commit, _)) in tags.iter().enumerate() {
+                if index % 32 == 0 && super::program_control::stopping() {
+                    return Err(ExecError::ProgramStopped);
+                }
                 let hit = conjunction([
                     commit.clone(),
                     Exp::Eq(Box::new(address.clone()), Box::new(crate::smt::smtlib::bits64(a, 64))),
@@ -1270,6 +1296,9 @@ impl<B: BV> SamplePath<B> {
             checks.push((None, conjunction([seen, last])));
         }
         for (address, _, commit, _) in tags {
+            if super::program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
             let outside = conjunction(sample.post_tags.keys().map(|&a| {
                 Exp::Not(Box::new(Exp::Eq(Box::new(address.clone()), Box::new(crate::smt::smtlib::bits64(a, 64)))))
             }));
@@ -1321,7 +1350,7 @@ impl<B: BV> SamplePath<B> {
         let mut checks = self.concretize_register_checks(model)?;
         let mut pre = BTreeMap::new();
         let mut post = BTreeMap::new();
-        for (address, value, commit, read) in self.accesses() {
+        for (address, value, commit, read) in self.accesses()? {
             if !matches!(model.get_exp(&commit)?.unwrap_exp(), Exp::Bool(true)) {
                 continue;
             }
@@ -2482,6 +2511,56 @@ mod tests {
         let reference = path.materialize_per_byte(&mut model, &shared, "merge", 1, Some(0)).unwrap();
         let actual = path.materialize(&mut model, &shared, "merge", 1, Some(0)).unwrap();
         assert_eq!(serde_json::to_vec(&actual).unwrap(), serde_json::to_vec(&reference).unwrap());
+    }
+
+    #[test]
+    fn samples_未提交写只保留前态且不能篡改保留值() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let shared = SharedState::empty(crate::ir::Symtab::new());
+        let path = SamplePath {
+            terminal: Default::default(),
+            pre: BTreeMap::from([("r".into(), Val::Bool(false))]),
+            post: BTreeMap::from([("r".into(), Val::Bool(true))]),
+            register_write_guards: BTreeMap::from([("r".into(), Exp::Bool(false))]),
+            result: Val::Unit,
+            memory: vec![],
+            memory_guards: Default::default(),
+        };
+        assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat);
+        let mut sample = path.materialize(&mut Model::new(&solver), &shared, "fork", 1, None).unwrap();
+        assert_eq!(sample.post_registers["r"], json!({"bool":false}));
+        assert_eq!(path.check(&mut solver, &shared, &sample).unwrap(), Some(true));
+        sample.post_registers.insert("r".into(), json!({"bool":true}));
+        assert_eq!(path.check(&mut solver, &shared, &sample).unwrap(), Some(false));
+    }
+
+    #[test]
+    fn samples_静态分析传播标签表达式错误() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let path = SamplePath {
+            terminal: Default::default(),
+            pre: Default::default(),
+            post: Default::default(),
+            register_write_guards: Default::default(),
+            result: Val::Unit,
+            memory: vec![Event::ReadMem {
+                address: Val::Bits(B64::new(0, 64)),
+                value: Val::Unit,
+                read_kind: Val::Unit,
+                bytes: 0,
+                tag_value: Some(Val::Unit),
+                opts: Default::default(),
+                region: "mem",
+            }],
+            memory_guards: Default::default(),
+        };
+        assert!(matches!(fast::FastFacts::analyze(&path,&mut solver,&[]),
+            Err(ExecError::Type(message,_)) if message=="smt_value Unit"));
+        assert_eq!(solver.transaction_depth(), 0);
     }
 
     #[test]
