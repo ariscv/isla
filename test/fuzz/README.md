@@ -1,48 +1,44 @@
 # External Behavioral Test Suite (`test/fuzz/`)
 
-Lightweight, zero-Verilator, pure-abstract external behavioral test suite driven by 12 minimal human-readable JSON scenarios. Every scenario invokes the real production `isla::isarch::fuzz` APIs through the public crate interface, prints a structured trace and Expected-vs-Actual report, and supports `--simulate-broken` counter-example verification (`[VIOLATION]` diagnostics + exit code 1).
+Independent external behavioral acceptance suite (`cargo test --test fuzz_behavioral`) exercising the real production `isla::isarch::fuzz` public entry points (`Session::new`, `fuzz::run`, `Platform::new`, `PlatformRunner`, `TargetScope`, `KnownBugPolicy`, `ThreeWayOracle`) with zero Verilator subprocess dependency and zero internal state-machine mutation.
 
-## Scenarios (12)
+## Design Boundaries
 
-| # | Scenario File | Core Production Mechanisms Tested |
-|---|---|---|
-| 1 | `unified_antistarvation.json` | `FeedbackScheduler` + `compute_vector_feedback_score` anti-starvation, bounded multiplier, anchored overdue window after `grow()` |
-| 2 | `target_scope_vs_aux_pool.json` | `TargetScope` + `DagCatalog::from_paths_with_scope` payload isolation vs full auxiliary pool + fail-fast validation |
-| 3 | `dag_path_jump_plan.json` | `DagCatalog::{plan_near_jump, plan_far_jump}` Near 5-tier & Far 4-tier priority (light `<=128` before heavy `>128`) + exhaustion filtering |
-| 4 | `semantic_prior_sliding_window.json` | `SemanticPriorClass` 7-tier static order + `SemanticPriorTracker` Laplace FIFO sliding window (overtake, positive floor, rebound, disabled=1.0) |
-| 5 | `data_diversity_feedback.json` | `classify_boundary_mask` (12 buckets + 64-bit NaN-boxed f32) + `DataObservation` + `DataDiversityTracker` (idempotence, routing, u128 round-trip) |
-| 6 | `vector_feedback_and_cycle_delta.json` | `FeedbackState` + `FcovIsaTracker` + `PointCoverage` + `PerfMetrics` (HiFuzz `dim_weights`, uncore/noise filtering, 2D fcov, passive `Δcycle`, mode isolation) |
-| 7 | `compact_journal_recovery.json` | `PointTable` + `Journal` + `recover_history` (sparse delta round-trip, crash tail truncation, fail-fast tamper rejection) |
-| 8 | `corpus_dedup_and_reconfirm.json` | `input_key_on_path` + `Directory::reconfirm` + `recorded_max_sample_id`/`next_sample_id` (invariance, subset rank compaction, narrow-scope resume IDs) |
-| 9 | `lazy_seed_fair_ordering.json` | `order_lazy_seed_paths_in_scope` (`ExecutionError` exclusion, ascending clause size, Normal-first round-robin, `class_limit` fairness) |
-| 10 | `autobalance_and_gates.json` | `BalancerCore` + `DynamicConcurrencyGate` + `DutCpuParallelismGuard` + `AutoBalancer` hot reload (non-yielding budget, floor, smooth step, invalid TOML preservation) |
-| 11 | `three_way_oracle_and_policy.json` | `platform::observation::compare` + `ThreeWayOracle::compare` + `KnownBugPolicy` (`source_priv`, `Hang`/`AssertionCrash`, `UnmodeledSailException`, `Filter`/`Guide`/`Seed`) |
-| 12 | `round_and_stop_invariants.json` | `RoundProgress` + `StopProgress` + `ReplayScheduler` (inactive class non-blocking, 1024 invalid fuse, stall threshold & progress reset, batch/RR/grow) |
+- **External tests (`test/fuzz/`)** verify end-to-end campaign behavior through real public entry points and real persisted artifacts (`corpus.jsonl`, `corpus-added.jsonl`, `ledger.jsonl`, `mutations.jsonl`, `feedback-observations.jsonl`, `feedback-summary.json`, `findings-summary.json`, `campaign-summary.json`, `statistics.json`, `difftest/input-*/result.json`). Expensive hardware simulators are replaced by a pure-Rust deterministic `MockPlatformRunner` implementing the public `PlatformRunner` trait.
+- **Internal unit tests (`src/isarch/fuzz/**`)** cover pure algorithms, scoring formulas, `FeedbackScheduler` / `RoundProgress` / `StopProgress` / `ReplayScheduler` invariants, `DagCatalog` candidate ordering and `128/129` guard-distance boundaries, `SemanticPriorTracker` sliding window, `DataDiversityTracker` boundary masks, `BalancerCore` / `DynamicConcurrencyGate`, and `Journal` / `PointTable` internals.
+- **No fake counter-examples**: synthetic `--simulate-broken` branches that overwrite or invert production outputs are removed. Negative tests mutate real inputs, files, or configurations (tampered committed journal, truncated crash tail, valid+nonexistent target scope, out-of-scope external corpus, invalid hot-reload TOML).
+- **No default production binary pollution**: `test/fuzz/` is compiled strictly as the Cargo integration test `[[test]] name = "fuzz_behavioral"`, not as a `[[bin]]`.
 
-## Quick Run
+## Directory Layout (6 Behavioral Domains)
 
-```bash
-# 1. Run all 12 scenarios as an external Cargo integration test (prod PASS + broken FAIL) with full features
-CARGO_TARGET_DIR=/tmp_ssd/baiyifan/target-fuzz-behavioral \
-  cargo test --test fuzz_behavioral \
-  --features fuzz-ablation,fuzz-drvfuzz,fuzz-divefuzz,fuzz-mab,fuzz-simfuzz
-
-# 2. Run all 12 scenarios via the standalone CLI driver (prints full traces + Expected vs Actual)
-CARGO_TARGET_DIR=/tmp_ssd/baiyifan/target-fuzz-behavioral \
-  cargo run --quiet --bin fuzz-behavioral \
-  --features fuzz-ablation,fuzz-drvfuzz,fuzz-divefuzz,fuzz-mab,fuzz-simfuzz -- --all
-
-# 3. Run with default features (no extra feature flags required)
-CARGO_TARGET_DIR=/tmp_ssd/baiyifan/target-fuzz-behavioral \
-  cargo test --test fuzz_behavioral
-
-# 4. Run a single scenario in counter-example mode (--simulate-broken -> exit code 1)
-CARGO_TARGET_DIR=/tmp_ssd/baiyifan/target-fuzz-behavioral \
-  cargo run --bin fuzz-behavioral -- \
-  --scenario test/fuzz/scenarios/dag_path_jump_plan.json \
-  --simulate-broken
+```text
+test/fuzz/
+├── README.md
+├── suite.rs
+├── support/
+│   ├── mod.rs
+│   ├── campaign.rs       # Pure-Rust MockPlatformRunner + real fuzz::run() harness + RAII TempDirGuard
+│   ├── fixtures.rs       # Minimal real ResidentPath<B64>, SharedState<B64>, and replayable RISC-V Sample builders
+│   ├── observations.rs   # Structured readers for real campaign JSON / JSONL artifacts
+│   └── registry.rs       # Unified fixture discovery (non-empty, error-propagating) & strict ScenarioResult
+└── scenarios/
+    ├── scheduling/       # Real campaign anti-starvation + probe lifecycle + 75/25 path-jump & guided throttle
+    ├── target_scope/     # Target scope isolation + negative inputs + real ShadowCatalog aux-pool synthesis under fuzz-shadow
+    ├── feedback_admission/ # Feedback mode isolation (VectorUarch / FcovData / DataDiversity) & corpus admission
+    ├── recovery/         # Narrow-scope resume unique disk max sample_id + full journal recovery & tamper rejection
+    ├── oracle_policy/    # Real MismatchRules + ThreeWayOracle end-to-end Filter / Guide / Seed policy verification
+    └── lifecycle/        # Real campaign stop conditions (max-rounds, stall-samples, stop-on-bugs) & invalid TOML hot-reload
 ```
 
-## Adding a New Scenario
+## Running the Suite
 
-Drop a new `.json` file into `test/fuzz/scenarios/` with a matching `ScenarioSpec` variant in `test/fuzz/driver.rs` and runner implementation in `test/fuzz/scenarios_runner/`. `fuzz-behavioral --all` automatically discovers and executes every `.json` file in `scenarios/`.
+```bash
+# Default features (validates target scope isolation without faking shadow aux synthesis)
+CARGO_TARGET_DIR=/tmp_ssd/baiyifan/target-refactor-fuzz-tests \
+  cargo test --test fuzz_behavioral
+
+# Full features including fuzz-shadow (also validates real ShadowCatalog aux-pool synthesis)
+CARGO_TARGET_DIR=/tmp_ssd/baiyifan/target-refactor-fuzz-tests \
+  cargo test --test fuzz_behavioral \
+  --features fuzz-ablation,fuzz-drvfuzz,fuzz-divefuzz,fuzz-mab,fuzz-simfuzz,fuzz-shadow
+```
