@@ -3267,7 +3267,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             });
                             let extraction = extraction_started.elapsed();
                             let payload_chain_classes = if matches!(slots, ShadowAttempt::Chained) {
-                                let mut classes = {
+                                let inherited = {
                                     let state = schedule.state.lock().unwrap();
                                     state
                                         .entries
@@ -3277,33 +3277,11 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         .chain_step_classes
                                         .clone()
                                 };
-                                let steps = window
-                                    .get("steps")
-                                    .and_then(Value::as_array)
-                                    .expect("链式合成结果必须包含 steps 列表");
-                                for step in steps {
-                                    let clause_id =
-                                        step.get("clause_id").and_then(Value::as_str).expect("链式步骤缺少 clause_id");
-                                    let path_signature = step
-                                        .get("path_signature")
-                                        .and_then(Value::as_u64)
-                                        .expect("链式步骤缺少 path_signature");
-                                    let guard_vector = step
-                                        .get("guard_vector")
-                                        .and_then(Value::as_str)
-                                        .expect("链式步骤缺少 guard_vector");
-                                    classes.push(super::dag_coverage::DagClassKey::new(
-                                        clause_id,
-                                        path_signature,
-                                        guard_vector,
-                                    ));
-                                }
-                                assert_eq!(
-                                    classes.len(),
+                                super::dag_coverage::assemble_chained_payload_classes(
+                                    &inherited,
+                                    &window,
                                     spec.chained_suffix.len(),
-                                    "链式序列 payload_chain_classes 长度必须与 chained_suffix 一致"
-                                );
-                                classes
+                                )
                             } else {
                                 Vec::new()
                             };

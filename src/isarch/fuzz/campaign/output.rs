@@ -1464,6 +1464,20 @@ fn dag_coverage_incremental_chain_preserves_full_payload_classes_in_journal_and_
         "path_signature": 10,
         "guard_vector": "0",
     });
+    // 通过生产继承拼接函数从父本 [B] + 新增步骤 [C] 构造完整后缀 [B, C]
+    let grown_window = json!({
+        "steps": [{
+            "clause_id": "C1",
+            "path_signature": 20,
+            "guard_vector": "1",
+        }]
+    });
+    let payload_chain_classes = crate::isarch::fuzz::dag_coverage::assemble_chained_payload_classes(
+        &state.entries[0][0].chain_step_classes,
+        &grown_window,
+        grown.shadow.as_ref().unwrap().chained_suffix.len(),
+    );
+    assert_eq!(payload_chain_classes, vec![key_b.clone(), key_c.clone()]);
     let schedule = std::sync::Arc::new(CampaignSchedule {
         state: std::sync::Mutex::new(state),
         changed: std::sync::Condvar::new(),
@@ -1483,7 +1497,7 @@ fn dag_coverage_incremental_chain_preserves_full_payload_classes_in_journal_and_
         }),
         judged: Some(row.clone()),
         certificate: Some(row),
-        payload_chain_classes: vec![key_b.clone(), key_c.clone()],
+        payload_chain_classes,
         hardware_only: false,
         feature: None,
         extraction: std::time::Duration::ZERO,

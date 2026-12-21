@@ -140,10 +140,11 @@ impl DagClassKey {
 }
 
 /// `u128` 的 JSON 序列化/反序列化适配器：`<= u64::MAX` 编码为 JSON 整数，更大值编码为十进制字符串，
-/// 反序列化同时兼容整数与十进制字符串，确保任意宽度的 `DagCoverageReport` 均可无损 JSON 往返。
+/// 反序列化通过 `RawValue` 保留原始 JSON 文本按 `u128` 精确解析（不经过 `f64`），
+/// 同时兼容任意宽度的裸 JSON 整数与十进制字符串。
 mod u128_json {
-    use serde::{de, Deserializer, Serializer};
-    use std::fmt;
+    use serde::{de, Deserialize, Deserializer, Serializer};
+    use serde_json::value::RawValue;
 
     pub fn serialize<S: Serializer>(value: &u128, serializer: S) -> Result<S::Ok, S::Error> {
         if let Ok(small) = u64::try_from(*value) {
@@ -154,27 +155,14 @@ mod u128_json {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> {
-        struct U128Visitor;
-        impl<'de> de::Visitor<'de> for U128Visitor {
-            type Value = u128;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a non-negative integer or base-10 string representing u128")
-            }
-
-            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(u128::from(value))
-            }
-
-            fn visit_u128<E: de::Error>(self, value: u128) -> Result<Self::Value, E> {
-                Ok(value)
-            }
-
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                value.parse::<u128>().map_err(E::custom)
-            }
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        let text = raw.get().trim();
+        if text.starts_with('"') {
+            let decoded: String = serde_json::from_str(text).map_err(de::Error::custom)?;
+            decoded.parse::<u128>().map_err(de::Error::custom)
+        } else {
+            text.parse::<u128>().map_err(de::Error::custom)
         }
-        deserializer.deserialize_any(U128Visitor)
     }
 }
 
@@ -519,6 +507,26 @@ impl DagCoverageTracker {
     pub fn to_json(&self) -> Value {
         self.report().to_json()
     }
+}
+
+/// 将父本已继承的链式后缀类列表与本次增量合成的 `window["steps"]` 拼接为完整后缀类列表，
+/// 并严格校验长度与 `expected_suffix_len` 一致。
+pub(crate) fn assemble_chained_payload_classes(
+    inherited: &[DagClassKey],
+    window: &Value,
+    expected_suffix_len: usize,
+) -> Vec<DagClassKey> {
+    let steps = window.get("steps").and_then(Value::as_array).expect("链式合成结果必须包含 steps 列表");
+    let mut classes = Vec::with_capacity(inherited.len() + steps.len());
+    classes.extend(inherited.iter().cloned());
+    for step in steps {
+        let clause_id = step.get("clause_id").and_then(Value::as_str).expect("链式步骤缺少 clause_id");
+        let path_signature = step.get("path_signature").and_then(Value::as_u64).expect("链式步骤缺少 path_signature");
+        let guard_vector = step.get("guard_vector").and_then(Value::as_str).expect("链式步骤缺少 guard_vector");
+        classes.push(DagClassKey::new(clause_id, path_signature, guard_vector));
+    }
+    assert_eq!(classes.len(), expected_suffix_len, "链式序列 payload_chain_classes 长度必须与 chained_suffix 一致");
+    classes
 }
 
 /// 从 `judged` JSON 行严格解析多指令链式后缀的 `DagClassKey` 列表。

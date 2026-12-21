@@ -353,4 +353,15 @@ fn output_contract_partial_full_and_json_serialization() {
         let decoded: DagCoverageReport = serde_json::from_value(via_serde).unwrap();
         assert_eq!(decoded, report);
     }
+
+    // 兼容超 u64::MAX 的裸 JSON 整数文本反序列化（含 2^64、2^64 + 1、2^127、u128::MAX，绝不经 f64 丢精度）。
+    for raw_total in [u128::from(u64::MAX), 1u128 << 64, (1u128 << 64) + 1, 1u128 << 127, u128::MAX] {
+        let raw_json = format!(
+            r#"{{"covered":1,"total":{raw_total},"fraction":"1/{raw_total}","percentage":0.0,"percentage_formatted":"0.00%","covered_paths":1,"total_paths":1,"rejected_observations":0}}"#
+        );
+        let decoded: DagCoverageReport = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(decoded.covered(), 1);
+        assert_eq!(decoded.total(), raw_total);
+        assert_eq!(decoded.fraction(), format!("1/{raw_total}"));
+    }
 }
