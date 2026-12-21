@@ -2242,13 +2242,23 @@ pub fn load<B: BV>(
     load_inner(dir, encoding, crosscheck, Some((shared, Some(clause))), stages, false, read_manifest(dir))
 }
 
+/// 读取路径缓存目录的 `manifest.json` 声明的位宽（64 或 129），供离线命令按位宽分派（对齐 `dag_export.rs:12-15`）。
+pub fn peek_cache_bit_width(dir: &Path) -> Result<u64, String> {
+    let manifest_path = dir.join("manifest.json");
+    let text = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("读取缓存清单 {} 失败：{e}", manifest_path.display()))?;
+    let val: Value =
+        serde_json::from_str(&text).map_err(|e| format!("解析缓存清单 {} 失败：{e}", manifest_path.display()))?;
+    val["bit_width"].as_u64().ok_or_else(|| format!("缓存清单 {} 缺少有效的 bit_width 字段", manifest_path.display()))
+}
+
 /// 离线零 Z3 加载全部缓存目录的路径与符号表，校验多缓存跨目录一致性，并把只读引用交给回调（专供 `replay-dag-cov` 使用，绝不初始化 Z3）。
 pub fn with_offline_replay_cache<B: BV, R>(
     dirs: &[PathBuf],
     encoding: Encoding,
     crosscheck: bool,
     stages: &Stages,
-    f: impl FnOnce(&[ResidentPath<B>], &SharedState<'_, B>, u32, bool) -> Result<R, String>,
+    f: impl FnOnce(&[ResidentPath<B>], &SharedState<'_, B>, Option<u32>, bool) -> Result<R, String>,
 ) -> Result<R, String> {
     if dirs.is_empty() {
         return Err("路径缓存目录为空，无法执行 replay-dag-cov".into());
@@ -2303,6 +2313,9 @@ pub fn with_offline_replay_cache<B: BV, R>(
         }
     }
 
+    let manifest = first_manifest.expect("非空缓存目录列表必须加载到至少一个清单");
+    let pc_tracking_verified = manifest.names.has_verified_untraced_registers();
+    let shared = manifest.names.restore::<B>();
     let detected_xlen = resident_paths
         .iter()
         .find_map(|p| {
@@ -2311,11 +2324,20 @@ pub fn with_offline_replay_cache<B: BV, R>(
                 _ => None,
             })
         })
-        .unwrap_or(64);
-
-    let manifest = first_manifest.expect("非空缓存目录列表必须加载到至少一个清单");
-    let pc_tracking_verified = manifest.names.has_verified_untraced_registers();
-    let shared = manifest.names.restore::<B>();
+        .or_else(|| {
+            manifest.pre_state.iter().find_map(|(name_id, val)| {
+                let decoded = isla_lib::zencode::decode(shared.symtab.to_str(*name_id));
+                if decoded == "PC" || decoded == "pc" {
+                    let ir_val: isla_lib::ir::Val<B> = val.clone().into();
+                    match ir_val {
+                        isla_lib::ir::Val::Bits(bv) if bv.len() == 32 || bv.len() == 64 => Some(bv.len()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            })
+        });
     f(&resident_paths, &shared, detected_xlen, pc_tracking_verified)
 }
 

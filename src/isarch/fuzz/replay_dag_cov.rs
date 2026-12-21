@@ -246,6 +246,9 @@ pub fn load_elf_initial_memory(elf_path: &Path) -> Result<BTreeMap<u64, u8>, Str
     const MAX_ELF_LOAD_BYTES: usize = 64 * 1024 * 1024;
     let bytes = fs::read(elf_path).map_err(|e| format!("读取 ELF {} 失败：{e}", elf_path.display()))?;
     let elf = Elf::parse(&bytes).map_err(|e| format!("解析 ELF {} 失败：{e}", elf_path.display()))?;
+    // 与 Spike `fesvr/elfloader.cc` 一致：ET_DYN 镜像按默认 DRAM_BASE (0x8000_0000) 偏置装载。
+    const SPIKE_DRAM_BASE: u64 = 0x8000_0000;
+    let load_bias = if elf.header.e_type == goblin::elf::header::ET_DYN { SPIKE_DRAM_BASE } else { 0 };
     let mut mem = BTreeMap::new();
     let mut total_loaded = 0usize;
     for phdr in &elf.program_headers {
@@ -268,7 +271,10 @@ pub fn load_elf_initial_memory(elf_path: &Path) -> Result<BTreeMap<u64, u8>, Str
             .checked_add(mem_size)
             .filter(|&n| n <= MAX_ELF_LOAD_BYTES)
             .ok_or_else(|| format!("ELF {} 的 PT_LOAD 总内存超过安全上限（64 MiB）", elf_path.display()))?;
-        let base_addr = if phdr.p_paddr != 0 { phdr.p_paddr } else { phdr.p_vaddr };
+        let raw_base = if phdr.p_paddr != 0 { phdr.p_paddr } else { phdr.p_vaddr };
+        let base_addr = raw_base
+            .checked_add(load_bias)
+            .ok_or_else(|| format!("ELF {} 的 PT_LOAD 偏置地址溢出", elf_path.display()))?;
         if mem_size > 0 && base_addr.checked_add((mem_size - 1) as u64).is_none() {
             return Err(format!("ELF {} 的 PT_LOAD 装载地址溢出", elf_path.display()));
         }
@@ -1929,9 +1935,10 @@ impl<B: BV> CompiledResidentPath<B> {
             Err(Some(reason)) => return Err(ConcreteEvalResult::Unsupported(reason)),
         }
 
-        // 绑定并校验全部顶层前态寄存器（支持 Sail 单字段 bitfield 结构体、已证明 PC 无关重定位、共享符号冲突、派生定义与部分已知位域校验）。
+        // 绑定并校验全部顶层前态寄存器（支持 Sail 单字段 bitfield 结构体、已证明 PC 无关重定位、共享符号冲突、派生定义、Val::Guarded 与部分已知位域校验）。
         let mut derived_pre_checks: Vec<(Sym, Exp<Sym>)> = Vec::new();
         let mut derived_enum_checks: Vec<(Sym, String)> = Vec::new();
+        let mut guarded_pre_checks: Vec<(&Val<B>, &ConcreteInputVal)> = Vec::new();
         // 每个符号累计的部分已知位约束 `(known_mask, known_val)`：同符号重叠位冲突立即拒绝，全位已知时直接绑定自由符号。
         let mut partial_sym_known: HashMap<Sym, (u64, u64)> = HashMap::new();
         let record_partial_sym = |sym: Sym,
@@ -2148,7 +2155,12 @@ impl<B: BV> CompiledResidentPath<B> {
                         }
                     }
                 }
-                _ => {}
+                (Val::Guarded(..), obs) => {
+                    guarded_pre_checks.push((leaf_val, obs));
+                }
+                (Val::Poison, _) => return Ok(None),
+                (Val::Unit, _) => {}
+                _ => return Err(ConcreteEvalResult::Unsupported("unsupported_register_prestate_val")),
             }
         }
 
@@ -2307,15 +2319,93 @@ impl<B: BV> CompiledResidentPath<B> {
 
         self.propagate_free_equalities(&mut evaluator, &mem_read_syms);
 
-        // 核对部分已知位域（PartialBits）与已求值符号寄存器前态的已知位一致性（冲突即拒绝，不猜测未知位）。
+        // 核对部分已知位域（PartialBits）与已求值符号寄存器前态的已知位一致性：
+        // - 冲突立即拒绝；
+        // - 若派生符号（defs）整体求值返回 Unbound/Unsupported，绝不静默放行，显式返回 Err 诊断。
         for (&sym, &(known_mask, known_val)) in &partial_sym_known {
-            if let ConcreteEvalResult::Value(actual) = evaluator.eval_sym(sym) {
-                if let Some((v, w)) = exp_to_u128(&actual) {
-                    let mask = known_mask & mask_u64(w);
-                    if ((v as u64) & mask) != (known_val & mask) {
+            match evaluator.eval_sym(sym) {
+                ConcreteEvalResult::Value(actual) => {
+                    if let Some((v, w)) = exp_to_u128(&actual) {
+                        let mask = known_mask & mask_u64(w);
+                        if ((v as u64) & mask) != (known_val & mask) {
+                            return Ok(None);
+                        }
+                    } else {
+                        return Err(ConcreteEvalResult::Unsupported("non_bv_partial_sym_pre"));
+                    }
+                }
+                other => {
+                    if self.defs.contains_key(&sym) {
+                        return Err(other);
+                    }
+                }
+            }
+        }
+
+        // 校验 Val::Guarded 寄存器前态（对齐 samples.rs:292-299 按守卫选择分支的语义）。
+        for &(mut cur_val, observed) in &guarded_pre_checks {
+            let mut hops = 0usize;
+            while let Val::Guarded(guard_sym, branches) = cur_val {
+                if hops >= 64 {
+                    return Err(ConcreteEvalResult::Unsupported("deep_guarded_prestate"));
+                }
+                hops += 1;
+                match evaluator.eval_bool(&Exp::Var(*guard_sym)) {
+                    Ok(true) => cur_val = unwrap_single_field_struct(&branches.0),
+                    Ok(false) => cur_val = unwrap_single_field_struct(&branches.1),
+                    Err(err) => return Err(err),
+                }
+            }
+            match (cur_val, observed) {
+                (Val::Poison, _) => return Ok(None),
+                (Val::Bits(expected_bv), ConcreteInputVal::Bits { value, .. }) => {
+                    let w = expected_bv.len();
+                    if (expected_bv.lower_u64() & mask_u64(w)) != (*value & mask_u64(w)) {
                         return Ok(None);
                     }
                 }
+                (Val::Bits(expected_bv), ConcreteInputVal::PartialBits { known_mask, value, .. }) => {
+                    let w = expected_bv.len();
+                    let mask = *known_mask & mask_u64(w);
+                    if (expected_bv.lower_u64() & mask) != (*value & mask) {
+                        return Ok(None);
+                    }
+                }
+                (Val::Symbolic(sym), ConcreteInputVal::Bits { value, width }) => {
+                    let w = self.sym_lengths.get(sym).copied().unwrap_or(*width);
+                    let expected = bits64(*value & mask_u64(w), w);
+                    match evaluator.eval_sym(*sym) {
+                        ConcreteEvalResult::Value(actual) => {
+                            if concrete_eq(&actual, &expected) != Some(true) {
+                                return Ok(None);
+                            }
+                        }
+                        other => return Err(other),
+                    }
+                }
+                (Val::Symbolic(sym), ConcreteInputVal::PartialBits { known_mask, value, .. }) => {
+                    match evaluator.eval_sym(*sym) {
+                        ConcreteEvalResult::Value(actual) => {
+                            if let Some((v, w)) = exp_to_u128(&actual) {
+                                let mask = *known_mask & mask_u64(w);
+                                if ((v as u64) & mask) != (*value & mask) {
+                                    return Ok(None);
+                                }
+                            } else {
+                                return Err(ConcreteEvalResult::Unsupported("non_bv_guarded_partial_sym"));
+                            }
+                        }
+                        other => return Err(other),
+                    }
+                }
+                (Val::Enum(expected_enum), ConcreteInputVal::EnumName(obs_name)) => {
+                    if let Some(exp_name) = self.enum_names_by_member.get(expected_enum) {
+                        if exp_name != obs_name {
+                            return Ok(None);
+                        }
+                    }
+                }
+                _ => return Err(ConcreteEvalResult::Unsupported("unsupported_guarded_prestate_branch")),
             }
         }
 

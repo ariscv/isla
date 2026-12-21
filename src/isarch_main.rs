@@ -594,56 +594,100 @@ fn run_replay_dag_cov_cli(matches: &getopts::Matches, program_started: std::time
         isarch::fuzz::replay_dag_cov::collect_cache_protected_paths(dir, &mut protected_paths);
     }
 
-    match isarch::path_cache::with_offline_replay_cache::<B129, _>(
-        &dirs,
-        encoding,
-        cache_opts.crosscheck,
-        &stages,
-        |resident_paths, shared, detected_xlen, pc_tracking_verified| {
-            let (spike_isa, xlen) = match &cli_spike_isa {
-                Some(isa) => {
-                    let isa_lower = isa.to_ascii_lowercase();
-                    let isa_xlen = if isa_lower.starts_with("rv32") {
-                        Some(32)
-                    } else if isa_lower.starts_with("rv64") {
-                        Some(64)
-                    } else {
-                        None
-                    };
-                    if let Some(explicit_xlen) = isa_xlen {
-                        if explicit_xlen != detected_xlen {
-                            return Err(format!(
-                                "--spike-isa={isa}（XLEN={explicit_xlen}）与路径缓存检测到的 XLEN={detected_xlen} 不一致"
-                            ));
-                        }
+    let bit_width = match isarch::path_cache::peek_cache_bit_width(&dirs[0]) {
+        Ok(w) => w,
+        Err(error) => {
+            eprintln!("replay-dag-cov 执行失败：{error}");
+            return 1;
+        }
+    };
+    let resolve_isa_and_xlen = |detected_xlen: Option<u32>| -> Result<(String, u32), String> {
+        match &cli_spike_isa {
+            Some(isa) => {
+                let isa_lower = isa.to_ascii_lowercase();
+                let isa_xlen = if isa_lower.starts_with("rv32") {
+                    Some(32)
+                } else if isa_lower.starts_with("rv64") {
+                    Some(64)
+                } else {
+                    None
+                };
+                if let (Some(explicit_xlen), Some(cache_xlen)) = (isa_xlen, detected_xlen) {
+                    if explicit_xlen != cache_xlen {
+                        return Err(format!(
+                            "--spike-isa={isa}（XLEN={explicit_xlen}）与路径缓存检测到的 XLEN={cache_xlen} 不一致"
+                        ));
                     }
-                    (isa.clone(), detected_xlen)
                 }
-                None => {
-                    let default_isa = if detected_xlen == 32 { "rv32imac" } else { "rv64gc" };
-                    (default_isa.to_owned(), detected_xlen)
-                }
-            };
-            let config = isarch::fuzz::replay_dag_cov::ReplayDagCovConfig {
-                manifest_path: manifest_path.clone(),
-                output_path: output_path.clone(),
-                interval_secs,
-                timeseries_output_path: timeseries_output_path.clone(),
-                spike_bin: spike_bin.clone(),
-                spike_isa,
-                spike_timeout: Duration::from_secs(spike_timeout_secs),
-                max_steps_per_elf,
-                protected_paths: protected_paths.clone(),
-            };
-            isarch::fuzz::replay_dag_cov::run_replay_dag_cov(
-                &config,
-                resident_paths,
-                shared,
-                xlen,
-                pc_tracking_verified,
-            )
-        },
-    ) {
+                let xlen = detected_xlen.or(isa_xlen).unwrap_or(64);
+                Ok((isa.clone(), xlen))
+            }
+            None => {
+                let xlen = detected_xlen.unwrap_or(64);
+                let default_isa = if xlen == 32 { "rv32imac" } else { "rv64gc" };
+                Ok((default_isa.to_owned(), xlen))
+            }
+        }
+    };
+
+    let run_result = match bit_width {
+        64 => isarch::path_cache::with_offline_replay_cache::<isla_lib::bitvector::b64::B64, _>(
+            &dirs,
+            encoding,
+            cache_opts.crosscheck,
+            &stages,
+            |resident_paths, shared, detected_xlen, pc_tracking_verified| {
+                let (spike_isa, xlen) = resolve_isa_and_xlen(detected_xlen)?;
+                let config = isarch::fuzz::replay_dag_cov::ReplayDagCovConfig {
+                    manifest_path: manifest_path.clone(),
+                    output_path: output_path.clone(),
+                    interval_secs,
+                    timeseries_output_path: timeseries_output_path.clone(),
+                    spike_bin: spike_bin.clone(),
+                    spike_isa,
+                    spike_timeout: Duration::from_secs(spike_timeout_secs),
+                    max_steps_per_elf,
+                    protected_paths: protected_paths.clone(),
+                };
+                isarch::fuzz::replay_dag_cov::run_replay_dag_cov(
+                    &config,
+                    resident_paths,
+                    shared,
+                    xlen,
+                    pc_tracking_verified,
+                )
+            },
+        ),
+        129 => isarch::path_cache::with_offline_replay_cache::<B129, _>(
+            &dirs,
+            encoding,
+            cache_opts.crosscheck,
+            &stages,
+            |resident_paths, shared, detected_xlen, pc_tracking_verified| {
+                let (spike_isa, xlen) = resolve_isa_and_xlen(detected_xlen)?;
+                let config = isarch::fuzz::replay_dag_cov::ReplayDagCovConfig {
+                    manifest_path: manifest_path.clone(),
+                    output_path: output_path.clone(),
+                    interval_secs,
+                    timeseries_output_path: timeseries_output_path.clone(),
+                    spike_bin: spike_bin.clone(),
+                    spike_isa,
+                    spike_timeout: Duration::from_secs(spike_timeout_secs),
+                    max_steps_per_elf,
+                    protected_paths: protected_paths.clone(),
+                };
+                isarch::fuzz::replay_dag_cov::run_replay_dag_cov(
+                    &config,
+                    resident_paths,
+                    shared,
+                    xlen,
+                    pc_tracking_verified,
+                )
+            },
+        ),
+        other => Err(format!("replay-dag-cov 不支持的路径缓存位宽 {other}（仅支持 64 或 129）")),
+    };
+    match run_result {
         Ok((records, report, diag)) => {
             eprintln!(
                 "[REPLAY_DAG_COV_SUMMARY] {}",
