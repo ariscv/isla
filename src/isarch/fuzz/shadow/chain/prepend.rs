@@ -136,7 +136,7 @@ impl<B: BV> ShadowCatalog<B> {
                     };
                     solver.assert(condition);
                 }
-                p.bind_step_memory(solver, &BTreeMap::new(), &BTreeMap::new(), Some(anchor));
+                p.bind_step_memory(solver, &BTreeMap::new(), &BTreeMap::new(), Some(anchor))?;
                 if !solver.check_sat(SourceLoc::unknown()).is_sat()? {
                     return Ok(None);
                 }

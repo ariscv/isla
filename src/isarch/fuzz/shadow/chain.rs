@@ -934,7 +934,12 @@ fn solve_next_step<B: BV>(
             }
 
             // 3. 绑定已知内存快照 current_mem 到读事件（支持真实 Store-to-Load 前递）。
-            resident.path.bind_step_memory(solver, &state.current_mem, &state.current_tags, None);
+            if let Err(error) = resident.path.bind_step_memory(solver, &state.current_mem, &state.current_tags, None) {
+                return match error {
+                    ExecError::ProgramStopped => StepSolveOutcome::Cancelled,
+                    e => StepSolveOutcome::SolverError(e.to_string()),
+                };
+            }
 
             // 4. 约束活跃访存事件落在平台共同 RAM 内，且禁止覆盖保留区与整条链载荷代码区。
             let mem_events = resident.path.active_memory_events();

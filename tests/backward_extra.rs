@@ -53,3 +53,19 @@ fn 前导无解时仍核对后缀空子句覆盖() {
         BackwardChainOutcome::Unknown(UnknownReason::IncompleteCoverage)
     ));
 }
+
+#[test]
+fn 零字节标签写缺失提交条件寄存器时不能使用快档证明() {
+    use isla_lib::smt::smtlib::{Exp, Ty};
+    let mut dag = Dag::new();
+    dag.add(vec![dag.path("P", 101, P, |solver, path| {
+        let g = solver.declare_const(Ty::Bool, loc());
+        path.pre.insert("x1".into(), Val::Symbolic(g));
+        write(solver, path, A, 0, 0, Some(Val::Bits(B64::new(1, 1))));
+        path.memory_guards.insert(0, Exp::Var(g));
+    })]);
+    let input = sample("P", 101, P);
+    for mode in [Classification::Fast, Classification::Certified] {
+        assert!(matches!(dag.query().certify(&input, mode), Ok(CertifyOutcome::Unknown(UnknownReason::MissingInput))));
+    }
+}

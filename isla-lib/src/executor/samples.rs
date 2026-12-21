@@ -426,7 +426,7 @@ impl<B: BV> SamplePath<B> {
         data: &BTreeMap<u64, u8>,
         tags: &BTreeMap<u64, bool>,
         successor: Option<&Sample>,
-    ) {
+    ) -> Result<(), ExecError> {
         use crate::smt::smtlib::bits64;
         let known_data = data.iter().map(|(&a, &v)| (a, u64::from(v))).collect::<Vec<_>>();
         let known_tags = tags.iter().map(|(&a, &v)| (a, u64::from(v))).collect::<Vec<_>>();
@@ -444,33 +444,51 @@ impl<B: BV> SamplePath<B> {
                 .into_iter()
                 .map(|(a, v)| (bits64(a, 64), bits64(v, width), Exp::Bool(true)))
                 .collect::<Vec<_>>();
-            let bind = |addr: &Exp<Sym>, value: &Exp<Sym>, history: &[(Exp<Sym>, Exp<Sym>, Exp<Sym>)]| {
-                history.iter().fold(Exp::Bool(true), |previous, (a, v, active)| {
-                    let hit = conjunction([active.clone(), Exp::Eq(Box::new(addr.clone()), Box::new(a.clone()))]);
-                    Exp::Ite(
-                        Box::new(hit),
-                        Box::new(Exp::Eq(Box::new(value.clone()), Box::new(v.clone()))),
-                        Box::new(previous),
-                    )
-                    .eval()
-                })
+            let bind = |solver: &mut Solver<B>,
+                        addr: &Exp<Sym>,
+                        value: &Exp<Sym>,
+                        history: &[(Exp<Sym>, Exp<Sym>, Exp<Sym>)]|
+             -> Result<_, ExecError> {
+                let mut previous = Exp::Bool(true);
+                for chunk in history.chunks(32) {
+                    if super::program_control::stopping() {
+                        return Err(ExecError::ProgramStopped);
+                    }
+                    for (a, v, active) in chunk {
+                        let hit = conjunction([active.clone(), Exp::Eq(Box::new(addr.clone()), Box::new(a.clone()))]);
+                        previous = Exp::Ite(
+                            Box::new(hit),
+                            Box::new(Exp::Eq(Box::new(value.clone()), Box::new(v.clone()))),
+                            Box::new(previous),
+                        );
+                    }
+                    previous = previous.eval();
+                    if chunk.len() == 32 && !matches!(previous, Exp::Bool(_) | Exp::Var(_)) {
+                        previous = Exp::Var(solver.define_const(previous, SourceLoc::unknown()));
+                    }
+                }
+                Ok(previous)
             };
             for (a, v, c, read) in events {
+                if super::program_control::stopping() {
+                    return Err(ExecError::ProgramStopped);
+                }
                 if read {
-                    solver.assert(
-                        Exp::Or(Box::new(Exp::Not(Box::new(c.clone()))), Box::new(bind(&a, &v, &history))).eval(),
-                    );
+                    let valid = bind(solver, &a, &v, &history)?;
+                    solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(c.clone()))), Box::new(valid)).eval());
                 }
                 history.push((a, v, c));
             }
             for (a, v) in next {
-                solver.assert(bind(&bits64(a, 64), &bits64(v, width), &history));
+                let condition = bind(solver, &bits64(a, 64), &bits64(v, width), &history)?;
+                solver.assert(condition);
             }
         }
+        Ok(())
     }
 
-    pub fn bind_known_memory(&self, solver: &mut Solver<B>, known_mem: &BTreeMap<u64, u8>) {
-        self.bind_step_memory(solver, known_mem, &BTreeMap::new(), None);
+    pub fn bind_known_memory(&self, solver: &mut Solver<B>, known_mem: &BTreeMap<u64, u8>) -> Result<(), ExecError> {
+        self.bind_step_memory(solver, known_mem, &BTreeMap::new(), None)
     }
 
     /// 纯标签访问占用起始地址。返回每个有效访存事件的 `(base_addr, commit_guard, bytes, is_write)`。
@@ -730,7 +748,7 @@ impl<B: BV> SamplePath<B> {
     }
 
     /// 已知读值与未提供输入分别建模。只有最近的已提交写可以覆盖入口。
-    fn read_conditions(&self, input: &Sample) -> (Exp<Sym>, Exp<Sym>) {
+    fn read_conditions(&self, solver: &mut Solver<B>, input: &Sample) -> Result<(Exp<Sym>, Exp<Sym>), ExecError> {
         let mut constraints = Vec::new();
         let mut covered = Vec::new();
         let data = input
@@ -742,35 +760,48 @@ impl<B: BV> SamplePath<B> {
         for (events, initial, width) in [(self.accesses(), data, 8), (self.tag_accesses(), tags, 1)] {
             let mut writes = Vec::new();
             for (address, value, active, read) in events {
+                if super::program_control::stopping() {
+                    return Err(ExecError::ProgramStopped);
+                }
                 if !read {
                     writes.push((address, value, active));
                     continue;
                 }
                 let eq = |x: &Exp<Sym>, y| Exp::Eq(Box::new(x.clone()), Box::new(y)).eval();
-                let mut known = Exp::Bool(false);
-                let mut valid = Exp::Bool(true);
-                for &(a, b) in &initial {
-                    let hit = eq(&address, crate::smt::smtlib::bits64(a, 64));
-                    known = Exp::Or(Box::new(hit.clone()), Box::new(known)).eval();
-                    valid = conjunction([
-                        Exp::Or(
-                            Box::new(Exp::Not(Box::new(hit))),
-                            Box::new(eq(&value, crate::smt::smtlib::bits64(b, width))),
-                        ),
-                        valid,
-                    ]);
+                let mut misses = Vec::new();
+                let mut matches = Vec::new();
+                for (index, &(a, b)) in initial.iter().enumerate() {
+                    if index % 32 == 0 && super::program_control::stopping() {
+                        return Err(ExecError::ProgramStopped);
+                    }
+                    let miss = Exp::Not(Box::new(eq(&address, crate::smt::smtlib::bits64(a, 64))));
+                    matches.push(Exp::Or(
+                        Box::new(miss.clone()),
+                        Box::new(eq(&value, crate::smt::smtlib::bits64(b, width))),
+                    ));
+                    misses.push(miss);
                 }
-                for (a, v, c) in &writes {
-                    let hit = conjunction([c.clone(), eq(&address, a.clone())]);
-                    known = Exp::Or(Box::new(hit.clone()), Box::new(known)).eval();
-                    valid = Exp::Ite(Box::new(hit), Box::new(eq(&value, v.clone())), Box::new(valid)).eval();
+                let mut valid = conjunction(matches);
+                // 写后读只在完整认证的事务中出现，分段命名避免反复展开历史。
+                for chunk in writes.chunks(32) {
+                    if super::program_control::stopping() {
+                        return Err(ExecError::ProgramStopped);
+                    }
+                    for (a, v, c) in chunk {
+                        let hit = conjunction([c.clone(), eq(&address, a.clone())]);
+                        misses.push(Exp::Not(Box::new(hit.clone())));
+                        valid = Exp::Ite(Box::new(hit), Box::new(eq(&value, v.clone())), Box::new(valid));
+                    }
+                    if chunk.len() == 32 {
+                        valid = Exp::Var(solver.define_const(valid, SourceLoc::unknown()));
+                    }
                 }
                 let inactive = Exp::Not(Box::new(active));
                 constraints.push(Exp::Or(Box::new(inactive.clone()), Box::new(valid)));
-                covered.push(Exp::Or(Box::new(inactive), Box::new(known)));
+                covered.push(Exp::Or(Box::new(inactive), Box::new(Exp::Not(Box::new(conjunction(misses))))));
             }
         }
-        (conjunction(constraints), conjunction(covered))
+        Ok((conjunction(constraints), conjunction(covered)))
     }
 
     /// 在调用方的事务中绑定前态；与 J1 共用完全相同的读取绑定和可满足性检查。
@@ -799,7 +830,7 @@ impl<B: BV> SamplePath<B> {
                 expr => solver.assert(expr),
             }
         }
-        let (valid, covered) = self.read_conditions(sample);
+        let (valid, covered) = self.read_conditions(solver, sample)?;
         if valid != Exp::Bool(true) {
             solver.assert(valid);
         }
@@ -895,9 +926,11 @@ impl<B: BV> SamplePath<B> {
         ))
     }
 
-    /// 对已在当前路径 `solver` 上具体化完成的样本直接做原地认证（零 checkpoint 重放、零兄弟路径扫描）。
-    /// 当 `facts.is_complete()` 且前态内存无地址冲突、路径无写后读时，零额外 SAT 查询直接返回 `JudgedSample`；
-    /// 否则在当前活跃 `solver` 上执行 `judge` 认证，语义与全量认证完全等价。
+    fn inputs_bound(&self, input: &Sample) -> bool {
+        self.pre.iter().all(|(name, value)| input.pre_registers.contains_key(name) || value.is_concrete())
+    }
+
+    /// 具体化时同址事件已折叠。有读取时必须在原始事件上重新建立逐字节绑定。
     pub fn certify_materialized_typed(
         &self,
         solver: &mut Solver<B>,
@@ -909,26 +942,11 @@ impl<B: BV> SamplePath<B> {
         facts: Option<&fast::FastFacts>,
         consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
     ) -> CertifyResult<JudgedSample> {
-        let mut memory = BTreeMap::new();
-        let mut functional = true;
-        for cell in &sample.pre_memory {
-            if let Some(byte) = cell.value {
-                assert_eq!(cell.bytes, 1, "内部内存单元必须按字节规范化");
-                if let Some(previous) = memory.insert(cell.address, byte) {
-                    functional &= previous == byte;
-                }
-            }
-        }
-        let mut writes = false;
-        let reads_after_writes = self.memory.iter().any(|event| {
-            writes |= event.is_memory_write();
-            writes && event.is_memory_read()
-        });
         if !matches!(self.terminal, Terminal::ExecutionError { .. })
             && facts.is_some_and(fast::FastFacts::is_complete)
+            && self.inputs_bound(&sample)
             && self.tag_accesses().is_empty()
-            && functional
-            && !reads_after_writes
+            && !self.memory.iter().any(Event::is_memory_read)
         {
             let order = super::merge_record::guard_order(records);
             assert_eq!(guard_vector.len(), order.len(), "原地认证守卫向量长度与路径记录不匹配");
@@ -948,7 +966,7 @@ impl<B: BV> SamplePath<B> {
                 sample,
             }));
         }
-        match self.judge_typed(solver, shared, &sample, records, signature, None, consume) {
+        match self.judge_typed(solver, shared, &sample, records, signature, facts, consume) {
             Ok(row) => Ok(row),
             Err(error) => CertifyOutcome::from_error(error),
         }
@@ -1028,6 +1046,18 @@ impl<B: BV> SamplePath<B> {
             }
             let (mut judged, different) =
                 self.concretize_judged(solver, shared, input.sample_id, records, signature, &mut consume)?;
+            // 具体化得到的自由入口不能反过来证明自身唯一。先在原绑定下排除其他取值。
+            if strict && !self.inputs_bound(input) {
+                let mut missing = Vec::new();
+                for (name, reg) in &self.pre {
+                    if !input.pre_registers.contains_key(name) && !reg.is_concrete() {
+                        missing.push(equal(reg, &judged.sample.pre_registers[name], shared, solver)?);
+                    }
+                }
+                if solver.check_sat_with(&Exp::Not(Box::new(conjunction(missing))), SourceLoc::unknown()).is_sat()? {
+                    return Ok(CertifyOutcome::Unknown(UnknownReason::MissingInput));
+                }
+            }
             let timing = profile::Span::new("guard_unique");
             match solver.check_sat_with(&different, SourceLoc::unknown()) {
                 SmtResult::Unsat => (),
@@ -2434,6 +2464,103 @@ mod tests {
     }
 
     #[test]
+    fn samples_symbolic_alias_binding_is_interruptible() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let addr = solver.declare_bitvector(64, SourceLoc::unknown());
+        let path = SamplePath {
+            terminal: Default::default(),
+            pre: BTreeMap::new(),
+            post: BTreeMap::new(),
+            result: Val::Unit,
+            memory: vec![Event::ReadMem {
+                address: Val::Symbolic(addr),
+                value: Val::Bits(B64::new(1, 8)),
+                read_kind: Val::Unit,
+                bytes: 1,
+                tag_value: None,
+                opts: Default::default(),
+                region: "mem",
+            }],
+            memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
+        };
+        let bytes = (0..2048).map(|a| (a, 0)).collect();
+        let aborted =
+            crate::executor::program_control::stop_after_checks(4, || path.bind_known_memory(&mut solver, &bytes));
+        assert!(matches!(aborted, Err(ExecError::ProgramStopped)));
+        path.bind_known_memory(&mut solver, &bytes).unwrap();
+        solver.assert_eq(Exp::Var(addr), crate::smt::smtlib::bits64(2047, 64));
+        assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Unsat);
+    }
+
+    #[test]
+    fn samples_in_place_reads_share_one_initial_memory() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let shared = crate::ir::SharedState::empty(crate::ir::Symtab::new());
+        for (bytes, offset, symbolic, exclusive) in
+            [(1, 0, false, false), (2, 1, false, false), (1, 0, true, false), (1, 0, false, true)]
+        {
+            let mut solver = Solver::<B64>::new(&context);
+            let info = SourceLoc::unknown();
+            let addr = solver.declare_bitvector(64, info);
+            solver.assert_eq(Exp::Var(addr), crate::smt::smtlib::bits64(0x1000, 64));
+            let guard = solver.declare_const(crate::smt::smtlib::Ty::Bool, info);
+            let read = |address, bytes, data| Event::ReadMem {
+                value: Val::Bits(B64::new(data, bytes * 8)),
+                read_kind: Val::Unit,
+                address,
+                bytes,
+                tag_value: None,
+                opts: Default::default(),
+                region: "mem",
+            };
+            let path = SamplePath {
+                terminal: Default::default(),
+                pre: BTreeMap::from([("a".into(), Val::Symbolic(addr)), ("g".into(), Val::Symbolic(guard))]),
+                post: BTreeMap::new(),
+                result: Val::Unit,
+                memory: vec![
+                    read(Val::Bits(B64::new(0x1000, 64)), bytes, if bytes == 2 { 0x1111 } else { 0x11 }),
+                    read(
+                        if symbolic { Val::Symbolic(addr) } else { Val::Bits(B64::new(0x1000 + offset, 64)) },
+                        1,
+                        0x22,
+                    ),
+                ],
+                memory_guards: if exclusive {
+                    BTreeMap::from([(0, Exp::Var(guard)), (1, Exp::Not(Box::new(Exp::Var(guard))))])
+                } else {
+                    BTreeMap::new()
+                },
+                register_write_guards: BTreeMap::new(),
+            };
+            let facts = fast::FastFacts::analyze(&path, &mut solver, &[]).unwrap();
+            assert!(facts.is_complete());
+            assert!(sat(&mut solver).unwrap());
+            let input = path.materialize(&mut Model::new(&solver), &shared, "fork", 1, None).unwrap();
+            let result = path.certify_materialized_typed(
+                &mut solver,
+                &shared,
+                input,
+                String::new(),
+                &[],
+                1,
+                Some(&facts),
+                |_, _| Ok(()),
+            );
+            if exclusive {
+                assert!(matches!(result, Ok(CertifyOutcome::Accepted(_))));
+            } else {
+                assert!(matches!(result, Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch))));
+            }
+            assert_eq!(solver.transaction_depth(), 0);
+        }
+    }
+
+    #[test]
     fn samples_guarded_memory_reads_bind_only_active_arm() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());
@@ -2573,7 +2700,7 @@ mod tests {
             assert_eq!(timings["bind"].calls, 1);
             assert!(!timings.contains_key("recheck_bind"));
             assert_eq!(timings["guard_unique"].calls, 1);
-            assert!(timings["post_unique"].calls >= 1);
+            assert_eq!(timings["post_unique"].calls, 1);
             assert_eq!(timings["savepoint"].calls, 1);
             assert_eq!(timings["rollback"].calls, 1);
             assert_eq!(solver.transaction_depth(), 0);

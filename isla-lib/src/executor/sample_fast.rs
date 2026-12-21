@@ -30,66 +30,81 @@ fn implies(a: Exp<Sym>, b: Exp<Sym>) -> Exp<Sym> {
 }
 
 impl<B: BV> Dependencies<'_, '_, B> {
-    fn symbol(&mut self, symbol: Sym) -> Exp<Sym> {
+    fn symbol(&mut self, root: Sym) -> Exp<Sym> {
+        // 定义按后序处理。回边在当前证明中按未确定处理，不沿定义链递归。
+        let mut pending = vec![(root, false)];
+        while let Some((symbol, finish)) = pending.pop() {
+            if self.inputs.contains(&symbol) || self.cache.contains_key(&symbol) {
+                continue;
+            }
+            if !finish {
+                if !self.visiting.insert(symbol) {
+                    continue;
+                }
+                pending.push((symbol, true));
+                for expr in self
+                    .definitions
+                    .get(&symbol)
+                    .into_iter()
+                    .chain(self.reads.get(&symbol).into_iter().flatten().flat_map(|(a, c)| [a, c]))
+                {
+                    pending.extend(expr.variables().into_iter().map(|v| (v, false)));
+                }
+                continue;
+            }
+            let mut proof = self.definitions.get(&symbol).map(|e| self.resolved(e)).unwrap_or(Exp::Bool(false));
+            for (addr, commit) in self.reads.get(&symbol).into_iter().flatten() {
+                let condition = and(self.resolved(commit), and(commit.clone(), self.resolved(addr)));
+                proof = Exp::Or(Box::new(proof), Box::new(condition)).eval();
+            }
+            self.visiting.remove(&symbol);
+            let proof = match proof {
+                Exp::Bool(_) | Exp::Var(_) => proof,
+                other => Exp::Var(self.solver.define_const(other, SourceLoc::unknown())),
+            };
+            self.cache.insert(symbol, proof);
+        }
+        self.known(root)
+    }
+
+    fn known(&self, symbol: Sym) -> Exp<Sym> {
         if self.inputs.contains(&symbol) {
-            return Exp::Bool(true);
+            Exp::Bool(true)
+        } else {
+            self.cache.get(&symbol).cloned().unwrap_or(Exp::Bool(false))
         }
-        if let Some(found) = self.cache.get(&symbol) {
-            return found.clone();
-        }
-        // 读取绑定与原定义可能相互引用；循环不构成充分证明，保留认证查询。
-        if !self.visiting.insert(symbol) {
-            return Exp::Bool(false);
-        }
-        let mut determined =
-            self.definitions.get(&symbol).cloned().map(|exp| self.exp(&exp)).unwrap_or(Exp::Bool(false));
-        for (address, commit) in self.reads.get(&symbol).cloned().unwrap_or_default() {
-            let condition = and(self.exp(&commit), and(commit.clone(), self.exp(&address)));
-            determined = Exp::Or(Box::new(determined), Box::new(condition)).eval();
-        }
-        self.visiting.remove(&symbol);
-        // 多个后继可共享同一项条件证明。给复合式命名，避免克隆已展开的整棵树。
-        let determined = match determined {
-            Exp::Bool(_) | Exp::Var(_) => determined,
-            condition => Exp::Var(self.solver.define_const(condition, SourceLoc::unknown())),
-        };
-        self.cache.insert(symbol, determined.clone());
-        determined
+    }
+
+    fn resolved(&self, exp: &Exp<Sym>) -> Exp<Sym> {
+        exp.try_fold(|node, mut args| {
+            Ok::<_, std::convert::Infallible>(match node {
+                Exp::Var(symbol) => self.known(*symbol),
+                Exp::Ite(condition, ..) => {
+                    let known = args.next().unwrap();
+                    let arms =
+                        Exp::Ite(condition.clone(), Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))
+                            .eval();
+                    and(known, arms)
+                }
+                Exp::And(a, _) => and(args.next().unwrap(), implies((**a).clone(), args.next().unwrap())),
+                Exp::Or(a, _) => and(args.next().unwrap(), implies(Exp::Not(a.clone()), args.next().unwrap())),
+                Exp::App(..)
+                | Exp::FPUnary(..)
+                | Exp::FPBinary(..)
+                | Exp::FPRoundingUnary(..)
+                | Exp::FPRoundingBinary(..)
+                | Exp::FPfma(..) => Exp::Bool(false),
+                _ => conjunction(args),
+            })
+        })
+        .unwrap()
     }
 
     fn exp(&mut self, exp: &Exp<Sym>) -> Exp<Sym> {
-        match exp {
-            Exp::Var(symbol) => self.symbol(*symbol),
-            Exp::Ite(condition, yes, no) => {
-                let arms = Exp::Ite(condition.clone(), Box::new(self.exp(yes)), Box::new(self.exp(no))).eval();
-                and(self.exp(condition), arms)
-            }
-            Exp::And(a, b) => and(self.exp(a), implies((**a).clone(), self.exp(b))),
-            Exp::Or(a, b) => and(self.exp(a), implies(Exp::Not(a.clone()), self.exp(b))),
-            _ => {
-                let mut unsupported = false;
-                exp.clone().modify(&mut |part| {
-                    // 未解释函数及浮点欠规定行为不能按普通纯函数放行。
-                    if matches!(
-                        part,
-                        Exp::App(..)
-                            | Exp::FPUnary(..)
-                            | Exp::FPBinary(..)
-                            | Exp::FPRoundingUnary(..)
-                            | Exp::FPRoundingBinary(..)
-                            | Exp::FPfma(..)
-                    ) {
-                        unsupported = true;
-                    }
-                });
-                if unsupported {
-                    return Exp::Bool(false);
-                }
-                exp.variables()
-                    .into_iter()
-                    .fold(Exp::Bool(true), |condition, symbol| and(condition, self.symbol(symbol)))
-            }
+        for symbol in exp.variables() {
+            self.symbol(symbol);
         }
+        self.resolved(exp)
     }
 
     fn value(&mut self, value: &Val<B>) -> Exp<Sym> {
@@ -322,7 +337,7 @@ impl<B: BV> SamplePath<B> {
             writes |= event.is_memory_write();
             writes && event.is_memory_read()
         });
-        if !facts.is_complete() || !functional || reads_after_writes {
+        if !facts.is_complete() || !self.inputs_bound(input) || !functional || reads_after_writes {
             return self.judge_core(solver, shared, input, records, signature, strict, consume);
         }
         if !self.accepts_encoding_input(input) {
@@ -340,7 +355,7 @@ impl<B: BV> SamplePath<B> {
                 condition = and(condition, eq);
             }
         }
-        let (valid, covered) = self.read_conditions(input);
+        let (valid, covered) = self.read_conditions(solver, input)?;
         condition = and(condition, valid);
         if strict
             && covered != Exp::Bool(true)
@@ -444,7 +459,7 @@ mod sample_fast_dependency_tests {
         };
         let mut previous = value;
         // 每层引用同一前驱两次，原始数据仍是线性 DAG；确定性证明也必须保持常量。
-        for index in 2..10 {
+        for index in 2..4098 {
             let next = Sym::from_u32(index);
             dependencies.definitions.insert(
                 next,
