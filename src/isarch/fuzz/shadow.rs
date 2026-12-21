@@ -7,7 +7,9 @@ pub use crate::isarch::isa::RegBank;
 use crate::isarch::{isa::Isa, resident::ResidentPath};
 #[cfg(test)]
 pub(super) use chain::prove_chain;
+#[cfg(test)]
 pub(super) use chain::prove_chain_with_context;
+pub(super) use chain::prove_chain_with_steps_and_context;
 pub use chain::ChainMetrics;
 use isla_lib::{
     bitvector::{b64::B64, BV},

@@ -565,7 +565,7 @@ fn classify_with<B: BV>(
         {
             let Some(isa) = isa else { return Ok(None) };
             let proved = match &mut solvers {
-                Solvers::Scan(context) => super::shadow::prove_chain_with_context(
+                Solvers::Scan(context) => super::shadow::prove_chain_with_steps_and_context(
                     input,
                     mode == Classification::ExternalCorpus,
                     paths,
@@ -577,7 +577,7 @@ fn classify_with<B: BV>(
                 )?,
                 Solvers::Single(_) => {
                     let mut ctx = ManagedContext::new(Config::for_model());
-                    super::shadow::prove_chain_with_context(
+                    super::shadow::prove_chain_with_steps_and_context(
                         input,
                         mode == Classification::ExternalCorpus,
                         paths,
@@ -589,9 +589,12 @@ fn classify_with<B: BV>(
                     )?
                 }
             };
-            let Some((row, clause_id)) = proved else { return Ok(None) };
+            let Some((row, clause_id, step_classes)) = proved else { return Ok(None) };
             let mut row = serde_json::to_value(row).unwrap();
             row["clause_id"] = json!(clause_id);
+            if !step_classes.is_empty() {
+                row["chain_step_classes"] = json!(step_classes);
+            }
             canonical_coordinates(&mut row);
             return Ok(Some(row));
         }
@@ -806,7 +809,7 @@ pub fn run<B: BV>(
     paths.sort_by(|a, b| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
     options.target_scope.validate_against_paths(&paths)?;
     if paths.is_empty() {
-        return super::campaign::finish_empty(options, &cache.summary, "no-paths", std::time::Duration::ZERO);
+        return super::campaign::finish_empty(options, &cache.summary, &paths, "no-paths", std::time::Duration::ZERO);
     }
     let startup_watchdog =
         options.time_limit_seconds.map(|secs| StartupDeadlineWatchdog::start(Duration::from_secs(secs as u64)));
@@ -817,9 +820,8 @@ pub fn run<B: BV>(
     let mut corpus = if options.corpus.is_some() {
         let mut loaded = session.corpus.clone();
         if !options.target_scope.is_empty() {
-            loaded.retain(|sample| {
-                sample.clause_id.is_empty() || options.target_scope.matches_clause(&sample.clause_id)
-            });
+            loaded
+                .retain(|sample| sample.clause_id.is_empty() || options.target_scope.matches_clause(&sample.clause_id));
             if loaded.is_empty() {
                 return Err(format!(
                     "外部 --fuzz-corpus 经 --fuzz-target-scope ({}) 过滤后为空，没有任何目标范围内的父种子",
@@ -834,7 +836,13 @@ pub fn run<B: BV>(
         }
         lazy_seed_paths = order_lazy_seed_paths_in_scope(&paths, options.class_limit, &options.target_scope);
         if lazy_seed_paths.is_empty() {
-            return super::campaign::finish_empty(options, &cache.summary, "no-corpus", std::time::Duration::ZERO);
+            return super::campaign::finish_empty(
+                options,
+                &cache.summary,
+                &paths,
+                "no-corpus",
+                std::time::Duration::ZERO,
+            );
         }
         eprintln!(
             "[FUZZ_LAZY_PRESTATE] {}",
@@ -987,7 +995,7 @@ pub fn run<B: BV>(
             }) {
                 return Err("初始 corpus 枚举未正常完成".into());
             }
-            return super::campaign::finish_empty(options, &cache.summary, "no-corpus", started.elapsed());
+            return super::campaign::finish_empty(options, &cache.summary, &paths, "no-corpus", started.elapsed());
         }
         generated_initial_corpus = Some((temporary_path, path, enumerations, stopped_by_class_limit, started));
         generated
@@ -1104,10 +1112,10 @@ pub fn run<B: BV>(
         let mut filtered_corpus = Vec::with_capacity(corpus.len());
         let mut filtered_rows = Vec::with_capacity(corpus_rows.len());
         for (sample, row) in corpus.into_iter().zip(corpus_rows.into_iter()) {
-            let in_scope = row
-                .as_ref()
-                .and_then(|r| r["clause_id"].as_str())
-                .map_or_else(|| options.target_scope.matches_clause(&sample.clause_id), |cid| options.target_scope.matches_clause(cid));
+            let in_scope = row.as_ref().and_then(|r| r["clause_id"].as_str()).map_or_else(
+                || options.target_scope.matches_clause(&sample.clause_id),
+                |cid| options.target_scope.matches_clause(cid),
+            );
             if in_scope {
                 filtered_corpus.push(sample);
                 filtered_rows.push(row);
@@ -1208,12 +1216,22 @@ pub fn run<B: BV>(
         write_json(&output.join("path-cache-timing.json"), &cache_timing);
         eprintln!("[PATH_CACHE_READY] {}", serde_json::to_string(&cache_timing).unwrap());
         cache.stages.record("campaign_start", 0.0, json!({"to_campaign_seconds":cache_timing.to_campaign_seconds}));
-        let timing = super::campaign::run(
+        let initial_chain_classes: BTreeMap<u64, Vec<super::dag_coverage::DagClassKey>> = corpus
+            .iter()
+            .zip(&corpus_rows)
+            .filter_map(|(sample, row)| {
+                let row = row.as_ref()?;
+                let parsed = super::dag_coverage::parse_chain_step_classes(row);
+                (!parsed.is_empty()).then_some((sample.sample_id, parsed))
+            })
+            .collect();
+        let timing = super::campaign::run_with_chain_classes(
             options,
             session.campaign_history(),
             &corpus,
             &source_corpus,
             &directory,
+            &initial_chain_classes,
             &paths,
             &facts,
             shared,
@@ -1228,16 +1246,19 @@ pub fn run<B: BV>(
             &output.join("timing.json"),
             &json!({"threads":threads,"exploration_seconds":exploration_seconds,
             "index_seconds":index_seconds,"reconfirm_seconds":reconfirm_seconds,
-            "lazy_prestate":timing["lazy_prestate"],"auto_balance":timing["auto_balance"],"campaign":timing}),
+            "lazy_prestate":timing["lazy_prestate"],"auto_balance":timing["auto_balance"],
+            "dag_coverage":timing["dag_coverage"],"campaign":timing}),
         );
         cache.stages.record(
             "campaign_end",
             timing["campaign_seconds"].as_f64().unwrap(),
-            json!({"mutants":timing["mutants"],"corpus":corpus.len(),"corpus_added":timing["corpus_added"]}),
+            json!({"mutants":timing["mutants"],"corpus":corpus.len(),"corpus_added":timing["corpus_added"],
+                "dag_coverage":timing["dag_coverage"]}),
         );
         eprintln!(
             "[FUZZ_COMPLETE] {}",
-            json!({"corpus":corpus.len(),"corpus_added":timing["corpus_added"],"mutants":timing["mutants"]})
+            json!({"corpus":corpus.len(),"corpus_added":timing["corpus_added"],"mutants":timing["mutants"],
+                "dag_coverage":timing["dag_coverage"]})
         );
         return Ok(());
     }
@@ -1300,23 +1321,30 @@ pub fn run<B: BV>(
         write_json(&output.join("input-audit.json"), &audit);
         let mut judged = classify(&mut executor, &samples, options.certify_all, MODEL_BATCH_SIZE);
         let judge_seconds = started.elapsed().as_secs_f64();
+        let mut dag_coverage =
+            super::dag_coverage::DagCoverageTracker::from_resident_paths(&paths).expect("常驻路径 DAG 守卫结构非法");
         for row in judged.iter_mut().flatten() {
             let identity = directory.identity(&options.scenario, row);
             row["sample"]["class_id"] = json!(directory.classes.get(&identity).map(|(class_id, _)| class_id));
+            let chain_steps = super::dag_coverage::parse_chain_step_classes(row);
+            let payload_classes = super::dag_coverage::collect_payload_classes(Some(&identity), &chain_steps);
+            dag_coverage.record_testcase(&payload_classes);
         }
+        let dag_coverage_json = dag_coverage.to_json();
+        write_json(&output.join("dag-coverage.json"), &dag_coverage_json);
         super::report::write(options, effective_isa, &directory, &samples, &records, &judged);
         write_json(
             &output.join("timing.json"),
-            &json!({"threads":threads,"exploration_seconds":exploration_seconds,"index_seconds":index_seconds,"restore_seconds":restore_seconds,"reconfirm_seconds":reconfirm_seconds,"judge_seconds":judge_seconds,"loop_seconds":started.elapsed().as_secs_f64()}),
+            &json!({"threads":threads,"exploration_seconds":exploration_seconds,"index_seconds":index_seconds,"restore_seconds":restore_seconds,"reconfirm_seconds":reconfirm_seconds,"judge_seconds":judge_seconds,"loop_seconds":started.elapsed().as_secs_f64(),"dag_coverage":dag_coverage_json}),
         );
         cache.stages.record(
             "campaign_end",
             started.elapsed().as_secs_f64(),
-            json!({"mutants":samples.len(),"corpus":corpus.len()}),
+            json!({"mutants":samples.len(),"corpus":corpus.len(),"dag_coverage":dag_coverage_json}),
         );
         eprintln!(
             "[FUZZ_COMPLETE] {}",
-            json!({"corpus":corpus.len(),"mutants":samples.len(),"judge_seconds":judge_seconds})
+            json!({"corpus":corpus.len(),"mutants":samples.len(),"judge_seconds":judge_seconds,"dag_coverage":dag_coverage_json})
         );
     });
     Ok(())

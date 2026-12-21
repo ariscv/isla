@@ -4,6 +4,7 @@ mod campaign;
 mod classifier;
 mod corpus;
 mod dag;
+pub mod dag_coverage;
 mod data_diversity;
 mod difftest;
 #[cfg(feature = "fuzz-divefuzz")]
@@ -127,6 +128,7 @@ pub mod testcase;
 mod traits;
 
 pub use corpus::ClassIdentity;
+pub use dag_coverage::{DagClassKey, DagCoverageReport, DagCoverageTracker, DagGuardNode, DagPathSpec, GuardArm};
 pub use difftest::Selection;
 #[cfg(feature = "fuzz-divefuzz")]
 pub use divefuzz::DiveFuzzMode;
