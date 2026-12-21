@@ -15,7 +15,7 @@ use isla_lib::{
 };
 use serde_json::json;
 
-use super::super::classifier::{classify_step, installed_input, Classification, Solvers};
+use super::super::classifier::{classify_step, installation_matches, installed_input, Classification, Solvers};
 use super::super::{
     backward::{BackwardChainOutcome, ChainProof, SlotOutcome},
     classifier::ResidentView,
@@ -1027,11 +1027,7 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
     let mut final_sample = state.finalize(&base, pc_name, next_name);
     final_sample.shadow = input.shadow.clone();
     // 空初值字节按最终写入值取反。后缀平移可能使认证时排除的竞争路径重新可达。
-    let actual = installed_input(&final_sample, Some(isa));
-    let cells = |cell: &MemoryCell| (cell.address, cell.bytes, cell.value);
-    if !actual.pre_memory.iter().map(cells).eq(installed.pre_memory.iter().map(cells))
-        || actual.pre_tags != installed.pre_tags
-    {
+    if !installation_matches(&installed, &final_sample, Some(isa)) {
         return Ok(Unknown(UnknownReason::StateConflict));
     }
     if external_corpus {

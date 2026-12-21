@@ -774,11 +774,46 @@ fn classify_paths<B: BV>(
         super::corpus::validate_sample_prelude(input, isa, true)
             .map_err(|error| ExecError::Type(error, SourceLoc::unknown()))?;
     }
-    let expanded = installed_input(input, isa);
-    Ok(match classify_step(&expanded, mode, view, solvers, shared, target, isa, None)? {
-        CertifyOutcome::Accepted((_, row)) => {
+    let mut expanded = installed_input(input, isa);
+    let mut classify = |entry: &Sample| {
+        let borrowed = match &mut solvers {
+            Solvers::Scan(context) => Solvers::Scan(context),
+            Solvers::Single(solver) => Solvers::Single(solver),
+        };
+        classify_step(entry, mode, view, borrowed, shared, target, isa, None)
+    };
+    let mut outcome = classify(&expanded)?;
+    // 生成父样本时可以只给寄存器。若首次发现纯写足迹，用它建立安装入口，再独立扫描完整路径池。
+    // 已声明的内存（包括显式空初值）绝不能用此次见证改写。
+    if let CertifyOutcome::Accepted((_, candidate)) = &outcome {
+        if mode != Classification::ExternalCorpus
+            && input.pre_memory.is_empty()
+            && input.post_memory.is_empty()
+            && input.checks.written_memory.is_empty()
+            && !candidate.sample.pre_memory.is_empty()
+            && candidate.sample.pre_memory.iter().all(|cell| cell.value.is_none())
+        {
+            expanded.pre_memory = installed_input(&candidate.sample, isa).pre_memory;
+            outcome = classify(&expanded)?;
+        }
+    }
+    Ok(match outcome {
+        CertifyOutcome::Accepted((_, mut row)) => {
             if isa.is_some_and(|isa| !isa.layout_allowed(&row.sample)) {
                 return Ok(CertifyOutcome::Rejected(JudgeReject::UninstallableLayout));
+            }
+            // 首次访问为写时具体化只记录空初值。保留输入明确给出的字节，空初值仍按最终写入值安装。
+            if row.sample.pre_memory.iter().any(|cell| cell.value.is_none()) {
+                let explicit: BTreeMap<_, _> =
+                    input.pre_memory.iter().filter_map(|cell| cell.value.map(|byte| (cell.address, byte))).collect();
+                for cell in &mut row.sample.pre_memory {
+                    if cell.value.is_none() {
+                        cell.value = explicit.get(&cell.address).copied();
+                    }
+                }
+            }
+            if !installation_matches(&expanded, &row.sample, isa) {
+                return Ok(CertifyOutcome::Unknown(UnknownReason::StateConflict));
             }
             let clause = row.sample.clause_id.clone();
             CertifyOutcome::Accepted((row, clause, vec![]))
@@ -798,6 +833,13 @@ pub(super) fn installed_input(input: &Sample, isa: Option<&dyn Isa>) -> Sample {
             .collect();
     }
     expanded
+}
+
+pub(super) fn installation_matches(installed: &Sample, sample: &Sample, isa: Option<&dyn Isa>) -> bool {
+    let actual = installed_input(sample, isa);
+    let cells = |cell: &MemoryCell| (cell.address, cell.bytes, cell.value);
+    actual.pre_memory.iter().map(cells).eq(installed.pre_memory.iter().map(cells))
+        && actual.pre_tags == installed.pre_tags
 }
 
 /// 入口绑定与后缀重验共用完整路径池。先检查子句覆盖，再逐路径核对位置和输入。
@@ -2146,6 +2188,21 @@ fn classify_input_prunes_incompatible_sibling_paths_without_opening_solver() {
     ]);
 
     let mut managed = ManagedContext::new(Config::for_model());
+    // 通用夹具还带有 8 个字节，纯寄存器路径重新具体化后会丢失这段安装入口。
+    let clauses = live_clauses(&paths, &shared, &target);
+    assert!(matches!(
+        classify_paths(
+            &input,
+            Classification::Certified,
+            ResidentView { paths: &paths, facts: &facts, clauses: &clauses },
+            Solvers::Scan(&mut managed),
+            &shared,
+            &target,
+            None,
+        ),
+        Ok(CertifyOutcome::Unknown(UnknownReason::StateConflict))
+    ));
+    input.pre_memory.clear();
     TEST_SCAN.set((0, 0, 0));
     let row = classify_input(&input, Classification::Certified, &paths, &mut managed, &facts, &shared, &target, None)
         .unwrap()

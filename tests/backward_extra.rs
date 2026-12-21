@@ -317,3 +317,43 @@ fn 前插时未提交的下一地址写保留顺序入口() {
     assert_eq!(proof.steps[0].post_registers["nextPC"], bits(PC + 4));
     assert!(proof.steps[0].checks.preserved_registers.contains("nextPC"));
 }
+
+#[test]
+fn 单指令重新具体化改变反码时不得签发旧入口认证() {
+    use isla_lib::smt::smtlib::{bits64, Exp};
+    let mut dag = Dag::new();
+    dag.add(vec![dag.path("P", 101, P, |s, p| write(s, p, A, 1, 0x11, None))]);
+    dag.add(vec![dag.path("other", 301, P, |s, p| {
+        let byte = read(s, p, bv(A), 1, None);
+        s.assert_eq(Exp::Var(byte), bits64(0xee, 8));
+    })]);
+    let mut input = sample("P", 101, P);
+    input.pre_memory = cells(A, &[None]);
+    input.post_memory = cells(A, &[Some(0)]);
+    input.checks.written_memory.insert(A);
+    for mode in [Classification::Certified, Classification::Fast, Classification::ExternalCorpus] {
+        assert!(matches!(dag.query().certify(&input, mode), Ok(CertifyOutcome::Unknown(UnknownReason::StateConflict))));
+    }
+    input.post_memory = cells(A, &[Some(0x11)]);
+    assert!(matches!(
+        dag.query().certify(&input, Classification::Certified),
+        Ok(CertifyOutcome::Rejected(JudgeReject::AmbiguousCrossPath))
+    ));
+}
+
+#[test]
+fn 单指令保留显式写前字节并复核安装标签() {
+    let mut dag = Dag::new();
+    dag.add(vec![dag.path("P", 101, P, |s, p| write(s, p, A, 1, 0x11, None))]);
+    let mut input = sample("P", 101, P);
+    input.pre_memory = cells(A, &[Some(0x42)]);
+    let Ok(CertifyOutcome::Accepted(row)) = dag.query().certify(&input, Classification::Certified) else {
+        panic!("应按显式初值安装")
+    };
+    assert_eq!(memory(&row.sample.pre_memory), [(A, 1, Some(0x42))]);
+    input.pre_tags.insert(A, false);
+    assert!(matches!(
+        dag.query().certify(&input, Classification::Certified),
+        Ok(CertifyOutcome::Unknown(UnknownReason::StateConflict))
+    ));
+}
