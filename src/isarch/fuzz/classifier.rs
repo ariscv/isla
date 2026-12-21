@@ -528,7 +528,7 @@ fn mixed_bits_may_match<B: BV>(segments: &[BitsSegment<B>], bits: &str) -> bool 
 }
 
 /// 纯内存静态前态兼容检查：仅在数学上必然 UNSAT 时返回 `false`，任何符号项或无法静态判定的结构一律返回 `true`。
-fn val_may_match<B: BV>(reg_val: &Val<B>, input_val: &Value, shared: &SharedState<B>) -> bool {
+pub(super) fn val_may_match<B: BV>(reg_val: &Val<B>, input_val: &Value, shared: &SharedState<B>) -> bool {
     match reg_val {
         Val::Poison => false,
         Val::Guarded(_, values) => {

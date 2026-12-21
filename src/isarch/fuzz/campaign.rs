@@ -3239,6 +3239,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                             directory,
                                             &options.scenario,
                                             &mut context,
+                                            None,
                                         )
                                     });
                                     match outcome {
