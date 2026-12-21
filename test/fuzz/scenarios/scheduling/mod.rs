@@ -199,8 +199,20 @@ pub fn test_real_campaign_antistarvation_and_probe_lifecycle() {
             format!("events(ledger_pos,sample_id)={init_lui_events:?}"),
         );
 
-        // 4. 按 corpus-added.jsonl 准入 sample_id 与冷类第 2 次派发 sample_id 证明窗口分离（活跃类 > 32），
+        // 4. 排除未形成完成记录的丢弃派发（确保第 2 次完成记录即对应调度器第 2 次探底派发），
+        //    按 corpus-added.jsonl 准入 sample_id 与冷类第 2 次派发 sample_id 证明窗口分离（活跃类 > 32），
         //    并独立验证“两个冷类均完成第 2 次探底之后”的非空后缀区间长期预算向热类集中（>= 80% 且 >= 4x）。
+        let near_dispatches = artifacts.feedback_summary["path_jump"]["near_jump_dispatches"]
+            .as_u64()
+            .expect("path_jump.near_jump_dispatches 必须存在");
+        let far_dispatches = artifacts.feedback_summary["path_jump"]["far_jump_dispatches"]
+            .as_u64()
+            .expect("path_jump.far_jump_dispatches 必须存在");
+        result.assert_eq(
+            "partA::no_dropped_dispatches_before_ledger",
+            &(near_dispatches + far_dispatches, artifacts.ledger.len() as u64),
+            &(180u64, 180u64),
+        );
         if init_add_events.len() >= 2 && init_lui_events.len() >= 2 {
             let (add_pos2, add_sid2) = init_add_events[1];
             let (lui_pos2, lui_sid2) = init_lui_events[1];
