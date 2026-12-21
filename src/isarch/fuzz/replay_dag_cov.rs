@@ -215,7 +215,7 @@ pub fn parse_spike_commit_line(line: &str) -> Option<SpikeCommitLine> {
                 if let Some(val_tok) = rest.get(i + 2) {
                     if let Some(hex) = val_tok.strip_prefix("0x").or_else(|| val_tok.strip_prefix("0X")) {
                         if let Some(val) = parse_hex_u64(val_tok) {
-                            let byte_len = (hex.len() / 2).clamp(1, 8);
+                            let byte_len = hex.len().div_ceil(2).clamp(1, 8);
                             commits.push(SpikeCommit::MemWrite(addr, val, byte_len));
                             i += 3;
                             continue;
@@ -6640,6 +6640,10 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         let plus_line = parse_spike_commit_line("core   0: 3 0x0000000080000000 (0x00000023) mem 0x1000 0x+1").unwrap();
         assert_eq!(plus_line.unparsed_commits, 1);
         assert!(plus_line.commits.is_empty());
+
+        let odd_line = parse_spike_commit_line("core   0: 3 0x0000000080000000 (0x00000023) mem 0x1000 0x123").unwrap();
+        assert_eq!(odd_line.unparsed_commits, 0);
+        assert_eq!(odd_line.commits, vec![SpikeCommit::MemWrite(0x1000, 0x123, 2)]);
 
         let mut s_enc64 = Solver::<B64>::new(&context);
         let enc64 = s_enc64.declare_const(Ty::BitVec(64), loc);
