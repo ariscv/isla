@@ -1,7 +1,7 @@
 use super::fixture::*;
 use isla::isarch::{
-    fuzz::backward::{BackwardChainOutcome::*, Position},
-    resident::ResidentPath,
+    fuzz::backward::BackwardChainOutcome::*,
+    resident::{PathPositionSemantics as Position, ResidentPath},
 };
 use isla_lib::{
     bitvector::b64::B64,
@@ -26,7 +26,7 @@ fn with_legacy_first(second: bool) -> (Dag, Sample) {
         paths.push(dag.producer(102, 0x4000));
     }
     dag.add(paths);
-    dag.clauses[0].paths[0].position = Position::Fixed { pc: PC + 4 };
+    dag.caches[0].paths[0].coverage.position = Position::Fixed { pc: PC + 4 };
     let q = dag.anchor();
     (dag, q)
 }
@@ -49,7 +49,7 @@ fn r08_首条不相容且仍有未搜候选() {
 fn r13_唯一可满足候选的数据槽与扩展后载荷冲突() {
     let mut dag = Dag::new();
     // P 单独安装时数据槽在代码之后。加入 Q、R 后，R 占用了该槽的低四字节。
-    dag.layout.reserved[0] = PC + 0x100;
+    dag.isa.platform.harness.reserved[0] = PC + 0x100;
     dag.add(vec![dag.path("P", 101, P, |solver, path| write(solver, path, PC + 15, 1, 0x11, None))]);
     dag.add(vec![dag.path("Q", 201, Q, |_, _| {})]);
     dag.add(vec![dag.path("R", 301, R, |_, _| {})]);
@@ -114,4 +114,28 @@ fn 预算恰好覆盖全部不相容候选时才可证明不可满足() {
     let q = dag.anchor();
     dag.add(vec![dag.producer(101, 0x10)]);
     assert!(matches!(dag.query().prepend("P", &q, Some(1)), ProvenUnsat));
+}
+
+#[test]
+fn 先未决后可满足时接纳第二条() {
+    let (dag, q) = with_legacy_first(true);
+    let proof = sat(dag.query().prepend("P", &q, None));
+    assert_eq!(proof.judged.path_signature, 102);
+}
+
+#[test]
+fn 先未决其余路径均不可满足时保留未决() {
+    let mut dag = Dag::new();
+    dag.add(vec![fixed_producer(&dag), dag.producer(102, 0x10), dag.producer(103, 0x20)]);
+    dag.caches[0].paths[0].coverage.position = Position::Fixed { pc: PC + 4 };
+    let q = dag.anchor();
+    assert!(matches!(dag.query().prepend("P", &q, None), Unknown(UnknownReason::Relocation)));
+}
+
+#[test]
+fn 搜索完整且所有候选不可满足() {
+    let mut dag = Dag::new();
+    dag.add(vec![dag.producer(101, 0x10), dag.producer(102, 0x20)]);
+    let q = dag.anchor();
+    assert!(matches!(dag.query().prepend("P", &q, None), ProvenUnsat));
 }

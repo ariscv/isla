@@ -1,8 +1,10 @@
+#[path = "platform.rs"]
+mod platform;
 use isla::isarch::{
-    fuzz::{backward::*, DagClassKey},
-    isa::riscv::Riscv64Isa,
-    path_cache::{ManifestMemoryLayout, ManifestMemoryRegion},
-    resident::{ClauseCoverage, ResidentPath},
+    fuzz::{backward::*, ClassIdentity, Directory},
+    path_cache::ResidentCache,
+    resident::{ClauseCoverage, ClausePositionCoverage, PathPositionSemantics, ResidentPath},
+    target::RV64,
 };
 use isla_lib::{
     bitvector::{b64::B64, BV},
@@ -48,10 +50,10 @@ pub fn memory(cells: &[MemoryCell]) -> Vec<(u64, u32, Option<u8>)> {
 pub struct Dag {
     pub shared: SharedState<'static, B64>,
     pub context: Context,
-    pub isa: Riscv64Isa,
-    pub layout: InstallationLayout,
-    pub clauses: Vec<ClauseDag<B64>>,
-    pub classes: BTreeMap<DagClassKey, usize>,
+    pub isa: platform::TestIsa,
+    pub target: RV64<B64>,
+    pub caches: Vec<ResidentCache<B64>>,
+    pub directory: Directory,
     pub success: Name,
     pub exception: Name,
 }
@@ -66,44 +68,32 @@ impl Dag {
         for name in ["PC", "nextPC", "x1", "x5", "x6", "x7"] {
             intern(name);
         }
-        let region = |base, executable| ManifestMemoryRegion {
-            source: "fixture".into(),
-            name: "ram".into(),
-            kind: "ram".into(),
-            base,
-            size: 0x1000,
-            symbolic_size_bounds: None,
-            readable: true,
-            writable: true,
-            cacheable: true,
-            executable,
-            forbidden: false,
-        };
         Self {
             shared: SharedState::empty(symbols),
             context: Context::new(Config::for_model()),
-            isa: Riscv64Isa::new(),
+            isa: platform::TestIsa::new(),
+            target: RV64::default(),
             success,
             exception,
-            layout: InstallationLayout {
-                memory: ManifestMemoryLayout { regions: vec![region(PC, true), region(A, false)] },
-                reserved: [PC, PC + 0x800],
-                install_tags: true,
-                observe_tags: true,
-            },
-            clauses: vec![],
-            classes: BTreeMap::new(),
+            caches: vec![],
+            directory: Directory { classes: BTreeMap::new(), entries: BTreeMap::new() },
         }
     }
 
     pub fn query(&self) -> ChainQuery<'_, 'static, B64> {
-        ChainQuery {
-            clauses: &self.clauses,
-            shared: &self.shared,
-            isa: &self.isa,
-            layout: &self.layout,
-            classes: &self.classes,
-        }
+        let merged = ResidentCache::merge(self.caches.clone());
+        ChainQuery::new(merged, &self.shared, &self.target, &self.isa, &self.directory, "test")
+    }
+
+    pub fn register(&mut self, clause: &str, signature: u64, guard: &str, id: usize) {
+        let key = ClassIdentity {
+            scenario_config_id: "test".into(),
+            clause_id: clause.into(),
+            path_signature: signature,
+            guard_vector: guard.into(),
+        };
+        self.directory.entries.insert(signature, key.clone());
+        self.directory.classes.insert(key, (id, signature));
     }
 
     pub fn path(
@@ -146,7 +136,8 @@ impl Dag {
 
     pub fn add(&mut self, mut paths: Vec<ResidentPath<B64>>) {
         let clause = paths[0].clause_id.clone();
-        let coverage = ClauseCoverage::complete(paths.len());
+        let mut coverage = ClauseCoverage::complete(paths.len());
+        coverage.position = PathPositionSemantics::Independent;
         let entry = paths[0]
             .path
             .pre
@@ -158,16 +149,14 @@ impl Dag {
             assert_eq!(path.clause_id, clause);
             path.coverage = coverage;
         }
-        self.clauses.push(ClauseDag {
-            clause_id: clause,
-            coverage,
-            entry,
-            position: Position::Independent,
-            paths: paths
-                .into_iter()
-                .map(|path| CachedPath { path, position: Position::Independent, facts: None })
-                .collect(),
-        });
+        let facts = paths
+            .iter()
+            .map(|p| {
+                let mut solver = Solver::from_checkpoint(&self.context, p.checkpoint.clone());
+                isla_lib::executor::samples::fast::FastFacts::analyze(&p.path, &mut solver, &p.records).unwrap().into()
+            })
+            .collect();
+        self.caches.push(ResidentCache::from_clause(clause, ClausePositionCoverage { coverage, entry }, paths, facts));
     }
 
     pub fn anchor(&mut self) -> Sample {
@@ -193,6 +182,9 @@ impl Dag {
 }
 
 pub fn sample(clause: &str, signature: u64, word: u32) -> Sample {
+    let mut symbols = Symtab::new();
+    let success = symbols.intern("zRetire_Success");
+    let ret_val = Val::<B64>::Ctor(success, Box::new(Val::Unit)).to_string(&SharedState::empty(symbols));
     let post_registers = BTreeMap::from([("PC".into(), bits(PC)), ("nextPC".into(), bits(PC + 4))]);
     let mut pre_registers = post_registers.clone();
     pre_registers.insert("$encoding".into(), json!({"bits":format!("{word:032b}")}));
@@ -214,7 +206,7 @@ pub fn sample(clause: &str, signature: u64, word: u32) -> Sample {
         pre_tags: BTreeMap::new(),
         post_tags: BTreeMap::new(),
         result: json!({"ctor":"Retire_Success","value":{"unit":true}}),
-        ret_val: "Retire_Success(())".into(),
+        ret_val,
         shadow: None,
     }
 }
@@ -279,4 +271,19 @@ pub fn read(
 pub fn sat(result: BackwardChainOutcome<ChainProof>) -> ChainProof {
     let BackwardChainOutcome::Sat(proof) = result else { panic!("倒接应返回 Sat") };
     proof
+}
+
+pub fn chain(id: u64) -> Sample {
+    let mut input = sample("P", 101, P);
+    input.sample_id = id;
+    input.shadow = Some(isla_lib::executor::samples::ShadowSpec {
+        topology: "chained_sequence".into(),
+        chained_suffix: vec![Q.to_le_bytes().to_vec()],
+        ..Default::default()
+    });
+    // 现有链式重放从主指令前态推进，后态保留主编码。
+    input.post_registers.insert("$encoding".into(), input.pre_registers["$encoding"].clone());
+    input.post_registers.insert("PC".into(), bits(PC + 4));
+    input.post_registers.insert("nextPC".into(), bits(PC + 8));
+    input
 }

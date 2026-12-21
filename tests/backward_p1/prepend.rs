@@ -1,5 +1,5 @@
 use super::fixture::*;
-use isla::isarch::fuzz::{backward::BackwardChainOutcome, DagClassKey};
+use isla::isarch::fuzz::{backward::BackwardChainOutcome, Classification, DagClassKey};
 use isla_lib::{
     executor::{
         samples::{ShadowSpec, Terminal},
@@ -155,7 +155,7 @@ fn a06_前插重组主指令身份后缀守卫类和累计后态() {
         path.checkpoint = checkpoint(&mut solver);
         drop(solver);
         dag.add(vec![path]);
-        dag.classes.insert(DagClassKey::new(clause, sig, if guard { "1" } else { "0" }), id);
+        dag.register(clause, sig, if guard { "1" } else { "0" }, id);
     }
     let mut qr = sample("Q", 201, Q);
     qr.mode = "merge".into();
@@ -174,11 +174,29 @@ fn a06_前插重组主指令身份后缀守卫类和累计后态() {
     qr.post_memory = cells(A + 1, &[Some(0x22), Some(0x33)]);
     qr.checks.written_registers = BTreeSet::from(["x6".into(), "x7".into()]);
     qr.checks.written_memory = BTreeSet::from([A + 1, A + 2]);
-    let proof = sat(dag.query().prepend("P", &qr, None));
+    let mut query = dag.query();
+    assert!(query.catalog.signature_for("P", 101).is_some());
+    let proof = sat(query.prepend("P", &qr, None));
+    let (identity, entry) = query.corpus_entry(&proof.judged, &proof.chain_step_classes);
+    assert_eq!(identity, dag.directory.entries[&101]);
+    assert_eq!(entry.sample.pre_registers["$encoding"], json!({"bits": format!("{P:032b}")}));
+    assert_eq!(
+        (entry.sample.clause_id.as_str(), entry.sample.path_signature, entry.sample.class_id),
+        ("P", 101, Some(7))
+    );
+    let spec = entry.sample.shadow.as_ref().unwrap();
+    assert!(spec.chain_is_certified());
+    assert_eq!(spec.chained_suffix, [Q.to_le_bytes(), R.to_le_bytes()]);
+    assert_eq!(entry.chain_step_classes, [DagClassKey::new("Q", 201, "0"), DagClassKey::new("R", 301, "1")]);
+    assert_eq!(
+        entry.payload_classes(&identity),
+        [DagClassKey::new("P", 101, "1"), DagClassKey::new("Q", 201, "0"), DagClassKey::new("R", 301, "1")]
+    );
     assert_eq!(proof.judged.path_signature, 101);
     assert_eq!(proof.judged.guard_vector, "1");
     let chain = proof.judged.sample;
     assert_eq!((chain.clause_id.as_str(), chain.path_signature, chain.class_id), ("P", 101, Some(7)));
+    assert_eq!(chain.pre_registers["$encoding"], json!({"bits":format!("{P:032b}")}));
     assert_eq!(chain.shadow.unwrap().chained_suffix, [Q.to_le_bytes(), R.to_le_bytes()]);
     assert_eq!(proof.chain_step_classes, [DagClassKey::new("Q", 201, "0"), DagClassKey::new("R", 301, "1")]);
     assert_eq!(
@@ -209,4 +227,55 @@ fn a06_整链已有六条时拒绝前插() {
     q.post_registers.insert("PC".into(), bits(PC + 20));
     q.post_registers.insert("nextPC".into(), bits(PC + 24));
     assert!(matches!(dag.query().prepend("P", &q, None), BackwardChainOutcome::ProvenUnsat));
+}
+
+#[test]
+fn a06_已有五条可前插至六条() {
+    let mut dag = Dag::new();
+    let mut q = dag.anchor();
+    dag.add(vec![dag.producer(101, 0x4000)]);
+    q.shadow = Some(ShadowSpec {
+        topology: "chained_sequence".into(),
+        chained_suffix: vec![Q.to_le_bytes().to_vec(); 4],
+        ..Default::default()
+    });
+    q.post_registers.insert("PC".into(), bits(PC + 16));
+    q.post_registers.insert("nextPC".into(), bits(PC + 20));
+    let proof = sat(dag.query().prepend("P", &q, None));
+    assert_eq!(proof.steps.len(), 6);
+    assert_eq!(proof.judged.sample.shadow.unwrap().chained_suffix, vec![Q.to_le_bytes(); 5]);
+    assert_eq!(proof.judged.sample.post_registers["nextPC"], bits(PC + 24));
+}
+
+#[test]
+fn a06_含前导序列的锚点不属于合法倒接域() {
+    let mut dag = Dag::new();
+    let mut q = dag.anchor();
+    dag.add(vec![dag.producer(101, 0x4000)]);
+    q.shadow = Some(ShadowSpec { prelude: vec![0x0ff0000fu32.to_le_bytes().to_vec()], ..Default::default() });
+    assert!(matches!(dag.query().prepend("P", &q, None), BackwardChainOutcome::ProvenUnsat));
+}
+
+#[test]
+fn a06_生产分类和语料目录消费已认证的双步载荷() {
+    let mut dag = Dag::new();
+    dag.add(vec![dag.path("P", 101, P, |_, _| {})]);
+    dag.add(vec![dag.path("Q", 201, Q, |_, _| {})]);
+    dag.register("P", 101, "", 7);
+    dag.register("Q", 201, "", 9);
+    let mut query = dag.query();
+    let input = chain(8);
+    let isla_lib::executor::samples::CertifyOutcome::Accepted((row, steps)) =
+        query.certify_with_steps(&input, Classification::Certified).unwrap()
+    else {
+        panic!("合法链必须可重验")
+    };
+    let (identity, entry) = query.corpus_entry(&row, &steps);
+    assert_eq!(identity, dag.directory.entries[&101]);
+    assert_eq!(entry.sample.class_id, Some(7));
+    assert_eq!(entry.sample.pre_registers["$encoding"], json!({"bits":format!("{P:032b}")}));
+    let spec = entry.sample.shadow.unwrap();
+    assert!(spec.chain_is_certified());
+    assert_eq!(spec.chained_suffix, [Q.to_le_bytes()]);
+    assert_eq!(entry.chain_step_classes, [DagClassKey::new("Q", 201, "")]);
 }
