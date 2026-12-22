@@ -2476,6 +2476,57 @@ fn region_prefix_proves_group_dead_under_buffered_assertion_and_active_guard() {
 
 #[cfg(has_bitwuzla)]
 #[test]
+fn bitwuzla_small_target_waits_for_large_prefix_admission() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::bitwuzla_small_target_waits_for_large_prefix_admission"))
+    {
+        return;
+    }
+    configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+    let gate = &query::HEAVY_QUERIES;
+    let mut held: Vec<_> = (0..8).map(|_| gate.acquire().unwrap()).collect();
+    let (waiting, observed) = std::sync::mpsc::channel();
+    let (done, completed) = std::sync::mpsc::channel();
+    let limit = Duration::from_secs(10);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let ctx = Context::new(Config::new());
+            let mut solver = Solver::<B64>::new(&ctx);
+            let info = SourceLoc::unknown();
+            let prefix = flat_query_prefix(&mut solver, info);
+            assert_eq!(unsafe { solver.profile_ast_nodes(solver.native_assertion_asts().collect()) }, (2114, false));
+            let input = solver.declare_bitvector(16, info);
+            let target = entry_eq(Var(input), Var(prefix));
+            solver.with_deferred_region_queries(|solver| {
+                let tx = solver.start_transaction();
+                let before = bitwuzla::TEST_SESSIONS.get();
+                query::TEST_ADMISSION_WAITING.set(Some(waiting));
+                assert_eq!(solver.check_region_prefix_candidate(&target, info), Sat);
+                assert_eq!(bitwuzla::TEST_SESSIONS.get() - before, 1);
+                assert_eq!(Model::new(solver).get_var(input).unwrap().unwrap_exp(), smtlib::bits64(513, 16));
+                solver.rollback_transaction(tx);
+
+                // 大目标同时满足独立求解器和整式搜索的条件，仍只需一份许可。
+                let large = entry_eq(entry_xor(solver, info), smtlib::bits64(37, 8));
+                let tx = solver.start_transaction();
+                assert_eq!(solver.check_region_prefix_candidate(&large, info), Sat);
+                assert_eq!(bitwuzla::TEST_SESSIONS.get() - before, 2);
+                solver.rollback_transaction(tx);
+            });
+            done.send(()).unwrap();
+        });
+        // 等待通知来自准入锁内。只归还一份，重复申请也不能通过。
+        let blocked = observed.recv_timeout(limit);
+        drop(held.pop().unwrap());
+        let finished = completed.recv_timeout(limit);
+        drop(held);
+        assert_eq!(blocked, Ok(()));
+        assert_eq!(finished, Ok(()));
+    });
+    assert_eq!(gate.active(), 0);
+}
+
+#[cfg(has_bitwuzla)]
+#[test]
 fn bitwuzla_checks_complete_region_prefix_and_retracts_the_active_guard() {
     if !query::tests::backend_child(
         "smt::query_tests::bitwuzla_checks_complete_region_prefix_and_retracts_the_active_guard",

@@ -1034,6 +1034,12 @@ pub(super) enum FlatQueryMode {
     AllowSlices,
 }
 
+pub(super) struct FlatQueryPlan<'ctx> {
+    complete: Vec<Z3_ast>,
+    fragment: SatLoweringFragment<'ctx>,
+    mode: FlatQueryMode,
+}
+
 pub(super) struct ObligationGroupSelection<'ctx> {
     pub(super) assumptions: Vec<Ast<'ctx>>,
     pub(super) selectors: Vec<Ast<'ctx>>,
@@ -1458,7 +1464,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         Ok(Some(query))
     }
 
-    /// 为大前缀首查准备无作用域求解器。加强式须核验原式见证，放宽式只交付不可满足结论。
     pub(super) fn flat_query(
         &mut self,
         assumptions: &[Z3_ast],
@@ -1468,11 +1473,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         info: SourceLoc,
         mode: FlatQueryMode,
     ) -> Result<Option<FlatQuery<'ctx>>, SmtError> {
-        const MIN_DISJUNCTS: usize = 8;
-        const SLICE_ATTEMPTS: usize = 4;
-        const SLICE_TIMEOUT_MS: u32 = 250;
-        const SLICE_TOTAL_BUDGET: Duration = Duration::from_millis(500);
+        let Some(plan) = self.prepare_flat_query(assumptions, derived, mode)? else {
+            return Ok(None);
+        };
+        self.run_flat_query(assumptions, path_len, original_target, info, plan)
+    }
 
+    /// 只判断完整 DAG 的规模和可降低性，前缀组取得许可后才能开始搜索。
+    pub(super) fn prepare_flat_query(
+        &self,
+        assumptions: &[Z3_ast],
+        derived: &[Ast<'ctx>],
+        mode: FlatQueryMode,
+    ) -> Result<Option<FlatQueryPlan<'ctx>>, SmtError> {
         let config = SMT_CONFIG.get().unwrap();
         if config.tactic != Tactic::Default
             || self.incremental_checks
@@ -1484,8 +1497,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         z3_timeout::check_query()?;
         let (mut complete, _) = self.region_query_complete(assumptions, None);
         complete.extend(derived.iter().map(|ast| ast.z3_ast));
-        let ctx = self.ctx.z3_ctx;
-        let Some(mut fragment) = (unsafe { sat_lowering_fragment(self.ctx, &complete, true) })? else {
+        let Some(fragment) = (unsafe { sat_lowering_fragment(self.ctx, &complete, true) })? else {
             return Ok(None);
         };
         if fragment.nodes < MIN_DAG_NODES {
@@ -1498,6 +1510,26 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return Ok(None);
             }
         }
+        Ok(Some(FlatQueryPlan { complete, fragment, mode }))
+    }
+
+    /// 为大前缀首查准备无作用域求解器。加强式须核验原式见证，放宽式只交付不可满足结论。
+    pub(super) fn run_flat_query(
+        &mut self,
+        assumptions: &[Z3_ast],
+        path_len: usize,
+        original_target: Option<&Ast<'ctx>>,
+        info: SourceLoc,
+        plan: FlatQueryPlan<'ctx>,
+    ) -> Result<Option<FlatQuery<'ctx>>, SmtError> {
+        const MIN_DISJUNCTS: usize = 8;
+        const SLICE_ATTEMPTS: usize = 4;
+        const SLICE_TIMEOUT_MS: u32 = 250;
+        const SLICE_TOTAL_BUDGET: Duration = Duration::from_millis(500);
+
+        let FlatQueryPlan { complete, mut fragment, mode } = plan;
+        let ctx = self.ctx.z3_ctx;
+        let config = SMT_CONFIG.get().unwrap();
         if unsafe { finite_domain::exhausted_by_disequalities(ctx, &complete)? } {
             self.record_check_result(&Unsat, self.z3_solver);
             return Ok(Some(FlatQuery::ProvenUnsat));

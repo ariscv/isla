@@ -5305,8 +5305,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.performance_info.assign_cost(exp);
             return Unsat;
         }
-        // 整式可能在构造查询时就开始搜索，大型前缀须先取得原有许可。
-        let prefix_search = if fresh_prefix_solver {
+        let flat_plan = if let Some(mode) = flat_mode {
+            match self.prepare_flat_query(&assumptions, &derived, mode) {
+                Ok(plan) => plan,
+                Err(error) => return Error(error),
+            }
+        } else {
+            None
+        };
+        // 整式构造期间就可能启动试探。大目标和大前缀同时命中时也只申请一份许可。
+        let flat_prefix = flat_plan.is_some() && matches!(purpose, query::QueryPurpose::PrefixGroupFeasibility);
+        let prefix_search = if fresh_prefix_solver || flat_prefix {
             let deadline = z3_timeout::query_deadline();
             match query::HEAVY_QUERIES.acquire_until(deadline.map(|deadline| deadline.until)) {
                 Ok(Some(search)) => Some(search),
@@ -5323,8 +5332,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         } else {
             None
         };
-        let flat_query = if let Some(mode) = flat_mode {
-            match self.flat_query(&assumptions, pending.len(), &derived, unsimplified_target, info, mode) {
+        let flat_query = if let Some(plan) = flat_plan {
+            match self.run_flat_query(&assumptions, pending.len(), unsimplified_target, info, plan) {
                 Ok(Some(query::FlatQuery::ProvenUnsat)) => {
                     self.performance_info.assign_cost(exp);
                     return Unsat;
