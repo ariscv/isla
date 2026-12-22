@@ -37,6 +37,14 @@ impl TryFrom<RawTierManifest> for TierManifest {
     fn try_from(raw: RawTierManifest) -> Result<Self, String> {
         let mut seen = std::collections::BTreeSet::new();
         for entry in &raw.entries {
+            if entry.clause.is_empty() || entry.clause.trim() != entry.clause {
+                return Err("分级子句名不能为空或含首尾空白".into());
+            }
+            if let Some(seconds) = entry.seconds {
+                if !(seconds.is_finite() && seconds >= 0.0) {
+                    return Err(format!("分级子句 {} 的 seconds 必须是有限非负数", entry.clause));
+                }
+            }
             if !seen.insert(&entry.clause) {
                 return Err(format!("重复的分级子句：{}", entry.clause));
             }

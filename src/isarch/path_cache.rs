@@ -2305,6 +2305,16 @@ pub struct Loaded<B: BV> {
     pub timing: Timing,
 }
 impl<B: BV> Loaded<B> {
+    /// 缺少位置证明或豁免布局差异时，子句与逐路径证明只能按原入口解释。
+    fn restrict_to_entry(&mut self) {
+        let clauses = self.clauses.values_mut().map(|clause| &mut clause.coverage);
+        let paths = self.paths.iter_mut().map(|path| &mut path.coverage);
+        for coverage in clauses.chain(paths) {
+            coverage.position = PathPositionSemantics::EntryOnly;
+            coverage.complete = false;
+        }
+    }
+
     pub(super) fn filter_model_exceptions(
         &mut self,
         names: &[String],
@@ -2650,32 +2660,39 @@ fn load_checked<B: BV>(
         read_manifest(dir),
     );
     let checking = Instant::now();
-    let clause = &loaded.manifest.clause;
     if !options.force_cache.is_empty() {
+        let forced_dirs = options
+            .force_cache
+            .iter()
+            .map(|path| {
+                fs::canonicalize(path)
+                    .unwrap_or_else(|error| panic!("无法解析 --force-cache 目录 {}：{error}", path.display()))
+            })
+            .collect::<std::collections::HashSet<_>>();
         let canonical = fs::canonicalize(dir).expect("无法解析已加载的缓存目录");
-        loaded.forced_legacy = options.force_cache.iter().any(|path| {
-            fs::canonicalize(path)
-                .unwrap_or_else(|error| panic!("无法解析 --force-cache 目录 {}：{error}", path.display()))
-                == canonical
-        });
+        loaded.forced_legacy = forced_dirs.contains(&canonical);
+    }
+    let clause = &loaded.manifest.clause;
+    if !loaded.forced_legacy {
+        let coverage =
+            loaded.manifest.position_coverage.unwrap_or_else(|| panic!("缓存 {clause} 缺少 position_coverage"));
+        assert!(coverage.proof_version != 0, "缓存 {clause} 缺少 position_coverage.proof_version");
+    }
+    if let Err(error) = validate_manifest_memory_layout(
+        clause,
+        loaded.manifest.memory_layout.as_ref(),
+        current_layout,
+        loaded.has_memory_events,
+    ) {
+        assert!(loaded.forced_legacy, "{error}");
+        loaded.restrict_to_entry();
     }
     if loaded.forced_legacy {
         stages.record(
             "cache_force",
             checking.elapsed().as_secs_f64(),
-            json!({"clause":clause,"path":dir,"forced_legacy":true}),
+            json!({"clause":loaded.manifest.clause,"path":dir,"forced_legacy":true}),
         );
-    } else {
-        let coverage =
-            loaded.manifest.position_coverage.unwrap_or_else(|| panic!("缓存 {clause} 缺少 position_coverage"));
-        assert!(coverage.proof_version != 0, "缓存 {clause} 缺少 position_coverage.proof_version");
-        validate_manifest_memory_layout(
-            clause,
-            loaded.manifest.memory_layout.as_ref(),
-            current_layout,
-            loaded.has_memory_events,
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
     }
     loaded
 }
@@ -2877,7 +2894,7 @@ fn load_inner<B: BV>(
         && manifest.errors.execution_timeouts == 0
         && manifest.errors.smt_timeouts == 0
         && manifest.errors.model_query_timeouts == 0;
-    let mut restored_paths: Vec<ResidentPath<B>> = paths
+    let restored_paths: Vec<ResidentPath<B>> = paths
         .iter()
         .enumerate()
         .map(|(index, p)| {
@@ -2938,15 +2955,6 @@ fn load_inner<B: BV>(
         .collect();
     let mut coverage =
         manifest.position_coverage.unwrap_or(ClauseCoverage { path_count: restored_paths.len(), ..Default::default() });
-    // 缺少子句位置证明时，逐路径记录不能证明整个子句可平移或已完整探索。
-    if coverage.proof_version == 0 {
-        coverage.position = PathPositionSemantics::EntryOnly;
-        coverage.complete = false;
-        for path in &mut restored_paths {
-            path.coverage.position = PathPositionSemantics::EntryOnly;
-            path.coverage.complete = false;
-        }
-    }
     coverage.source_matches &= source_matches;
     coverage.complete &= complete;
     let ResidentCache { paths, facts, clauses } = ResidentCache::from_clause(
@@ -2955,7 +2963,7 @@ fn load_inner<B: BV>(
         restored_paths,
         facts,
     );
-    Loaded {
+    let mut loaded = Loaded {
         forced_legacy: false,
         has_memory_events: paths_have_memory_events(&paths),
         path_signatures: manifest.path_signatures.clone(),
@@ -2964,7 +2972,13 @@ fn load_inner<B: BV>(
         clauses,
         manifest,
         timing,
+    };
+    match coverage.proof_version {
+        0 => loaded.restrict_to_entry(),
+        ClauseCoverage::PROOF_VERSION => (),
+        version => panic!("缓存 {} 不支持 position_coverage.proof_version={version}", loaded.manifest.clause),
     }
+    loaded
 }
 
 pub fn restore_target<B: BV>(manifest: &Manifest<B>, target: &mut dyn Target<B>) {

@@ -71,6 +71,26 @@ fn tier_manifest_rejects_duplicate_clauses_in_toml() {
 }
 
 #[test]
+fn tier_manifest_rejects_empty_or_untrimmed_clauses() {
+    for clause in ["", " ", " sum", "sum "] {
+        let input = format!("model='toy'\n[[entries]]\nclause='{clause}'\ntier='fast'");
+        assert_eq!(TierManifest::from_toml_str(&input).unwrap_err(), "分级子句名不能为空或含首尾空白");
+    }
+}
+
+#[test]
+fn tier_manifest_requires_finite_nonnegative_seconds() {
+    let input = "model='toy'\n[[entries]]\nclause='sum'\ntier='fast'\nseconds=";
+    for seconds in ["-0.1", "nan", "inf", "-inf"] {
+        assert_eq!(
+            TierManifest::from_toml_str(&format!("{input}{seconds}")).unwrap_err(),
+            "分级子句 sum 的 seconds 必须是有限非负数"
+        );
+    }
+    assert_eq!(TierManifest::from_toml_str(&format!("{input}0.0")).unwrap().entries()[0].seconds, Some(0.0));
+}
+
+#[test]
 fn public_deserialization_rejects_duplicate_clauses() {
     let mut raw = json!({"model":"toy", "entries":[{"clause":"sum","tier":"fast"}]});
     assert_eq!(serde_json::from_value::<TierManifest>(raw.clone()).unwrap().entries()[0].tier, CacheTier::Fast);
@@ -396,8 +416,10 @@ fn multi_cache_compares_memory_users_after_arithmetic_first() {
 fn assert_legacy(loaded: &Loaded<B64>, clause: &str) {
     assert!(loaded.forced_legacy);
     assert_eq!(loaded.path_signatures, [42]);
-    assert_eq!(loaded.clauses[clause].coverage.position, PathPositionSemantics::EntryOnly);
-    assert_eq!(loaded.paths[0].coverage.position, PathPositionSemantics::EntryOnly);
+    for coverage in [loaded.clauses[clause].coverage, loaded.paths[0].coverage] {
+        assert_eq!(coverage.position, PathPositionSemantics::EntryOnly);
+        assert!(!coverage.complete);
+    }
 }
 
 #[test]
@@ -425,6 +447,23 @@ fn missing_proof_version_requires_force_with_matching_layout() {
         panic_message(|| read(&dir, &options(&dir, &[]), 0x1000)),
         "缓存 toy 缺少 position_coverage.proof_version"
     );
+}
+
+#[test]
+fn unknown_proof_version_is_rejected_even_when_forced() {
+    let temp = TempDiscoveryDir::new("unknown-proof");
+    let dir = temp.join("cache");
+    let mut manifest = save_fixture(&dir, "toy", read_path(), 0x1000);
+    for version in [2, 999] {
+        manifest["position_coverage"]["proof_version"] = json!(version);
+        write_manifest(&dir, &manifest);
+        for opts in [options(&dir, &[]), options(&dir, &[&dir])] {
+            assert_eq!(
+                panic_message(|| read(&dir, &opts, 0x1000)),
+                format!("缓存 toy 不支持 position_coverage.proof_version={version}")
+            );
+        }
+    }
 }
 
 #[test]
@@ -479,13 +518,41 @@ fn layout_only_force_matches_leaf_and_logs_path() {
         Some(&layout(0x2000)),
         &Stages::new(Some(&log), Instant::now()),
     );
-    assert!(loaded.forced_legacy);
-    assert_eq!(loaded.clauses["first"].coverage.position, PathPositionSemantics::Independent);
+    assert_legacy(&loaded, "first");
+    assert_eq!(loaded.clauses["first"].coverage.proof_version, 1);
     let rows = fs::read_to_string(log.join("path-cache-stages.jsonl")).unwrap();
     assert!(rows
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .any(|row| { row["forced_legacy"] == true && row["clause"] == "first" && row["path"] == json!(dir) }));
+}
+
+#[test]
+fn force_without_layout_exemption_preserves_coverage() {
+    let temp = TempDiscoveryDir::new("no-exemption");
+    for (name, path, size) in [("sum", arithmetic_path(), 0x2000), ("read", read_path(), 0x1000)] {
+        let dir = temp.join(name);
+        save_fixture(&dir, name, path, 0x1000);
+        let loaded = read(&dir, &options(&dir, &[&dir]), size);
+        for coverage in [loaded.clauses[name].coverage, loaded.paths[0].coverage] {
+            assert_eq!(coverage.position, PathPositionSemantics::Independent);
+            assert!(coverage.complete);
+        }
+    }
+}
+
+#[test]
+fn force_cache_validates_directories_after_a_match() {
+    let temp = TempDiscoveryDir::new("force-dirs");
+    let dir = temp.join("cache");
+    let missing = temp.join("missing");
+    save_legacy(&dir, "toy", 0x1000);
+    let opts = options(&dir, &[&dir, &missing]);
+    let error = fs::canonicalize(&missing).unwrap_err();
+    assert_eq!(
+        panic_message(|| read(&dir, &opts, 0x1000)),
+        format!("无法解析 --force-cache 目录 {}：{error}", missing.display())
+    );
 }
 
 #[test]
