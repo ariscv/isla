@@ -605,7 +605,7 @@ impl DagCovTimeseriesPoint {
 /// - 完整末行缺换行时补写 `\n` 以保留已有记录；
 /// - 截断的半条 JSON / 不完整 UTF-8 尾行按行首偏移截断；
 /// - 文件不存在时视为空文件直接返回 `Ok(())`。
-fn repair_timeseries_jsonl(path: &std::path::Path) -> Result<(), String> {
+pub(crate) fn repair_timeseries_jsonl(path: &std::path::Path) -> Result<(), String> {
     use std::io::{BufRead, BufReader};
     let file = match File::open(path) {
         Ok(file) => file,
@@ -676,14 +676,16 @@ impl DagCovTimeseriesSampler {
     where
         F: Fn() -> DagCovLiveSnapshot + Send + 'static,
     {
-        Self::start_with_origin(output_path, interval, Instant::now(), snapshot_fn)
+        Self::start_with_origin(output_path, interval, Instant::now(), true, snapshot_fn)
     }
 
     /// 使用调用方指定的统一计时起点 `started` 启动独立计时线程并同步写出 `t=0` 首帧（`elapsed_sec == 0.0`、`core_hours == 0.0`）。
+    /// 当 `repair_existing` 为 `false` 时，调用方已提前在 `started` 之前完成 `repair_timeseries_jsonl`。
     pub(crate) fn start_with_origin<F>(
         output_path: PathBuf,
         interval: Duration,
         started: Instant,
+        repair_existing: bool,
         snapshot_fn: F,
     ) -> Result<Self, String>
     where
@@ -701,7 +703,9 @@ impl DagCovTimeseriesSampler {
                     .map_err(|e| format!("创建 DAG 覆盖率输出目录 {} 失败：{e}", parent.display()))?;
             }
         }
-        repair_timeseries_jsonl(&output_path)?;
+        if repair_existing {
+            repair_timeseries_jsonl(&output_path)?;
+        }
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)

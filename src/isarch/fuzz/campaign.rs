@@ -2240,10 +2240,11 @@ pub(super) fn run_with_chain_classes<B: BV>(
     } else {
         prepared_capacity(workers, producer_threads)
     };
-    // 先完成在线采样输出路径的目录准备与二次碰撞校验，避免文件校验消耗 campaign 执行预算或导致 t=0 核时漂移。
+    // 先完成在线采样输出路径的目录准备、二次碰撞校验与历史尾行修复，避免文件校验/修复消耗 campaign 执行预算或导致 t=0 核时漂移。
     let dag_cov_out_opt = if options.dag_cov_enabled {
         let dag_cov_out = options.dag_cov_output_path();
         prepare_and_validate_dag_cov_output_path(options, &dag_cov_out)?;
+        super::dag_coverage::repair_timeseries_jsonl(&dag_cov_out)?;
         Some(dag_cov_out)
     } else {
         None
@@ -2271,6 +2272,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
             dag_cov_out,
             Duration::from_secs(options.dag_cov_interval_secs),
             started,
+            false,
             move || {
                 let (report, samples) = live_reader.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let core_hours = balancer_for_sampler.as_ref().map_or_else(

@@ -183,6 +183,14 @@ fn expected_riscv_scalar_store_bytes(encoding: u32, width: u32) -> Option<usize>
             (0x27, 2) => Some(4),
             (0x27, 3) => Some(8),
             (0x27, 4) => Some(16),
+            // H 扩展超管理器存储指令 HSV.B/H/W/D（opcode=0x73, funct3=4, rd=0）
+            (0x73, 4) if ((encoding >> 7) & 0x1f) == 0 => match (encoding >> 25) & 0x7f {
+                0x31 => Some(1),
+                0x33 => Some(2),
+                0x35 => Some(4),
+                0x37 => Some(8),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -258,7 +266,10 @@ fn canonical_riscv_csr_name(csr_num: u16) -> Option<&'static str> {
         0x143 => Some("stval"),
         0x144 => Some("sip"),
         0x14d => Some("stimecmp"),
+        0x150 => Some("siselect"),
+        0x151 => Some("sireg"),
         0x154 => Some("siph"),
+        0x15c => Some("stopei"),
         0x15d => Some("stimecmph"),
         0x180 => Some("satp"),
         0x5a8 => Some("scontext"),
@@ -273,7 +284,10 @@ fn canonical_riscv_csr_name(csr_num: u16) -> Option<&'static str> {
         0x243 => Some("vstval"),
         0x244 => Some("vsip"),
         0x24d => Some("vstimecmp"),
+        0x250 => Some("vsiselect"),
+        0x251 => Some("vsireg"),
         0x254 => Some("vsiph"),
+        0x25c => Some("vstopei"),
         0x25d => Some("vstimecmph"),
         0x280 => Some("vsatp"),
         0x600 => Some("hstatus"),
@@ -319,8 +333,6 @@ fn canonical_riscv_csr_name(csr_num: u16) -> Option<&'static str> {
         0x320 => Some("mcountinhibit"),
         0x321 => Some("mcyclecfg"),
         0x322 => Some("minstretcfg"),
-        0x331 => Some("mcyclecfgh"),
-        0x332 => Some("minstretcfgh"),
         0x340 => Some("mscratch"),
         0x341 => Some("mepc"),
         0x342 => Some("mcause"),
@@ -328,7 +340,12 @@ fn canonical_riscv_csr_name(csr_num: u16) -> Option<&'static str> {
         0x344 => Some("mip"),
         0x34a => Some("mtinst"),
         0x34b => Some("mtval2"),
+        0x350 => Some("miselect"),
+        0x351 => Some("mireg"),
         0x354 => Some("miph"),
+        0x35c => Some("mtopei"),
+        0x721 => Some("mcyclecfgh"),
+        0x722 => Some("minstretcfgh"),
         0x747 => Some("mseccfg"),
         0x757 => Some("mseccfgh"),
         0x7a0 => Some("tselect"),
@@ -402,15 +419,40 @@ fn csr_num_matches_name(csr_num: u16, csr_name: &str) -> bool {
             .and_then(|s| s.parse::<u16>().ok())
             == Some(csr_num - 0xc80);
     }
-    // 反向检查：若 csr_name 是已知标准 CSR 名称，不允许使用错误编号伪造。
-    !(0u16..=0xfff).any(|n| canonical_riscv_csr_name(n) == Some(csr_name))
+    // 反向检查：若 csr_name 属于标准动态编号段 CSR 名称、已知标准静态 CSR 名称，或与非 CSR 架构寄存器冲突，一律拒绝。
+    let is_dynamic_standard_csr_name = |name: &str| -> bool {
+        name.strip_prefix("pmpcfg").and_then(|s| s.parse::<u16>().ok()).is_some_and(|n| n <= 15)
+            || name.strip_prefix("pmpaddr").and_then(|s| s.parse::<u16>().ok()).is_some_and(|n| n <= 63)
+            || name
+                .strip_prefix("mhpmevent")
+                .and_then(|s| s.strip_suffix('h').unwrap_or(s).parse::<u16>().ok())
+                .is_some_and(|n| (3..=31).contains(&n))
+            || name
+                .strip_prefix("mhpmcounter")
+                .and_then(|s| s.strip_suffix('h').unwrap_or(s).parse::<u16>().ok())
+                .is_some_and(|n| (3..=31).contains(&n))
+            || name
+                .strip_prefix("hpmcounter")
+                .and_then(|s| s.strip_suffix('h').unwrap_or(s).parse::<u16>().ok())
+                .is_some_and(|n| (3..=31).contains(&n))
+    };
+    let is_arch_non_csr_reg = |name: &str| -> bool {
+        matches!(name, "PC" | "pc" | "nextPC" | "cur_privilege" | "$encoding" | "$instruction")
+            || name.strip_prefix('x').and_then(|s| s.parse::<usize>().ok()).is_some_and(|idx| idx < 32)
+            || name.strip_prefix('f').and_then(|s| s.parse::<usize>().ok()).is_some_and(|idx| idx < 32)
+            || name.strip_prefix('v').and_then(|s| s.parse::<usize>().ok()).is_some_and(|idx| idx < 32)
+    };
+    !is_arch_non_csr_reg(csr_name)
+        && !is_dynamic_standard_csr_name(csr_name)
+        && !(0u16..=0xfff).any(|n| canonical_riscv_csr_name(n) == Some(csr_name))
 }
 
 /// 按写入方向与完整位域覆盖关系校验目标 CSR 提交：
 /// - 目标编号直接命中；
 /// - 写组合 CSR `fcsr(0x003)` 时若未直接提交 `fcsr`，必须同时提交 `fflags(0x001)` 与 `frm(0x002)`；
 /// - 写组合 CSR `vcsr(0x00f)` 时若未直接提交 `vcsr`，必须同时提交 `vxsat(0x009)` 与 `vxrm(0x00a)`；
-/// - 写子视图（`fflags`/`frm`、`vxsat`/`vxrm`、`sstatus`/`vsstatus`、`sie`/`vsie`、`sip`/`vsip`）允许由父级完整视图提交覆盖。
+/// - 写子视图（`fflags`/`frm`、`vxsat`/`vxrm`、`sstatus`、`sie`、`sip`）允许由父级完整视图提交覆盖；
+/// - 虚拟监管态 `vsstatus`/`vsie`/`vsip` 具有独立状态，不得无条件由 `mstatus`/`mie`/`mip` 替代。
 fn csr_commit_matches_target(written_csr_nums: &[u16], target_csr: u16) -> bool {
     if written_csr_nums.contains(&target_csr) {
         return true;
@@ -420,9 +462,9 @@ fn csr_commit_matches_target(written_csr_nums: &[u16], target_csr: u16) -> bool 
         0x001 | 0x002 => written_csr_nums.contains(&0x003),
         0x00f => written_csr_nums.contains(&0x009) && written_csr_nums.contains(&0x00a),
         0x009 | 0x00a => written_csr_nums.contains(&0x00f),
-        0x100 | 0x200 => written_csr_nums.contains(&0x300),
-        0x104 | 0x204 => written_csr_nums.contains(&0x304),
-        0x144 | 0x244 => written_csr_nums.contains(&0x344),
+        0x100 => written_csr_nums.contains(&0x300),
+        0x104 => written_csr_nums.contains(&0x304),
+        0x144 => written_csr_nums.contains(&0x344),
         _ => false,
     }
 }
@@ -432,6 +474,9 @@ fn is_riscv_guaranteed_no_mem_write(encoding: u32, width: u32) -> bool {
     if width == 16 {
         expected_riscv_scalar_store_bytes(encoding, 16).is_none()
     } else {
+        if expected_riscv_scalar_store_bytes(encoding, 32).is_some() {
+            return false;
+        }
         let opcode = encoding & 0x7f;
         let funct3 = (encoding >> 12) & 0x7;
         matches!(
@@ -465,13 +510,15 @@ fn is_riscv_guaranteed_no_reg_write(encoding: u32, width: u32) -> bool {
         }
         let quad = encoding & 0x3;
         let funct3 = (encoding >> 13) & 0x7;
+        let rd = (encoding >> 7) & 0x1f;
         match (quad, funct3) {
-            (1, 0) => ((encoding >> 7) & 0x1f) == 0, // C.NOP
-            (1, 5 | 6 | 7) => true,                  // C.J, C.BEQZ, C.BNEZ
+            (1, 0 | 2 | 3) => rd == 0, // C.NOP, C.LI x0 (HINT), C.LUI x0 (HINT)
+            (1, 5 | 6 | 7) => true,    // C.J, C.BEQZ, C.BNEZ
+            (2, 0) => rd == 0,         // C.SLLI x0 (HINT)
             (2, 4) => {
                 let bit12 = (encoding >> 12) & 1;
                 let rs2 = (encoding >> 2) & 0x1f;
-                bit12 == 0 && rs2 == 0 // C.JR
+                (bit12 == 0 && rs2 == 0) || (rd == 0 && rs2 != 0) || (bit12 == 1 && rd == 0 && rs2 == 0)
             }
             _ => false,
         }
@@ -581,8 +628,29 @@ fn expected_riscv_guaranteed_dest(encoding: u32, width: u32) -> Option<ExpectedR
 /// 2. 压缩存储 `C.SD`/`C.SDSP`（RV64: 8B）与 `C.FSW`/`C.FSWSP`（RV32: 4B）精确单次写入宽度；
 /// 3. 依赖 XLEN 的压缩指令目标寄存器写回：RV64 `C.LD`/`C.LDSP`/`C.ADDIW` 与 RV32 `C.JAL`/`C.FLW`/`C.FLWSP`。
 fn validate_commit_line_for_xlen(line: &SpikeCommitLine, xlen: u32) -> bool {
-    if xlen == 32 && line.width == 32 && (line.encoding & 0x7f) == 0x2f && ((line.encoding >> 12) & 0x7) == 3 {
-        return false;
+    if xlen == 32 {
+        // RV32 通用寄存器写回值须为合法 32 位无符号或按第 31 位符号扩展的 64 位表示（拒绝如 0x1_0000_0000 导致 SC 成败歧义）。
+        for c in &line.commits {
+            if let SpikeCommit::XReg(_, val) = c {
+                let hi = *val >> 32;
+                let sign = (*val >> 31) & 1;
+                if !(hi == 0 || (hi == 0xffff_ffff && sign == 1)) {
+                    return false;
+                }
+            }
+        }
+        // RV32 不存在 64 位原子指令（LR.D/SC.D/AMO*.D）或 HSV.D。
+        if line.width == 32 && (line.encoding & 0x7f) == 0x2f && ((line.encoding >> 12) & 0x7) == 3 {
+            return false;
+        }
+        if line.width == 32
+            && (line.encoding & 0x7f) == 0x73
+            && ((line.encoding >> 12) & 0x7) == 4
+            && ((line.encoding >> 7) & 0x1f) == 0
+            && ((line.encoding >> 25) & 0x7f) == 0x37
+        {
+            return false;
+        }
     }
     if line.width == 16 {
         let quad = line.encoding & 0x3;
@@ -780,7 +848,7 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
 
     let rest: Vec<&str> = tokens.collect();
     let mut commits = Vec::new();
-    let mut written_csr_nums: Vec<u16> = Vec::new();
+    let mut written_csr_commits: Vec<(u16, u64)> = Vec::new();
     let mut unparsed_commits = 0usize;
     let mut i = 0usize;
     while i < rest.len() {
@@ -884,7 +952,7 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
                     if let Ok(csr_num) = num_part.parse::<u16>() {
                         if csr_num <= 0xfff && csr_num_matches_name(csr_num, csr_name) {
                             if let Some(val) = rest.get(i + 1).and_then(|v| parse_hex_u64(v)) {
-                                written_csr_nums.push(csr_num);
+                                written_csr_commits.push((csr_num, val));
                                 commits.push(SpikeCommit::Csr(csr_name.to_owned(), val));
                                 i += 2;
                                 continue;
@@ -955,6 +1023,65 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
     if unparsed_commits == 0 && !write_byte_lens.is_empty() && is_riscv_guaranteed_no_mem_write(encoding, width) {
         unparsed_commits += 1;
     }
+    if unparsed_commits == 0 && !written_csr_commits.is_empty() {
+        // 1. 拒绝同编号重复 CSR 提交与父子组合视图（fcsr/fflags/frm、vcsr/vxsat/vxrm）重叠位矛盾。
+        let mut seen_csr_map: HashMap<u16, u64> = HashMap::with_capacity(written_csr_commits.len());
+        let mut csr_conflict = false;
+        for &(num, val) in &written_csr_commits {
+            if seen_csr_map.insert(num, val).is_some() {
+                csr_conflict = true;
+                break;
+            }
+        }
+        if !csr_conflict {
+            if let Some(&fcsr_v) = seen_csr_map.get(&0x003) {
+                if seen_csr_map.get(&0x001).is_some_and(|&v| (v & 0x1f) != (fcsr_v & 0x1f))
+                    || seen_csr_map.get(&0x002).is_some_and(|&v| (v & 0x7) != ((fcsr_v >> 5) & 0x7))
+                {
+                    csr_conflict = true;
+                }
+            }
+            if let Some(&vcsr_v) = seen_csr_map.get(&0x00f) {
+                if seen_csr_map.get(&0x009).is_some_and(|&v| (v & 0x1) != (vcsr_v & 0x1))
+                    || seen_csr_map.get(&0x00a).is_some_and(|&v| (v & 0x3) != ((vcsr_v >> 1) & 0x3))
+                {
+                    csr_conflict = true;
+                }
+            }
+        }
+        // 2. 拒绝已知绝不修改 CSR 的标量整数/访存/分支/原子指令凭空携带 CSR 提交，以及浮点指令携带非 FP/状态 CSR。
+        if !csr_conflict {
+            if width == 32 {
+                let opcode = encoding & 0x7f;
+                let funct3 = (encoding >> 12) & 0x7;
+                if matches!(
+                    opcode,
+                    0x37 | 0x17 | 0x6f | 0x67 | 0x63 | 0x03 | 0x23 | 0x13 | 0x33 | 0x1b | 0x3b | 0x0f | 0x2f
+                ) {
+                    csr_conflict = true;
+                } else if (matches!(opcode, 0x07 | 0x27) && matches!(funct3, 1..=4))
+                    || matches!(opcode, 0x43 | 0x47 | 0x4b | 0x4f | 0x53)
+                {
+                    if written_csr_commits.iter().any(|&(n, _)| !matches!(n, 0x001 | 0x003 | 0x100 | 0x300)) {
+                        csr_conflict = true;
+                    }
+                }
+            } else {
+                let quad = encoding & 0x3;
+                let funct3 = (encoding >> 13) & 0x7;
+                let maybe_fp_c = matches!((quad, funct3), (0 | 2, 1 | 3 | 5 | 7));
+                if !maybe_fp_c {
+                    csr_conflict = true;
+                } else if written_csr_commits.iter().any(|&(n, _)| !matches!(n, 0x001 | 0x003 | 0x100 | 0x300)) {
+                    csr_conflict = true;
+                }
+            }
+        }
+        if csr_conflict {
+            unparsed_commits += 1;
+        }
+    }
+    let written_csr_nums: Vec<u16> = written_csr_commits.iter().map(|&(n, _)| n).collect();
     if unparsed_commits == 0 {
         let is_xlen_dep_cstore = width == 16 && matches!(encoding & 0x3, 0 | 2) && ((encoding >> 13) & 0x7) == 7;
         if let Some(expected_bytes) = expected_riscv_scalar_store_bytes(encoding, width) {
@@ -1111,11 +1238,13 @@ impl SpikeRollingState {
             }
         }
         for (name, &val) in &self.csrs {
-            let w = csr_bit_width(name, self.xlen);
-            registers.insert(name.clone(), ConcreteInputVal::Bits { value: val & mask_u64(w), width: w });
+            if !registers.contains_key(name) {
+                let w = csr_bit_width(name, self.xlen);
+                registers.insert(name.clone(), ConcreteInputVal::Bits { value: val & mask_u64(w), width: w });
+            }
         }
         for (name, &(known_mask, value)) in &self.partial_csrs {
-            if !self.csrs.contains_key(name) && known_mask != 0 {
+            if !self.csrs.contains_key(name) && !registers.contains_key(name) && known_mask != 0 {
                 let w = csr_bit_width(name, self.xlen);
                 registers.insert(
                     name.clone(),
@@ -1128,7 +1257,7 @@ impl SpikeRollingState {
             }
         }
         for name in &self.invalidated_csrs {
-            if !self.csrs.contains_key(name) && !self.partial_csrs.contains_key(name) {
+            if !self.csrs.contains_key(name) && !self.partial_csrs.contains_key(name) && !registers.contains_key(name) {
                 registers.insert(name.clone(), ConcreteInputVal::Unknown);
             }
         }
@@ -3076,6 +3205,7 @@ fn bind_encoding_bits<B: BV>(
     width: u32,
     defs: &HashMap<Sym, Exp<Sym>>,
     sym_lengths: &HashMap<Sym, u32>,
+    array_val_bits: &HashMap<Sym, u32>,
     env: &mut HashMap<Sym, Exp<Sym>>,
     partial_enc: &mut HashMap<Sym, (u64, u64)>,
 ) -> Result<(), Option<&'static str>> {
@@ -3088,8 +3218,17 @@ fn bind_encoding_bits<B: BV>(
         }
         Val::Symbolic(sym) => {
             if let Some(def) = defs.get(sym) {
-                bind_exp_from_bits(def, u64::from(encoding), width, defs, sym_lengths, env, partial_enc)
-                    .map_err(|_| None)?;
+                bind_exp_from_bits(
+                    def,
+                    u64::from(encoding),
+                    width,
+                    defs,
+                    sym_lengths,
+                    array_val_bits,
+                    env,
+                    partial_enc,
+                )
+                .map_err(|_| None)?;
             } else {
                 match sym_lengths.get(sym).copied() {
                     Some(decl_w) if decl_w == width => {
@@ -3106,10 +3245,12 @@ fn bind_encoding_bits<B: BV>(
             for seg in segments {
                 let seg_w = match seg {
                     BitsSegment::Concrete(bv) => bv.len(),
-                    BitsSegment::Symbolic(sym) => match exp_width(&Exp::Var(*sym), defs, sym_lengths, None) {
-                        Some(w) if w > 0 => w,
-                        _ => return Err(Some("unknown_encoding_sym_width")),
-                    },
+                    BitsSegment::Symbolic(sym) => {
+                        match exp_width(&Exp::Var(*sym), defs, sym_lengths, Some(array_val_bits)) {
+                            Some(w) if w > 0 => w,
+                            _ => return Err(Some("unknown_encoding_sym_width")),
+                        }
+                    }
                 };
                 if seg_w == 0 || seg_w > shift {
                     return Err(None);
@@ -3124,7 +3265,7 @@ fn bind_encoding_bits<B: BV>(
                     }
                     BitsSegment::Symbolic(sym) => {
                         if let Some(def) = defs.get(sym) {
-                            bind_exp_from_bits(def, slice, seg_w, defs, sym_lengths, env, partial_enc)
+                            bind_exp_from_bits(def, slice, seg_w, defs, sym_lengths, array_val_bits, env, partial_enc)
                                 .map_err(|_| None)?;
                         } else {
                             env.insert(*sym, bits64(slice, seg_w));
@@ -3147,6 +3288,7 @@ fn bind_exp_from_bits(
     root_width: u32,
     defs: &HashMap<Sym, Exp<Sym>>,
     sym_lengths: &HashMap<Sym, u32>,
+    array_val_bits: &HashMap<Sym, u32>,
     env: &mut HashMap<Sym, Exp<Sym>>,
     partial_enc: &mut HashMap<Sym, (u64, u64)>,
 ) -> Result<(), bool> {
@@ -3207,8 +3349,8 @@ fn bind_exp_from_bits(
                         }
                     }
                     Exp::Concat(hi, lo) => {
-                        let lw = exp_width(lo, defs, sym_lengths, None);
-                        let hw = exp_width(hi, defs, sym_lengths, None);
+                        let lw = exp_width(lo, defs, sym_lengths, Some(array_val_bits));
+                        let hw = exp_width(hi, defs, sym_lengths, Some(array_val_bits));
                         if let (Some(hw), Some(lw)) = (hw, lw) {
                             if hw.checked_add(lw) == Some(width) {
                                 stack.push(Task::Enter(hi, value >> lw, hw));
@@ -3446,6 +3588,7 @@ fn verify_bound_encoding<B: BV>(
     width: u32,
     defs: &HashMap<Sym, Exp<Sym>>,
     sym_lengths: &HashMap<Sym, u32>,
+    array_val_bits: &HashMap<Sym, u32>,
     evaluator: &mut ConcreteEvaluator<'_>,
 ) -> Result<bool, ConcreteEvalResult> {
     match enc_val {
@@ -3469,10 +3612,12 @@ fn verify_bound_encoding<B: BV>(
             for seg in segments {
                 let seg_w = match seg {
                     BitsSegment::Concrete(bv) => bv.len(),
-                    BitsSegment::Symbolic(sym) => match exp_width(&Exp::Var(*sym), defs, sym_lengths, None) {
-                        Some(w) if w > 0 => w,
-                        _ => return Err(ConcreteEvalResult::Unsupported("unknown_encoding_sym_width")),
-                    },
+                    BitsSegment::Symbolic(sym) => {
+                        match exp_width(&Exp::Var(*sym), defs, sym_lengths, Some(array_val_bits)) {
+                            Some(w) if w > 0 => w,
+                            _ => return Err(ConcreteEvalResult::Unsupported("unknown_encoding_sym_width")),
+                        }
+                    }
                 };
                 if seg_w == 0 || seg_w > shift {
                     return Ok(false);
@@ -3630,9 +3775,9 @@ struct CompiledResidentPath<B: BV> {
     enum_names_by_member: HashMap<EnumMember, String>,
     asserts: Vec<Exp<Sym>>,
     pre: BTreeMap<String, Val<B>>,
-    /// 当存在 `SharedState` 与执行迹时，记录本路径实际读取过的寄存器名集合；
-    /// 用于区分真实路径缓存中仅作为未读取配置默认初态写入 `path.pre` 的固定寄存器与真正参与执行的动态输入。
-    read_regs: Option<HashSet<String>>,
+    /// 仅当跟踪配置已验证（`pc_tracking_verified == true`）、寄存器名在符号表可解析、确认未列入 `untraced_registers`
+    /// 且整条执行迹中未出现 `Event::ReadReg` 时，记录该寄存器为“已证明受跟踪且未读取”。
+    traced_unread_regs: HashSet<String>,
     /// 路径内有序访存读写事件（支持步内写后读前递）。
     mem_events: Vec<CompiledMemEvent>,
     /// 独占写（SC）提交结果布尔符号列表，用于按参考模型实际成败绑定并防止失败 SC 点亮成功守卫。
@@ -3650,14 +3795,11 @@ impl<B: BV> CompiledResidentPath<B> {
         let mut sym_enums = HashMap::new();
         let mut sym_array_val_bits = HashMap::new();
         let mut asserts = Vec::new();
-        let mut read_regs: Option<HashSet<String>> =
-            if shared.is_some() && path.checkpoint.trace().is_some() { Some(HashSet::new()) } else { None };
+        let mut read_reg_ids: HashSet<isla_lib::ir::Name> = HashSet::new();
         if let Some(trace) = path.checkpoint.trace() {
             for event in trace.to_vec().into_iter().rev() {
                 if let Event::ReadReg(name_id, ..) = event {
-                    if let (Some(sh), Some(rr)) = (shared, read_regs.as_mut()) {
-                        rr.insert(zencode::decode(sh.symtab.to_str(*name_id)));
-                    }
+                    read_reg_ids.insert(*name_id);
                 }
                 if let Event::Smt(def, ..) = event {
                     match def {
@@ -3932,6 +4074,21 @@ impl<B: BV> CompiledResidentPath<B> {
             }
         }
 
+        let mut traced_unread_regs = HashSet::new();
+        if pc_tracking_verified {
+            if let (Some(sh), Some(_)) = (shared, path.checkpoint.trace()) {
+                for reg_name in path.path.pre.keys() {
+                    if reg_name == "$encoding" || reg_name == "$instruction" {
+                        continue;
+                    }
+                    if let Some(name_id) = sh.symtab.get(&zencode::encode(reg_name)) {
+                        if !sh.untraced_registers.contains(&name_id) && !read_reg_ids.contains(&name_id) {
+                            traced_unread_regs.insert(reg_name.clone());
+                        }
+                    }
+                }
+            }
+        }
         Self {
             clause_id: path.clause_id.clone(),
             signature: path.signature,
@@ -3947,7 +4104,7 @@ impl<B: BV> CompiledResidentPath<B> {
             enum_names_by_member,
             asserts,
             pre: path.path.pre.clone(),
-            read_regs,
+            traced_unread_regs,
             mem_events,
             exclusive_write_syms,
             preorder_guards,
@@ -3974,6 +4131,7 @@ impl<B: BV> CompiledResidentPath<B> {
             step.width,
             &self.defs,
             &self.sym_lengths,
+            &self.sym_array_val_bits,
             &mut env,
             &mut partial_sym_known,
         ) {
@@ -4065,10 +4223,15 @@ impl<B: BV> CompiledResidentPath<B> {
                     || name.starts_with("sys_")
                     || name.starts_with("rvfi_")
                     || name.starts_with("htif_");
-                let is_unread_in_trace = self.read_regs.as_ref().is_some_and(|rr| !rr.contains(name));
+                let is_unread_in_trace = self.traced_unread_regs.contains(name);
+                if is_unread_in_trace && !matches!(leaf_unobs, Val::Poison) {
+                    // 已静态证明受跟踪且本路径完全未读取的未观测寄存器（如全局初态约束中的 vtype/vl/mstatus/misa）：
+                    // 其自由符号仍已纳入 forbidden_free_syms（禁止反向推断），仅跳过非 Poison 前态校验。
+                    continue;
+                }
                 let is_pure_concrete = deps.is_empty()
                     && !matches!(leaf_unobs, Val::Poison | Val::Symbolic(_) | Val::MixedBits(_) | Val::Guarded(..));
-                if is_pure_concrete && (is_static_config_reg || is_unread_in_trace) {
+                if is_pure_concrete && is_static_config_reg {
                     continue;
                 }
                 match leaf_unobs {
@@ -4485,7 +4648,15 @@ impl<B: BV> CompiledResidentPath<B> {
         derived_enum_checks = deferred_derived_enum;
 
         // 验证绑定后的完整 `$encoding`（涵盖 Val::Symbolic 与 Val::MixedBits 所有位段）确实等于实际机器码。
-        match verify_bound_encoding(enc_val, step.encoding, step.width, &self.defs, &self.sym_lengths, &mut evaluator) {
+        match verify_bound_encoding(
+            enc_val,
+            step.encoding,
+            step.width,
+            &self.defs,
+            &self.sym_lengths,
+            &self.sym_array_val_bits,
+            &mut evaluator,
+        ) {
             Ok(true) => {}
             Ok(false) => return Ok(None),
             Err(err) => return Err(err),
@@ -4779,10 +4950,91 @@ impl<B: BV> CompiledResidentPath<B> {
             }
         }
 
+        // 若存在已证明受跟踪且未读取的未观测寄存器，预先计算路径相关自由符号集合：
+        // 仅当某条断言返回 Unbound 且其传递自由符号与“$encoding / 访存 / 守卫 / 已观测寄存器 / 非未读取寄存器”
+        // 所在的连通分量完全不相交（即纯未读取寄存器的全局初态域约束，已由探索阶段 Z3 证明独立可满足）时投影忽略。
+        let mut relevant_syms_opt: Option<HashSet<Sym>> = None;
         for assert_exp in &self.asserts {
             match evaluator.eval_bool(assert_exp) {
                 Ok(true) => {}
                 Ok(false) => return Ok(None),
+                Err(err @ ConcreteEvalResult::Unbound(_)) => {
+                    if !self.traced_unread_regs.is_empty() {
+                        let relevant_syms = relevant_syms_opt.get_or_insert_with(|| {
+                            let mut rel = HashSet::new();
+                            for (rname, rval) in &self.pre {
+                                if rname == "$encoding"
+                                    || rname == "$instruction"
+                                    || step.registers.contains_key(rname)
+                                    || !self.traced_unread_regs.contains(rname)
+                                {
+                                    self.collect_free_deps_from_val(rval, &mut rel);
+                                }
+                            }
+                            for ev in &self.mem_events {
+                                match ev {
+                                    CompiledMemEvent::Read { value, addr_exp, guard_exp, .. } => {
+                                        self.collect_free_deps_from_exp(addr_exp, &mut rel);
+                                        self.collect_free_deps_from_exp(guard_exp, &mut rel);
+                                        match value {
+                                            CompiledMemReadValue::Symbolic(s) => {
+                                                self.collect_free_deps_from_exp(&Exp::Var(*s), &mut rel);
+                                            }
+                                            CompiledMemReadValue::Expected(e) => {
+                                                self.collect_free_deps_from_exp(e, &mut rel);
+                                            }
+                                        }
+                                    }
+                                    CompiledMemEvent::Write {
+                                        data_exp, addr_exp, guard_exp, exclusive_sym, ..
+                                    } => {
+                                        self.collect_free_deps_from_exp(data_exp, &mut rel);
+                                        self.collect_free_deps_from_exp(addr_exp, &mut rel);
+                                        self.collect_free_deps_from_exp(guard_exp, &mut rel);
+                                        if let Some(s) = exclusive_sym {
+                                            self.collect_free_deps_from_exp(&Exp::Var(*s), &mut rel);
+                                        }
+                                    }
+                                    CompiledMemEvent::Unsupported { guard_exp, .. } => {
+                                        self.collect_free_deps_from_exp(guard_exp, &mut rel);
+                                    }
+                                }
+                            }
+                            for &(_, live, cond_sym) in &self.preorder_guards {
+                                if live {
+                                    self.collect_free_deps_from_exp(&Exp::Var(cond_sym), &mut rel);
+                                }
+                            }
+                            let assert_deps: Vec<HashSet<Sym>> = self
+                                .asserts
+                                .iter()
+                                .map(|a| {
+                                    let mut d = HashSet::new();
+                                    self.collect_free_deps_from_exp(a, &mut d);
+                                    d
+                                })
+                                .collect();
+                            loop {
+                                let before = rel.len();
+                                for d in &assert_deps {
+                                    if d.iter().any(|s| rel.contains(s)) {
+                                        rel.extend(d.iter().copied());
+                                    }
+                                }
+                                if rel.len() == before {
+                                    break;
+                                }
+                            }
+                            rel
+                        });
+                        let mut a_deps = HashSet::new();
+                        self.collect_free_deps_from_exp(assert_exp, &mut a_deps);
+                        if !a_deps.is_empty() && a_deps.iter().all(|s| !relevant_syms.contains(s)) {
+                            continue;
+                        }
+                    }
+                    return Err(err);
+                }
                 Err(err) => return Err(err),
             }
         }
@@ -5014,6 +5266,95 @@ impl<B: BV> CompiledResidentPath<B> {
             }
             if !progressed {
                 break;
+            }
+        }
+    }
+
+    fn collect_free_deps_from_exp(&self, root: &Exp<Sym>, out: &mut HashSet<Sym>) {
+        let mut sym_worklist: Vec<Sym> = Vec::new();
+        let mut visited_syms: HashSet<Sym> = HashSet::new();
+        let mut exp_stack: Vec<&Exp<Sym>> = vec![root];
+        loop {
+            while let Some(e) = exp_stack.pop() {
+                match e {
+                    Exp::Var(s) => sym_worklist.push(*s),
+                    Exp::Not(a)
+                    | Exp::Bvnot(a)
+                    | Exp::Bvneg(a)
+                    | Exp::Extract(_, _, a)
+                    | Exp::ZeroExtend(_, a)
+                    | Exp::SignExtend(_, a)
+                    | Exp::FPUnary(_, a) => exp_stack.push(a),
+                    Exp::And(a, b)
+                    | Exp::Or(a, b)
+                    | Exp::Eq(a, b)
+                    | Exp::Neq(a, b)
+                    | Exp::Bvand(a, b)
+                    | Exp::Bvor(a, b)
+                    | Exp::Bvxor(a, b)
+                    | Exp::Bvnand(a, b)
+                    | Exp::Bvnor(a, b)
+                    | Exp::Bvxnor(a, b)
+                    | Exp::Bvadd(a, b)
+                    | Exp::Bvsub(a, b)
+                    | Exp::Bvmul(a, b)
+                    | Exp::Bvudiv(a, b)
+                    | Exp::Bvsdiv(a, b)
+                    | Exp::Bvurem(a, b)
+                    | Exp::Bvsrem(a, b)
+                    | Exp::Bvsmod(a, b)
+                    | Exp::Bvult(a, b)
+                    | Exp::Bvslt(a, b)
+                    | Exp::Bvule(a, b)
+                    | Exp::Bvsle(a, b)
+                    | Exp::Bvuge(a, b)
+                    | Exp::Bvsge(a, b)
+                    | Exp::Bvugt(a, b)
+                    | Exp::Bvsgt(a, b)
+                    | Exp::Bvshl(a, b)
+                    | Exp::Bvlshr(a, b)
+                    | Exp::Bvashr(a, b)
+                    | Exp::Concat(a, b)
+                    | Exp::Select(a, b)
+                    | Exp::FPRoundingUnary(_, a, b)
+                    | Exp::FPBinary(_, a, b) => {
+                        exp_stack.push(a);
+                        exp_stack.push(b);
+                    }
+                    Exp::Ite(a, b, c) | Exp::Store(a, b, c) | Exp::FPRoundingBinary(_, a, b, c) => {
+                        exp_stack.push(a);
+                        exp_stack.push(b);
+                        exp_stack.push(c);
+                    }
+                    Exp::FPfma(a, b, c, d) => {
+                        exp_stack.push(a);
+                        exp_stack.push(b);
+                        exp_stack.push(c);
+                        exp_stack.push(d);
+                    }
+                    Exp::Distinct(items) | Exp::App(_, items) => {
+                        for item in items {
+                            exp_stack.push(item);
+                        }
+                    }
+                    Exp::Bits(_)
+                    | Exp::Bits64(_)
+                    | Exp::Bool(_)
+                    | Exp::Enum(_)
+                    | Exp::FPConstant(..)
+                    | Exp::FPRoundingMode(_) => {}
+                }
+            }
+            let Some(sym) = sym_worklist.pop() else {
+                break;
+            };
+            if !visited_syms.insert(sym) {
+                continue;
+            }
+            if let Some(def) = self.defs.get(&sym) {
+                exp_stack.push(def);
+            } else {
+                out.insert(sym);
             }
         }
     }
@@ -6594,7 +6935,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             enum_names_by_member: HashMap::new(),
             asserts: vec![Exp::Eq(Box::new(Exp::Var(y)), Box::new(bits64(3, 64)))],
             pre: BTreeMap::from([("$encoding".into(), enc_fixed.clone()), ("x1".into(), Val::Symbolic(x))]),
-            read_regs: None,
+            traced_unread_regs: HashSet::new(),
             mem_events: Vec::new(),
             exclusive_write_syms: Vec::new(),
             preorder_guards: Vec::new(),
@@ -6627,7 +6968,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             enum_names_by_member: HashMap::new(),
             asserts: Vec::new(),
             pre: BTreeMap::from([("$encoding".into(), enc_fixed.clone()), ("x1".into(), Val::Bits(B64::new(5, 64)))]),
-            read_regs: None,
+            traced_unread_regs: HashSet::new(),
             mem_events: Vec::new(),
             exclusive_write_syms: Vec::new(),
             preorder_guards: Vec::new(),
@@ -6667,7 +7008,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             enum_names_by_member: HashMap::new(),
             asserts: Vec::new(),
             pre: BTreeMap::from([("$encoding".into(), enc_fixed.clone())]),
-            read_regs: None,
+            traced_unread_regs: HashSet::new(),
             mem_events: Vec::new(),
             exclusive_write_syms: Vec::new(),
             preorder_guards: Vec::new(),
@@ -6687,7 +7028,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             enum_names_by_member: HashMap::new(),
             asserts: Vec::new(),
             pre: BTreeMap::from([("$encoding".into(), enc_fixed)]),
-            read_regs: None,
+            traced_unread_regs: HashSet::new(),
             mem_events: Vec::new(),
             exclusive_write_syms: Vec::new(),
             preorder_guards: Vec::new(),
@@ -6780,7 +7121,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 ("$encoding".into(), enc_fixed.clone()),
                 ("PC".into(), Val::Bits(B64::new(0x8000_0000, 64))),
             ]),
-            read_regs: None,
+            traced_unread_regs: HashSet::new(),
             mem_events: vec![
                 CompiledMemEvent::Write {
                     data_exp: bits64(0xaa, 8),
@@ -7942,7 +8283,16 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         let mut enc_env = HashMap::new();
         let mut enc_partial = HashMap::new();
         assert_eq!(
-            bind_encoding_bits(&enc_val, 0x0020_a223, 32, &enc_defs, &enc_lens, &mut enc_env, &mut enc_partial),
+            bind_encoding_bits(
+                &enc_val,
+                0x0020_a223,
+                32,
+                &enc_defs,
+                &enc_lens,
+                &HashMap::new(),
+                &mut enc_env,
+                &mut enc_partial
+            ),
             Ok(())
         );
         assert_eq!(enc_env.get(&imm_sym), Some(&bits64(4, 12)));
@@ -9272,7 +9622,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
     fn r40_fixes_cover_encoding_len_csr_target_fp_dest_xlen_sc_amo_and_eval_guards() {
         use isla_lib::executor::samples::SamplePath;
         use isla_lib::smt::smtlib::Ty;
-        use isla_lib::smt::{checkpoint, Solver, Sym};
+        use isla_lib::smt::{checkpoint, Solver};
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let config = isla_lib::smt::Config::new();
         let context = isla_lib::smt::Context::new(config);
@@ -9575,7 +9925,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
     fn r41_fixes_cover_config_prestate_csr_name_composite_deep_mask_extra_commits_dual_sc_fail_and_array_width() {
         use isla_lib::executor::samples::SamplePath;
         use isla_lib::smt::smtlib::Ty;
-        use isla_lib::smt::{checkpoint, Solver, Sym};
+        use isla_lib::smt::{checkpoint, Solver};
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let config = isla_lib::smt::Config::new();
         let context = isla_lib::smt::Context::new(config);
@@ -9771,5 +10121,196 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             exclusive_write_commit: None,
         };
         assert_eq!(c_arr_w.evaluate_step(&step_arr_ok), Ok(Some(DagClassKey::new("MIXED_SELECT_WIDTH", 203, ""))));
+    }
+
+    #[test]
+    fn r42_fixes_cover_untraced_reg_global_assert_projection_csr_guards_hsv_hints_rv32_xlen_and_enc_array() {
+        use isla_lib::executor::samples::SamplePath;
+        use isla_lib::smt::smtlib::Ty;
+        use isla_lib::smt::{checkpoint, Solver};
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let config = isla_lib::smt::Config::new();
+        let context = isla_lib::smt::Context::new(config);
+        let loc = isla_lib::source_loc::SourceLoc::unknown();
+        let empty_mem = BTreeMap::new();
+
+        // P1-1 & P1-2: 构造含真实 SharedState + untraced_registers 的路径：
+        // - `vtype`/`vl`/`mstatus` 受跟踪且未被 ADDI 读取，其全局初态断言独立连通分量可安全投影，ADDI 正常放行；
+        // - 若将 `mstatus` 放入 `untraced_registers` 或 `pc_tracking_verified == false`（旧缓存），则不再视为未读取而严格拒绝。
+        let enc_x1 = zencode::encode("x1");
+        let enc_mstatus = zencode::encode("mstatus");
+        let enc_vtype = zencode::encode("vtype");
+        let enc_vl = zencode::encode("vl");
+        let mut symtab = isla_lib::ir::Symtab::new();
+        let id_x1 = symtab.intern(&enc_x1);
+        let id_mstatus = symtab.intern(&enc_mstatus);
+        let id_vtype = symtab.intern(&enc_vtype);
+        let id_vl = symtab.intern(&enc_vl);
+        let mut shared_traced = SharedState::<B64>::empty(symtab);
+        let mut s_global = Solver::<B64>::new(&context);
+        let x1_g = s_global.declare_const(Ty::BitVec(64), loc);
+        let mstatus_g = s_global.declare_const(Ty::BitVec(64), loc);
+        let vtype_g = s_global.declare_const(Ty::BitVec(64), loc);
+        let vl_g = s_global.declare_const(Ty::BitVec(64), loc);
+        // 模拟 configs/riscv64.toml 全局入口约束（vtype/vl/mstatus 之间耦合，但与 x1 / ADDI 完全无关）。
+        s_global.assert(Exp::Eq(Box::new(Exp::Extract(62, 9, Box::new(Exp::Var(vtype_g)))), Box::new(bits64(0, 54))));
+        s_global.assert(Exp::Bvule(Box::new(Exp::Var(vl_g)), Box::new(bits64(64, 64))));
+        s_global
+            .assert(Exp::Eq(Box::new(Exp::Extract(35, 32, Box::new(Exp::Var(mstatus_g)))), Box::new(bits64(0xa, 4))));
+        s_global.add_event(isla_lib::smt::Event::ReadReg(id_x1, Vec::new(), Val::Symbolic(x1_g)));
+        let res_global = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "ADDI_GLOBAL_DOMAIN".into(),
+            signature: 210,
+            checkpoint: checkpoint(&mut s_global),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0050_0093, 32))),
+                    ("x1".into(), Val::Symbolic(x1_g)),
+                    ("mstatus".into(), Val::Symbolic(mstatus_g)),
+                    ("vtype".into(), Val::Symbolic(vtype_g)),
+                    ("vl".into(), Val::Symbolic(vl_g)),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let addi_step = ConcreteStepInput {
+            encoding: 0x0050_0093,
+            width: 32,
+            registers: BTreeMap::from([("x1".into(), ConcreteInputVal::Bits { value: 1, width: 64 })]),
+            relocatable_regs: BTreeSet::new(),
+            memory: &empty_mem,
+            exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
+        };
+        // 受跟踪 + 验证通过 -> 放行！
+        let c_traced = CompiledResidentPath::from_resident(&res_global, Some(&shared_traced), true);
+        assert!(c_traced.traced_unread_regs.contains("mstatus"));
+        assert!(c_traced.traced_unread_regs.contains("vtype"));
+        assert!(c_traced.traced_unread_regs.contains("vl"));
+        assert!(!c_traced.traced_unread_regs.contains("x1"));
+        assert_eq!(c_traced.evaluate_step(&addi_step), Ok(Some(DagClassKey::new("ADDI_GLOBAL_DOMAIN", 210, ""))));
+
+        // 旧缓存（pc_tracking_verified == false）-> 不得跳过，返回 Unbound！
+        let c_legacy = CompiledResidentPath::from_resident(&res_global, Some(&shared_traced), false);
+        assert!(c_legacy.traced_unread_regs.is_empty());
+        assert!(matches!(c_legacy.evaluate_step(&addi_step), Err(ConcreteEvalResult::Unbound(_))));
+
+        // mstatus 列入 untraced_registers -> 不得判定为未读取，返回 Unbound！
+        shared_traced.untraced_registers.insert(id_mstatus);
+        let _ = (id_vtype, id_vl);
+        let c_untraced = CompiledResidentPath::from_resident(&res_global, Some(&shared_traced), true);
+        assert!(!c_untraced.traced_unread_regs.contains("mstatus"));
+        assert!(matches!(c_untraced.evaluate_step(&addi_step), Err(ConcreteEvalResult::Unbound(_))));
+
+        // P1-3: 未知/错位 CSR 名称不得覆盖 x1/x0/PC 或冒充标准动态/静态 CSR。
+        for bad in [
+            "core   0: 3 0x80000000 (0x7c009073) c1984_x1 0x2a",
+            "core   0: 3 0x80000000 (0x7c009073) c1984_x0 0x1",
+            "core   0: 3 0x80000000 (0x7c009073) c1984_PC 0x10",
+            "core   0: 3 0x80000000 (0x7c009073) c1984_pmpcfg0 0x2a",
+            "core   0: 3 0x80000000 (0x35009073) c848_siselect 0x1",
+        ] {
+            assert!(parse_spike_commit_line(bad).unwrap().unparsed_commits > 0, "应拒绝：{bad}");
+        }
+        assert_eq!(
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x35009073) c848_miselect 0x1").unwrap().unparsed_commits,
+            0
+        );
+
+        // P1-4: 重复 CSR、父子视图冲突、非 CSR 指令凭空写 CSR 全部拒绝。
+        for bad in [
+            "core   0: 3 0x80000000 (0x30009073) c768_mstatus 0x0 c768_mstatus 0x8",
+            "core   0: 3 0x80000000 (0x00309073) c3_fcsr 0x0 c2_frm 0x1",
+            "core   0: 3 0x80000000 (0x00500093) x1 0x5 c832_mscratch 0x1",
+        ] {
+            assert!(parse_spike_commit_line(bad).unwrap().unparsed_commits > 0, "应拒绝：{bad}");
+        }
+
+        // P1-5: vsstatus 不得由 mstatus 替代。
+        assert!(
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x20009073) c768_mstatus 0x8").unwrap().unparsed_commits
+                > 0
+        );
+
+        // P1-6: H 扩展 HSV.W (0x6a20c073) 合法 4B 写放行，缺写或仅读拒绝。
+        assert_eq!(
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x6a20c073) mem 0x1000 0x11223344")
+                .unwrap()
+                .unparsed_commits,
+            0
+        );
+        assert!(parse_spike_commit_line("core   0: 3 0x80000000 (0x6a20c073)").unwrap().unparsed_commits > 0);
+        assert!(
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x6a20c073) mem 0x1000").unwrap().unparsed_commits > 0
+        );
+
+        // P2-1: mhpmevent17(0x331)/mhpmevent18(0x332) 与 mcyclecfgh(0x721)/minstretcfgh(0x722) 合法通过。
+        for good in [
+            "core   0: 3 0x80000000 (0x33109073) c817_mhpmevent17 0x1",
+            "core   0: 3 0x80000000 (0x33209073) c818_mhpmevent18 0x1",
+            "core   0: 3 0x80000000 (0x72109073) c1825_mcyclecfgh 0x1",
+            "core   0: 3 0x80000000 (0x72209073) c1826_minstretcfgh 0x1",
+        ] {
+            assert_eq!(parse_spike_commit_line(good).unwrap().unparsed_commits, 0, "应放行：{good}");
+        }
+
+        // P2-2: 压缩 HINT C.LI x0, 1 (0x4005) 携带额外 x2 写回被拒绝。
+        assert!(parse_spike_commit_line("core   0: 3 0x80000000 (0x4005) x2 0x9").unwrap().unparsed_commits > 0);
+        assert_eq!(parse_spike_commit_line("core   0: 3 0x80000000 (0x4005)").unwrap().unparsed_commits, 0);
+
+        // P2-3: RV32 SC.W 携带越界未符号扩展值 0x100000000 被 XLEN 校验拒绝。
+        let sc_rv32_bad = parse_spike_commit_line("core   0: 3 0x80000000 (0x1820a1af) x3 0x100000000").unwrap();
+        assert!(!validate_commit_line_for_xlen(&sc_rv32_bad, 32));
+        let sc_rv32_ok = parse_spike_commit_line("core   0: 3 0x80000000 (0x1820a1af) x3 0x00000001").unwrap();
+        assert!(validate_commit_line_for_xlen(&sc_rv32_ok, 32));
+
+        // P2-4: $encoding MixedBits 含 Select(arr, idx) 派生位段时可正确推导位宽并复核。
+        let mut s_enc_arr = Solver::<B64>::new(&context);
+        let enc_arr = s_enc_arr.declare_const(Ty::Array(Box::new(Ty::BitVec(64)), Box::new(Ty::BitVec(16))), loc);
+        let enc_lo16 =
+            s_enc_arr.define_const(Exp::Select(Box::new(Exp::Var(enc_arr)), Box::new(bits64(0x800, 64))), loc);
+        let res_enc_arr = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "ENC_ARR_SELECT".into(),
+            signature: 211,
+            checkpoint: checkpoint(&mut s_enc_arr),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [(
+                    "$encoding".into(),
+                    Val::MixedBits(vec![BitsSegment::Concrete(B64::new(0x0050, 16)), BitsSegment::Symbolic(enc_lo16)]),
+                )]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_enc_arr = CompiledResidentPath::from_resident(&res_enc_arr, None, true);
+        // 16-bit stride: index 0x800 -> byte addr 0x1000..0x1002, LE 0x0093
+        let mem_enc = BTreeMap::from([(0x1000u64, 0x93u8), (0x1001, 0x00)]);
+        let step_enc_ok = ConcreteStepInput {
+            encoding: 0x0050_0093,
+            width: 32,
+            registers: BTreeMap::new(),
+            relocatable_regs: BTreeSet::new(),
+            memory: &mem_enc,
+            exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
+        };
+        assert_eq!(c_enc_arr.evaluate_step(&step_enc_ok), Ok(Some(DagClassKey::new("ENC_ARR_SELECT", 211, ""))));
     }
 }
