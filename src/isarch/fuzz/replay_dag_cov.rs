@@ -559,12 +559,18 @@ fn csr_commit_matches_target(written_csr_nums: &[u16], target_csr: u16) -> bool 
         0x114 | 0x214 | 0x614 => written_csr_nums.contains(&0x314) || written_csr_nums.contains(&0x304),
         0x144 | 0x644 => written_csr_nums.contains(&0x344),
         0x154 | 0x654 => written_csr_nums.contains(&0x354) || written_csr_nums.contains(&0x344),
+        0x15d => written_csr_nums.contains(&0x14d),
         0x244 => written_csr_nums.contains(&0x344) || written_csr_nums.contains(&0x645),
         0x254 => {
             written_csr_nums.contains(&0x354)
                 || written_csr_nums.contains(&0x344)
                 || written_csr_nums.contains(&0x655)
                 || written_csr_nums.contains(&0x645)
+        }
+        0x25d => written_csr_nums.contains(&0x24d),
+        0x645 => written_csr_nums.contains(&0x344),
+        0x655 => {
+            written_csr_nums.contains(&0x354) || written_csr_nums.contains(&0x344) || written_csr_nums.contains(&0x645)
         }
         _ => false,
     }
@@ -634,10 +640,14 @@ fn csr_write_commit_allowed(target_csr: u16, written_csr: u16) -> bool {
         0x304 => matches!(written_csr, 0x104),
         0x144 => matches!(written_csr, 0x344 | 0x309),
         0x154 => matches!(written_csr, 0x354 | 0x344 | 0x319 | 0x309),
+        0x15d => matches!(written_csr, 0x14d),
         0x244 => matches!(written_csr, 0x344 | 0x645),
         0x254 => matches!(written_csr, 0x354 | 0x344 | 0x655 | 0x645 | 0x244),
+        0x25d => matches!(written_csr, 0x24d),
         0x644 => matches!(written_csr, 0x344),
+        0x645 => matches!(written_csr, 0x344),
         0x654 => matches!(written_csr, 0x354 | 0x344 | 0x644),
+        0x655 => matches!(written_csr, 0x354 | 0x344 | 0x645),
         0x309 => matches!(written_csr, 0x144 | 0x344),
         0x344 => matches!(written_csr, 0x144 | 0x309 | 0x319 | 0x354),
         0x354 => matches!(written_csr, 0x154 | 0x319),
@@ -1485,8 +1495,10 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
                             0x1020_0073 => {
                                 written_csr_commits.iter().all(|&(n, _)| matches!(n, 0x100 | 0x200 | 0x300 | 0x600))
                             } // SRET
-                            0x7020_0073 => written_csr_commits.iter().all(|&(n, _)| matches!(n, 0x300 | 0x744)), // MNRET
-                            0x7b20_0073 => written_csr_commits.iter().all(|&(n, _)| matches!(n, 0x300 | 0x7b0)), // DRET
+                            0x7020_0073 => {
+                                written_csr_commits.iter().all(|&(n, _)| matches!(n, 0x200 | 0x300 | 0x310 | 0x744))
+                            } // MNRET（mstatus / RV32 mstatush / 返回 VU 态 vsstatus / mnstatus）
+                            0x7b20_0073 => written_csr_commits.iter().all(|&(n, _)| matches!(n, 0x200 | 0x300 | 0x7b0)), // DRET（mstatus / 返回 VU 态 vsstatus / dcsr）
                             _ => false,
                         };
                         if !allowed {
@@ -1787,32 +1799,121 @@ pub fn spike_isa_enables_zfinx(isa: &str) -> bool {
     false
 }
 
-/// 根据 Spike `--isa` 字符串判断是否启用了 H（Hypervisor）单字母扩展。
-pub fn spike_isa_enables_h(isa: &str) -> bool {
+/// 解析 Spike `--isa` 字符串，返回 `(single_letters, multi_letter_tokens)`（均转小写且剥离尾部版本号）。
+fn parse_spike_isa_tokens(isa: &str) -> (String, Vec<String>) {
     let lower = isa.to_ascii_lowercase();
     let rest = lower.strip_prefix("rv64").or_else(|| lower.strip_prefix("rv32")).unwrap_or(&lower);
+    let mut singles = String::new();
+    let mut multis = Vec::new();
+    let mut in_multi = false;
     for tok in rest.split('_') {
-        let single_part = match tok.find(['z', 's', 'x']) {
-            Some(pos) => &tok[..pos],
-            None => tok,
-        };
-        if single_part.bytes().any(|b| b == b'h') {
-            return true;
+        if tok.is_empty() {
+            continue;
         }
-        if tok.find(['z', 's', 'x']).is_some() {
-            break;
+        if !in_multi {
+            if let Some(pos) = tok.find(['z', 's', 'x']) {
+                singles.push_str(&tok[..pos]);
+                let ext = tok[pos..].trim_end_matches(|c: char| c.is_ascii_digit() || c == 'p');
+                if !ext.is_empty() {
+                    multis.push(ext.to_owned());
+                }
+                in_multi = true;
+            } else {
+                singles.push_str(tok);
+            }
+        } else {
+            let ext = tok.trim_end_matches(|c: char| c.is_ascii_digit() || c == 'p');
+            if !ext.is_empty() {
+                multis.push(ext.to_owned());
+            }
         }
     }
-    false
+    (singles, multis)
+}
+
+/// 根据 Spike `--isa` 字符串判断是否启用了 H（Hypervisor）扩展（含 `sha`/`shcounterenw` 等隐式启用关系，对齐 Spike `disasm/isa_parser.cc:105-113`）。
+pub fn spike_isa_enables_h(isa: &str) -> bool {
+    let (singles, multis) = parse_spike_isa_tokens(isa);
+    if singles.bytes().any(|b| b == b'h') {
+        return true;
+    }
+    multis.iter().any(|m| {
+        matches!(m.as_str(), "sha" | "shcounterenw" | "shvstvala" | "shtvala" | "shvstvecd" | "shvsatpa" | "shgatpa")
+    })
+}
+
+/// 根据 Spike `--isa` 字符串判断是否启用了 C（压缩指令）单字母扩展（用于首条 `misa` 访问 `rd=x0` 时的复位位证据）。
+fn spike_isa_enables_c(isa: &str) -> bool {
+    let (singles, _) = parse_spike_isa_tokens(isa);
+    singles.bytes().any(|b| b == b'c')
+}
+
+/// 根据 Spike `--isa` 字符串推导 FLEN（对齐 Spike `processor.h:273-276`：启用 D/Q/G 为 64，仅启用 F/Zfh/Zfhmin/Zve32f 为 32，默认 64）。
+fn spike_isa_flen(isa: &str) -> u32 {
+    let (singles, multis) = parse_spike_isa_tokens(isa);
+    let has_d_or_q = singles.bytes().any(|b| matches!(b, b'd' | b'q' | b'g' | b'v'))
+        || multis.iter().any(|m| matches!(m.as_str(), "zve64d" | "zdinx" | "zqinx"));
+    if has_d_or_q {
+        return 64;
+    }
+    let has_f_only = singles.bytes().any(|b| b == b'f')
+        || multis.iter().any(|m| {
+            matches!(m.as_str(), "zfh" | "zfhmin" | "zfbfmin" | "zve32f" | "zve64f" | "zvfh" | "zvfhmin" | "zvfbfa")
+        });
+    if has_f_only {
+        32
+    } else {
+        64
+    }
+}
+
+/// 根据 Spike `--isa` 字符串推导向量 ELEN（仅 `zve32x`/`zve32f` 且无 `v`/`zve64*` 时为 32，否则 64）。
+fn spike_isa_elen(isa: &str) -> u32 {
+    let (singles, multis) = parse_spike_isa_tokens(isa);
+    if singles.bytes().any(|b| b == b'v') || multis.iter().any(|m| matches!(m.as_str(), "zve64x" | "zve64f" | "zve64d"))
+    {
+        return 64;
+    }
+    if multis.iter().any(|m| {
+        matches!(m.as_str(), "zve32x" | "zve32f" | "zvfh" | "zvfhmin" | "zvfbfa" | "zvfofp4min" | "zvfofp8min")
+    }) {
+        return 32;
+    }
+    64
+}
+
+/// 根据 Spike `--isa` 字符串推导允许 `vtype.altfmt=1` 的 SEW 位掩码（bit 0 = SEW 8, bit 1 = SEW 16，对齐 Spike `vector_unit.cc:118-145`）。
+fn spike_isa_altfmt_sew_mask(isa: &str) -> u32 {
+    let (_, multis) = parse_spike_isa_tokens(isa);
+    let mut mask = 0u32;
+    for m in &multis {
+        match m.as_str() {
+            "zvqwbdota8i" | "zvfqwbdota8f" | "zvqwdota8i" | "zvfqwdota8f" | "zvfofp8min" | "zvti8i32mm"
+            | "zvtofp8fmm" => mask |= 1 << 0,
+            "zvqwbdota16i" | "zvfwbdota16bf" | "zvqwdota16i" | "zvfwdota16bf" | "zvtbf16fmm" => mask |= 1 << 1,
+            "zvfbfa" => mask |= (1 << 0) | (1 << 1),
+            _ => {}
+        }
+    }
+    mask
 }
 
 /// Spike 滚动架构状态（单份原地更新，零逐拍内存拷贝；所有 RISC-V 寄存器/特权级命名映射均收敛在此适配层）。
 pub struct SpikeRollingState {
     pub xlen: u32,
+    /// 当前 Spike `--isa` 推导的浮点寄存器位宽 FLEN（32 或 64）。
+    pub flen: u32,
+    /// 当前 Spike `--isa` 推导的向量元素最大位宽 ELEN（32 或 64）。
+    pub elen: u32,
+    /// 允许 `vtype.altfmt=1` 的 SEW 位掩码（bit 0 = SEW 8, bit 1 = SEW 16）。
+    pub altfmt_sew_mask: u32,
     /// 当前 Spike `--isa` 是否启用了 Zfinx（Zfinx 下浮点 CSR 与浮点运算不依赖 `mstatus.FS` 且不置脏 FS/SD）。
     pub zfinx: bool,
     /// 当前 Spike `--isa` 是否可能启用 H（Hypervisor）扩展；为 `false` 时始终保持 `virtualized == Some(false)`。
     pub h_ext_enabled: bool,
+    /// 从已确认的 Spike `--isa` 复位配置推导出的 `misa` 已知位掩码与值（如 H/C 位，在首次观测/写入 `misa` 前提供证据）。
+    pub isa_misa_known_mask: u64,
+    pub isa_misa_known_val: u64,
     /// 滚动跟踪 RISC-V H 扩展虚拟化模式标志 `V`（`Some(false)`=非虚拟化，`Some(true)`=VS/VU，`None`=未知）。
     pub virtualized: Option<bool>,
     pub xregs: [u64; 32],
@@ -1829,11 +1930,17 @@ impl SpikeRollingState {
     pub fn new(xlen: u32, initial_memory: BTreeMap<u64, u8>) -> Self {
         Self {
             xlen,
+            flen: 64,
+            elen: 64,
+            altfmt_sew_mask: (1 << 0) | (1 << 1),
             zfinx: false,
             h_ext_enabled: true,
+            isa_misa_known_mask: 0,
+            isa_misa_known_val: 0,
             virtualized: Some(false),
             xregs: [0u64; 32],
-            fregs: [0u64; 32],
+            // 对齐 Spike `riscv/processor.cc:109` (`FPR.reset(freg(f32(-1)))`)：浮点寄存器复位值为全 1。
+            fregs: [u64::MAX; 32],
             csrs: BTreeMap::new(),
             partial_csrs: BTreeMap::new(),
             invalidated_csrs: BTreeSet::new(),
@@ -1843,8 +1950,15 @@ impl SpikeRollingState {
 
     pub fn new_with_isa(xlen: u32, initial_memory: BTreeMap<u64, u8>, spike_isa: &str) -> Self {
         let mut state = Self::new(xlen, initial_memory);
+        state.flen = spike_isa_flen(spike_isa);
+        state.elen = spike_isa_elen(spike_isa);
+        state.altfmt_sew_mask = spike_isa_altfmt_sew_mask(spike_isa);
         state.zfinx = spike_isa_enables_zfinx(spike_isa);
         state.h_ext_enabled = spike_isa_enables_h(spike_isa);
+        let c_en = spike_isa_enables_c(spike_isa);
+        state.isa_misa_known_mask = (1u64 << 7) | (1u64 << 2);
+        state.isa_misa_known_val =
+            (if state.h_ext_enabled { 1u64 << 7 } else { 0 }) | (if c_en { 1u64 << 2 } else { 0 });
         state
     }
 
@@ -1879,7 +1993,10 @@ impl SpikeRollingState {
         registers.insert("cur_privilege".into(), priv_val);
         for i in 0..32 {
             registers.insert(format!("x{i}"), ConcreteInputVal::Bits { value: self.xregs[i], width: self.xlen });
-            registers.insert(format!("f{i}"), ConcreteInputVal::Bits { value: self.fregs[i], width: 64 });
+            registers.insert(
+                format!("f{i}"),
+                ConcreteInputVal::Bits { value: self.fregs[i] & mask_u64(self.flen), width: self.flen },
+            );
         }
         fn csr_bit_width(name: &str, xlen: u32) -> u32 {
             if let Some(rest) = name.strip_prefix("mhpmevent") {
@@ -2353,24 +2470,17 @@ impl SpikeRollingState {
         satp_bare && vsatp_bare && hgatp_bare && u_pmm_off
     }
 
-    /// 按 CSR 指令编码与旧值计算目标写入值（复用给 `misa` 忽略写与 `misa.H` 清除判定）。
-    fn compute_csr_write_val(&self, encoding: u32, old_val: u64) -> Option<u64> {
-        let full_mask = if self.xlen == 64 { u64::MAX } else { 0xffff_ffffu64 };
-        let funct3 = (encoding >> 12) & 0x7;
-        let rs1_uimm = ((encoding >> 15) & 0x1f) as usize;
-        let src = if funct3 >= 5 { u64::from(rs1_uimm as u32) } else { self.xregs[rs1_uimm] & full_mask };
-        match funct3 {
-            1 | 5 => Some(src),
-            2 | 6 => Some(old_val | src),
-            3 | 7 => Some(old_val & !src),
-            _ => None,
-        }
-    }
-
-    /// 统一提取并交叉核验 `misa`(0x301) 旧值证据（结合滚动状态 `self.csrs["misa"]` 与同条指令 `rd != x0` 返回值）：
-    /// 若两者同时存在却不一致，返回 `Err(())` 阻断矛盾日志。
+    /// 统一提取并交叉核验 `misa`(0x301) 旧值证据（仅在当前指令真实访问 `misa` 时才允许采用 `rd != x0` 返回值）：
+    /// 若滚动状态与同条 `rd` 返回值同时存在却不一致，或首次观测与已知 ISA 复位配置矛盾，返回 `Err(())` 阻断矛盾日志。
     fn resolved_old_misa(&self, line: &SpikeCommitLine) -> Result<Option<u64>, ()> {
         let full_mask = if self.xlen == 64 { u64::MAX } else { 0xffff_ffffu64 };
+        let is_misa_access = line.width == 32
+            && (line.encoding & 0x7f) == 0x73
+            && matches!((line.encoding >> 12) & 0x7, 1 | 2 | 3 | 5 | 6 | 7)
+            && (((line.encoding >> 20) & 0xfff) as u16) == 0x301;
+        if !is_misa_access {
+            return Ok(self.csrs.get("misa").copied());
+        }
         let rd = ((line.encoding >> 7) & 0x1f) as usize;
         let rd_val = if rd != 0 {
             line.commits.iter().find_map(|c| match c {
@@ -2389,14 +2499,58 @@ impl SpikeRollingState {
                 }
             }
             (Some(ov), None) => Ok(Some(ov)),
-            (None, Some(rv)) => Ok(Some(rv)),
+            (None, Some(rv)) => {
+                if !self.invalidated_csrs.contains("misa")
+                    && self.isa_misa_known_mask != 0
+                    && (rv & self.isa_misa_known_mask) != (self.isa_misa_known_val & self.isa_misa_known_mask)
+                {
+                    return Err(());
+                }
+                Ok(Some(rv))
+            }
             (None, None) => Ok(None),
+        }
+    }
+
+    /// 查询 `misa` 单个位（如 bit 7 = H、bit 2 = C）的已知旧值：优先用完整 `old_misa`，其次用 ISA 复位配置已知位。
+    fn misa_old_bit(&self, old_misa: Option<u64>, bit: u32) -> Option<bool> {
+        if let Some(ov) = old_misa {
+            return Some(((ov >> bit) & 1) != 0);
+        }
+        if !self.csrs.contains_key("misa")
+            && !self.invalidated_csrs.contains("misa")
+            && ((self.isa_misa_known_mask >> bit) & 1) != 0
+        {
+            return Some(((self.isa_misa_known_val >> bit) & 1) != 0);
+        }
+        None
+    }
+
+    /// 判断显式 CSR 写指令对指定位 `bit` 的操作意图（无需知道其他位即可对单比特求新值）。
+    fn csr_write_bit_after(&self, encoding: u32, old_bit: bool, bit: u32) -> Option<bool> {
+        let funct3 = (encoding >> 12) & 0x7;
+        let src_bit = match funct3 {
+            1 | 2 | 3 => {
+                let rs1 = ((encoding >> 15) & 0x1f) as usize;
+                ((self.xregs[rs1] >> bit) & 1) != 0
+            }
+            5 | 6 | 7 => {
+                let uimm = u64::from((encoding >> 15) & 0x1f);
+                ((uimm >> bit) & 1) != 0
+            }
+            _ => return None,
+        };
+        match funct3 {
+            1 | 5 => Some(src_bit),
+            2 | 6 => Some(old_bit || src_bit),
+            3 | 7 => Some(old_bit && !src_bit),
+            _ => None,
         }
     }
 
     /// 按已知滚动前态判断对 `misa`(0x301) 或 `pmpaddr0..63`(0x3b0..=0x3ef) 的显式 CSR 写是否被硬件合法忽略
     /// （对齐 Spike `riscv/csrs.cc:58-62, 195-199, 900-905`）：同时检查完整与部分已知 `mseccfg.RLB`，
-    /// 并复用统一的 `old_misa` 证据（含首次访问时 `rd != x0` 返回值）。
+    /// 并复用统一的 `old_misa` 证据（含首次访问时 `rd != x0` 返回值与 ISA 复位 `misa.C` 位）。
     fn is_csr_write_provably_ignored(&self, line: &SpikeCommitLine, target_csr: u16, old_misa: Option<u64>) -> bool {
         if (0x3b0..=0x3ef).contains(&target_csr) {
             let pmpidx = (target_csr - 0x3b0) as usize;
@@ -2418,13 +2572,13 @@ impl SpikeRollingState {
             return locked || next_locked_tor;
         }
         if target_csr == 0x301 {
-            let Some(old_misa) = old_misa else {
+            let Some(old_c) = self.misa_old_bit(old_misa, 2) else {
                 return false;
             };
-            let Some(new_val) = self.compute_csr_write_val(line.encoding, old_misa) else {
+            if !old_c || (line.pc & 2) == 0 {
                 return false;
-            };
-            return (old_misa & (1 << 2)) != 0 && (new_val & (1 << 2)) == 0 && (line.pc & 2) != 0;
+            }
+            return self.csr_write_bit_after(line.encoding, old_c, 2) == Some(false);
         }
         false
     }
@@ -2558,8 +2712,8 @@ impl SpikeRollingState {
         let mut resolved_misa_old: Option<u64> = None;
         if is_csr_access {
             let target_csr = ((line.encoding >> 20) & 0xfff) as u16;
-            // VS 态（V=true）禁止直接访问 HS 专属 CSR（csr[9:8] == 2）。
-            if ((target_csr >> 8) & 0x3) == 2 && eff_virtualized == Some(true) {
+            // HS 专属 CSR（csr[9:8] == 2）：VS 态或未启用 H 扩展时一律拒绝（覆盖 M/HS/VS 上下文）。
+            if ((target_csr >> 8) & 0x3) == 2 && (eff_virtualized == Some(true) || self.h_ext_disabled()) {
                 return false;
             }
             if target_csr == 0x301 {
@@ -2673,19 +2827,17 @@ impl SpikeRollingState {
                     return false;
                 }
             }
-            // 对 misa(0x301) 在进入逐项校验前统一核算旧值（来自滚动状态或同条指令 rd!=x0 返回值）、操作数意图与实际新值：
+            // 对 misa(0x301) 在进入逐项校验前统一核算旧值（滚动状态、同条指令 rd!=x0 返回值或 ISA 复位位）、操作数意图与实际新值：
             // 任何 H 位由 1 变为 0 的提交（即使仅提交 misa）均须通过操作数检查。
             let misa_clearing_h = if target_csr == 0x301 {
                 let new_misa = line.commits.iter().find_map(|c| match c {
                     SpikeCommit::Csr(n, v) if n == "misa" => Some(*v),
                     _ => None,
                 });
-                if let (Some(ov), Some(nv)) = (resolved_misa_old, new_misa) {
-                    let h_cleared = (ov & (1 << 7)) != 0 && (nv & (1 << 7)) == 0;
-                    if h_cleared {
-                        let intended_clears_h =
-                            self.compute_csr_write_val(line.encoding, ov).is_some_and(|iv| (iv & (1 << 7)) == 0);
-                        if !intended_clears_h {
+                let old_h = self.misa_old_bit(resolved_misa_old, 7);
+                if let (Some(true), Some(nv)) = (old_h, new_misa) {
+                    if (nv & (1 << 7)) == 0 {
+                        if self.csr_write_bit_after(line.encoding, true, 7) != Some(false) {
                             return false;
                         }
                         true
@@ -2823,8 +2975,8 @@ impl SpikeRollingState {
                                 return false;
                             }
                         }
-                        (0x100, "sstatus") => {
-                            if status_unrelated_changed("sstatus", *val, sstatus_write_mask | sd_bit) {
+                        (0x100, "sstatus" | "vsstatus") | (0x200, "vsstatus") => {
+                            if status_unrelated_changed(name, *val, sstatus_write_mask | sd_bit) {
                                 return false;
                             }
                             if !check_sstatus_sd(*val) {
@@ -2842,7 +2994,7 @@ impl SpikeRollingState {
                                 return false;
                             }
                             // 清除 misa.H 对 mstatus 仅允许清零 GVA(38)/MPV(39)（RV32 为 mstatush[7:6]），禁止置位或篡改其他位；
-                            // 对 mie/mideleg 仅允许清零 MIP_HS_MASK(0x1444)，禁止篡改其他已知中断位。
+                            // 对 mie/mideleg 仅允许清零 MIP_HS_MASK(0x1444)；对 hstatus 保留只读位 VSXL(33:32)/VSBE(5)。
                             if other == "mstatus" {
                                 let gva_mpv = if self.xlen == 64 { (1u64 << 38) | (1u64 << 39) } else { 0u64 };
                                 if status_unrelated_changed("mstatus", *val, gva_mpv) || (*val & gva_mpv) != 0 {
@@ -2855,6 +3007,11 @@ impl SpikeRollingState {
                                 }
                             } else if other == "sstatus" && status_unrelated_changed("sstatus", *val, 0) {
                                 return false;
+                            } else if other == "hstatus" {
+                                let ro_mask = if self.xlen == 64 { (3u64 << 32) | (1u64 << 5) } else { 1u64 << 5 };
+                                if status_unrelated_changed("hstatus", *val, !ro_mask) {
+                                    return false;
+                                }
                             } else if matches!(other, "mie" | "mideleg") {
                                 const MIP_HS_MASK: u64 = 0x1444;
                                 if status_unrelated_changed(other, *val, MIP_HS_MASK) || (*val & MIP_HS_MASK) != 0 {
@@ -3022,9 +3179,20 @@ impl SpikeRollingState {
                     if vlmul_raw == 4 || vsew >= 4 || (vt >> 9) != 0 {
                         return true;
                     }
+                    let altfmt = ((vt >> 8) & 1) != 0;
+                    if altfmt {
+                        let sew_allowed = match vsew {
+                            0 => (self.altfmt_sew_mask & (1 << 0)) != 0,
+                            1 => (self.altfmt_sew_mask & (1 << 1)) != 0,
+                            _ => false,
+                        };
+                        if !sew_allowed {
+                            return true;
+                        }
+                    }
                     let lmul_exp = if vlmul_raw >= 4 { vlmul_raw - 8 } else { vlmul_raw };
                     let sew_bits = 8u32 << vsew;
-                    let max_sew_for_lmul = if lmul_exp < 0 { 64u32 >> (-lmul_exp) } else { 64u32 };
+                    let max_sew_for_lmul = if lmul_exp < 0 { self.elen >> (-lmul_exp) } else { self.elen };
                     sew_bits > max_sew_for_lmul
                 };
                 let vlmax_ratio_key = |vt: u64| -> Option<i32> {
@@ -3039,14 +3207,12 @@ impl SpikeRollingState {
                     let lmul_exp = if vlmul_raw >= 4 { vlmul_raw - 8 } else { vlmul_raw };
                     Some(lmul_exp - vsew)
                 };
-                // 即使日志缺失 vtype 提交，若请求值必然非法或 rd=rs1=x0 改变了已知 VLMAX，也必须进入 vill 且 vl==0。
-                let keep_vl_vlmax_changed = keep_existing_vl
-                    && self
-                        .csrs
-                        .get("vtype")
-                        .copied()
-                        .filter(|&ov| (ov & vill_bit) == 0)
-                        .is_some_and(|ov| vlmax_ratio_key(ov) != vlmax_ratio_key(req_vtype));
+                // 即使日志缺失 vtype 提交，若请求值必然非法或 rd=rs1=x0 改变了已知 VLMAX（含旧 vtype.vill=1 时旧 VLMAX=0），也必须进入 vill 且 vl==0。
+                let keep_vl_vlmax_changed =
+                    keep_existing_vl
+                        && self.csrs.get("vtype").copied().is_some_and(|ov| {
+                            (ov & vill_bit) != 0 || vlmax_ratio_key(ov) != vlmax_ratio_key(req_vtype)
+                        });
                 let req_must_vill = vtype_uncond_illegal(req_vtype) || keep_vl_vlmax_changed;
                 if req_must_vill && effective_vl.is_some_and(|v| v != 0) {
                     return false;
@@ -3169,9 +3335,9 @@ impl SpikeRollingState {
         } else {
             None
         };
-        let pre_misa_clearing_h = pre_old_misa.is_some_and(|ov| (ov & (1 << 7)) != 0)
+        let pre_misa_clearing_h = self.misa_old_bit(pre_old_misa, 7) == Some(true)
             && committed_new_misa.is_some_and(|nv| (nv & (1 << 7)) == 0);
-        let pre_misa_setting_h = pre_old_misa.is_some_and(|ov| (ov & (1 << 7)) == 0)
+        let pre_misa_setting_h = self.misa_old_bit(pre_old_misa, 7) == Some(false)
             && committed_new_misa.is_some_and(|nv| (nv & (1 << 7)) != 0);
         let next_virtualized_after_ret: Option<Option<bool>> = if line.width == 32 {
             match line.encoding {
@@ -3276,8 +3442,10 @@ impl SpikeRollingState {
                         }
                     }
                     if !has_csr("hstatus") {
+                        // 对齐 Spike `hstatus_csr_t::unlogged_write(0)`：仅清零可写位，保留只读位 VSXL(33:32) 与 VSBE(5)。
+                        let ro_mask = if self.xlen == 64 { (3u64 << 32) | (1u64 << 5) } else { 1u64 << 5 };
                         if let Some(v) = self.csrs.get_mut("hstatus") {
-                            *v = 0;
+                            *v &= ro_mask;
                         } else if self.partial_csrs.contains_key("hstatus") {
                             self.invalidate_csr_entry("hstatus");
                         }
@@ -3323,6 +3491,18 @@ impl SpikeRollingState {
                         self.csrs.entry("misa".into()).or_insert(ov);
                         self.invalidated_csrs.remove("misa");
                     }
+                }
+            } else if self.xlen == 32 && matches!(target_csr, 0x15d | 0x25d) {
+                // RV32 写 stimecmph/vstimecmph 时 Spike 仅记录底层 stimecmp/vstimecmp（32 位截断低半部）：
+                // 失效高半部及完整 64 位寄存器视图，防止把低半部误当高半部。
+                let (base, hi) = if target_csr == 0x15d && eff_v != Some(true) {
+                    ("stimecmp", "stimecmph")
+                } else {
+                    ("vstimecmp", "vstimecmph")
+                };
+                if !has_csr(hi) {
+                    self.invalidate_csr_entry(hi);
+                    self.invalidate_csr_entry(base);
                 }
             }
         } else if line.width == 32
@@ -13822,5 +14002,121 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         let sstatus_sie_bad =
             parse_spike_commit_line("core   0: 3 0x80000000 (0x10005073) c768_mstatus 0x0000000a00000002").unwrap();
         assert!(!r_sie.validate_commit_line(&sstatus_sie_bad), "CSRRWI sstatus, 0 提交 SIE=1 必须拒绝");
+    }
+
+    #[test]
+    fn r54_fixes_misa_guard_fpr_reset_implicit_h_hvip_stimecmph_vsstatus_hstatus_vec_and_ret() {
+        // P1-1: 普通整数指令 (ADDI x1, x0, 5) 和非 misa CSR 读取不得伪造前态中的 misa。
+        let r_plain = SpikeRollingState::new(64, BTreeMap::new());
+        let addi = parse_spike_commit_line("core   0: 3 0x80000000 (0x00500093) x1 0x5").unwrap();
+        assert_eq!(
+            r_plain.prestate_for_line(&addi).registers.get("misa"),
+            None,
+            "普通整数指令不得将 rd 写回伪造为 misa"
+        );
+        let csrr_mstatus = parse_spike_commit_line("core   0: 3 0x80000004 (0x300020f3) x1 0x2000").unwrap();
+        assert_eq!(
+            r_plain.prestate_for_line(&csrr_mstatus).registers.get("misa"),
+            None,
+            "非 misa CSR 读取不得伪造 misa"
+        );
+
+        // P1-2: 浮点寄存器复位为全 1，且仅启用 F 的 ISA 投影为 32 位。
+        let r_fonly = SpikeRollingState::new_with_isa(32, BTreeMap::new(), "rv32imafc");
+        let nop = parse_spike_commit_line("core   0: 3 0x80000000 (0x00000013)").unwrap();
+        assert_eq!(
+            r_fonly.prestate_for_line(&nop).registers.get("f0"),
+            Some(&ConcreteInputVal::Bits { value: 0xffff_ffff, width: 32 })
+        );
+        let r_d = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gc");
+        assert_eq!(
+            r_d.prestate_for_line(&nop).registers.get("f0"),
+            Some(&ConcreteInputVal::Bits { value: u64::MAX, width: 64 })
+        );
+
+        // P1-3: 首次 rd=x0 写 misa（rv64gch 清除 H 与 rv64gc 在 2 字节对齐 PC 忽略清 C）均放行。
+        let mut r_h0 = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gch");
+        r_h0.apply_commits(&[SpikeCommit::XReg(1, 0x80)]);
+        let first_rd0_clrh =
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x3010b073) c769_misa 0x100 c1536_hstatus 0x200000000")
+                .unwrap();
+        assert!(r_h0.validate_commit_line(&first_rd0_clrh), "rv64gch 首次 CSRRC x0,misa,x1 清 H 必须放行");
+        let r_c0 = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gc");
+        let first_rd0_ignc = parse_spike_commit_line("core   0: 3 0x80000002 (0x30127073)").unwrap();
+        assert!(r_c0.validate_commit_line(&first_rd0_ignc), "rv64gc 首次 2 字节对齐 CSRRCI x0,misa,4 忽略写必须放行");
+
+        // P1-4: 隐式启用 H 的多字母扩展（sha/shcounterenw 等）正确识别。
+        assert!(spike_isa_enables_h("rv64gch"));
+        assert!(spike_isa_enables_h("rv64gc_sha"));
+        assert!(spike_isa_enables_h("rv64gc_zicsr_shgatpa"));
+        assert!(!spike_isa_enables_h("rv64gc"));
+
+        // P1-5: hvip 附带 mip 与 RV32 stimecmph 代理写 stimecmp 放行，且 RV32 stimecmph 写后失效高半部。
+        let hvip_ok =
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x64501073) c836_mip 0x0 c1605_hvip 0x0").unwrap();
+        assert_eq!(hvip_ok.unparsed_commits, 0);
+        assert!(validate_commit_line_for_xlen(&hvip_ok, 64));
+        let stimecmph_ok = parse_spike_commit_line("core   0: 3 0x80000000 (0x15d09073) c333_stimecmp 0x1234").unwrap();
+        assert_eq!(stimecmph_ok.unparsed_commits, 0);
+        assert!(validate_commit_line_for_xlen(&stimecmph_ok, 32));
+        let mut r32_st = SpikeRollingState::new_with_isa(32, BTreeMap::new(), "rv32imac");
+        r32_st.apply_commits(&[SpikeCommit::Csr("stimecmph".into(), 0xabcd)]);
+        r32_st.apply_line_commits(&stimecmph_ok);
+        assert_eq!(r32_st.prestate_for_line(&nop).registers.get("stimecmph"), Some(&ConcreteInputVal::Unknown));
+
+        // P2-1: 未启用 H 时在 M 态也拒绝访问 HS 专属 CSR。
+        let m_hstatus = parse_spike_commit_line("core   0: 3 0x80000000 (0x600020f3) x1 0x0").unwrap();
+        assert!(!r_c0.validate_commit_line(&m_hstatus), "无 H 扩展时访问 hstatus 必须拒绝");
+
+        // P2-2: VS 态 CSRRWI sstatus, 0 提交 vsstatus.SIE=1 必须拒绝。
+        let mut r_vs = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gch");
+        r_vs.apply_commits(&[SpikeCommit::Csr("mstatus".into(), (1u64 << 39) | (1u64 << 11))]);
+        let mret = parse_spike_commit_line("core   0: 3 0x80000000 (0x30200073) c768_mstatus 0x0").unwrap();
+        r_vs.apply_line_commits(&mret);
+        let vs_sie_bad =
+            parse_spike_commit_line("core   0: 1 0x80000004 (0x10005073) c512_vsstatus 0x200000002").unwrap();
+        assert!(!r_vs.validate_commit_line(&vs_sie_bad), "VS 态 CSRRWI sstatus, 0 提交 SIE=1 必须拒绝");
+
+        // P2-3: 清 H 时未提交 hstatus 须保留只读 VSXL=2 (0x200000000)。
+        let mut r_hs_clr = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gch");
+        r_hs_clr.apply_commits(&[
+            SpikeCommit::XReg(1, 0x80),
+            SpikeCommit::Csr("hstatus".into(), 0x20000_0080u64), // VSXL=2, SPV=1
+        ]);
+        let clr_h_misa_only = parse_spike_commit_line("core   0: 3 0x80000000 (0x3010b073) c769_misa 0x100").unwrap();
+        assert!(r_hs_clr.validate_commit_line(&clr_h_misa_only));
+        r_hs_clr.apply_line_commits(&clr_h_misa_only);
+        assert_eq!(
+            r_hs_clr.prestate_for_line(&nop).registers.get("hstatus"),
+            Some(&ConcreteInputVal::Bits { value: 0x20000_0000, width: 64 }),
+            "清 H 须保留 hstatus.VSXL=2"
+        );
+
+        // P2-4: 旧 vtype.vill=1 时 rd=rs1=x0 不得退出 vill；altfmt=1 在 rv64gcv 拒绝；Zve32x(ELEN=32) 拒绝 SEW=64。
+        let mut r_vill = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gcv");
+        r_vill.apply_commits(&[SpikeCommit::Csr("vtype".into(), 1u64 << 63)]);
+        let keep_from_vill = parse_spike_commit_line("core   0: 3 0x80000000 (0x00007057) c3105_vtype 0x0").unwrap();
+        assert!(!r_vill.validate_commit_line(&keep_from_vill), "旧 vtype.vill=1 时 rd=rs1=x0 不得退出 vill");
+        let altfmt_bad =
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x1000f0d7) x1 0x1 c3104_vl 0x1 c3105_vtype 0x100")
+                .unwrap();
+        assert!(!r_vill.validate_commit_line(&altfmt_bad), "rv64gcv 未启用 altfmt 扩展时 vtype.altfmt=1 必须拒绝");
+        let r_zve32 = SpikeRollingState::new_with_isa(32, BTreeMap::new(), "rv32imac_zve32x");
+        let sew64_bad =
+            parse_spike_commit_line("core   0: 3 0x80000000 (0xc180f0d7) x1 0x1 c3104_vl 0x1 c3105_vtype 0x18")
+                .unwrap();
+        assert!(!r_zve32.validate_commit_line(&sew64_bad), "Zve32x (ELEN=32) 下 SEW=64 必须拒绝");
+
+        // P2-5: RV32 MNRET 允许 mstatush，MNRET/DRET 返回 VU 态允许 vsstatus。
+        let mnret_ok = parse_spike_commit_line(
+            "core   0: 3 0x80000000 (0x70200073) c512_vsstatus 0x0 c768_mstatus 0x0 c784_mstatush 0x0 c1860_mnstatus 0x8",
+        )
+        .unwrap();
+        assert_eq!(mnret_ok.unparsed_commits, 0);
+        assert!(validate_commit_line_for_xlen(&mnret_ok, 32));
+        let dret_ok =
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x7b200073) c512_vsstatus 0x0 c768_mstatus 0x0").unwrap();
+        assert_eq!(dret_ok.unparsed_commits, 0);
+        assert!(validate_commit_line_for_xlen(&dret_ok, 64));
     }
 }
