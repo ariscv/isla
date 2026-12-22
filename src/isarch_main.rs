@@ -783,7 +783,7 @@ fn isla_main() -> i32 {
     drop(timeout_dump);
 
     let arch = opts::architecture::<B129>(&mut hasher, &matches);
-    let CommonOpts { num_threads, mut arch, symtab, type_info, mut isa_config, merged_config, source_path } =
+    let CommonOpts { num_threads, mut arch, mut symtab, type_info, mut isa_config, merged_config, source_path } =
         opts::parse_with_arch(&mut hasher, &opts, &matches, &arch);
 
     if let Some(control) = &mut control {
@@ -861,6 +861,13 @@ fn isla_main() -> i32 {
     }
 
     if let Err(error) = isarch::target::riscv::configure_disabled_extensions(&merged_config, &symtab, &mut arch) {
+        eprintln!("{error}");
+        return 1;
+    }
+
+    if let Err(error) =
+        isarch::target::riscv::configure_excluded_accesses(&merged_config, &isa_config, &mut symtab, &mut arch)
+    {
         eprintln!("{error}");
         return 1;
     }
