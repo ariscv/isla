@@ -854,7 +854,10 @@ impl SatLoweringModel<'_> {
         // 原索引可依赖枚举等式或枚举数组读，必须在安装这些声明的解释后求值。
         match self.enums.restore(ctx, model).and_then(|()| complete_model_asts(ctx, model, &self.array_indices)) {
             Ok(()) => Ok(true),
-            Err(ModelPreparationError::ProbeCanceled) => Ok(false),
+            Err(ModelPreparationError::ProbeCanceled) => {
+                z3_timeout::check_build_budget()?;
+                Ok(false)
+            }
             Err(ModelPreparationError::Solver(error)) => Err(error),
         }
     }
@@ -878,8 +881,12 @@ impl SatLoweringModel<'_> {
                 if let Some(error) = z3_timeout::verification_error() {
                     return Err(error);
                 }
-                // 复制模型也可能因子时限到期而中止，不能将中止当作验真失败。
-                Ok(z3_timeout::continue_probe()? && verified)
+                // 复制或求值期间，外层软超时使本次查询未决，局部试探取消只放弃候选。
+                if !z3_timeout::continue_probe()? {
+                    z3_timeout::check_build_budget()?;
+                    return Ok(false);
+                }
+                Ok(verified)
             },
         )
     }
@@ -5525,6 +5532,35 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn 完整查询验真软超时不发布模型() {
+        if !backend_child("smt::query::tests::完整查询验真软超时不发布模型") {
+            return;
+        }
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let root = unsafe { parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= x #x01))") };
+        let query = unsafe { lower_assertion(&solver, &root) };
+        assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], SourceLoc::unknown()).unwrap(), Z3_L_TRUE);
+        for limit in [Duration::ZERO, Duration::from_secs(60)] {
+            let result = z3_timeout::with_interruptible_timeout(limit, || {
+                if !limit.is_zero() {
+                    z3_timeout::TEST_AFTER_MODEL_EVAL.set(Some(Box::new(|evaluated| {
+                        assert!(evaluated);
+                        z3_timeout::expire_soft_deadline_for_test();
+                    })));
+                }
+                query.record_complete_sat(&mut solver, &[root.z3_ast], &[], None)
+            });
+            assert!(z3_timeout::TEST_AFTER_MODEL_EVAL.take().is_none());
+            assert!(matches!(result, Err(SmtError::DeferredQuery { purpose: "interruptible_timeout", .. })));
+            assert!(!solver.has_stashed_model());
+            assert!(!solver.last_check_was_sat());
+        }
+        query.record_complete_sat(&mut solver, &[root.z3_ast], &[], None).unwrap();
+        assert!(solver.has_stashed_model());
+    }
+
+    #[test]
     fn sat_lowering_records_interrupted_model_preparation_as_a_failed_check() {
         if !default_tactic_child(
             "smt::query::tests::sat_lowering_records_interrupted_model_preparation_as_a_failed_check",
@@ -5539,6 +5575,11 @@ pub(super) mod tests {
             let query = lower_assertion(&solver, &formula);
             assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], SourceLoc::unknown()).unwrap(), Z3_L_TRUE);
             let info = SourceLoc::unknown();
+            let canceled = z3_timeout::with_interruptible_timeout(Duration::ZERO, || {
+                query.record_complete_sat(&mut solver, &[formula.z3_ast], &[], None)
+            });
+            assert!(matches!(canceled, Err(SmtError::DeferredQuery { purpose: "interruptible_timeout", .. })));
+            assert!(!solver.has_stashed_model());
             assert_eq!(solver.check_sat(info), Sat);
             let previous = solver.stashed_model.unwrap();
             let preparation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
