@@ -18,7 +18,10 @@ use rand_chacha::ChaCha8Rng;
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, OnceLock};
-use std::{cell::RefCell, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    time::Duration,
+};
 
 /// 只有完整目标的不可满足证明允许调度器关闭任务。
 pub(super) enum Attempt<T, E> {
@@ -125,6 +128,11 @@ impl<'a, 'ctx, 'ir, B: BV> HotMutators<'a, 'ctx, 'ir, B> {
         key: PathKey<'a>,
         create: impl FnOnce(MutationHistory, &'ctx SchemaSlot<B>) -> SolverMutator<'a, 'ctx, 'ir, B>,
     ) -> &SolverMutator<'a, 'ctx, 'ir, B> {
+        // 本地符号和求解器必须成对重建，已提交的跨生产者阻断历史仍在 histories 中。
+        if self.mutators.get(&key).is_some_and(|m| m.invalid.get()) {
+            self.mutators.remove(&key).unwrap();
+            self.order.remove(self.order.iter().position(|k| *k == key).unwrap()).unwrap();
+        }
         if self.mutators.contains_key(&key) {
             if let Some(pos) = self.order.iter().position(|k| *k == key) {
                 self.order.remove(pos);
@@ -159,8 +167,8 @@ impl<'a, 'ctx, 'ir, B: BV> HotMutators<'a, 'ctx, 'ir, B> {
         context: &'ctx Context,
         shared: &'a SharedState<'ir, B>,
         target: &'a dyn Target<B>,
-        f: impl FnOnce(&mut Solver<'ctx, B>) -> R,
-    ) -> R {
+        f: impl FnOnce(&mut Solver<'ctx, B>) -> Result<Option<CertifyOutcome<R>>, ExecError>,
+    ) -> Result<Option<CertifyOutcome<R>>, ExecError> {
         let key = (path.clause_id.as_str(), path.signature);
         #[cfg(feature = "fuzz-ablation")]
         let structured_bitvec = self.structured_bitvec;
@@ -171,7 +179,13 @@ impl<'a, 'ctx, 'ir, B: BV> HotMutators<'a, 'ctx, 'ir, B> {
             m
         });
         let mut solver = mutator.solver.borrow_mut();
-        f(&mut solver)
+        mutator.invalid.set(true);
+        mutator.replay.as_ref().map_err(Clone::clone)?;
+        let result = f(&mut solver);
+        if !matches!(result, Err(_) | Ok(None | Some(CertifyOutcome::Unknown(UnknownReason::SoftTimeout)))) {
+            mutator.invalid.set(false);
+        }
+        result
     }
 }
 
@@ -181,6 +195,7 @@ pub struct SolverMutator<'a, 'ctx, 'ir, B: BV> {
     facts: Option<&'a FastFacts>,
     shared: &'a SharedState<'ir, B>,
     target: &'a dyn Target<B>,
+    invalid: Cell<bool>,
     solver: RefCell<Solver<'ctx, B>>,
     mutator: RefCell<PathMutator<B>>,
     replay: Result<crate::isarch::samples::ReplayPlan, ExecError>,
@@ -208,6 +223,7 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
             facts,
             shared,
             target,
+            invalid: Cell::new(false),
             solver: RefCell::new(solver),
             mutator: RefCell::new(mutator),
             replay,
@@ -218,6 +234,18 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
     #[cfg(feature = "fuzz-ablation")]
     pub fn set_structured_bitvec(&self, enabled: bool) {
         self.mutator.borrow_mut().structured_bitvec = enabled;
+    }
+
+    fn query<T, E>(
+        &self,
+        run: impl FnOnce() -> Result<Result<T, MutationMiss<E>>, ExecError>,
+    ) -> Result<Result<T, MutationMiss<E>>, ExecError> {
+        assert!(!self.invalid.replace(true), "不得使用中断后的变异求解器");
+        let result = run();
+        if !matches!(result, Err(_) | Ok(Err(MutationMiss::Unknown(UnknownReason::SoftTimeout)))) {
+            self.invalid.set(false);
+        }
+        result
     }
 
     fn finish_sample(&self, sample: &mut Sample, model: &mut Model<B>) -> Result<(), ExecError> {
@@ -294,32 +322,34 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         let identity: ClassIdentity = serde_json::from_value(record["target_identity"].clone()).unwrap();
         assert_eq!(identity.path_key(), (self.path.clause_id.as_str(), self.path.signature));
         assert_eq!(parent.clause_id, identity.clause_id);
-        let mut solver = self.solver.borrow_mut();
-        let mut mutator = self.mutator.borrow_mut();
-        self.replay.as_ref().map_err(Clone::clone)?;
-        let outcome = mutator.generate_with_model(
-            &self.path.path,
-            &mut solver,
-            self.shared,
-            parent,
-            &identity.guard_vector,
-            record["operator"] == "B",
-            &mut || rng.next_u64(),
-            |sample, model| self.finish_sample(sample, model),
-        );
-        if std::env::var_os("ISLA_MUTATION_PROFILE").is_some() {
-            eprintln!("[FUZZ_SOLVER_PROFILE] {}", serde_json::to_string(&mutator.profile).unwrap());
-        }
-        let changed = match outcome? {
-            MutationOutcome::Mutated(changed) => changed,
-            MutationOutcome::Exhausted(reason) => return Ok(Err(MutationMiss::Exhausted(reason))),
-        };
-        *self.changes.borrow_mut() = changed.changes;
-        let mut sample = changed.sample;
-        sample.sample_id = record["sample_id"].as_u64().unwrap();
-        Ok(self
-            .certify_in_place(&mut solver, sample, identity.guard_vector)?
-            .map(|judged| (judged.sample.clone(), judged)))
+        self.query(|| {
+            let mut solver = self.solver.borrow_mut();
+            let mut mutator = self.mutator.borrow_mut();
+            self.replay.as_ref().map_err(Clone::clone)?;
+            let outcome = mutator.generate_with_model(
+                &self.path.path,
+                &mut solver,
+                self.shared,
+                parent,
+                &identity.guard_vector,
+                record["operator"] == "B",
+                &mut || rng.next_u64(),
+                |sample, model| self.finish_sample(sample, model),
+            );
+            if std::env::var_os("ISLA_MUTATION_PROFILE").is_some() {
+                eprintln!("[FUZZ_SOLVER_PROFILE] {}", serde_json::to_string(&mutator.profile).unwrap());
+            }
+            let changed = match outcome? {
+                MutationOutcome::Mutated(changed) => changed,
+                MutationOutcome::Exhausted(reason) => return Ok(Err(MutationMiss::Exhausted(reason))),
+            };
+            *self.changes.borrow_mut() = changed.changes;
+            let mut sample = changed.sample;
+            sample.sample_id = record["sample_id"].as_u64().unwrap();
+            Ok(self
+                .certify_in_place(&mut solver, sample, identity.guard_vector)?
+                .map(|judged| (judged.sample.clone(), judged)))
+        })
     }
 
     pub(super) fn generate_cross_path(
@@ -334,36 +364,38 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         let mut solver = self.solver.borrow_mut();
         let mut mutator = self.mutator.borrow_mut();
         solve_mutation(smt_timeout, || {
-            self.replay.as_ref().map_err(Clone::clone)?;
-            let changed = mutator.generate_cross_path_with_model(
-                &self.path.path,
-                &mut solver,
-                self.shared,
-                parent,
-                target,
-                &mut || rng.next_u64(),
-                |sample, model| self.finish_sample(sample, model),
-            )?;
-            if std::env::var_os("ISLA_MUTATION_PROFILE").is_some() {
-                eprintln!("[FUZZ_SOLVER_PROFILE] {}", serde_json::to_string(&mutator.profile).unwrap());
-            }
-            let Some(changed) = changed else {
-                return Ok(Err(MutationMiss::Exhausted(())));
-            };
-            *self.changes.borrow_mut() = changed.changes;
-            let mut sample = changed.sample;
-            sample.sample_id = sample_id;
-            let judged = match self.certify_in_place(&mut solver, sample, changed.guard_vector.clone())? {
-                Ok(row) => row,
-                Err(reason) => return Ok(Err(reason)),
-            };
-            let realized = ClassIdentity {
-                scenario_config_id: scenario.to_owned(),
-                clause_id: self.path.clause_id.clone(),
-                path_signature: self.path.signature,
-                guard_vector: changed.guard_vector,
-            };
-            Ok(Ok((judged.sample.clone(), realized, judged)))
+            self.query(|| {
+                self.replay.as_ref().map_err(Clone::clone)?;
+                let changed = mutator.generate_cross_path_with_model(
+                    &self.path.path,
+                    &mut solver,
+                    self.shared,
+                    parent,
+                    target,
+                    &mut || rng.next_u64(),
+                    |sample, model| self.finish_sample(sample, model),
+                )?;
+                if std::env::var_os("ISLA_MUTATION_PROFILE").is_some() {
+                    eprintln!("[FUZZ_SOLVER_PROFILE] {}", serde_json::to_string(&mutator.profile).unwrap());
+                }
+                let Some(changed) = changed else {
+                    return Ok(Err(MutationMiss::Exhausted(())));
+                };
+                *self.changes.borrow_mut() = changed.changes;
+                let mut sample = changed.sample;
+                sample.sample_id = sample_id;
+                let judged = match self.certify_in_place(&mut solver, sample, changed.guard_vector.clone())? {
+                    Ok(row) => row,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+                let realized = ClassIdentity {
+                    scenario_config_id: scenario.to_owned(),
+                    clause_id: self.path.clause_id.clone(),
+                    path_signature: self.path.signature,
+                    guard_vector: changed.guard_vector,
+                };
+                Ok(Ok((judged.sample.clone(), realized, judged)))
+            })
         })
     }
 }
@@ -495,10 +527,11 @@ fn 热槽按lru驱逐保留后态并复用骨架() {
         } else {
             get(0, true);
             let mut rng = super::random_stream(42, "测试", 1);
-            let slot = cache.get_or_insert_with(("", 0), |history, schema| {
-                SolverMutator::new(&paths[0], Some(&facts[0]), ctx, history, schema, &shared, &target)
-            });
             for step in 0..3 {
+                let slot = cache.get_or_insert_with(("", 0), |history, schema| {
+                    assert_eq!(step, 1);
+                    SolverMutator::new(&paths[0], Some(&facts[0]), ctx, history, schema, &shared, &target)
+                });
                 let timeout = if step == 0 { Duration::ZERO } else { Duration::from_secs(3) };
                 let outcome =
                     slot.generate_cross_path(&parent, "测试", 2, GuardTarget::Any { avoid: &[] }, timeout, &mut rng);
@@ -512,6 +545,7 @@ fn 热槽按lru驱逐保留后态并复用骨架() {
                     _ => panic!("跨路径任务没有延续同一路径的阻断历史或后态"),
                 }
             }
+            assert_eq!(cache.opens, 2, "中断后必须丢弃热槽，成功后继续复用");
             ScopeAction::Done(())
         }
     });
