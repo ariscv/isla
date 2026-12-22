@@ -394,7 +394,7 @@ fn semantic_integer_boundaries_drive_novelty_and_score() {
     let isa = Riscv32Isa::new();
     let initial = extract(&input, &identity, &isa);
     assert_eq!(initial.potential, 30);
-    assert_eq!(model.record(&initial), 4);
+    assert_eq!(model.record(&initial), 5); // 4 value buckets + 1 context tuple
     assert_eq!(model.score(&identity, false, false), 4.466666666666667);
     for (value, bucket) in [
         (0xffffffff, "ones"),
@@ -606,11 +606,13 @@ fn fcov_isa_mode_rewards_unseen_combinatorial_signatures_even_when_1d_buckets_sa
         identity: id.clone(),
         buckets: ["pre.x1:zero".into(), "access:aligned".into()].into_iter().collect(),
         potential: 16,
+        context: Default::default(),
     };
     let f2 = Feature {
         identity: id.clone(),
         buckets: ["pre.x1:ones".into(), "access:cross_page".into()].into_iter().collect(),
         potential: 16,
+        context: Default::default(),
     };
     // f3 recombines already-seen 1-D buckets ("pre.x1:zero" from f1 + "access:cross_page" from f2):
     // 1-D scalar ModelCoverage treats f3 as 0 novelty, whereas fcov_isa rewards the unseen combination!
@@ -618,6 +620,7 @@ fn fcov_isa_mode_rewards_unseen_combinatorial_signatures_even_when_1d_buckets_sa
         identity: id,
         buckets: ["pre.x1:zero".into(), "access:cross_page".into()].into_iter().collect(),
         potential: 16,
+        context: Default::default(),
     };
 
     let mut scalar = FeedbackState::with_mode(&"model_semantic".parse().unwrap(), FeedbackMode::Scalar);
@@ -692,6 +695,7 @@ fn data_diversity_breaks_fcov_isa_self_referential_loop_within_same_class() {
         identity: id,
         buckets: ["pre.x1:positive".into(), "post.x2:positive".into()].into_iter().collect(),
         potential: 16,
+        context: Default::default(),
     };
 
     let make_sample = |x1: u64, x2_post: u64, f1_post: u64| {
@@ -777,7 +781,12 @@ fn fcov_data_mode_awards_cycle_delta_stall_novelty_without_verilator_cov() {
         path_signature: 77,
         guard_vector: "10".into(),
     };
-    let feat = Feature { identity: id, buckets: ["pre.x1:positive".into()].into_iter().collect(), potential: 8 };
+    let feat = Feature {
+        identity: id,
+        buckets: ["pre.x1:positive".into()].into_iter().collect(),
+        potential: 8,
+        context: Default::default(),
+    };
     let mut s = sample(0, 0, &[], None);
     s.clause_id = "zDIV".into();
     s.path_signature = 77;
@@ -873,4 +882,172 @@ fn passive_cycle_delta_refreshes_min_baseline_and_tiers() {
         actual_novelties.push(out.admission_novelty);
     }
     assert_eq!(actual_novelties, vec![0, 0, 1, 0, 1]);
+}
+
+#[test]
+fn context_bucket_distinguishes_entry_mode_and_priv_outcome_on_same_path() {
+    use crate::isarch::isa::ContextBucketKey;
+
+    let id = ClassIdentity {
+        scenario_config_id: "scen".into(),
+        clause_id: "op_mem".into(),
+        path_signature: 77,
+        guard_vector: "101".into(),
+    };
+    let make_feat = |em: &str, priv_lvl: &str, out: &str| Feature {
+        identity: id.clone(),
+        buckets: ["b:shared".into()].into_iter().collect(),
+        potential: 8,
+        context: ContextBucketKey {
+            entry_mode: Some(em.into()),
+            privilege: Some(priv_lvl.into()),
+            outcome: Some(out.into()),
+        },
+    };
+
+    let f_proxy_err = make_feat("mode_proxy", "lvl_u", "out_err");
+    let f_direct_err = make_feat("mode_direct", "lvl_u", "out_err");
+    let f_proxy_u_ok = make_feat("mode_proxy", "lvl_u", "out_ok");
+    let f_proxy_s_ok = make_feat("mode_proxy", "lvl_s", "out_ok");
+
+    // 1. Scalar ModelCoverage: identical class & buckets, differentiated purely by opaque context.
+    let mut scalar = FeedbackState::with_mode(&"model_semantic".parse().unwrap(), FeedbackMode::Scalar);
+    assert!(scalar.is_model_novel(&f_proxy_err));
+    assert_eq!(scalar.record(Some(&f_proxy_err), None, None), 2); // 1 bucket + 1 context tuple
+    assert!(!scalar.is_model_novel(&f_proxy_err));
+    assert_eq!(scalar.record(Some(&f_proxy_err), None, None), 0);
+    assert_eq!(scalar.record(Some(&f_proxy_err), None, None), 0);
+    assert_eq!(scalar.record(Some(&f_proxy_err), None, None), 0); // total for f_proxy_err = 4
+
+    assert!(scalar.is_model_novel(&f_direct_err));
+    assert_eq!(scalar.record(Some(&f_direct_err), None, None), 1);
+    assert!(!scalar.is_model_novel(&f_direct_err));
+    assert_eq!(scalar.record(Some(&f_direct_err), None, None), 0);
+
+    assert!(scalar.is_model_novel(&f_proxy_u_ok));
+    assert_eq!(scalar.record(Some(&f_proxy_u_ok), None, None), 1);
+    assert!(scalar.is_model_novel(&f_proxy_s_ok));
+    assert_eq!(scalar.record(Some(&f_proxy_s_ok), None, None), 1);
+    assert!(!scalar.is_model_novel(&f_proxy_s_ok));
+    assert_eq!(scalar.record(Some(&f_proxy_s_ok), None, None), 0);
+
+    // Exact rarity multipliers from counts:
+    // path_ctx: proxy_err=4, direct_err=2, proxy_u_ok=1, proxy_s_ok=2
+    // entry_mode: mode_proxy=7, mode_direct=2
+    // priv_outcome: lvl_u|out_err=6, lvl_u|out_ok=1, lvl_s|out_ok=2
+    let model = scalar.model.as_ref().unwrap();
+    let pk = id.path_key();
+    let expected_proxy_err = (1.0 + 1.0 / 4.0_f64.sqrt()) * (1.0 + 1.0 / 7.0_f64.sqrt()) * (1.0 + 1.0 / 6.0_f64.sqrt());
+    let expected_direct_err =
+        (1.0 + 1.0 / 2.0_f64.sqrt()) * (1.0 + 1.0 / 2.0_f64.sqrt()) * (1.0 + 1.0 / 6.0_f64.sqrt());
+    let expected_proxy_u_ok =
+        (1.0 + 1.0 / 1.0_f64.sqrt()) * (1.0 + 1.0 / 7.0_f64.sqrt()) * (1.0 + 1.0 / 1.0_f64.sqrt());
+    let expected_proxy_s_ok =
+        (1.0 + 1.0 / 2.0_f64.sqrt()) * (1.0 + 1.0 / 7.0_f64.sqrt()) * (1.0 + 1.0 / 2.0_f64.sqrt());
+    assert_eq!(model.context_rarity_boost(pk, &f_proxy_err.context), expected_proxy_err);
+    assert_eq!(model.context_rarity_boost(pk, &f_direct_err.context), expected_direct_err);
+    assert_eq!(model.context_rarity_boost(pk, &f_proxy_u_ok.context), expected_proxy_u_ok);
+    assert_eq!(model.context_rarity_boost(pk, &f_proxy_s_ok.context), expected_proxy_s_ok);
+
+    let snap = scalar.snapshot();
+    assert_eq!(snap["model_semantic"]["context_buckets"], 4);
+    assert_eq!(snap["model_semantic"]["entry_mode_counts"]["mode_proxy"], 7);
+    assert_eq!(snap["model_semantic"]["entry_mode_counts"]["mode_direct"], 2);
+    assert_eq!(
+        snap["model_semantic"]["priv_outcome_counts"],
+        json!([
+            {"privilege": "lvl_s", "outcome": "out_ok", "count": 2},
+            {"privilege": "lvl_u", "outcome": "out_err", "count": 6},
+            {"privilege": "lvl_u", "outcome": "out_ok", "count": 1},
+        ])
+    );
+
+    // 2. Empty context snapshot omits context fields for legacy compatibility.
+    let mut empty_ctx = FeedbackState::with_mode(&"model_semantic".parse().unwrap(), FeedbackMode::Scalar);
+    empty_ctx.record(Some(&Feature::example("0", "b:only")), None, None);
+    let empty_snap = empty_ctx.snapshot();
+    assert!(empty_snap["model_semantic"].get("context_buckets").is_none());
+    assert!(empty_snap["model_semantic"].get("entry_mode_counts").is_none());
+    assert!(empty_snap["model_semantic"].get("priv_outcome_counts").is_none());
+
+    // 3. FcovIsa mode: duplicate context gives 0 novelty; each new context tuple adds 1 sig + 1 ctx obl (gain 1.25).
+    let mut fcov = FeedbackState::with_mode(&"model_semantic".parse().unwrap(), FeedbackMode::FcovIsa);
+    let o1 = fcov.record_observation(Some(&f_proxy_err), None, None, None);
+    assert_eq!(o1.admission_novelty, 4); // full_sig + guard + obl1("b:shared") + ctx
+    let o1_dup = fcov.record_observation(Some(&f_proxy_err), None, None, None);
+    assert_eq!(o1_dup.admission_novelty, 0);
+    assert_eq!(o1_dup.vector_gain.iter().sum::<f64>(), 0.0);
+
+    let o_direct = fcov.record_observation(Some(&f_direct_err), None, None, None);
+    assert_eq!(o_direct.admission_novelty, 2);
+    assert_eq!(o_direct.vector_gain.iter().sum::<f64>(), 1.25);
+
+    let o_u_ok = fcov.record_observation(Some(&f_proxy_u_ok), None, None, None);
+    assert_eq!(o_u_ok.admission_novelty, 2);
+    assert_eq!(o_u_ok.vector_gain.iter().sum::<f64>(), 1.25);
+
+    let o_s_ok = fcov.record_observation(Some(&f_proxy_s_ok), None, None, None);
+    assert_eq!(o_s_ok.admission_novelty, 2);
+    assert_eq!(o_s_ok.vector_gain.iter().sum::<f64>(), 1.25);
+
+    let o_s_ok_dup = fcov.record_observation(Some(&f_proxy_s_ok), None, None, None);
+    assert_eq!(o_s_ok_dup.admission_novelty, 0);
+    assert_eq!(fcov.snapshot()["fcov_isa"]["unique_signatures"], 4);
+
+    // 4. Missing vs empty entry_mode are distinct in FcovIsa even when all other fields match.
+    let f_none_em = Feature {
+        identity: id.clone(),
+        buckets: ["b:shared".into()].into_iter().collect(),
+        potential: 8,
+        context: ContextBucketKey { entry_mode: None, privilege: Some("lvl_u".into()), outcome: Some("out_ok".into()) },
+    };
+    let f_empty_em = Feature {
+        identity: id.clone(),
+        buckets: ["b:shared".into()].into_iter().collect(),
+        potential: 8,
+        context: ContextBucketKey {
+            entry_mode: Some(String::new()),
+            privilege: Some("lvl_u".into()),
+            outcome: Some("out_ok".into()),
+        },
+    };
+    let o_none_em = fcov.record_observation(Some(&f_none_em), None, None, None);
+    let o_empty_em = fcov.record_observation(Some(&f_empty_em), None, None, None);
+    assert_eq!(o_none_em.admission_novelty, 2);
+    assert_eq!(o_empty_em.admission_novelty, 2);
+    assert_eq!(fcov.snapshot()["fcov_isa"]["unique_signatures"], 6);
+
+    // 5. Delimiter chars in opaque labels do not collide in structured priv_outcome_counts snapshots.
+    let f_delim_a = Feature {
+        identity: id.clone(),
+        buckets: ["b:shared".into()].into_iter().collect(),
+        potential: 8,
+        context: ContextBucketKey {
+            entry_mode: Some("mode_proxy".into()),
+            privilege: Some("a|b".into()),
+            outcome: Some("c".into()),
+        },
+    };
+    let f_delim_b = Feature {
+        identity: id,
+        buckets: ["b:shared".into()].into_iter().collect(),
+        potential: 8,
+        context: ContextBucketKey {
+            entry_mode: Some("mode_proxy".into()),
+            privilege: Some("a".into()),
+            outcome: Some("b|c".into()),
+        },
+    };
+    scalar.record(Some(&f_delim_a), None, None);
+    scalar.record(Some(&f_delim_b), None, None);
+    assert_eq!(
+        scalar.snapshot()["model_semantic"]["priv_outcome_counts"],
+        json!([
+            {"privilege": "a", "outcome": "b|c", "count": 1},
+            {"privilege": "a|b", "outcome": "c", "count": 1},
+            {"privilege": "lvl_s", "outcome": "out_ok", "count": 2},
+            {"privilege": "lvl_u", "outcome": "out_err", "count": 6},
+            {"privilege": "lvl_u", "outcome": "out_ok", "count": 1},
+        ])
+    );
 }

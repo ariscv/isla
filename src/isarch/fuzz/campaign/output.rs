@@ -398,21 +398,32 @@ impl<'a> CampaignOutput<'a> {
                 );
             }
         }
+        let journal_model_ids: BTreeSet<u64> = source_dir
+            .map(|source| {
+                read_lines::<FeedbackRecord>(&source.join(JOURNAL))
+                    .into_iter()
+                    .filter_map(|record| record.model.as_ref().and(record.sample_id))
+                    .collect()
+            })
+            .unwrap_or_default();
         let replay_isa = options.difftest.as_ref().map(|selection| selection.platform.isa());
         let mut entries = classes.iter().map(|_| Vec::new()).collect::<Vec<_>>();
         let mut initial_class_priors = vec![SemanticPriorClass::PlainAlu; classes.len()];
         for sample in corpus {
             let identity = directory.entry_identity(sample.sample_id);
             let index = classes.binary_search(identity).unwrap();
+            let replayed_model = journal_model_ids.contains(&sample.sample_id);
             let mut extracted_feat = None;
             if feedback.model.is_some() {
                 let feat = feedback::extract(sample, identity, isa.expect("模型覆盖需要指令集实现"));
-                if let Some(model) = feedback.model.as_mut() {
-                    use feedback::FeedbackSource;
-                    model.record(&feat);
-                }
-                if let Some(fcov) = feedback.fcov_isa.as_mut() {
-                    let _ = fcov.record_feature(&feat);
+                if !replayed_model {
+                    if let Some(model) = feedback.model.as_mut() {
+                        use feedback::FeedbackSource;
+                        model.record(&feat);
+                    }
+                    if let Some(fcov) = feedback.fcov_isa.as_mut() {
+                        let _ = fcov.record_feature(&feat);
+                    }
                 }
                 extracted_feat = Some(feat);
             }
@@ -430,6 +441,9 @@ impl<'a> CampaignOutput<'a> {
                 if shadow_enabled { ShadowSlots::inspect(sample, replay_isa) } else { ShadowSlots::Unreplayable };
             let smt_parent_eligible = !super::is_hardware_only_sample(sample);
             let mut entry = CorpusEntry::new(sample.clone(), input_id, origin, slots, smt_parent_eligible);
+            if let Some(feat) = &extracted_feat {
+                entry.context = feat.context.clone();
+            }
             if let Some(chain_steps) = initial_chain_classes.get(&sample.sample_id) {
                 entry.chain_step_classes = chain_steps.clone();
             }
@@ -521,13 +535,8 @@ impl<'a> CampaignOutput<'a> {
                 }
                 history_max = report::recorded_max_sample_id(source, &source.join("difftest"));
             }
-            let mut chain_entries: BTreeMap<_, _> = state
-                .entries
-                .iter_mut()
-                .flatten()
-                .filter(|entry| entry.sample.shadow.as_ref().is_some_and(|s| s.chain_is_certified()))
-                .map(|entry| (entry.sample.sample_id, entry))
-                .collect();
+            let mut journal_entries: BTreeMap<_, _> =
+                state.entries.iter_mut().flatten().map(|entry| (entry.sample.sample_id, entry)).collect();
             let mut table = PointTable::load(source);
             for mut record in read_lines::<FeedbackRecord>(&source.join(JOURNAL)) {
                 if record.is_checkpoint() {
@@ -537,8 +546,19 @@ impl<'a> CampaignOutput<'a> {
                 let points = table.decode(&mut record);
                 journal_max = journal_max.max(record.sample_id);
                 if let Some((id, gain)) = record.chain_gain {
-                    if let Some(entry) = chain_entries.get_mut(&id) {
-                        entry.chain_credit = entry.chain_credit.saturating_add(gain);
+                    if let Some(entry) = journal_entries.get_mut(&id) {
+                        if entry.sample.shadow.as_ref().is_some_and(|s| s.chain_is_certified()) {
+                            entry.chain_credit = entry.chain_credit.saturating_add(gain);
+                        }
+                    }
+                }
+                if let (Some(id), Some(model)) = (record.sample_id, record.model.as_mut()) {
+                    if let Some(entry) = journal_entries.get_mut(&id) {
+                        if !model.context.is_empty() {
+                            entry.context = model.context.clone();
+                        } else if !entry.context.is_empty() {
+                            model.context = entry.context.clone();
+                        }
                     }
                 }
                 let saved_path = record
@@ -948,6 +968,9 @@ impl<'a> CampaignOutput<'a> {
                             new_coverage,
                             &input.payload_chain_classes,
                         );
+                        if let Some(feat) = &model {
+                            new_entry.context = feat.context.clone();
+                        }
                         new_entry.configure_shadow(state.dead_enabled, state.chain_limit, self.replay_isa);
                         new_entry.born_from_near = input.record["operator"] == "near_jump";
                         let entry_idx = state.entries[class].len();
@@ -990,7 +1013,8 @@ impl<'a> CampaignOutput<'a> {
                 || was_new_dynamic_class
                 || (effective && !state.feedback.mode.is_vector() && state.prior_tracker.is_enabled())
                 || (new_coverage != 0 && state.feedback.mode.is_vector())
-                || (new_coverage != 0 && state.feedback.model.is_some());
+                || (new_coverage != 0 && state.feedback.model.is_some())
+                || model.as_ref().is_some_and(|m| !m.context.is_empty());
             if global_score_changed {
                 state.update_scores(classes);
             } else {
@@ -1149,10 +1173,13 @@ impl<'a> CampaignOutput<'a> {
         assert!(input.judged.is_some() || input.hardware_only, "非硬件专用差分执行必须有模型认证结果");
         let (observed, finding, new_bug) =
             self.hardware.classify(&result.observation, &input.record["actual_identity"], result.submit_index);
-        let model = input.feature.clone().filter(|_| {
+        let mut model = input.feature.clone().filter(|_| {
             completed
                 && finding.as_ref().is_none_or(|finding| finding["filtered"] != true && finding["duplicate"] != true)
         });
+        if let (Some(feature), Some(entry_mode)) = (model.as_mut(), result.entry_mode) {
+            feature.context.entry_mode = Some(entry_mode);
+        }
         PreparedFields {
             model,
             points: points.filter(|_| completed),
@@ -1421,7 +1448,12 @@ fn dag_coverage_resume_and_import_never_lights_incomplete_difftest_and_restores_
         let legacy_model_only = FeedbackRecord {
             sample_id: Some(5),
             dag_payload_classes: None,
-            model: Some(Feature { identity: id_legacy_model.clone(), buckets: BTreeSet::new(), potential: 1 }),
+            model: Some(Feature {
+                identity: id_legacy_model.clone(),
+                buckets: BTreeSet::new(),
+                potential: 1,
+                context: Default::default(),
+            }),
             ..FeedbackRecord::default()
         };
         for rec in [new_incomplete, legacy_incomplete, legacy_completed, legacy_model_only] {

@@ -494,10 +494,31 @@ impl GeneratedCase {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub struct ContextBucketKey {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privilege: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+}
+
+impl ContextBucketKey {
+    pub fn is_empty(&self) -> bool {
+        self.entry_mode.is_none() && self.privilege.is_none() && self.outcome.is_none()
+    }
+
+    pub fn priv_outcome_key(&self) -> Option<(&str, &str)> {
+        Some((self.privilege.as_deref()?, self.outcome.as_deref()?))
+    }
+}
+
 #[derive(Default)]
 pub struct ValueCoverage {
     pub buckets: BTreeSet<String>,
     pub potential: usize,
+    pub context: ContextBucketKey,
 }
 
 #[derive(Debug, PartialEq, Eq)]

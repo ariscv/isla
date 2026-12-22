@@ -42,6 +42,10 @@ pub trait PlatformRunner: Send + Sync {
         Vec::new()
     }
 
+    fn entry_mode_label(&self, _case: &GeneratedCase) -> Option<&'static str> {
+        None
+    }
+
     fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError>;
     fn verify_elf(&self, artifact: &BuiltArtifact, case: &GeneratedCase) -> Result<(), String>;
     fn execute(

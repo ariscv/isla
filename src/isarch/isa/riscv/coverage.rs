@@ -89,6 +89,19 @@ fn ecall_decodes_ctl_trap_and_records_semantic_coverage() {
     }
 }
 
+fn populate_context(sample: &Sample, context: &mut crate::isarch::isa::ContextBucketKey) {
+    use isla_lib::executor::samples::Terminal;
+    if let Some(privilege) = sample.pre_registers.get("cur_privilege") {
+        context.privilege = Some(privilege["enum"].as_str().expect("特权级必须为具体枚举值").to_owned());
+    }
+    context.outcome = match (&sample.terminal, sample.result["ctor"].as_str()) {
+        (Terminal::ExecutionError { .. }, _) => panic!("执行错误不能成为认证样本"),
+        (Terminal::SailException { .. }, _) => Some("sail_exception".to_owned()),
+        (Terminal::Normal, None) => Some("normal".to_owned()),
+        (Terminal::Normal, Some(outcome)) => Some(outcome.to_owned()),
+    };
+}
+
 fn semantic_coverage(
     sample: &Sample,
     xlen: usize,
@@ -97,6 +110,7 @@ fn semantic_coverage(
 ) -> ValueCoverage {
     use isla_lib::executor::samples::Terminal;
     let mut feature = ValueCoverage::default();
+    populate_context(sample, &mut feature.context);
     let mut add = |bucket: String, domain: usize| {
         feature.buckets.insert(bucket);
         feature.potential += domain;
@@ -263,6 +277,7 @@ pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>, xle
     let Some(first) = entries.first() else {
         return semantic_coverage(sample, xlen, encoding.as_deref(), access);
     };
+    populate_context(sample, &mut feature.context);
     let root = first.table;
     let mut potential_levels = BTreeSet::new();
     for &WalkedPte { level, value, ppn, .. } in &entries {
@@ -562,6 +577,9 @@ mod tests {
         assert!(cov.buckets.contains(r#"[3,"V",1]"#));
         assert!(cov.buckets.contains(r#"[3,"PPN","other"]"#));
         assert!(!cov.buckets.iter().any(|b| b.starts_with("[2,")));
+        assert_eq!(cov.context.privilege.as_deref(), Some("Supervisor"));
+        assert_eq!(cov.context.outcome.as_deref(), Some("Memory_Exception"));
+        assert_eq!(cov.context.entry_mode, None);
 
         // 若 2 级 PTE 仅有部分字节存在，则属于样本损坏，必须继续返回 Err。
         pre_memory.push(MemoryCell { address: 0x3800_bff8, bytes: 1, value: Some(0x01) });

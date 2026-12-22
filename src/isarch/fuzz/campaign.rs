@@ -376,6 +376,7 @@ pub struct CorpusEntry {
     chain_available: bool,
     chain_credit: usize,
     pub chain_step_classes: Vec<super::dag_coverage::DagClassKey>,
+    pub(super) context: crate::isarch::isa::ContextBucketKey,
     #[allow(dead_code)]
     hw_mut_failures: BTreeMap<MutationOperator, usize>,
     selections: usize,
@@ -584,6 +585,7 @@ impl CorpusEntry {
             chain_available: false,
             chain_credit: 0,
             chain_step_classes: Vec::new(),
+            context: crate::isarch::isa::ContextBucketKey::default(),
             hw_mut_failures: BTreeMap::new(),
             selections: 0,
             children_executed: 0,
@@ -1063,17 +1065,42 @@ impl Schedule {
             .unwrap_or_else(|| vec![class_idx])
     }
 
+    fn class_context_rarity_boost(&self, index: usize, class: &ClassIdentity) -> f64 {
+        let Some(model) = self.feedback.model.as_ref() else {
+            return 1.0;
+        };
+        let path_key = class.path_key();
+        self.entries[index]
+            .iter()
+            .map(|entry| model.context_rarity_boost(path_key, &entry.context))
+            .fold(1.0f64, f64::max)
+    }
+
+    fn entry_context_rarity_boost(&self, parent: usize, entry: usize) -> f64 {
+        let Some(model) = self.feedback.model.as_ref() else {
+            return 1.0;
+        };
+        let entry_ctx = &self.entries[parent][entry].context;
+        if entry_ctx.is_empty() {
+            return 1.0;
+        }
+        let class = self.classes.get(parent).expect("调度父类索引必须存在于类表中");
+        model.context_rarity_boost(class.path_key(), entry_ctx)
+    }
+
     fn select_path_jump_entry(&self, parent: usize, feedback_none: bool, dag_available: bool) -> Option<usize> {
-        let candidates = (0..self.entries[parent].len()).filter(|&entry| {
-            let key = (parent, entry, parent, MutationOperator::Smt);
-            self.entries[parent][entry].smt_parent_eligible
-                && (dag_available
-                    || self.shadow_eligible(parent, entry, self.shadow_enabled)
-                    || !self.exhausted.contains(&key) && !self.generating.contains(&key))
-        });
+        let candidates: Vec<usize> = (0..self.entries[parent].len())
+            .filter(|&entry| {
+                let key = (parent, entry, parent, MutationOperator::Smt);
+                self.entries[parent][entry].smt_parent_eligible
+                    && (dag_available
+                        || self.shadow_eligible(parent, entry, self.shadow_enabled)
+                        || !self.exhausted.contains(&key) && !self.generating.contains(&key))
+            })
+            .collect();
         if self.feedback.mode.is_vector() {
             let w = self.feedback.dim_weights();
-            candidates.min_by(|&a, &b| {
+            candidates.into_iter().min_by(|&a, &b| {
                 let cost = |idx: usize| {
                     let item = &self.entries[parent][idx];
                     if feedback_none && !self.dag_guided_sched {
@@ -1081,14 +1108,30 @@ impl Schedule {
                     } else {
                         let vec_energy: f64 = w.iter().zip(&item.children_vector_gain).map(|(wd, gd)| wd * gd).sum();
                         let dominance = 1.0 + vec_energy + (item.children_new_disagreements as f64) * 2.0;
+                        let rarity = self.entry_context_rarity_boost(parent, idx);
                         let penalty = if self.dag_guided_sched { item.stale_near_streak.min(4) } else { 0 };
-                        (item.selections.saturating_add(penalty) as f64) / dominance
+                        (item.selections.saturating_add(penalty) as f64) / (dominance * rarity)
+                    }
+                };
+                cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
+            })
+        } else if candidates.iter().any(|&idx| self.entry_context_rarity_boost(parent, idx) != 1.0) {
+            candidates.into_iter().min_by(|&a, &b| {
+                let cost = |idx: usize| {
+                    let item = &self.entries[parent][idx];
+                    if feedback_none && !self.dag_guided_sched {
+                        item.selections as f64
+                    } else {
+                        let credit = item.children_novel_buckets + item.children_new_disagreements;
+                        let rarity = self.entry_context_rarity_boost(parent, idx);
+                        let penalty = if self.dag_guided_sched { item.stale_near_streak.min(4) } else { 0 };
+                        (item.selections.saturating_add(penalty) as f64) * 8.0 / ((8 + credit.min(8)) as f64 * rarity)
                     }
                 };
                 cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
             })
         } else {
-            candidates.min_by_key(|&entry| {
+            candidates.into_iter().min_by_key(|&entry| {
                 let item = &self.entries[parent][entry];
                 if feedback_none && !self.dag_guided_sched {
                     item.selections
@@ -1192,6 +1235,7 @@ impl Schedule {
             1.0
         } else {
             let base = self.feedback.model.as_ref().map_or(1.0, |model| model.score(class, known, unknown));
+            let context_boost = self.class_context_rarity_boost(index, class);
             #[cfg(feature = "fuzz-divefuzz")]
             let mult =
                 if self.divefuzz_mode.is_hybrid() { self.divefuzz_cache.class_energy_multiplier(index) } else { 1.0 };
@@ -1202,7 +1246,7 @@ impl Schedule {
                 if self.simfuzz_mode.is_hybrid() { self.simfuzz_tracker.class_energy_multiplier(index) } else { 1.0 };
             #[cfg(not(feature = "fuzz-simfuzz"))]
             let sim_mult = 1.0;
-            base * mult * sim_mult
+            base * context_boost * mult * sim_mult
         };
         let dag_boost = self.dag_rarity_proximity_multiplier(index, class);
         if self.feedback.mode.is_vector() && !simfuzz_only && !divefuzz_only && !drvfuzz_only {
@@ -1308,20 +1352,22 @@ impl Schedule {
         feedback_none: bool,
     ) -> Option<usize> {
         let require_smt_eligible = op.requires_smt_parent();
-        let candidates = (0..self.entries[parent].len()).filter(|&entry| {
-            let item = &self.entries[parent][entry];
-            if require_smt_eligible && !item.smt_parent_eligible {
-                return false;
-            }
-            (require_smt_eligible && self.shadow_eligible(parent, entry, shadow_enabled))
-                || targets.iter().any(|&target| {
-                    self.eligible(parent, entry, target, op, quota)
-                        && !self.generating.contains(&(parent, entry, target, op))
-                })
-        });
+        let candidates: Vec<usize> = (0..self.entries[parent].len())
+            .filter(|&entry| {
+                let item = &self.entries[parent][entry];
+                if require_smt_eligible && !item.smt_parent_eligible {
+                    return false;
+                }
+                (require_smt_eligible && self.shadow_eligible(parent, entry, shadow_enabled))
+                    || targets.iter().any(|&target| {
+                        self.eligible(parent, entry, target, op, quota)
+                            && !self.generating.contains(&(parent, entry, target, op))
+                    })
+            })
+            .collect();
         if self.feedback.mode.is_vector() {
             let w = self.feedback.dim_weights();
-            candidates.min_by(|&a, &b| {
+            candidates.into_iter().min_by(|&a, &b| {
                 let cost = |idx: usize| {
                     let item = &self.entries[parent][idx];
                     if feedback_none {
@@ -1329,13 +1375,28 @@ impl Schedule {
                     } else {
                         let vec_energy: f64 = w.iter().zip(&item.children_vector_gain).map(|(wd, gd)| wd * gd).sum();
                         let dominance = 1.0 + vec_energy + (item.children_new_disagreements as f64) * 2.0;
-                        (item.selections as f64) / dominance
+                        let rarity = self.entry_context_rarity_boost(parent, idx);
+                        (item.selections as f64) / (dominance * rarity)
+                    }
+                };
+                cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
+            })
+        } else if candidates.iter().any(|&idx| self.entry_context_rarity_boost(parent, idx) != 1.0) {
+            candidates.into_iter().min_by(|&a, &b| {
+                let cost = |idx: usize| {
+                    let item = &self.entries[parent][idx];
+                    if feedback_none {
+                        item.selections as f64
+                    } else {
+                        let credit = item.children_novel_buckets + item.children_new_disagreements;
+                        let rarity = self.entry_context_rarity_boost(parent, idx);
+                        (item.selections as f64) * 8.0 / ((8 + credit.min(8)) as f64 * rarity)
                     }
                 };
                 cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
             })
         } else {
-            candidates.min_by_key(|&entry| {
+            candidates.into_iter().min_by_key(|&entry| {
                 let item = &self.entries[parent][entry];
                 if feedback_none {
                     item.selections

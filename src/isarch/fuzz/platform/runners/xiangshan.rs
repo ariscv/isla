@@ -152,6 +152,10 @@ impl PlatformRunner for XiangShanRunner {
         channels
     }
 
+    fn entry_mode_label(&self, case: &GeneratedCase) -> Option<&'static str> {
+        Some(riscv::entry_mode_label(case, self.entry_mode))
+    }
+
     fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {
         let harness = riscv::prepare(case, self.entry_mode, self.vlen_bits, true)?;
         let mut exits = String::from(
