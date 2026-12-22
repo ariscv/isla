@@ -3858,7 +3858,7 @@ mod tests {
         }
         let mut target = RV64::default();
         let paths = vec![ResidentPath {
-            coverage: Default::default(),
+            coverage: super::super::resident::ClauseCoverage::complete(1),
             clause_id: clause.into(),
             signature: 42,
             checkpoint: checkpoint(&mut solver),

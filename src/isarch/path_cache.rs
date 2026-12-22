@@ -141,7 +141,7 @@ mod tests {
             register_write_guards: Default::default(),
         };
         let paths = vec![ResidentPath {
-            coverage: Default::default(),
+            coverage: ClauseCoverage::complete(1),
             clause_id: String::new(),
             signature: 42,
             checkpoint: checkpoint(&mut solver),
@@ -220,7 +220,7 @@ mod tests {
             "异常终态字段不得丢失"
         );
         let paths = vec![ResidentPath {
-            coverage: Default::default(),
+            coverage: ClauseCoverage::complete(1),
             clause_id: String::new(),
             signature: 42,
             checkpoint: checkpoint(&mut solver),
@@ -349,7 +349,7 @@ mod tests {
         let mut solver = Solver::new(&context);
         let paths: Vec<_> = (0..4)
             .map(|index| ResidentPath {
-                coverage: Default::default(),
+                coverage: ClauseCoverage::complete(4),
                 clause_id: String::new(),
                 signature: index,
                 checkpoint: checkpoint(&mut solver),
@@ -473,7 +473,7 @@ mod tests {
             isla_lib::source_loc::SourceLoc::unknown(),
         ));
         let paths = vec![ResidentPath {
-            coverage: Default::default(),
+            coverage: ClauseCoverage::complete(1),
             clause_id: String::new(),
             pure_definitions: vec![],
             signature: 42,
@@ -2305,6 +2305,31 @@ pub struct Loaded<B: BV> {
     pub timing: Timing,
 }
 impl<B: BV> Loaded<B> {
+    fn validate_coverage_versions(&mut self) {
+        let manifest = &self.manifest;
+        let clause = &manifest.clause;
+        let mut restrict = false;
+        let mut check_version = |version, field: std::fmt::Arguments| match version {
+            ClauseCoverage::PROOF_VERSION => (),
+            0 => {
+                assert!(self.forced_legacy, "缓存 {clause} 缺少 {field}.proof_version");
+                restrict = true;
+            }
+            version => panic!("缓存 {clause} 不支持 {field}.proof_version={version}"),
+        };
+        assert!(manifest.position_coverage.is_some() || self.forced_legacy, "缓存 {clause} 缺少 position_coverage");
+        let version = manifest.position_coverage.map_or(0, |coverage| coverage.proof_version);
+        check_version(version, format_args!("position_coverage"));
+        // 缺项按恢复时的默认版本处理，清单中多出的证明也必须逐项校验。
+        for index in 0..self.paths.len().max(manifest.clause_coverage.len()) {
+            let version = manifest.clause_coverage.get(index).map_or(0, |path| path.proof_version);
+            check_version(version, format_args!("clause_coverage[{index}]"));
+        }
+        if restrict {
+            self.restrict_to_entry();
+        }
+    }
+
     /// 缺少位置证明或豁免布局差异时，子句与逐路径证明只能按原入口解释。
     fn restrict_to_entry(&mut self) {
         let clauses = self.clauses.values_mut().map(|clause| &mut clause.coverage);
@@ -2672,12 +2697,8 @@ fn load_checked<B: BV>(
         let canonical = fs::canonicalize(dir).expect("无法解析已加载的缓存目录");
         loaded.forced_legacy = forced_dirs.contains(&canonical);
     }
+    loaded.validate_coverage_versions();
     let clause = &loaded.manifest.clause;
-    if !loaded.forced_legacy {
-        let coverage =
-            loaded.manifest.position_coverage.unwrap_or_else(|| panic!("缓存 {clause} 缺少 position_coverage"));
-        assert!(coverage.proof_version != 0, "缓存 {clause} 缺少 position_coverage.proof_version");
-    }
     if let Err(error) = validate_manifest_memory_layout(
         clause,
         loaded.manifest.memory_layout.as_ref(),
@@ -2963,7 +2984,7 @@ fn load_inner<B: BV>(
         restored_paths,
         facts,
     );
-    let mut loaded = Loaded {
+    Loaded {
         forced_legacy: false,
         has_memory_events: paths_have_memory_events(&paths),
         path_signatures: manifest.path_signatures.clone(),
@@ -2972,13 +2993,7 @@ fn load_inner<B: BV>(
         clauses,
         manifest,
         timing,
-    };
-    match coverage.proof_version {
-        0 => loaded.restrict_to_entry(),
-        ClauseCoverage::PROOF_VERSION => (),
-        version => panic!("缓存 {} 不支持 position_coverage.proof_version={version}", loaded.manifest.clause),
     }
-    loaded
 }
 
 pub fn restore_target<B: BV>(manifest: &Manifest<B>, target: &mut dyn Target<B>) {

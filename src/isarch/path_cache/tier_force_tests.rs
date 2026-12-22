@@ -467,6 +467,37 @@ fn unknown_proof_version_is_rejected_even_when_forced() {
 }
 
 #[test]
+fn unknown_path_proof_version_is_rejected_even_when_forced() {
+    let temp = TempDiscoveryDir::new("unknown-path-proof");
+    let dir = temp.join("cache");
+    let mut manifest = save_fixture(&dir, "toy", read_path(), 0x1000);
+    assert_eq!(manifest["position_coverage"]["proof_version"], 1);
+    manifest["clause_coverage"][0]["proof_version"] = json!(999);
+    write_manifest(&dir, &manifest);
+    for opts in [options(&dir, &[]), options(&dir, &[&dir])] {
+        assert_eq!(panic_message(|| read(&dir, &opts, 0x1000)), "缓存 toy 不支持 clause_coverage[0].proof_version=999");
+    }
+}
+
+#[test]
+fn missing_path_proof_version_requires_exact_force_and_restricts_coverage() {
+    let temp = TempDiscoveryDir::new("missing-path-proof");
+    let dir = temp.join("cache");
+    let mut manifest = save_fixture(&dir, "toy", read_path(), 0x1000);
+    manifest["clause_coverage"][0].as_object_mut().unwrap().remove("proof_version").unwrap();
+    for remove_coverage in [false, true] {
+        if remove_coverage {
+            manifest.as_object_mut().unwrap().remove("clause_coverage").unwrap();
+        }
+        write_manifest(&dir, &manifest);
+        for opts in [options(&dir, &[]), options(&dir, &[&temp.to_path_buf()])] {
+            assert_eq!(panic_message(|| read(&dir, &opts, 0x1000)), "缓存 toy 缺少 clause_coverage[0].proof_version");
+        }
+        assert_legacy(&read(&dir, &options(&dir, &[&dir]), 0x1000), "toy");
+    }
+}
+
+#[test]
 fn forced_unversioned_coverage_preserves_entry_only() {
     let temp = TempDiscoveryDir::new("unversioned");
     let dir = temp.join("cache");
