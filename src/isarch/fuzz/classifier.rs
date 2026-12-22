@@ -1,7 +1,8 @@
-//! 分类最多持有一个求解器。单路径生产批次复用该求解器，多路径扫描按路径释放。
+//! 竞争认证使用独立的路径检查点，不得带入生成见证时附加的回放约束。
 use super::backward::BackwardChainOutcome;
 use super::corpus::{incompatible, validate_input, Directory};
 use super::io::{canonical_coordinates, write_json, write_lines};
+use super::solver_cache::SolverCache;
 use super::{Executor, Mode, ReplayScheduler, Scheduler, Session};
 use crate::isarch::isa::Isa;
 use crate::isarch::resident::{ClausePositionCoverage, ResidentPath};
@@ -13,7 +14,7 @@ use isla_lib::executor::samples::{
     UnknownReason,
 };
 use isla_lib::ir::{BitsSegment, Name, SharedState, Val};
-use isla_lib::smt::{smtlib::Exp, Config, ManagedContext, Solver};
+use isla_lib::smt::{smtlib::Exp, Config, Context, ManagedContext, Solver};
 use isla_lib::source_loc::SourceLoc;
 use isla_lib::zencode;
 use serde_json::{json, Value};
@@ -327,27 +328,29 @@ thread_local! {
     pub(super) static TEST_SCAN: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
-fn with_path_solver<B: BV, R>(
-    context: &mut ManagedContext,
-    path: &ResidentPath<B>,
-    run: impl FnOnce(&mut Solver<B>) -> R,
-) -> R {
-    let result = context.with_solver(&path.checkpoint, |solver| {
+pub(super) struct ScanSolver<'ctx, B: BV>(Solver<'ctx, B>);
+
+impl<'ctx, B: BV> ScanSolver<'ctx, B> {
+    fn open(ctx: &'ctx Context, path: &ResidentPath<B>) -> Self {
+        let solver = Solver::from_checkpoint(ctx, path.checkpoint.clone());
         #[cfg(test)]
         {
             let (active, peak, opened) = TEST_SCAN.get();
             TEST_SCAN.set((active + 1, peak.max(active + 1), opened + 1));
         }
-        run(solver)
-    });
-    #[cfg(test)]
-    {
+        Self(solver)
+    }
+}
+
+#[cfg(test)]
+impl<B: BV> Drop for ScanSolver<'_, B> {
+    fn drop(&mut self) {
         let (active, peak, opened) = TEST_SCAN.get();
         TEST_SCAN.set((active - 1, peak, opened));
     }
-    result
 }
 
+#[cfg(test)]
 pub(super) type Classify<'a> = dyn FnMut(&Sample, Classification) -> Result<Option<Value>, ExecError> + 'a;
 
 /// 路径和快档证明按下标配对。子句目录独立保存，也包括没有驻留路径的子句。
@@ -415,30 +418,18 @@ pub(super) fn with_campaign_classifier<B: BV, R>(
     run: impl FnOnce(&mut Classify<'_>) -> R,
 ) -> R {
     let clauses = live_clauses(paths, shared, target);
-    with_resident_classifier(ResidentView { paths, facts, clauses: &clauses }, shared, target, replay, run)
-}
-
-/// 只有整批恰好一条路径时，才能把 with_solver 的借用延长到整批而不增加分类峰值。
-pub(super) fn with_resident_classifier<B: BV, R>(
-    view: ResidentView<'_, B>,
-    shared: &SharedState<B>,
-    target: &dyn Target<B>,
-    replay: Option<&dyn Isa>,
-    run: impl FnOnce(&mut Classify<'_>) -> R,
-) -> R {
-    let mut context = ManagedContext::new(Config::for_model());
-    if let [path] = view.paths {
-        with_path_solver(&mut context, path, |solver| {
-            run(&mut |input, mode| classify_with(input, mode, view, Solvers::Single(solver), shared, target, replay))
+    let view = ResidentView { paths, facts, clauses: &clauses };
+    ManagedContext::new(Config::for_model()).with_context(|ctx| {
+        let mut cache = SolverCache::for_scan();
+        run(&mut |input, mode| {
+            classify_with(input, mode, view, Solvers::Cached(ctx, &mut cache), shared, target, replay)
         })
-    } else {
-        run(&mut |input, mode| classify_with(input, mode, view, Solvers::Scan(&mut context), shared, target, replay))
-    }
+    })
 }
 
 pub(super) enum Solvers<'a, 'ctx, B: BV> {
-    Single(&'a mut Solver<'ctx, B>),
     Scan(&'a mut ManagedContext),
+    Cached(&'ctx Context, &'a mut SolverCache<ScanSolver<'ctx, B>>),
 }
 
 #[cfg(test)]
@@ -631,7 +622,7 @@ pub(super) fn classification_row(row: &JudgedSample, clause_id: &str, step_class
     row
 }
 
-fn classify_with<B: BV>(
+pub(super) fn classify_with<B: BV>(
     input: &Sample,
     mode: Classification,
     view: ResidentView<'_, B>,
@@ -657,7 +648,7 @@ pub(super) fn certify_input<B: BV, T>(
     input: &Sample,
     mode: Classification,
     view: ResidentView<'_, B>,
-    context: &mut ManagedContext,
+    solvers: Solvers<'_, '_, B>,
     shared: &SharedState<B>,
     target: &dyn Target<B>,
     replay: Option<&dyn Isa>,
@@ -673,7 +664,7 @@ pub(super) fn certify_input<B: BV, T>(
             }
         }
     }
-    let (row, clause, steps) = match classify_paths(input, mode, view, Solvers::Scan(context), shared, target, replay) {
+    let (row, clause, steps) = match classify_paths(input, mode, view, solvers, shared, target, replay) {
         Ok(CertifyOutcome::Accepted(result)) => result,
         Ok(CertifyOutcome::Rejected(reason)) => return Ok(CertifyOutcome::Rejected(reason)),
         Ok(CertifyOutcome::Unknown(reason)) => return Ok(CertifyOutcome::Unknown(reason)),
@@ -707,7 +698,7 @@ impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
             input,
             mode,
             ResidentView { paths: &self.paths, facts: &self.facts, clauses: &self.clauses },
-            &mut self.context,
+            Solvers::Scan(&mut self.context),
             self.shared,
             self.target,
             Some(self.isa),
@@ -759,7 +750,7 @@ fn classify_paths<B: BV>(
                     replay,
                     context,
                 )?,
-                Solvers::Single(_) => {
+                Solvers::Cached(..) => {
                     let mut ctx = ManagedContext::new(Config::for_model());
                     super::shadow::prove_chain_with_steps_and_context(
                         input,
@@ -790,7 +781,7 @@ fn classify_paths<B: BV>(
     let mut classify = |entry: &Sample| {
         let borrowed = match &mut solvers {
             Solvers::Scan(context) => Solvers::Scan(context),
-            Solvers::Single(solver) => Solvers::Single(solver),
+            Solvers::Cached(ctx, cache) => Solvers::Cached(ctx, cache),
         };
         classify_step(entry, mode, view, borrowed, shared, target, isa, None)
     };
@@ -1016,8 +1007,17 @@ pub(super) fn classify_step<B: BV>(
             Ok::<_, ExecError>(outcome)
         };
         let outcome = match &mut solvers {
-            Solvers::Single(solver) => visit(solver),
-            Solvers::Scan(context) => with_path_solver(context, path, visit),
+            Solvers::Scan(context) => context.with_context(|ctx| visit(&mut ScanSolver::open(ctx, path).0)),
+            Solvers::Cached(ctx, cache) => cache.with(
+                (&path.clause_id, path.signature),
+                || Ok(ScanSolver::open(ctx, path)),
+                |ScanSolver(solver)| {
+                    let outcome = visit(solver)?;
+                    assert_eq!(solver.transaction_depth(), 0, "竞争认证遗留了未关闭的事务");
+                    Ok(outcome)
+                },
+                |outcome| !matches!(outcome, Unknown(_)),
+            ),
         }?;
         match outcome {
             Accepted(row) => {
@@ -1516,7 +1516,7 @@ pub fn run<B: BV>(
                     input,
                     mode,
                     view,
-                    context,
+                    Solvers::Scan(context),
                     shared,
                     target,
                     replay,
@@ -2081,6 +2081,41 @@ fn multi_worker_certify_corpus_soft_stop_does_not_reject_chained() {
     assert_eq!(err, "初始 corpus 认证因 time-limit 停止，未发布正式文件");
     assert!(rejected.is_empty(), "软停止中止认证不得把链式序列样本写入 rejected 映射：{rejected:?}");
     assert_eq!(corpus.len(), 4);
+}
+
+#[cfg(test)]
+#[test]
+fn 竞争认证缺失输入后重建并继续复用() {
+    let (paths, facts) = super::tests::two_bit_input_path();
+    let shared = SharedState::empty(isla_lib::ir::Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let clauses = live_clauses(&paths, &shared, &target);
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let ctx = Context::new(Config::for_model());
+    let mut cache = SolverCache::for_scan();
+    let mut input = super::tests::example_sample();
+    input.pre_memory.clear();
+    TEST_SCAN.set((0, 0, 0));
+    let mut classify = |input: &Sample| {
+        classify_step(
+            input,
+            Classification::Certified,
+            view,
+            Solvers::Cached(&ctx, &mut cache),
+            &shared,
+            &target,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    assert!(matches!(classify(&input), CertifyOutcome::Unknown(UnknownReason::MissingInput)));
+    assert_eq!(TEST_SCAN.get(), (0, 1, 1));
+    for bits in ["01", "10"] {
+        input.pre_registers.insert("x".into(), json!({"bits": bits}));
+        assert!(matches!(classify(&input), CertifyOutcome::Accepted(_)));
+        assert_eq!(TEST_SCAN.get(), (1, 1, 2));
+    }
 }
 
 #[cfg(test)]

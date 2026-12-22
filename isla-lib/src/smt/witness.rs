@@ -127,6 +127,21 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         Self::new_with_symbol_namer(ctx, Z3SymbolNamer::Integer, Some(seed as u32), true)
     }
 
+    /// 复用随机相位求解器的基础断言。旧见证不能替代新种子的求解。
+    pub fn reseed_randomized_witness(&mut self, seed: u64) {
+        assert_eq!(self.transaction_depth(), 0);
+        assert!(matches!(self.seed, SolverSeed::Explicit(_)));
+        let seed = seed as u32;
+        if self.seed.value() == Some(seed) {
+            return;
+        }
+        self.clear_stashed_model();
+        self.last_check_sat = false;
+        self.reclaim_transient_caches_for_sleep();
+        self.seed = SolverSeed::Explicit(seed);
+        unsafe { set_z3_solver_seed(self.ctx.z3_ctx, self.z3_solver, Some((c"random_seed", seed))) };
+    }
+
     /// 初次模型须满足所有断言。补全未赋值的底层声明，固定已取值的标量，
     /// 让别名、访存和后态从补全后的同一个模型重新计算。
     pub fn fill_unassigned_witness(&mut self, seed: u64) -> Result<(), ExecError> {

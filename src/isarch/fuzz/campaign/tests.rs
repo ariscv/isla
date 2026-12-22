@@ -808,7 +808,7 @@ fn 默认调度拒绝懒生成和原地变异的双路径见证() {
     let facts = [fact.clone(), fact.clone()];
     let clauses = super::super::classifier::live_clauses(&paths, &shared, &target);
     let view = super::super::classifier::ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
-    let mut context = ManagedContext::new(Config::for_model());
+    let mut cache = SolverCache::for_scan();
     for lazy in [true, false] {
         assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat);
         let mut sample = path.materialize(&mut Model::new(&solver), &shared, "fork", 1, None).unwrap();
@@ -845,7 +845,16 @@ fn 默认调度拒绝懒生成和原地变异的双路径见证() {
             single.get_mut("C").unwrap().coverage.filtered = filtered;
             let pool =
                 super::super::classifier::ResidentView { paths: &paths[..1], facts: &facts[..1], clauses: &single };
-            let proof = certify_candidate(&sample, &mut record, pool, &mut context, &shared, &target, None).unwrap();
+            let proof = certify_candidate(
+                &sample,
+                &mut record,
+                pool,
+                Solvers::Cached(&ctx, &mut cache),
+                &shared,
+                &target,
+                None,
+            )
+            .unwrap();
             if filtered {
                 assert!(matches!(
                     proof,
@@ -856,7 +865,9 @@ fn 默认调度拒绝懒生成和原地变异的双路径见证() {
             }
             assert_eq!(record["actual_certified"], !filtered);
         }
-        let certified = certify_candidate(&sample, &mut record, view, &mut context, &shared, &target, None).unwrap();
+        let certified =
+            certify_candidate(&sample, &mut record, view, Solvers::Cached(&ctx, &mut cache), &shared, &target, None)
+                .unwrap();
         assert!(matches!(
             certified,
             CertifyOutcome::Rejected(isla_lib::executor::samples::JudgeReject::AmbiguousCrossPath)
@@ -867,7 +878,9 @@ fn 默认调度拒绝懒生成和原地变异的双路径见证() {
             fallthrough: vec![vec![0x13, 0, 0, 0]],
             ..Default::default()
         });
-        let inherited = certify_candidate(&sample, &mut record, view, &mut context, &shared, &target, None).unwrap();
+        let inherited =
+            certify_candidate(&sample, &mut record, view, Solvers::Cached(&ctx, &mut cache), &shared, &target, None)
+                .unwrap();
         assert!(matches!(
             inherited,
             CertifyOutcome::Rejected(isla_lib::executor::samples::JudgeReject::AmbiguousCrossPath)

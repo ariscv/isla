@@ -33,6 +33,7 @@ mod report;
 mod shadow;
 #[cfg(feature = "fuzz-simfuzz")]
 pub(crate) mod simfuzz;
+mod solver_cache;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlushSlots {
     pub fallthrough: bool,
