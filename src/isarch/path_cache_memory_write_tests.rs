@@ -90,7 +90,8 @@ fn guarded_memory_write_roundtrips_in_both_cache_encodings_and_judge() {
         &stages,
     );
     for encoding in [Encoding::Json, Encoding::Bin] {
-        let restored = load_for_judge::<B64>(&directory, encoding, true, &shared, "generic", &stages);
+        let restored =
+            load_for_judge::<B64>(&directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
         let [resident] = restored.paths.as_slice() else { panic!("应还原一条路径") };
         assert_eq!(restored.manifest.schema_version, CACHE_SCHEMA_VERSION);
         assert_eq!(restored.manifest.encoding_schema_version, ENCODING_SCHEMA_VERSION);

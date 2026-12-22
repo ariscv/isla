@@ -15,7 +15,7 @@ use isla_lib::{
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 #[test]
-fn tier_manifest_parses_filters_summarizes_and_rejects_duplicates() {
+fn tier_manifest_parses_filters_and_summarizes() {
     assert_eq!(json!([CacheTier::Fast, CacheTier::Medium, CacheTier::Slow]), json!(["fast", "medium", "slow"]));
     let input = r#"
 model = "toy"
@@ -33,14 +33,16 @@ tier = "slow"
 "#;
     let manifest = TierManifest::from_toml_str(input).unwrap();
     assert_eq!(manifest.model, "toy");
-    assert_eq!(manifest.entries[0].seconds, Some(0.25));
-    assert_eq!(manifest.entries[0].note.as_deref(), Some("整数运算"));
+    assert_eq!(manifest.entries()[0].seconds, Some(0.25));
+    assert_eq!(manifest.entries()[0].note.as_deref(), Some("整数运算"));
     assert_eq!(manifest.tier_of("sum"), Some(CacheTier::Fast));
     assert_eq!(manifest.tier_of("copy"), Some(CacheTier::Medium));
     assert_eq!(manifest.tier_of("scan"), Some(CacheTier::Slow));
     assert_eq!(manifest.tier_of("other"), None);
     let clauses = ["scan", "other", "sum", "copy"].map(String::from);
     assert_eq!(manifest.filter_clauses(&clauses, CacheTier::Fast), ["sum"]);
+    assert_eq!(manifest.filter_clauses(&clauses, CacheTier::Medium), ["copy"]);
+    assert_eq!(manifest.filter_clauses(&clauses, CacheTier::Slow), ["scan"]);
     assert!(manifest.filter_clauses(&clauses[..2], CacheTier::Fast).is_empty());
     let summary = manifest.summarize(&clauses);
     assert_eq!(
@@ -57,8 +59,71 @@ tier = "slow"
     let path = file.join("toy.toml");
     fs::write(&path, input).unwrap();
     assert_eq!(TierManifest::load(&path).unwrap(), manifest);
-    let duplicate = format!("{input}\n[[entries]]\nclause = 'sum'\ntier = 'slow'\n");
-    assert!(TierManifest::from_toml_str(&duplicate).is_err());
+}
+
+#[test]
+fn tier_manifest_rejects_duplicate_clauses_in_toml() {
+    for tier in ["fast", "slow"] {
+        let input =
+            format!("model='toy'\n[[entries]]\nclause='sum'\ntier='fast'\n[[entries]]\nclause='sum'\ntier='{tier}'");
+        assert_eq!(TierManifest::from_toml_str(&input).unwrap_err(), "重复的分级子句：sum");
+    }
+}
+
+#[test]
+fn public_deserialization_rejects_duplicate_clauses() {
+    let mut raw = json!({"model":"toy", "entries":[{"clause":"sum","tier":"fast"}]});
+    assert_eq!(serde_json::from_value::<TierManifest>(raw.clone()).unwrap().entries()[0].tier, CacheTier::Fast);
+    for tier in ["fast", "medium"] {
+        raw["entries"] = json!([{"clause":"sum","tier":"fast"}, {"clause":"sum","tier":tier}]);
+        assert_eq!(serde_json::from_value::<TierManifest>(raw.clone()).unwrap_err().to_string(), "重复的分级子句：sum");
+    }
+}
+
+fn outcome<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(f)).map_err(|error| {
+        if let Some(message) = error.downcast_ref::<String>() {
+            message.clone()
+        } else {
+            error.downcast_ref::<&str>().unwrap().to_string()
+        }
+    })
+}
+
+fn panic_message<T>(f: impl FnOnce() -> T) -> String {
+    outcome(f).err().expect("应拒绝该输入")
+}
+
+fn parse(args: &[&str]) -> Options {
+    let mut cli = getopts::Options::new();
+    Options::add_cli(&mut cli);
+    Options::parse(&cli.parse(args).unwrap())
+}
+
+#[test]
+fn cli_repeated_force_cache_requires_read() {
+    let parsed = parse(&["--path-cache-read", "root", "--force-cache", "A", "--force-cache", "B"]);
+    assert_eq!(parsed.force_cache, [PathBuf::from("A"), PathBuf::from("B")]);
+    assert_eq!(panic_message(|| parse(&["--force-cache", "A"])), "--force-cache 需要 --path-cache-read");
+}
+
+#[test]
+fn cli_parses_tier_file_and_filter() {
+    let defaults = parse(&[]);
+    assert_eq!((defaults.cache_tiers, defaults.cache_tier_filter), (None, None));
+    for (name, tier) in [("fast", CacheTier::Fast), ("medium", CacheTier::Medium), ("slow", CacheTier::Slow)] {
+        let opts = parse(&["--cache-tiers", "toy.toml", "--cache-tier-filter", name]);
+        assert_eq!(opts.cache_tiers.as_deref(), Some(Path::new("toy.toml")));
+        assert_eq!(opts.cache_tier_filter, Some(tier));
+    }
+}
+
+#[test]
+fn cli_rejects_invalid_tier() {
+    assert_eq!(
+        panic_message(|| parse(&["--cache-tiers", "toy.toml", "--cache-tier-filter", "unknown"])),
+        "缓存分级无效：unknown"
+    );
 }
 
 fn layout(size: u64) -> ManifestMemoryLayout {
@@ -99,17 +164,17 @@ fn read_path() -> ResidentPath<B64> {
     path
 }
 
-fn save_fixture(dir: &Path) -> Value {
-    let path = read_path();
+fn save_fixture(dir: &Path, clause: &str, mut path: ResidentPath<B64>, size: u64) -> Value {
+    path.clause_id = clause.into();
     save(
         &Options { write: Some(dir.into()), format: vec![Encoding::Json], ..Default::default() },
-        "toy",
+        clause,
         path.coverage,
         &[path],
         &[Facts { proof_version: Some(2), guard_unique: true, post_unique: true, simple_pre: true }.into()],
         &SharedState::empty(Symtab::new()),
         &TestTarget::default(),
-        Some(layout(0x1000)),
+        Some(layout(size)),
         &SolveSummary::default().json(),
         &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"original"}}),
         &mut Timing::default(),
@@ -118,14 +183,25 @@ fn save_fixture(dir: &Path) -> Value {
     serde_json::from_reader(File::open(dir.join("manifest.json")).unwrap()).unwrap()
 }
 
+fn write_manifest(dir: &Path, manifest: &Value) {
+    fs::write(dir.join("manifest.json"), serde_json::to_vec(manifest).unwrap()).unwrap();
+}
+
+fn save_legacy(dir: &Path, clause: &str, size: u64) -> Value {
+    let mut path = read_path();
+    path.coverage.position = PathPositionSemantics::EntryOnly;
+    let mut manifest = save_fixture(dir, clause, path, size);
+    manifest.as_object_mut().unwrap().remove("position_coverage").unwrap();
+    write_manifest(dir, &manifest);
+    manifest
+}
+
 fn options(root: &Path, forced: &[&Path]) -> Options {
-    let mut cli = getopts::Options::new();
-    Options::add_cli(&mut cli);
     let mut args = vec!["--path-cache-read", root.to_str().unwrap()];
     for dir in forced {
         args.extend(["--force-cache", dir.to_str().unwrap()]);
     }
-    Options::parse(&cli.parse(args).unwrap())
+    parse(&args)
 }
 
 fn read(dir: &Path, options: &Options, size: u64) -> Loaded<B64> {
@@ -134,7 +210,7 @@ fn read(dir: &Path, options: &Options, size: u64) -> Loaded<B64> {
         options,
         &SharedState::empty(Symtab::new()),
         Some(&layout(size)),
-        &Stages::new(Some(dir), Instant::now()),
+        &Stages::new(None, Instant::now()),
     )
 }
 
@@ -142,10 +218,10 @@ fn read(dir: &Path, options: &Options, size: u64) -> Loaded<B64> {
 fn load_ignores_binary_sha256_and_commit_changes() {
     let temp = TempDiscoveryDir::new("source");
     let dir = temp.join("cache");
-    let mut manifest = save_fixture(&dir);
+    let mut manifest = save_fixture(&dir, "toy", read_path(), 0x1000);
     manifest["source"]["binary"]["sha256"] = json!("other-binary");
     manifest["source"]["commit"] = json!("other-commit");
-    fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    write_manifest(&dir, &manifest);
     let loaded = read(&dir, &options(&dir, &[]), 0x1000);
     assert_eq!(loaded.manifest.source.binary.sha256, "other-binary");
     assert_eq!(loaded.path_signatures, [42]);
@@ -154,8 +230,6 @@ fn load_ignores_binary_sha256_and_commit_changes() {
 
 #[test]
 fn memory_layout_check_respects_real_memory_events() {
-    let cached = layout(0x1000);
-    let current = layout(0x2000);
     let mut write = arithmetic_path();
     let value = Sym::from_u32(0);
     let declaration = Event::Smt(Def::DeclareConst(value, Ty::Bool), DefAttrs::default(), SourceLoc::unknown());
@@ -173,96 +247,336 @@ fn memory_layout_check_respects_real_memory_events() {
     let segment = dto::Segment { id: 0, parent: None, checkpoints: 0, events: vec![declaration.into(), event.into()] };
     write.checkpoint =
         TraceReader::new(&[segment]).restore(&dto::CheckpointData { num: 1, next_var: 1, leaf: Some(0) });
-    let pure = paths_have_memory_events(&[arithmetic_path()]);
-    let read = paths_have_memory_events(&[arithmetic_path(), read_path()]);
-    let trace = paths_have_memory_events(&[write]);
-    assert_eq!((pure, read, trace), (false, true, true));
-    let single = |has_memory| validate_manifest_memory_layout("toy", Some(&cached), Some(&current), has_memory);
-    let multi = |a, b| validate_multi_cache_memory_layouts("toy", Some(&cached), a, "peer", Some(&current), b);
-    assert_eq!(single(pure), Ok(()));
-    assert_eq!(multi(pure, read), Ok(()));
-    assert_eq!(multi(read, pure), Ok(()));
-    for err in [single(read).unwrap_err(), single(trace).unwrap_err(), multi(read, trace).unwrap_err()] {
-        assert!(
-            err.contains("toy")
-                && err.contains("pma:ram@0x1000")
-                && err.contains("size=0x1000")
-                && err.contains("size=0x2000"),
-            "{err}"
+    assert!(paths_have_memory_events(&[arithmetic_path(), read_path()]));
+    assert!(paths_have_memory_events(&[write]));
+}
+
+#[test]
+fn arithmetic_paths_have_no_memory_dependency() {
+    assert!(!paths_have_memory_events(&[arithmetic_path()]));
+}
+
+#[test]
+fn arithmetic_layout_changes_are_ignored() {
+    let a = layout(0x1000);
+    let b = layout(0x2000);
+    assert_eq!(validate_manifest_memory_layout("sum", Some(&a), Some(&b), false), Ok(()));
+}
+
+#[test]
+fn multi_cache_ignores_arithmetic_layout_in_either_order() {
+    let a = layout(0x1000);
+    let b = layout(0x2000);
+    assert_eq!(validate_multi_cache_memory_layouts("sum", Some(&a), false, "read", Some(&b), true), Ok(()));
+    assert_eq!(validate_multi_cache_memory_layouts("read", Some(&b), true, "sum", Some(&a), false), Ok(()));
+    assert_eq!(validate_multi_cache_memory_layouts("sum", Some(&a), false, "add", Some(&b), false), Ok(()));
+}
+
+fn size_diff(left: &str, right: &str, left_size: u64, right_size: u64) -> String {
+    format!("区域 pma:ram@0x1000 不一致（{left}: size={left_size:#x} symbolic_size_bounds=None kind=pma r/w/x/c=true/true/true/true forbidden=false；{right}: size={right_size:#x} symbolic_size_bounds=None kind=pma r/w/x/c=true/true/true/true forbidden=false）")
+}
+
+fn single_mismatch(clause: &str, detail: &str) -> String {
+    format!("缓存 {clause} 的 PMA/内存布局与当前配置不一致，请重新生成对应 DAG 缓存：{detail}")
+}
+
+fn multi_mismatch(detail: &str) -> String {
+    format!("多子句缓存 read 与 write 的 PMA/内存布局不一致，请重新生成对应 DAG 缓存：{detail}")
+}
+
+#[test]
+fn memory_events_require_matching_layouts() {
+    let a = layout(0x1000);
+    let b = layout(0x2000);
+    assert_eq!(
+        validate_manifest_memory_layout("read", Some(&a), Some(&b), true),
+        Err(single_mismatch("read", &size_diff("read", "当前配置", 0x1000, 0x2000)))
+    );
+    assert_eq!(
+        validate_multi_cache_memory_layouts("read", Some(&a), true, "write", Some(&b), true),
+        Err(multi_mismatch(&size_diff("read", "write", 0x1000, 0x2000)))
+    );
+}
+
+#[test]
+fn memory_events_reject_missing_writable_ram_layout() {
+    let ram = layout(0x1000);
+    for (left, right, single, multi) in [
+        (
+            None,
+            Some(&ram),
+            "read 未声明 memory_layout，当前配置 声明了 1 个区域",
+            "read 未声明 memory_layout，write 声明了 1 个区域",
+        ),
+        (
+            Some(&ram),
+            None,
+            "read 声明了 1 个区域，当前配置 未声明 memory_layout",
+            "read 声明了 1 个区域，write 未声明 memory_layout",
+        ),
+    ] {
+        assert_eq!(
+            validate_multi_cache_memory_layouts("read", left, true, "write", right, true),
+            Err(multi_mismatch(multi))
         );
+        assert_eq!(validate_manifest_memory_layout("read", left, right, true), Err(single_mismatch("read", single)));
     }
+}
+
+#[test]
+fn multi_cache_compares_memory_users_after_arithmetic_first() {
+    let temp = TempDiscoveryDir::new("layout");
+    let mut caches = MultiCache::new();
+    // 各自按原布局读入，单独验证合并阶段选用的比较基准。
+    for (name, path, size) in
+        [("sum", arithmetic_path(), 0x1000), ("read", read_path(), 0x1000), ("write", read_path(), 0x2000)]
+    {
+        let dir = temp.join(name);
+        save_fixture(&dir, name, path, size);
+        let loaded = read(&dir, &options(&dir, &[]), size);
+        let expected =
+            if name == "write" { Err(multi_mismatch(&size_diff("read", "write", 0x1000, 0x2000))) } else { Ok(()) };
+        assert_eq!(caches.push(loaded), expected);
+    }
+}
+
+fn assert_legacy(loaded: &Loaded<B64>, clause: &str) {
+    assert!(loaded.forced_legacy);
+    assert_eq!(loaded.path_signatures, [42]);
+    assert_eq!(loaded.clauses[clause].coverage.position, PathPositionSemantics::EntryOnly);
+    assert_eq!(loaded.paths[0].coverage.position, PathPositionSemantics::EntryOnly);
+}
+
+#[test]
+fn missing_position_coverage_requires_force_with_matching_layout() {
+    let temp = TempDiscoveryDir::new("position");
+    let dir = temp.join("cache");
+    save_legacy(&dir, "toy", 0x1000);
+    assert_eq!(panic_message(|| read(&dir, &options(&dir, &[]), 0x1000)), "缓存 toy 缺少 position_coverage");
+}
+
+fn save_unversioned(dir: &Path) {
+    let mut path = read_path();
+    path.coverage.position = PathPositionSemantics::EntryOnly;
+    let mut manifest = save_fixture(dir, "toy", path, 0x1000);
+    manifest["position_coverage"].as_object_mut().unwrap().remove("proof_version").unwrap();
+    write_manifest(dir, &manifest);
+}
+
+#[test]
+fn missing_proof_version_requires_force_with_matching_layout() {
+    let temp = TempDiscoveryDir::new("proof");
+    let dir = temp.join("cache");
+    save_unversioned(&dir);
+    assert_eq!(
+        panic_message(|| read(&dir, &options(&dir, &[]), 0x1000)),
+        "缓存 toy 缺少 position_coverage.proof_version"
+    );
+}
+
+#[test]
+fn forced_unversioned_coverage_preserves_entry_only() {
+    let temp = TempDiscoveryDir::new("unversioned");
+    let dir = temp.join("cache");
+    save_unversioned(&dir);
+    let loaded = read(&dir, &options(&dir, &[&dir]), 0x1000);
+    assert_legacy(&loaded, "toy");
+    assert_eq!(loaded.clauses["toy"].coverage.proof_version, 0);
+}
+
+#[test]
+fn explicit_clause_and_current_layout_are_checked_by_both_loaders() {
+    let temp = TempDiscoveryDir::new("checks");
+    let dir = temp.join("cache");
+    save_fixture(&dir, "toy", read_path(), 0x1000);
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let stages = Stages::new(None, Instant::now());
+    for loader in [load::<B64>, load_for_judge::<B64>] {
+        let wrong =
+            panic_message(|| loader(&dir, &options(&dir, &[&dir]), &shared, "other", Some(&layout(0x1000)), &stages));
+        assert_eq!(wrong.lines().next(), Some("assertion `left == right` failed: 缓存 clause 不一致"));
+        let changed =
+            panic_message(|| loader(&dir, &options(&dir, &[]), &shared, "toy", Some(&layout(0x2000)), &stages));
+        assert_eq!(changed, single_mismatch("toy", &size_diff("toy", "当前配置", 0x1000, 0x2000)));
+    }
+}
+
+#[test]
+fn single_load_honors_force_cache() {
+    let temp = TempDiscoveryDir::new("single");
+    let dir = temp.join("cache");
+    save_legacy(&dir, "toy", 0x1000);
+    let shared = SharedState::empty(Symtab::new());
+    let stages = Stages::new(None, Instant::now());
+    let load_one = |opts: &Options| load(&dir, opts, &shared, "toy", Some(&layout(0x1000)), &stages);
+    assert_legacy(&load_one(&options(&dir, &[&dir])), "toy");
+    assert_eq!(panic_message(|| load_one(&options(&dir, &[]))), "缓存 toy 缺少 position_coverage");
+}
+
+#[test]
+fn judge_load_honors_force_cache_for_uncertified_candidates() {
+    let temp = TempDiscoveryDir::new("judge");
+    let dir = temp.join("cache");
+    let mut manifest = save_legacy(&dir, "toy", 0x1000);
+    manifest["certification"] = json!("uncertified");
+    manifest["errors"]["uncertified"] = json!(true);
+    manifest["errors"]["status"] = json!("partial");
+    manifest["completeness"] = json!("partial");
+    write_manifest(&dir, &manifest);
+    let shared = SharedState::empty(Symtab::new());
+    let stages = Stages::new(None, Instant::now());
+    let forced = options(&dir, &[&dir]);
+    let current = layout(0x1000);
+    let judge = |opts: &Options| load_for_judge(&dir, opts, &shared, "toy", Some(&current), &stages);
+    let expected = "assertion `left != right` failed: 未认证候选缓存必须先离线检查，不能直接用于样例或fuzz";
+    assert_eq!(
+        panic_message(|| load(&dir, &forced, &shared, "toy", Some(&current), &stages)).lines().next(),
+        Some(expected)
+    );
+    assert_eq!(panic_message(|| read(&dir, &forced, 0x1000)).lines().next(), Some(expected));
+    assert_legacy(&judge(&forced), "toy");
+    assert_eq!(panic_message(|| judge(&options(&dir, &[]))), "缓存 toy 缺少 position_coverage");
 }
 
 #[test]
 fn force_cache_only_relaxes_specified_legacy_cache() {
     let temp = TempDiscoveryDir::new("legacy");
-    let root = temp.to_path_buf();
     let a = temp.join("A");
     let b = temp.join("B");
-    for dir in [&a, &b] {
-        let mut manifest = save_fixture(dir);
-        manifest.as_object_mut().unwrap().remove("position_coverage").unwrap();
-        fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
-    }
-    let strict = options(&root, &[]);
-    let only_a = options(&root, &[&b.join("../A/.")]);
-    let rejected = |dir: &Path, opts: &Options, size| catch_unwind(AssertUnwindSafe(|| read(dir, opts, size))).is_err();
-    assert!(rejected(&a, &strict, 0x2000));
-    assert!(rejected(&b, &strict, 0x2000));
-    assert!(rejected(&b, &only_a, 0x2000));
-    let loaded = read(&a, &only_a, 0x2000);
-    assert!(loaded.forced_legacy);
-    assert_eq!(loaded.path_signatures, [42]);
-    assert!(fs::read_to_string(a.join("path-cache-stages.jsonl")).unwrap().contains("\"forced_legacy\":true"));
-    // 布局一致时也必须单独检查旧的位置语义。
-    assert!(rejected(&b, &only_a, 0x1000));
-    let both = options(&root, &[&a, &b]);
-    assert!(read(&a, &both, 0x2000).forced_legacy);
-    assert!(read(&b, &both, 0x2000).forced_legacy);
+    save_legacy(&a, "clause_a", 0x1000);
+    save_legacy(&b, "clause_b", 0x1000);
+    let only_a = options(&temp.to_path_buf(), &[&b.join("../A/.")]);
+    let load_flag = |dir: &Path| outcome(|| read(dir, &only_a, 0x1000).forced_legacy);
+    let rejected = Err("缓存 clause_b 缺少 position_coverage".to_owned());
+    let ab = [load_flag(&a), load_flag(&b)];
+    let ba = [load_flag(&b), load_flag(&a)];
+    assert_eq!((ab, ba), ([Ok(true), rejected.clone()], [rejected, Ok(true)]));
+}
 
-    let file = b.join("manifest.json");
-    let mut manifest: Value = serde_json::from_reader(File::open(&file).unwrap()).unwrap();
-    manifest["position_coverage"] = json!(ClauseCoverage::complete(1));
-    assert_eq!(manifest["position_coverage"]["position"], "EntryOnly");
-    manifest["position_coverage"].as_object_mut().unwrap().remove("proof_version").unwrap();
-    fs::write(file, serde_json::to_vec(&manifest).unwrap()).unwrap();
-    assert!(rejected(&b, &strict, 0x1000));
-    assert!(read(&b, &both, 0x1000).forced_legacy);
+#[test]
+fn repeated_force_merges_distinct_legacy_clauses_in_either_order() {
+    let temp = TempDiscoveryDir::new("both");
+    let a = temp.join("A");
+    let b = temp.join("B");
+    save_legacy(&a, "clause_a", 0x1000);
+    save_legacy(&b, "clause_b", 0x1000);
+    let both = options(&temp.to_path_buf(), &[&a, &b]);
+    for order in [[&a, &b], [&b, &a]] {
+        let mut caches = MultiCache::new();
+        for dir in order {
+            let loaded = read(dir, &both, 0x2000);
+            assert!(loaded.forced_legacy);
+            caches.push(loaded).unwrap();
+        }
+        let merged = caches.merge(&TestTarget::default());
+        assert!(merged.forced_legacy);
+        assert_eq!(merged.paths.iter().map(|p| p.clause_id.as_str()).collect::<Vec<_>>(), ["clause_a", "clause_b"]);
+    }
+}
+
+#[test]
+fn merged_cache_reports_force_even_when_legacy_is_second() {
+    let temp = TempDiscoveryDir::new("merge");
+    let a = temp.join("A");
+    let b = temp.join("B");
+    save_fixture(&a, "clause_a", read_path(), 0x1000);
+    save_legacy(&b, "clause_b", 0x1000);
+    let opts = options(&temp.to_path_buf(), &[&b]);
+    for (order, expected, label) in [([&a, &b], [false, true], "ab"), ([&b, &a], [true, false], "ba")] {
+        let mut caches = MultiCache::new();
+        let log = temp.join(label);
+        let stages = Stages::new(Some(&log), Instant::now());
+        let mut per_cache = Vec::new();
+        for dir in order {
+            let loaded = load_with_manifest_clause::<B64>(
+                dir,
+                &opts,
+                &SharedState::empty(Symtab::new()),
+                Some(&layout(0x1000)),
+                &stages,
+            );
+            per_cache.push(loaded.forced_legacy);
+            caches.push(loaded).unwrap();
+        }
+        let merged = caches.merge(&TestTarget::default());
+        assert_eq!((per_cache, merged.forced_legacy), (expected.to_vec(), true));
+        assert_eq!(merged.clauses["clause_a"].coverage.position, PathPositionSemantics::Independent);
+        assert_eq!(merged.clauses["clause_b"].coverage.position, PathPositionSemantics::EntryOnly);
+        let rows = fs::read_to_string(log.join("path-cache-stages.jsonl")).unwrap();
+        let flags: Vec<_> = rows
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["clause"] == "clause_b")
+            .filter_map(|row| row.get("forced_legacy").cloned())
+            .collect();
+        assert_eq!(flags, [json!(true)]);
+    }
+}
+
+#[test]
+fn pma_exemption_does_not_extend_to_unforced_memory_users() {
+    let temp = TempDiscoveryDir::new("pma");
+    let a = temp.join("A");
+    let b = temp.join("B");
+    save_legacy(&a, "clause_a", 0x2000);
+    save_fixture(&b, "write", read_path(), 0x2000);
+    let opts = options(&temp.to_path_buf(), &[&a]);
+    let expected = single_mismatch("write", &size_diff("write", "当前配置", 0x2000, 0x1000));
+    assert_eq!(panic_message(|| read(&b, &opts, 0x1000)), expected);
+    let forced = read(&a, &opts, 0x1000);
+    assert_legacy(&forced, "clause_a");
+    assert_eq!(panic_message(|| read(&b, &opts, 0x1000)), expected);
+    // 强载项不能阻止匹配当前布局的缓存加入，也不能豁免其他访存缓存。
+    let c = temp.join("C");
+    save_fixture(&c, "read", read_path(), 0x1000);
+    let mut caches = MultiCache::new();
+    caches.push(forced).unwrap();
+    caches.push(read(&c, &opts, 0x1000)).unwrap();
+    assert_eq!(caches.push(read(&b, &opts, 0x2000)), Err(multi_mismatch(&size_diff("read", "write", 0x1000, 0x2000))));
+}
+
+#[test]
+fn intact_forced_legacy_cache_preserves_entry_only() {
+    let temp = TempDiscoveryDir::new("intact");
+    let dir = temp.join("cache");
+    save_legacy(&dir, "toy", 0x1000);
+    let loaded = read(&dir, &options(&dir, &[&dir]), 0x1000);
+    assert_legacy(&loaded, "toy");
+    assert_eq!(loaded.manifest.position_coverage, None);
 }
 
 #[test]
 fn force_cache_never_swallows_corrupt_or_invalid_cache() {
     let temp = TempDiscoveryDir::new("invalid");
     let dir = temp.join("cache");
-    let original = save_fixture(&dir);
+    let original = save_legacy(&dir, "toy", 0x1000);
     let opts = options(&dir, &[&dir]);
-    let file = dir.join("manifest.json");
+    // 先读入同一份完好旧缓存。最后核对标记，让七项损坏检查在红灯阶段也能执行。
+    let baseline = read(&dir, &opts, 0x1000);
+    assert_eq!(baseline.manifest.position_coverage, None);
     let reject = |expected: &str| {
-        let panic = catch_unwind(AssertUnwindSafe(|| read(&dir, &opts, 0x1000))).err().expect("损坏缓存被接纳");
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap();
-        assert!(message.contains(expected), "{message}");
+        let message = panic_message(|| read(&dir, &opts, 0x1000));
+        assert_eq!(message.lines().next().unwrap(), expected);
     };
+    let file = dir.join("manifest.json");
     fs::write(&file, "{").unwrap();
-    reject("缓存 manifest 损坏");
+    reject(r#"缓存 manifest 损坏: Error("EOF while parsing an object", line: 1, column: 1)"#);
     for (key, value, error) in [
-        ("valid", json!(false), "路径缓存结果作废"),
-        ("schema_version", json!(0), "缓存 schema 不兼容"),
-        ("bit_width", json!(129), "缓存位宽不兼容"),
-        ("path_signatures", json!([43]), "缓存 manifest 路径清单不同"),
+        ("valid", json!(false), "路径缓存结果作废，拒绝用于 judge、--check-samples 或 fuzz：null"),
+        ("schema_version", json!(0), "assertion `left == right` failed: 缓存 schema 不兼容，请重新生成缓存"),
+        ("bit_width", json!(129), "assertion `left == right` failed: 缓存位宽不兼容"),
+        ("path_signatures", json!([43]), "assertion `left == right` failed: 缓存 manifest 路径清单不同"),
     ] {
         let mut manifest = original.clone();
         manifest[key] = value;
-        fs::write(&file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        write_manifest(&dir, &manifest);
         reject(error);
     }
-    fs::write(&file, serde_json::to_vec(&original).unwrap()).unwrap();
+    write_manifest(&dir, &original);
     let data = dir.join("paths.json");
     fs::write(&data, "{").unwrap();
-    reject("缓存 JSON 损坏");
+    reject(r#"缓存 JSON 损坏: Error("EOF while parsing an object", line: 1, column: 1)"#);
     fs::remove_file(data).unwrap();
     reject("缓存 manifest 声明的数据文件缺失");
+    assert_legacy(&baseline, "toy");
 }

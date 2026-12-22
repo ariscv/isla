@@ -51,7 +51,14 @@ mod tests {
         ] {
             fs::write(directory.join("manifest.json"), serde_json::to_vec(&raw).unwrap()).unwrap();
             let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                load::<B64>(&directory, Encoding::Json, false, &shared, "generic", &Stages::new(None, Instant::now()))
+                load::<B64>(
+                    &directory,
+                    &Options::test_read(Encoding::Json, false),
+                    &shared,
+                    "generic",
+                    None,
+                    &Stages::new(None, Instant::now()),
+                )
             }));
             let Err(error) = error else {
                 panic!("已作废的缓存被接纳");
@@ -68,10 +75,10 @@ mod tests {
         let shared = SharedState::<B64>::empty(Symtab::new());
         load::<B64>(
             std::path::Path::new("output/path-cache/不存在的缓存"),
-            Encoding::Json,
-            false,
+            &Options::test_read(Encoding::Json, false),
             &shared,
             "generic",
+            None,
             &Stages::new(None, Instant::now()),
         );
     }
@@ -174,10 +181,10 @@ mod tests {
         assert_eq!(manifest["certification"] == "uncertified", uncertified);
         let restored = load_for_judge::<B64>(
             &directory,
-            Encoding::Bin,
-            uncertified,
+            &Options::test_read(Encoding::Bin, uncertified),
             &shared,
             "generic",
+            None,
             &Stages::new(None, Instant::now()),
         );
         assert_eq!(restored.manifest.errors.uncertified, uncertified);
@@ -231,6 +238,7 @@ mod tests {
         };
         let mut summary = super::super::solve_summary::SolveSummary::default().json();
         summary["model-exception-paths"] = json!(1);
+        let stages = Stages::new(None, Instant::now());
         save(
             &options,
             "generic",
@@ -243,11 +251,11 @@ mod tests {
             &summary,
             &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
             &mut Timing::default(),
-            &Stages::new(None, Instant::now()),
+            &stages,
         );
         for encoding in [Encoding::Json, Encoding::Bin] {
             let loaded =
-                load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
+                load::<B64>(&directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
             assert_eq!(loaded.manifest.schema_version, CACHE_SCHEMA_VERSION);
             assert_eq!(loaded.manifest.normal_paths, 0);
             assert_eq!(loaded.manifest.model_exception_paths, 1);
@@ -286,7 +294,7 @@ mod tests {
             &candidate_summary,
             &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
             &mut Timing::default(),
-            &Stages::new(None, Instant::now()),
+            &stages,
         );
         let candidate: Value =
             serde_json::from_reader(File::open(candidate_dir.join("manifest.json")).unwrap()).unwrap();
@@ -295,11 +303,11 @@ mod tests {
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load::<B64>(
                 &candidate_dir,
-                Encoding::Bin,
-                false,
+                &Options::test_read(Encoding::Bin, false),
                 &shared,
                 "generic",
-                &Stages::new(None, Instant::now())
+                None,
+                &stages
             )))
             .is_err(),
             "未认证缓存不能直接送入样例认证"
@@ -311,7 +319,7 @@ mod tests {
             manifest["schema_version"] = json!(version);
             fs::write(directory.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
             let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                load::<B64>(&directory, Encoding::Json, false, &shared, "generic", &Stages::new(None, Instant::now()))
+                load::<B64>(&directory, &Options::test_read(Encoding::Json, false), &shared, "generic", None, &stages)
             }))
             .err()
             .expect("旧 schema 必须被拒绝");
@@ -397,12 +405,14 @@ mod tests {
             &stages,
         );
         for encoding in [Encoding::Json, Encoding::Bin] {
-            let mut loaded = load::<B64>(&directory, encoding, true, &shared, "generic", &stages);
+            let mut loaded =
+                load::<B64>(&directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
             let summary = loaded.filter_model_exceptions(&[], &shared);
             assert_eq!(summary.model_exception_paths, 3);
             assert_eq!(loaded.paths.len(), 4);
             assert_eq!(loaded.facts, facts);
-            let mut loaded = load::<B64>(&directory, encoding, true, &shared, "generic", &stages);
+            let mut loaded =
+                load::<B64>(&directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
             let summary = loaded.filter_model_exceptions(&["Error_internal_error".into()], &shared);
             assert_eq!(summary.model_exception_paths, 1);
             assert_eq!(loaded.path_signatures, vec![0, 3]);
@@ -428,7 +438,8 @@ mod tests {
                 &mut Timing::default(),
                 &stages,
             );
-            let mut roundtrip = load::<B64>(&new_directory, encoding, true, &shared, "generic", &stages);
+            let mut roundtrip =
+                load::<B64>(&new_directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
             assert_eq!(roundtrip.manifest.completeness, "complete");
             let restored = roundtrip.filter_model_exceptions(&["Error_internal_error".into()], &shared);
             assert_eq!(restored.json(), summary.json(), "重新读取应保留同一份求解摘要");
@@ -493,6 +504,7 @@ mod tests {
             format: vec![Encoding::Json, Encoding::Bin],
             ..Default::default()
         };
+        let stages = Stages::new(None, Instant::now());
         save(
             &options,
             "generic",
@@ -505,11 +517,11 @@ mod tests {
             &super::super::solve_summary::SolveSummary::default().json(),
             &json!({"command":[],"inputs":{},"binary":{"path":"synthetic","sha256":"synthetic"}}),
             &mut Timing::default(),
-            &Stages::new(None, Instant::now()),
+            &stages,
         );
         let json =
-            load::<B64>(&directory, Encoding::Json, true, &shared, "generic", &Stages::new(None, Instant::now()));
-        let bin = load::<B64>(&directory, Encoding::Bin, true, &shared, "generic", &Stages::new(None, Instant::now()));
+            load::<B64>(&directory, &Options::test_read(Encoding::Json, true), &shared, "generic", None, &stages);
+        let bin = load::<B64>(&directory, &Options::test_read(Encoding::Bin, true), &shared, "generic", None, &stages);
         let encoded_manifest = bincode::serialize(&json.manifest).unwrap();
         assert_eq!(json.manifest, bincode::deserialize(&encoded_manifest).unwrap());
         let mut a = TraceWriter::default();
@@ -525,11 +537,11 @@ mod tests {
         let reject = || {
             assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load::<B64>(
                 &directory,
-                Encoding::Json,
-                false,
+                &Options::test_read(Encoding::Json, false),
                 &shared,
                 "generic",
-                &Stages::new(None, Instant::now()),
+                None,
+                &stages,
             )))
             .is_err())
         };
@@ -562,7 +574,7 @@ mod tests {
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&previous).unwrap()).unwrap();
         for encoding in [Encoding::Json, Encoding::Bin] {
             let loaded =
-                load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
+                load::<B64>(&directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
             assert_eq!(loaded.facts[0].proof_version, None);
             assert!(loaded.facts[0].post_unique);
         }
@@ -570,7 +582,7 @@ mod tests {
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&previous).unwrap()).unwrap();
         for encoding in [Encoding::Json, Encoding::Bin] {
             let loaded =
-                load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
+                load::<B64>(&directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
             assert!(!loaded.facts[0].post_unique);
             assert_eq!(loaded.paths[0].path.register_write_guards.len(), 1);
         }
@@ -588,7 +600,7 @@ mod tests {
             fs::write(directory.join("segments.bin"), &current_bin).unwrap();
             fs::write(directory.join("manifest.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
             let loaded =
-                load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
+                load::<B64>(&directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
             assert_eq!(loaded.manifest.encoding_schema_version, 0);
             assert!(loaded.paths[0].path.register_write_guards.is_empty());
             let resident = &loaded.paths[0];
@@ -621,7 +633,7 @@ mod tests {
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
         for encoding in [Encoding::Json, Encoding::Bin] {
             let loaded =
-                load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
+                load::<B64>(&directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
             assert_eq!(loaded.manifest.schema_version, 11);
             assert_eq!(loaded.manifest.model_bindings, json.manifest.model_bindings);
             assert_eq!(loaded.path_signatures, vec![42]);
@@ -633,7 +645,7 @@ mod tests {
         for encoding in [Encoding::Json, Encoding::Bin] {
             use super::super::target::{riscv::RiscvPlatformConfig, RV64};
             let loaded =
-                load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
+                load::<B64>(&directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
             assert_eq!(loaded.manifest.schema_version, 10);
             assert_eq!(loaded.manifest.completeness, "complete");
             assert_eq!(loaded.manifest.model_bindings, vec![("pma_regions.ram.first.size".into(), symbol.as_u32())]);
@@ -718,7 +730,7 @@ mod tests {
             &mut Timing::default(),
             &stages,
         );
-        let loaded = load(&directory, Encoding::Bin, true, &shared, "generic", &stages);
+        let loaded = load(&directory, &Options::test_read(Encoding::Bin, true), &shared, "generic", None, &stages);
         assert!(loaded.manifest.model_bindings.is_empty());
         assert!(loaded.paths.is_empty());
         assert_eq!(loaded.clauses["generic"].coverage.path_count, 0);
@@ -734,11 +746,15 @@ mod tests {
         assert_eq!(corrupted["position_coverage"]["proof_version"], 1);
         corrupted["position_coverage"].as_object_mut().unwrap().remove("proof_version").unwrap();
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&corrupted).unwrap()).unwrap();
-        let unversioned = load(&directory, Encoding::Json, true, &shared, "generic", &stages);
+        // 缺失位置证明的旧缓存只允许显式强载，仍须拒绝未声明的绑定。
+        let mut legacy_options =
+            Options { force_cache: vec![directory.clone()], ..Options::test_read(Encoding::Json, true) };
+        let unversioned = load(&directory, &legacy_options, &shared, "generic", None, &stages);
         assert!(!unversioned.clauses["generic"].coverage.permits(0));
         corrupted.as_object_mut().unwrap().remove("position_coverage").unwrap();
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&corrupted).unwrap()).unwrap();
-        let legacy = load(&directory, Encoding::Bin, true, &shared, "generic", &stages);
+        legacy_options.encoding = Some(Encoding::Bin);
+        let legacy = load(&directory, &legacy_options, &shared, "generic", None, &stages);
         assert!(legacy.manifest.position_coverage.is_none());
         assert!(!legacy.clauses["generic"].coverage.complete);
         assert_eq!(
@@ -749,7 +765,7 @@ mod tests {
         corrupted["model_bindings"] = json!([[key, 19]]);
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&corrupted).unwrap()).unwrap();
         let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            load(&directory, Encoding::Bin, true, &shared, "generic", &stages)
+            load(&directory, &legacy_options, &shared, "generic", None, &stages)
         }))
         .err()
         .expect("零路径缓存必须拒绝未声明的绑定");
@@ -1095,13 +1111,16 @@ mod tests {
                 &mut Timing::default(),
                 &stages,
             );
+            let mut options = Options::test_read(Encoding::Bin, true);
             if legacy {
                 let file = dir.join("manifest.json");
                 let mut json: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
                 json.as_object_mut().unwrap().remove("position_coverage").unwrap();
                 fs::write(file, serde_json::to_vec(&json).unwrap()).unwrap();
+                // 旧空子句显式强载后仍只能使用保存的入口。
+                options.force_cache.push(dir.clone());
             }
-            let loaded = load(&dir, Encoding::Bin, true, &shared, name, &stages);
+            let loaded = load(&dir, &options, &shared, name, None, &stages);
             ResidentCache { paths: loaded.paths, facts: loaded.facts, clauses: loaded.clauses }
         };
         let new = build("new", true, false);
@@ -1744,6 +1763,11 @@ pub struct Options {
     pub dag_only: bool,
 }
 impl Options {
+    #[cfg(test)]
+    pub(super) fn test_read(encoding: Encoding, crosscheck: bool) -> Self {
+        Self { encoding: Some(encoding), crosscheck, ..Default::default() }
+    }
+
     pub fn enabled(&self) -> bool {
         self.read.is_some() || self.write.is_some()
     }
@@ -1760,6 +1784,8 @@ impl Options {
             "<dir>",
         );
         opts.optmulti("", "force-cache", "指定允许按旧语义加载的缓存目录（可重复）", "<path>");
+        opts.optopt("", "cache-tiers", "子句耗时分级清单", "<path>");
+        opts.optopt("", "cache-tier-filter", "按耗时分级筛选子句", "<fast|medium|slow>");
         opts.optopt("", "path-cache-format", "写出格式 json、bin、both，默认 both", "<format>");
         opts.optopt("", "path-cache-encoding", "读入格式 json、bin，默认 json", "<encoding>");
         opts.optflag("", "path-cache-crosscheck", "同时解码 JSON 和 bin，逐字段核对");
@@ -2195,10 +2221,54 @@ impl<B: BV> ResidentCache<B> {
     }
 }
 
+/// 逐份校验并移走驻留数据，只保留首份清单供后续诊断使用。
+pub(super) struct MultiCache<B: BV> {
+    first: Option<Loaded<B>>,
+    caches: Vec<ResidentCache<B>>,
+}
+
+impl<B: BV> MultiCache<B> {
+    pub(super) fn new() -> Self {
+        Self { first: None, caches: Vec::new() }
+    }
+
+    pub(super) fn push(&mut self, mut loaded: Loaded<B>) -> Result<(), String> {
+        if let Some(first) = &self.first {
+            validate_multi_cache_memory_layouts(
+                &first.manifest.clause,
+                first.manifest.memory_layout.as_ref(),
+                first.has_memory_events,
+                &loaded.manifest.clause,
+                loaded.manifest.memory_layout.as_ref(),
+                loaded.has_memory_events,
+            )?;
+        }
+        self.caches.push(ResidentCache {
+            paths: std::mem::take(&mut loaded.paths),
+            facts: std::mem::take(&mut loaded.facts),
+            clauses: std::mem::take(&mut loaded.clauses),
+        });
+        if self.first.is_none() {
+            self.first = Some(loaded);
+        }
+        Ok(())
+    }
+
+    pub(super) fn merge(self, target: &dyn Target<B>) -> Loaded<B> {
+        let mut master = self.first.expect("多子句缓存不能为空");
+        let ResidentCache { paths, facts, clauses } = ResidentCache::merge(self.caches, target);
+        master.path_signatures = paths.iter().map(|p| p.signature).collect();
+        master.paths = paths;
+        master.facts = facts;
+        master.clauses = clauses;
+        master
+    }
+}
+
 pub struct Loaded<B: BV> {
     pub forced_legacy: bool,
     /// 原始缓存的访存依赖。多子句加载会先移走第一份缓存的路径。
-    pub(super) has_memory_events: bool,
+    has_memory_events: bool,
     pub clauses: BTreeMap<String, ClausePositionCoverage<B>>,
     /// 当前策略下保留的路径清单；manifest 继续保留缓存原始来源记录。
     pub path_signatures: Vec<u64>,
@@ -2500,16 +2570,16 @@ pub fn filter_cache_dirs_by_clauses(
 
 pub fn load<B: BV>(
     dir: &Path,
-    encoding: Encoding,
-    crosscheck: bool,
+    options: &Options,
     shared: &SharedState<B>,
     clause: &str,
+    current_layout: Option<&ManifestMemoryLayout>,
     stages: &Stages,
 ) -> Loaded<B> {
-    load_inner(dir, encoding, crosscheck, Some((shared, Some(clause))), stages, false, read_manifest(dir))
+    load_checked(dir, options, shared, Some(clause), current_layout, stages, false)
 }
 
-/// 按缓存清单自身的 `clause` 字段加载已认证缓存（用于多子句合并 fuzz）。
+/// 按缓存清单自身的子句加载已认证缓存，用于多子句合并 fuzz。
 pub fn load_with_manifest_clause<B: BV>(
     dir: &Path,
     options: &Options,
@@ -2517,13 +2587,37 @@ pub fn load_with_manifest_clause<B: BV>(
     current_layout: Option<&ManifestMemoryLayout>,
     stages: &Stages,
 ) -> Loaded<B> {
+    load_checked(dir, options, shared, None, current_layout, stages, false)
+}
+
+/// 候选缓存只能送入真正重新求解的 judge。
+pub fn load_for_judge<B: BV>(
+    dir: &Path,
+    options: &Options,
+    shared: &SharedState<B>,
+    clause: &str,
+    current_layout: Option<&ManifestMemoryLayout>,
+    stages: &Stages,
+) -> Loaded<B> {
+    load_checked(dir, options, shared, Some(clause), current_layout, stages, true)
+}
+
+fn load_checked<B: BV>(
+    dir: &Path,
+    options: &Options,
+    shared: &SharedState<B>,
+    clause: Option<&str>,
+    current_layout: Option<&ManifestMemoryLayout>,
+    stages: &Stages,
+    allow_uncertified: bool,
+) -> Loaded<B> {
     let loaded = load_inner(
         dir,
         options.encoding.unwrap(),
         options.crosscheck,
-        Some((shared, None)),
+        Some((shared, clause)),
         stages,
-        false,
+        allow_uncertified,
         read_manifest(dir),
     );
     validate_manifest_memory_layout(
@@ -2534,18 +2628,6 @@ pub fn load_with_manifest_clause<B: BV>(
     )
     .unwrap_or_else(|e| panic!("{e}"));
     loaded
-}
-
-/// 候选缓存只能送入真正重新求解的 judge；导样本和 fuzz 继续使用 load。
-pub fn load_for_judge<B: BV>(
-    dir: &Path,
-    encoding: Encoding,
-    crosscheck: bool,
-    shared: &SharedState<B>,
-    clause: &str,
-    stages: &Stages,
-) -> Loaded<B> {
-    load_inner(dir, encoding, crosscheck, Some((shared, Some(clause))), stages, true, read_manifest(dir))
 }
 
 fn read_manifest(dir: &Path) -> (Instant, Value) {

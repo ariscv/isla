@@ -5664,7 +5664,14 @@ fn 初始语料跳过仅后缀可达的路径并保留下一条路径() {
         options.class_limit = Some(1);
         let session = fuzz::Session::new(&options).unwrap();
         let mut cache = path_cache::Run::new(&Default::default(), "zTEST", &output);
-        let mut loaded = path_cache::load(&dir, path_cache::Encoding::Bin, false, &shared, "zTEST", &cache.stages);
+        let mut loaded = path_cache::load(
+            &dir,
+            &path_cache::Options::test_read(path_cache::Encoding::Bin, false),
+            &shared,
+            "zTEST",
+            None,
+            &cache.stages,
+        );
         // 合成检查点没有外部模型和配置文件，使用本次生成的覆盖记录。
         loaded.clauses.get_mut("zTEST").unwrap().coverage = coverage;
         for path in &mut loaded.paths {

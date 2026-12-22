@@ -21,7 +21,19 @@ pub struct TierEntry {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TierManifest {
     pub model: String,
-    pub entries: Vec<TierEntry>,
+    #[serde(deserialize_with = "deserialize_entries")]
+    entries: Vec<TierEntry>,
+}
+
+fn deserialize_entries<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<TierEntry>, D::Error> {
+    let entries = Vec::<TierEntry>::deserialize(input)?;
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in &entries {
+        if !seen.insert(&entry.clause) {
+            return Err(serde::de::Error::custom(format!("重复的分级子句：{}", entry.clause)));
+        }
+    }
+    Ok(entries)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -33,6 +45,10 @@ pub struct TierSummary {
 }
 
 impl TierManifest {
+    pub fn entries(&self) -> &[TierEntry] {
+        &self.entries
+    }
+
     pub fn from_toml_str(input: &str) -> Result<Self, String> {
         todo!("解析分级清单并检查重复子句（{} 字节）", input.len())
     }

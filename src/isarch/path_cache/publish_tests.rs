@@ -220,7 +220,7 @@ fn shared_arm_error_leaf_publication_matches_legacy_cache_and_judge() {
     };
     let inputs = paths.iter().map(sample).collect::<Vec<_>>();
     for encoding in [Encoding::Json, Encoding::Bin] {
-        let restored = load(&cache, encoding, true, &shared, "generic", &stages);
+        let restored = load(&cache, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
         assert_eq!(restored.facts, facts);
         let mut writer = TraceWriter::default();
         for (index, (resident, fact)) in restored.paths.iter().zip(restored.facts).enumerate() {
