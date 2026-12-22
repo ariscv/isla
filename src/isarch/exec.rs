@@ -1415,7 +1415,8 @@ pub fn solve_state_main<'ir, B: BV>(
         Vec::new()
     };
 
-    if clause_set.is_empty() && samples.fuzz.is_some() && !resolved_cache_dirs.is_empty() {
+    let derive_from_cache = clause_set.is_empty() && samples.fuzz.is_some() && !resolved_cache_dirs.is_empty();
+    if derive_from_cache {
         match super::path_cache::discover_manifest_clauses(&resolved_cache_dirs) {
             Ok(derived) => clause_set.extend(derived),
             Err(error) => {
@@ -1423,11 +1424,37 @@ pub fn solve_state_main<'ir, B: BV>(
                 return false;
             }
         }
-    } else if !clause_set.is_empty() && !run_all && !resolved_cache_dirs.is_empty() {
+    }
+
+    if let Some(path) = &samples.path_cache.cache_tiers {
+        let tiers = match super::path_cache::tiers::TierManifest::load(path) {
+            Ok(tiers) => tiers,
+            Err(error) => {
+                eprintln!("{error}");
+                return false;
+            }
+        };
+        let mut candidates: Vec<_> = clause_set.iter().cloned().collect();
+        candidates.sort_unstable();
+        eprintln!("[CACHE_TIERS] {}\n{}", tiers.model, tiers.summarize(&candidates).format_summary());
+        if let Some(tier) = samples.path_cache.cache_tier_filter {
+            clause_set = tiers.filter_clauses(&candidates, tier).into_iter().collect();
+            if clause_set.is_empty() {
+                eprintln!("缓存分级筛选后没有可执行的子句");
+                return false;
+            }
+        }
+    }
+
+    // 分级筛选也适用于 --all 和从缓存推导子句的 fuzz，目录必须与筛选结果同步。
+    if !clause_set.is_empty()
+        && !resolved_cache_dirs.is_empty()
+        && ((!derive_from_cache && !run_all) || samples.path_cache.cache_tier_filter.is_some())
+    {
         match super::path_cache::filter_cache_dirs_by_clauses(&resolved_cache_dirs, &clause_set) {
             Ok(filtered) => resolved_cache_dirs = filtered,
             Err(error) => {
-                eprintln!("按显式 clause 筛选路径缓存失败：{error}");
+                eprintln!("按子句筛选路径缓存失败：{error}");
                 return false;
             }
         }
@@ -1475,10 +1502,8 @@ pub fn solve_state_main<'ir, B: BV>(
         target.validate_cached_idle_masks(shared_state, lets).expect("多目录缓存的空闲偏好配置无效");
         let session = samples.fuzz.as_ref().unwrap();
         let mut cache = super::path_cache::Run::new(&samples.path_cache, "multi", session.output());
-        let encoding = samples.path_cache.encoding.unwrap();
         let mut seen_clauses = std::collections::BTreeSet::new();
-        let mut caches = Vec::new();
-        let mut first_loaded: Option<super::path_cache::Loaded<B>> = None;
+        let mut caches = super::path_cache::MultiCache::new();
         let mut have_binding_scope = false;
         let mut total_summary = super::solve_summary::SolveSummary::default();
         let current_memory_layout = super::path_cache::build_manifest_memory_layout(target, initial_memory.as_ref());
@@ -1486,9 +1511,9 @@ pub fn solve_state_main<'ir, B: BV>(
         for dir in &resolved_cache_dirs {
             let mut loaded = super::path_cache::load_with_manifest_clause(
                 dir,
-                encoding,
-                samples.path_cache.crosscheck,
+                &samples.path_cache,
                 shared_state,
+                current_memory_layout.as_ref(),
                 &cache.stages,
             );
             assert!(
@@ -1496,20 +1521,7 @@ pub fn solve_state_main<'ir, B: BV>(
                 "多子句缓存重复加载子句 {}",
                 loaded.manifest.clause
             );
-            super::path_cache::validate_manifest_memory_layout(
-                &loaded.manifest.clause,
-                loaded.manifest.memory_layout.as_ref(),
-                current_memory_layout.as_ref(),
-            )
-            .unwrap_or_else(|e| panic!("{e}"));
-            if let Some(first) = &first_loaded {
-                super::path_cache::validate_multi_cache_memory_layouts(
-                    &first.manifest.clause,
-                    first.manifest.memory_layout.as_ref(),
-                    &loaded.manifest.clause,
-                    loaded.manifest.memory_layout.as_ref(),
-                )
-                .unwrap_or_else(|e| panic!("{e}"));
+            if seen_clauses.len() > 1 {
                 if !loaded.manifest.path_signatures.is_empty() {
                     if !have_binding_scope {
                         let bindings = loaded
@@ -1542,14 +1554,7 @@ pub fn solve_state_main<'ir, B: BV>(
                 total_summary.path_count.add_path(path.records.iter());
             }
             total_summary.model_exception_paths += summary.model_exception_paths;
-            caches.push(super::path_cache::ResidentCache {
-                paths: std::mem::take(&mut loaded.paths),
-                facts: std::mem::take(&mut loaded.facts),
-                clauses: std::mem::take(&mut loaded.clauses),
-            });
-            if first_loaded.is_none() {
-                first_loaded = Some(loaded);
-            }
+            caches.push(loaded).unwrap_or_else(|e| panic!("{e}"));
         }
         for requested in &clause_set {
             assert!(
@@ -1559,14 +1564,10 @@ pub fn solve_state_main<'ir, B: BV>(
                 seen_clauses
             );
         }
-        let super::path_cache::ResidentCache { mut paths, facts, clauses } =
-            super::path_cache::ResidentCache::merge(caches, target);
+        let mut master = caches.merge(target);
+        let mut paths = std::mem::take(&mut master.paths);
         let memory_layout = session.difftest_memory_layout();
         super::path_cache::adapt_paths_to_target(&mut paths, shared_state, target, memory_layout.as_ref());
-        let mut master = first_loaded.expect("多子句缓存至少包含两项");
-        master.path_signatures = paths.iter().map(|p| p.signature).collect();
-        master.facts = facts;
-        master.clauses = clauses;
         eprintln!("[PATH_COUNT] {}", total_summary.path_count.json(false));
         cache.summary = total_summary;
         cache.loaded = Some(master);
@@ -1921,18 +1922,12 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         let load = if judge_candidates { super::path_cache::load_for_judge } else { super::path_cache::load };
         let mut loaded = load(
             directory,
-            samples.path_cache.encoding.unwrap(),
-            samples.path_cache.crosscheck,
+            &samples.path_cache,
             shared_state,
             instruction_name,
+            current_memory_layout.as_ref(),
             &cache.stages,
         );
-        super::path_cache::validate_manifest_memory_layout(
-            &loaded.manifest.clause,
-            loaded.manifest.memory_layout.as_ref(),
-            current_memory_layout.as_ref(),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
         super::path_cache::restore_target(&loaded.manifest, target);
         let mut summary = loaded.filter_model_exceptions(&samples.filter_model_exceptions, shared_state);
         let memory_layout = samples.fuzz.as_ref().and_then(|s| s.difftest_memory_layout());
@@ -3863,7 +3858,7 @@ mod tests {
         }
         let mut target = RV64::default();
         let paths = vec![ResidentPath {
-            coverage: Default::default(),
+            coverage: super::super::resident::ClauseCoverage::complete(1),
             clause_id: clause.into(),
             signature: 42,
             checkpoint: checkpoint(&mut solver),
@@ -3898,10 +3893,10 @@ mod tests {
         );
         let loaded = path_cache::load::<B64>(
             &cache_dir,
-            path_cache::Encoding::Bin,
-            true,
+            &path_cache::Options::test_read(path_cache::Encoding::Bin, true),
             &shared,
             clause,
+            None,
             &path_cache::Stages::new(None, Instant::now()),
         );
         assert_eq!(loaded.paths[0].pure_definitions, ranges);
@@ -5327,7 +5322,7 @@ mod tests {
                 | EncodingFixture::EmptyLimited
                 | EncodingFixture::AllFiltered
         ) {
-            use crate::isarch::path_cache::{load, Encoding, Stages};
+            use crate::isarch::path_cache::{load, Encoding, Options, Stages};
             assert!(execution.error.is_none());
             let expected = match mode {
                 EncodingFixture::Impossible => (true, false, 0),
@@ -5336,8 +5331,14 @@ mod tests {
                 _ => unreachable!(),
             };
             for encoding in [Encoding::Json, Encoding::Bin] {
-                let loaded =
-                    load(&cache_dir, encoding, true, &shared, &clause, &Stages::new(None, std::time::Instant::now()));
+                let loaded = load(
+                    &cache_dir,
+                    &Options::test_read(encoding, true),
+                    &shared,
+                    &clause,
+                    None,
+                    &Stages::new(None, std::time::Instant::now()),
+                );
                 let coverage = loaded.clauses[&clause].coverage;
                 assert_eq!(loaded.paths.len(), 0);
                 assert_eq!((coverage.complete, coverage.filtered, coverage.path_count), expected);
@@ -5361,10 +5362,10 @@ mod tests {
             }
             let mut loaded = super::super::path_cache::load::<B64>(
                 &cache_dir,
-                super::super::path_cache::Encoding::Bin,
-                true,
+                &super::super::path_cache::Options::test_read(super::super::path_cache::Encoding::Bin, true),
                 &shared,
                 &clause,
+                None,
                 &super::super::path_cache::Stages::new(None, std::time::Instant::now()),
             );
             let restored = loaded.filter_model_exceptions(&options.filter_model_exceptions, &shared);
@@ -5382,10 +5383,10 @@ mod tests {
             assert_eq!(execution.summary.status(), "finished");
             let loaded = super::super::path_cache::load::<B64>(
                 &cache_dir,
-                super::super::path_cache::Encoding::Bin,
-                true,
+                &super::super::path_cache::Options::test_read(super::super::path_cache::Encoding::Bin, true),
                 &shared,
                 &clause,
+                None,
                 &super::super::path_cache::Stages::new(None, std::time::Instant::now()),
             );
             assert_eq!(loaded.paths.len(), 4 - filtered);
@@ -5403,10 +5404,10 @@ mod tests {
             assert_eq!(execution.summary.status(), if exception { "finished" } else { "partial" });
             let loaded = super::super::path_cache::load::<B64>(
                 &cache_dir,
-                super::super::path_cache::Encoding::Bin,
-                true,
+                &super::super::path_cache::Options::test_read(super::super::path_cache::Encoding::Bin, true),
                 &shared,
                 &clause,
+                None,
                 &super::super::path_cache::Stages::new(None, std::time::Instant::now()),
             );
             assert_eq!(loaded.paths.len(), usize::from(exception));
@@ -5462,10 +5463,10 @@ mod tests {
             for format in [Encoding::Json, Encoding::Bin] {
                 let loaded = path_cache::load::<B64>(
                     &cache_dir,
-                    format,
-                    true,
+                    &path_cache::Options::test_read(format, true),
                     &shared,
                     &clause,
+                    None,
                     &Stages::new(None, std::time::Instant::now()),
                 );
                 let mut words = std::collections::BTreeSet::new();

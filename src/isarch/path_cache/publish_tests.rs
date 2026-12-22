@@ -52,7 +52,7 @@ fn dag_export_reads_binary_cache_and_matches_all_four_files() {
         },
     ];
     let path = ResidentPath {
-        coverage: Default::default(),
+        coverage: ClauseCoverage::complete(1),
         clause_id: String::new(),
         signature: 42,
         checkpoint: TraceReader::new(&segments).restore(&CheckpointData { num: 3, next_var: 2, leaf: Some(2) }),
@@ -127,7 +127,7 @@ fn shared_arm_error_leaf_publication_matches_legacy_cache_and_judge() {
         .map(|(index, point)| {
             let flag = Val::Symbolic(Sym::from_u32(0));
             ResidentPath {
-                coverage: Default::default(),
+                coverage: ClauseCoverage::complete(checkpoints.len()),
                 clause_id: String::new(),
                 signature: 42 + index as u64,
                 checkpoint: reader.restore(point),
@@ -220,7 +220,7 @@ fn shared_arm_error_leaf_publication_matches_legacy_cache_and_judge() {
     };
     let inputs = paths.iter().map(sample).collect::<Vec<_>>();
     for encoding in [Encoding::Json, Encoding::Bin] {
-        let restored = load(&cache, encoding, true, &shared, "generic", &stages);
+        let restored = load(&cache, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
         assert_eq!(restored.facts, facts);
         let mut writer = TraceWriter::default();
         for (index, (resident, fact)) in restored.paths.iter().zip(restored.facts).enumerate() {

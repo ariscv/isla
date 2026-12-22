@@ -1,0 +1,18 @@
+# 初始分级草案。按 manifest.json 中的 clause 原名维护，每个子句只列一次。
+# 暂无统一基准的实测数据，测量后再填写 seconds，并用 note 记录配置。
+model = "riscv64"
+
+[[entries]]
+clause = "zITYPE"
+tier = "fast"
+note = "整数立即数运算"
+
+[[entries]]
+clause = "zLOAD"
+tier = "medium"
+note = "标量访存"
+
+[[entries]]
+clause = "zVITYPE"
+tier = "slow"
+note = "向量立即数运算"

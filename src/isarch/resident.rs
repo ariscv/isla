@@ -63,7 +63,7 @@ pub struct ClauseCoverage {
 }
 
 impl ClauseCoverage {
-    const PROOF_VERSION: u32 = 1;
+    pub(super) const PROOF_VERSION: u32 = 1;
 
     pub fn complete(path_count: usize) -> Self {
         Self {
