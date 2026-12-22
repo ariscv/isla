@@ -1058,7 +1058,7 @@ mod tests {
             terminal: Terminal::Normal,
         };
         let target = AdaptTestTarget { payload_addr: Some(0x1000), csrs: vec![], pre: Default::default() };
-        assert!(!crate::isarch::samples::bind_export(&path, &target, &mut solver).unwrap());
+        assert!(crate::isarch::samples::bind_export(&path, &target, &shared, &mut solver).unwrap().is_none());
         for seed in [None, Some(17)] {
             assert!(crate::isarch::samples::concretize_path_sample(
                 &path,
@@ -1067,7 +1067,8 @@ mod tests {
                 &target,
                 "fork",
                 1,
-                seed
+                seed,
+                &Default::default()
             )
             .unwrap()
             .is_none());

@@ -69,6 +69,10 @@ pub(super) fn run<B: BV>(
                             &path.records, facts, |sample,model| {
                                 sample.isa_state = super::super::samples::isa_state(target,sample,model,shared)?;
                                 Ok(())
+                            }, |input, judged| {
+                                if let Some(isa) = target.sample_isa() {
+                                    isa.restore_replay_inputs(input, judged);
+                                }
                             }).map(drop);
                         by_path.push((path.signature,profile::take()));
                         outcome

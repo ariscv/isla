@@ -1019,6 +1019,12 @@ impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
         shadow_encoding_allowed(sample, bytes, XLEN, self.replay.as_deref())
     }
 
+    fn restore_replay_inputs(&self, input: &Sample, judged: &mut Sample) {
+        if let Some(config) = self.replay.as_deref() {
+            super::replay::restore_inputs(config, input, judged);
+        }
+    }
+
     fn installation(&self) -> Option<&dyn super::super::Installation> {
         self.replay.as_deref().map(|platform| platform as &dyn super::super::Installation)
     }

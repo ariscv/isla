@@ -198,6 +198,8 @@ fn extract_generic_ppn_buckets_and_extended_bits() {
 fn extract_uses_the_sample_menvcfg_when_classifying_pbmt_pte() {
     const PBMTE: u64 = 1 << 62;
     const ISA: PagingIsa = PagingIsa {
+        asid_bits: 0,
+        sv48: true,
         standard_paging: true,
         svrsw60t59b: false,
         nonleaf_reserved: None,
@@ -816,10 +818,8 @@ fn vector_uarch_exact_full_gain_vector_uncore_zero_and_repeat_reward() {
     let mut state = FeedbackState::with_mode(&sel, FeedbackMode::VectorUarch);
 
     // 1. 纯 uncore / 噪声覆盖点必须返回全零向量与零能量。
-    let noise_cov = BTreeMap::from([
-        ("TOP.soc.uncore.plic.irq0".into(), 5u64),
-        ("TOP.soc.debug.jtag_dtm.state".into(), 3u64),
-    ]);
+    let noise_cov =
+        BTreeMap::from([("TOP.soc.uncore.plic.irq0".into(), 5u64), ("TOP.soc.debug.jtag_dtm.state".into(), 3u64)]);
     let o_noise = state.record_observation_with_data(None, None, None, Some(&noise_cov), None);
     assert_eq!(o_noise.strict_subspace_novelty, [0; CORE_SUBSPACE_COUNT]);
     assert_eq!(o_noise.vector_gain, [0.0; CORE_SUBSPACE_COUNT]);

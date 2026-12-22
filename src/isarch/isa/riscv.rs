@@ -18,6 +18,7 @@ pub(crate) use cva6::Cva6Profile;
 pub(crate) mod fuzz_support;
 pub mod pma;
 mod pte;
+pub(crate) mod replay;
 pub(crate) mod sample;
 pub(crate) mod vector;
 pub use pte::RiscvPte;
@@ -57,6 +58,7 @@ pub struct RiscvSystemState {
     pub(crate) scalar_access: Option<sample::ScalarAccess>,
     /// 整条指令链（含 `chained_suffix`）中是否存在任意标量访存指令。
     pub any_scalar_access: bool,
+    pub(crate) step_writes: Vec<BTreeMap<u64, u8>>,
     pub vector: Option<RiscvVectorState>,
     pub pte_addresses: Vec<u64>,
     pub pte_levels: Vec<usize>,
@@ -181,15 +183,29 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
         };
         let pmp = match harness.pmp_address_bits {
             Some(address_bits) => {
-                let usable_entries = if harness.strict_pmp {
-                    integer("sys_pmp_usable_count")?.try_into().map_err(|_| "sys_pmp_usable_count 超出范围")?
-                } else {
-                    entries
-                };
-                if usable_entries > entries || entries > 64 || address_bits as usize > XLEN {
-                    return Err("PMP 有效条目数或槽位数超出范围".into());
+                let usable_entries =
+                    integer("sys_pmp_usable_count")?.try_into().map_err(|_| "sys_pmp_usable_count 超出范围")?;
+                if usable_entries > entries
+                    || entries > 64
+                    || !(1..=54).contains(&address_bits)
+                    || address_bits as usize > XLEN
+                    || grain >= address_bits
+                {
+                    return Err("PMP 有效条目数、槽位数、位宽或粒度超出范围".into());
                 }
-                Some(Pmp { entries, usable_entries, address_bits, grain, strict: harness.strict_pmp })
+                let mailbox =
+                    match architecture.get("platform").and_then(|p| p.get("runner")).and_then(toml::Value::as_str) {
+                        Some("cva6") => Some(replay::Mailbox::Htif),
+                        Some("chipyard") => Some(replay::Mailbox::Tsi {
+                            putchar: architecture["platform"]
+                                .get("runner_config")
+                                .and_then(|r| r.get("tsi_putchar_evidence"))
+                                .and_then(toml::Value::as_bool)
+                                .unwrap_or(false),
+                        }),
+                        _ => None,
+                    };
+                Some(Pmp { entries, usable_entries, address_bits, grain, strict: harness.strict_pmp, mailbox })
             }
             None if entries == 0 => None,
             None => return Err("启用 PMP 的平台必须声明 pmp_address_bits".into()),
@@ -203,6 +219,9 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             (None, Some(_)) => return Err("sys_enable_zifencei 必须为布尔值".into()),
             (None, None) => true,
         };
+        if harness.paging.as_ref().is_some_and(|p| p.asid_bits > 16) {
+            return Err("satp.ASID 位宽超过 16".into());
+        }
         Ok(RiscvReplayConfig {
             xlen: XLEN,
             regions,

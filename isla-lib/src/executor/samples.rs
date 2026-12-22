@@ -173,6 +173,9 @@ pub struct ShadowSpec {
     pub topology: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chained_suffix: Vec<Vec<u8>>,
+    /// 当前进程内逐步认证的提交字节。外部输入必须重新认证，不能自报中间状态。
+    #[serde(skip)]
+    pub step_writes: Vec<BTreeMap<u64, u8>>,
     #[serde(default, deserialize_with = "discard_certificate", skip_serializing_if = "std::ops::Not::not")]
     pub main_certified: bool,
     #[serde(default, deserialize_with = "discard_certificate", skip_serializing_if = "std::ops::Not::not")]
@@ -247,6 +250,16 @@ pub struct MemoryCell {
     pub address: u64,
     pub value: Option<u8>,
     pub bytes: u32,
+}
+
+impl Sample {
+    pub fn committed_bytes(&self) -> BTreeMap<u64, u8> {
+        self.post_memory
+            .iter()
+            .filter(|c| self.checks.written_memory.contains(&c.address))
+            .map(|c| (c.address, c.value.expect("已提交写必须有后态字节")))
+            .collect()
+    }
 }
 
 /// 每条访问拆成小端字节；前后内存与 isarch 既有重放规则一致。
@@ -392,7 +405,7 @@ pub fn equal<B: BV>(
     smt_value(&eq_anything(left.clone(), right, solver, SourceLoc::unknown())?, SourceLoc::unknown())
 }
 
-type MemoryAccess = (Exp<Sym>, Exp<Sym>, Exp<Sym>, bool);
+pub type MemoryAccess = (Exp<Sym>, Exp<Sym>, Exp<Sym>, bool);
 fn bytes<B: BV>(event: &Event<B>) -> Result<Vec<MemoryAccess>, ExecError> {
     let info = SourceLoc::unknown();
     let (address, value, count, commit, read) = match event {
@@ -568,7 +581,8 @@ impl<B: BV> SamplePath<B> {
         out
     }
 
-    fn accesses(&self) -> Result<Vec<MemoryAccess>, ExecError> {
+    /// 按执行顺序返回字节地址、值、提交守卫和读标记，供联合求解共享。
+    pub fn accesses(&self) -> Result<Vec<MemoryAccess>, ExecError> {
         for index in self.memory_guards.keys() {
             assert!(self.memory.get(*index).expect("访存条件的序号必须存在").is_memory_read_or_write());
         }
@@ -1141,7 +1155,7 @@ impl<B: BV> SamplePath<B> {
             drop(timing);
             self.bind_incremental(solver, shared, input, &judged.sample)?;
             let mut nondeterministic = BTreeSet::new();
-            if !self.check_post_bound(solver, shared, &judged.sample, &mut nondeterministic)? {
+            if !self.check_post_bound(solver, shared, &judged.sample, &mut nondeterministic, &BTreeMap::new())? {
                 return Ok(CertifyOutcome::Rejected(JudgeReject::NonUniquePostState));
             }
             judged.sample.checks.nondeterministic_registers = nondeterministic;
@@ -1163,8 +1177,18 @@ impl<B: BV> SamplePath<B> {
         shared: &SharedState<B>,
         sample: &Sample,
     ) -> Result<Option<bool>, ExecError> {
+        self.check_with_installation(solver, shared, sample, &BTreeMap::new())
+    }
+
+    fn check_with_installation(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        sample: &Sample,
+        installed: &BTreeMap<u64, u8>,
+    ) -> Result<Option<bool>, ExecError> {
         let mut nondeterministic = BTreeSet::new();
-        let checked = self.check_post(solver, shared, sample, &mut nondeterministic)?;
+        let checked = self.check_post(solver, shared, sample, &mut nondeterministic, installed)?;
         if checked != Some(true) {
             return Ok(checked);
         }
@@ -1222,6 +1246,7 @@ impl<B: BV> SamplePath<B> {
         shared: &SharedState<B>,
         sample: &Sample,
         nondeterministic: &mut BTreeSet<String>,
+        installed: &BTreeMap<u64, u8>,
     ) -> Result<Option<bool>, ExecError> {
         assert_eq!(solver.transaction_depth(), 0, "成员检查必须在路径结束后运行");
         let timing = profile::Span::new("savepoint");
@@ -1234,7 +1259,7 @@ impl<B: BV> SamplePath<B> {
             if !accepted {
                 return Ok(None);
             }
-            self.check_post_bound(solver, shared, sample, nondeterministic).map(Some)
+            self.check_post_bound(solver, shared, sample, nondeterministic, installed).map(Some)
         })();
         let timing = profile::Span::new("rollback");
         solver.rollback_transaction(tx);
@@ -1248,6 +1273,7 @@ impl<B: BV> SamplePath<B> {
         shared: &SharedState<B>,
         sample: &Sample,
         nondeterministic: &mut BTreeSet<String>,
+        installed: &BTreeMap<u64, u8>,
     ) -> Result<bool, ExecError> {
         let timing = profile::Span::new("post_prepare");
         let accesses = self.accesses()?;
@@ -1287,8 +1313,11 @@ impl<B: BV> SamplePath<B> {
         for cell in &sample.post_memory {
             let byte = cell.value.expect("后置内存必须具体");
             let mut written = Exp::Bool(false);
-            let mut seen = Exp::Bool(false);
-            let mut final_value = Exp::Bits64(B64::new(0, 8));
+            // 目标已核对的辅助安装字节可保持原值。实际访问和提交写仍逐项验证。
+            let (mut seen, mut final_value) = match installed.get(&cell.address) {
+                Some(value) => (Exp::Bool(true), Exp::Bits64(B64::new(u64::from(*value), 8))),
+                None => (Exp::Bool(false), Exp::Bits64(B64::new(0, 8))),
+            };
             for (index, (address, value, commit, read)) in accesses.iter().enumerate() {
                 if index % 32 == 0 && super::program_control::stopping() {
                     return Err(ExecError::ProgramStopped);
@@ -1660,13 +1689,14 @@ impl SampleChecker {
         signature: u64,
         records: &[super::RegionMergeRecord<B>],
         consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+        restore: impl Fn(&Sample, &mut Sample),
     ) -> Result<Option<JudgedSample>, ExecError> {
-        let judged = self.record_execution_error(
+        let mut judged = self.record_execution_error(
             index,
             signature,
             path.judge(solver, shared, &self.samples[index], records, signature, consume),
         )?;
-        self.record_judged(index, judged.as_ref(), false)?;
+        self.record_judged(index, judged.as_mut(), false, restore)?;
         Ok(judged)
     }
 
@@ -1680,13 +1710,14 @@ impl SampleChecker {
         records: &[super::RegionMergeRecord<B>],
         facts: &fast::FastFacts,
         consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+        restore: impl Fn(&Sample, &mut Sample),
     ) -> Result<Option<JudgedSample>, ExecError> {
-        let judged = self.record_execution_error(
+        let mut judged = self.record_execution_error(
             index,
             signature,
             path.classify(solver, shared, &self.samples[index], records, signature, facts, consume),
         )?;
-        self.record_judged(index, judged.as_ref(), true)?;
+        self.record_judged(index, judged.as_mut(), true, restore)?;
         Ok(judged)
     }
 
@@ -1706,8 +1737,15 @@ impl SampleChecker {
         }
     }
 
-    fn record_judged(&self, index: usize, judged: Option<&JudgedSample>, buffered: bool) -> Result<(), ExecError> {
+    fn record_judged(
+        &self,
+        index: usize,
+        judged: Option<&mut JudgedSample>,
+        buffered: bool,
+        restore: impl Fn(&Sample, &mut Sample),
+    ) -> Result<(), ExecError> {
         if let Some(judged) = judged {
+            restore(&self.samples[index], &mut judged.sample);
             let timing = profile::Span::new("json_write");
             let line = (buffered && self.judge_output.is_some()).then(|| {
                 let mut line = serde_json::to_vec(judged).expect("judge 输出序列化失败");
@@ -1727,7 +1765,7 @@ impl SampleChecker {
                 if let Some(line) = &line {
                     output.write_all(line).expect("写入 judge 输出失败");
                 } else {
-                    serde_json::to_writer(&mut *output, judged).expect("judge 输出序列化失败");
+                    serde_json::to_writer(&mut *output, &*judged).expect("judge 输出序列化失败");
                     output.write_all(b"\n").expect("写入 judge 输出失败");
                 }
             }
@@ -1753,16 +1791,39 @@ impl SampleChecker {
         shared: &SharedState<B>,
         signature: u64,
         records: &[super::RegionMergeRecord<B>],
+        consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+    ) -> Result<(), ExecError> {
+        self.check_path_with_installation(path, solver, shared, signature, records, consume, |_, _| {})
+    }
+
+    pub fn check_path_with_installation<B: BV>(
+        &self,
+        path: &SamplePath<B>,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        signature: u64,
+        records: &[super::RegionMergeRecord<B>],
         mut consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+        restore: impl Fn(&Sample, &mut Sample),
     ) -> Result<(), ExecError> {
         for (index, sample) in self.samples.iter().enumerate() {
-            if let Some(consistent) =
-                self.record_execution_error(index, signature, path.check(solver, shared, sample))?
-            {
+            let mut installed = BTreeMap::new();
+            if !sample.pre_memory.is_empty() {
+                let mut extra = sample.clone();
+                extra.pre_memory.clear();
+                restore(sample, &mut extra);
+                installed.extend(extra.pre_memory.iter().filter_map(|c| c.value.map(|b| (c.address, b))));
+            }
+            if let Some(consistent) = self.record_execution_error(
+                index,
+                signature,
+                path.check_with_installation(solver, shared, sample, &installed),
+            )? {
                 if let Some(output) = &self.judge_output {
-                    let judged = path
+                    let mut judged = path
                         .judge(solver, shared, sample, records, signature, &mut consume)?
                         .expect("J1 接纳的输入必须可被 judge 接纳");
+                    restore(sample, &mut judged.sample);
                     let mut output = output.lock().unwrap();
                     serde_json::to_writer(&mut *output, &judged).expect("judge 输出序列化失败");
                     output.write_all(b"\n").expect("写入 judge 输出失败");
@@ -1869,7 +1930,7 @@ mod tests {
             Terminal::ExecutionError { message: "臂内类型错误".into(), location: "test.sail:4".into() };
         solver.assert(Exp::Var(input));
         assert!(checker
-            .judge_only(0, &path, &mut solver, &shared, 1, &[], |_, _| panic!("失败叶子不得具体化"))
+            .judge_only(0, &path, &mut solver, &shared, 1, &[], |_, _| panic!("失败叶子不得具体化"), |_, _| {})
             .unwrap()
             .is_none());
         assert!(path.check(&mut solver, &shared, &checker.samples[0]).unwrap().is_none());
@@ -1884,7 +1945,7 @@ mod tests {
         reachable.sample_id = 7;
         let both = SampleChecker::new(vec![checker.samples[0].clone(), reachable.clone()]);
         assert!(both
-            .judge_only(1, &path, &mut solver, &shared, 17, &[], |_, _| panic!("失败叶子不得具体化"))
+            .judge_only(1, &path, &mut solver, &shared, 17, &[], |_, _| panic!("失败叶子不得具体化"), |_, _| {})
             .unwrap()
             .is_none());
         assert_eq!(both.report()["samples"][1]["accepted_paths"], 0);
@@ -2386,16 +2447,22 @@ mod tests {
         let restored_context = Context::new(Config::new());
         let mut restored = Solver::from_checkpoint(&restored_context, checkpoint);
         for (index, vector) in ["0", "1"].iter().enumerate() {
-            let judged =
-                checker.judge_only(index, &path, &mut restored, &shared, 9, &records, |_, _| Ok(())).unwrap().unwrap();
+            let judged = checker
+                .judge_only(index, &path, &mut restored, &shared, 9, &records, |_, _| Ok(()), |_, _| {})
+                .unwrap()
+                .unwrap();
             assert_eq!(&judged.guard_vector, vector);
             assert_eq!(judged.sample.result, json!({"bool":index == 1}));
         }
-        let error = checker.judge_only(0, &path, &mut restored, &shared, 10, &records, |_, _| Ok(())).err().unwrap();
+        let error =
+            checker.judge_only(0, &path, &mut restored, &shared, 10, &records, |_, _| Ok(()), |_, _| {}).err().unwrap();
         assert!(error.to_string().contains("多条路径接纳"));
         let rejected = SampleChecker::new(vec![checker.samples[0].clone()]);
         restored.assert(Exp::Var(input));
-        assert!(rejected.judge_only(0, &path, &mut restored, &shared, 9, &records, |_, _| Ok(())).unwrap().is_none());
+        assert!(rejected
+            .judge_only(0, &path, &mut restored, &shared, 9, &records, |_, _| Ok(()), |_, _| {})
+            .unwrap()
+            .is_none());
         assert_eq!(rejected.report()["samples"][0]["accepted_paths"], 0);
     }
 

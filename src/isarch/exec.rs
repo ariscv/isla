@@ -2674,7 +2674,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                             if let Some(checker) = &samples.checker {
                                 if error_recorder
                                     .terminal_work_or_stop(
-                                        checker.check_path_with_judge(
+                                        checker.check_path_with_installation(
                                             &sample_path,
                                             &mut solver,
                                             shared_state,
@@ -2685,6 +2685,11 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                                     super::samples::isa_state(target, sample, model, shared_state)?;
                                                 Ok(())
                                             },
+                                            |input, judged| {
+                                                if let Some(isa) = target.sample_isa() {
+                                                    isa.restore_replay_inputs(input, judged)
+                                                }
+                                            },
                                         ),
                                         "样本成员检查失败",
                                     )
@@ -2693,18 +2698,18 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                     return;
                                 }
                             }
-                            if independent && samples.writer.is_some() {
-                                if !matches!(
-                                    error_recorder.terminal_work_or_stop(
-                                        super::samples::bind_export(&sample_path, target, &mut solver),
-                                        "绑定具体入口失败"
-                                    ),
-                                    Some(true)
-                                ) {
+                            let replay = if samples.writer.is_some() {
+                                let Some(Some(plan)) = error_recorder.terminal_work_or_stop(
+                                    super::samples::bind_export(&sample_path, target, shared_state, &mut solver),
+                                    "绑定具体入口失败",
+                                ) else {
                                     submit_trace(frame, &mut trace_diagnostics);
                                     return;
-                                }
-                            }
+                                };
+                                plan
+                            } else {
+                                Default::default()
+                            };
                             let output_path =
                                 samples.writer.as_ref().map(|writer| writer.start_path(frame.path_signature()));
                             let mode = if execution_options.path_merge.path_merging
@@ -2745,6 +2750,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                                 frame.path_signature(),
                                                 Some(class_id),
                                             )?;
+                                            replay.concretize(&mut sample, model)?;
                                             sample.isa_state =
                                                 super::samples::isa_state(target, &sample, model, shared_state)?;
                                             sample.truncated = truncated;
@@ -2782,6 +2788,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                         mode,
                                         frame.path_signature(),
                                         samples.witness_randomization_seed,
+                                        &replay,
                                     );
                                     let Some(sample) = error_recorder.terminal_work_or_stop(result, "样本具体化失败")
                                     else {

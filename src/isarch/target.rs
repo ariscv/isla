@@ -156,6 +156,16 @@ where
     fn sample_isa(&self) -> Option<&dyn super::isa::Isa> {
         None
     }
+    /// 仅绑定具体回放的约束，驻留路径保持原始语义。
+    fn bind_replay(
+        &self,
+        _: &[&isla_lib::executor::samples::SamplePath<B>],
+        _: super::samples::ReplayContext,
+        _: &SharedState<B>,
+        _: &mut Solver<B>,
+    ) -> Result<super::samples::ReplayPlan, ExecError> {
+        Ok(Default::default())
+    }
     fn xlen_name(&self) -> &'static str;
     fn xlen(&self) -> &'static str;
 
@@ -1763,6 +1773,7 @@ mod tests {
                     "fork",
                     1,
                     seed,
+                    &Default::default(),
                 )
                 .unwrap()
                 .unwrap();

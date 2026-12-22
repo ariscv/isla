@@ -811,6 +811,9 @@ fn classify_paths<B: BV>(
     }
     Ok(match outcome {
         CertifyOutcome::Accepted((_, mut row, _)) => {
+            if let Some(isa) = isa {
+                isa.restore_replay_inputs(input, &mut row.sample);
+            }
             if isa.is_some_and(|isa| !isa.layout_allowed(&row.sample)) {
                 return Ok(CertifyOutcome::Rejected(JudgeReject::UninstallableLayout));
             }

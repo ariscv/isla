@@ -145,6 +145,9 @@ pub(super) fn prepare_case(case: &GeneratedCase, mut harness: riscv::Harness, ex
         ExitProtocol::Htif { .. } | ExitProtocol::Tsi { .. } => 0,
     };
     if hardware_only || tsi {
+        if case.harness_layout().is_some() {
+            harness.snapshot.push_str(".section .data.evidence, \"aw\", @progbits\n");
+        }
         let layout = EvidenceLayout::new(case);
         let words = if hardware_only { layout.retired_words() + 2 } else { 2 };
         writeln!(
@@ -207,6 +210,16 @@ pub(super) fn prepare_case(case: &GeneratedCase, mut harness: riscv::Harness, ex
         format!("  .boot {base:#x} : {{ BYTE(0); . = {entry_offset:#x}; }} :text\n")
     };
     let prep_addr = address.saturating_sub(case.prelude_bytes().len() as u64);
+    let layout = case.harness_layout();
+    let snapshot_addr = layout.as_ref().map_or_else(|| "ALIGN(16)".to_string(), |l| format!("{:#x}", l.snapshot));
+    let enter = layout.as_ref().map_or_else(String::new, |l| l.entry_section());
+    let check = layout
+        .as_ref()
+        .map_or_else(|| "  .text.check ALIGN(4096) : { *(.text.check) } :text".to_string(), |l| l.check_sections());
+    let stack = layout.as_ref().map_or_else(|| "ALIGN(16)".to_string(), |l| format!("{:#x}", l.stack()));
+    let evidence = layout
+        .as_ref()
+        .map_or_else(String::new, |l| format!("  .data.evidence {:#x} : {{ *(.data.evidence) }} :data", l.evidence()));
     let linker = format!(
         "{format}OUTPUT_ARCH(\"riscv\")
 ENTRY(_start)
@@ -217,13 +230,15 @@ PHDRS {{
 }}
 SECTIONS {{
 {boot}  .text.init {entry:#x} : {{ KEEP(*(.text.init)) }} :text
+{enter}
   .text.payload_prep {prep_addr:#x} : {{ KEEP(*(.text.payload_prep)) }} :text
   ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= {address:#x} - SIZEOF(.text.payload_prep), \"前导超出被测指令地址\")
   .text.payload {address:#x} : {{ KEEP(*(.text.payload)) }} :text
-  .text.check ALIGN(4096) : {{ *(.text.check) }} :text
+{check}
   .rodata ALIGN(8) : {{ *(.rodata) }} :text
-  .data.snapshot ALIGN(16) : {{ *(.data.snapshot) }} :data
-  .stack ALIGN(16) (NOLOAD) : {{ *(.stack) }} :data
+{evidence}
+  .data.snapshot {snapshot_addr} : {{ *(.data.snapshot) }} :data
+  .stack {stack} (NOLOAD) : {{ *(.stack) }} :data
   .tohost ALIGN(16) : {{ *(.tohost) }} :htif
   ASSERT(. <= {end:#x}, \"测试程序超出装载窗口\")
   /DISCARD/ : {{ *(.comment) *(.note*) *(.riscv.attributes) }}
@@ -714,7 +729,7 @@ impl EvidenceLayout {
     }
 
     fn retired_words(&self) -> usize {
-        33 + if self.float { 33 } else { 0 } + self.memory_words
+        crate::isarch::isa::riscv::replay::HarnessLayout::retired_words(self.float, self.memory_words)
     }
 }
 

@@ -783,7 +783,7 @@ fn isla_main() -> i32 {
     drop(timeout_dump);
 
     let arch = opts::architecture::<B129>(&mut hasher, &matches);
-    let CommonOpts { num_threads, mut arch, mut symtab, type_info, mut isa_config, merged_config, source_path } =
+    let CommonOpts { num_threads, mut arch, mut symtab, type_info, mut isa_config, mut merged_config, source_path } =
         opts::parse_with_arch(&mut hasher, &opts, &matches, &arch);
 
     if let Some(control) = &mut control {
@@ -848,6 +848,14 @@ fn isla_main() -> i32 {
     let use_model_reg_init = !matches.opt_present("no-model-reg-init");
 
     // RISC-V target 解释平台配置并准备具体默认值，CLI 不解释 PMA 字段。
+    if let (Some(mode), Some(platform)) = (matches.opt_str("testcase-entry-mode"), merged_config.get_mut("platform")) {
+        let runner = platform
+            .as_table_mut()
+            .expect("平台必须为表")
+            .entry("runner_config")
+            .or_insert_with(|| toml::Value::Table(Default::default()));
+        runner.as_table_mut().expect("运行器配置必须为表").insert("entry_mode".into(), mode.into());
+    }
     let mut model_target = RV64::default();
     if let Err(error) = model_target.validate_initial_state(&isa_config.initial_state) {
         eprintln!("{error}");
@@ -1050,6 +1058,10 @@ fn isla_main() -> i32 {
                     let mut target = RV32::default();
                     target.pmp_symbolic = model_target.pmp_symbolic;
                     target.platform = model_target.platform;
+                    if let Err(error) = target.configure_replay(&merged_config) {
+                        eprintln!("{error}");
+                        return 1;
+                    }
                     target.initial_state = isa_config.initial_state.clone();
                     target.symbolic_csrs = isa_config.symbolic_registers.clone();
                     let initial_memory = Some(

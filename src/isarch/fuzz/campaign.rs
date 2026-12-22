@@ -81,7 +81,10 @@ pub(super) fn certify_rematerialized_on_path<'a, 'ctx, 'ir, B: BV>(
         })
     });
     match query {
-        Ok(Some(CertifyOutcome::Accepted(row))) => {
+        Ok(Some(CertifyOutcome::Accepted(mut row))) => {
+            if let Some(isa) = mutators.isa.or_else(|| target.sample_isa()) {
+                isa.restore_replay_inputs(candidate, &mut row.sample);
+            }
             let sample = row.sample.clone();
             let mut row_json = serde_json::to_value(row).unwrap();
             row_json["clause_id"] = json!(resident.clause_id);
@@ -416,7 +419,7 @@ impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
             &parent.sample,
             0,
             Default::default(),
-            self.target.symbolic_csrs(),
+            self.target,
             self.shared,
             self.isa,
             rng,
@@ -3323,7 +3326,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 &job.parent,
                                                 novelty_credit,
                                                 shadow_growth,
-                                                target.symbolic_csrs(),
+                                                target,
                                                 shared,
                                                 isa.unwrap(),
                                                 &mut job.rng,
@@ -3964,6 +3967,12 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 witness_seed,
                                             );
                                             crate::isarch::samples::bind_payload(&resident.path, target, &mut solver);
+                                            let replay = target.bind_replay(
+                                                &[&resident.path],
+                                                Default::default(),
+                                                shared,
+                                                &mut solver,
+                                            )?;
                                             let idle = crate::isarch::samples::idle_preference(
                                                 &resident.path,
                                                 target,
@@ -3984,6 +3993,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                     resident.signature,
                                                     None,
                                                 )?;
+                                                replay.concretize(&mut sample, &mut model)?;
                                                 sample.clause_id.clone_from(&resident.clause_id);
                                                 sample.isa_state = crate::isarch::samples::isa_state(
                                                     target, &sample, &mut model, shared,

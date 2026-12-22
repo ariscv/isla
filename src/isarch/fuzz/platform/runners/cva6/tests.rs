@@ -90,7 +90,7 @@ fn rvfi_checks_store_pc_mailbox_and_full_check_code() {
 }
 
 fn sample() -> Sample {
-    serde_json::from_value(json!({
+    let mut sample: Sample = serde_json::from_value(json!({
         "schema_version":1,"sample_id":37,"mode":"test","path_signature":0,"class_id":null,"truncated":false,
         "pre_registers":{
             "$encoding":{"bits":"00000000000100001000000100010011"},
@@ -104,7 +104,14 @@ fn sample() -> Sample {
         "pre_memory":[],"post_memory":[],"result":{"ctor":"Retire_Success","value":{"unit":true}},
         "ret_val":"Retire_Success(())"
     }))
-    .unwrap()
+    .unwrap();
+    let mut cfg = vec![json!({"struct":{"bits":{"bits":"00000000"}}}); 64];
+    let mut addr = vec![json!({"bits":"0".repeat(64)}); 64];
+    cfg[0]["struct"]["bits"]["bits"] = json!("00011100");
+    addr[0]["bits"] = json!(format!("{:064b}", 0x200005ff));
+    sample.pre_registers.insert("pmpaddr_n".into(), json!({"vector":addr}));
+    sample.pre_registers.insert("pmpcfg_n".into(), json!({"vector":cfg}));
+    sample
 }
 
 #[test]
