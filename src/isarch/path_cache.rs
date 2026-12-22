@@ -2269,6 +2269,7 @@ pub fn with_offline_replay_cache<B: BV, R>(
     let mut first_pre_state_json: Option<String> = None;
     let mut layouts: Vec<(String, Option<ManifestMemoryLayout>)> = Vec::with_capacity(dirs.len());
     let mut detected_xlen: Option<(u32, String)> = None;
+    let mut first_model_bindings: Option<(String, String)> = None;
 
     fn infer_pc_sym_width(
         root: isla_lib::smt::Sym,
@@ -2530,6 +2531,17 @@ pub fn with_offline_replay_cache<B: BV, R>(
         }
         if dirs.len() > 1 && cache_xlen.is_none() {
             return Err(format!("多缓存 PC/XLEN 校验失败：{dir_label} 缺少可静态证明的 32/64 位 PC 前态证据"));
+        }
+        if !loaded.paths.is_empty() {
+            let model_bindings_json = serde_json::to_string(&loaded.manifest.model_bindings)
+                .map_err(|e| format!("序列化缓存 {} 的模型绑定失败：{e}", dir.display()))?;
+            if let Some((prev_dir, prev_json)) = &first_model_bindings {
+                if *prev_json != model_bindings_json {
+                    return Err(format!("多缓存模型绑定（model_bindings）不一致：{dir_label} 与 {prev_dir} 不匹配"));
+                }
+            } else {
+                first_model_bindings = Some((dir_label.clone(), model_bindings_json));
+            }
         }
         let names_json = serde_json::to_string(&loaded.manifest.names)
             .map_err(|e| format!("序列化缓存 {} 的符号环境失败：{e}", dir.display()))?;

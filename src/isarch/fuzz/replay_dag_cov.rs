@@ -107,6 +107,8 @@ pub struct ConcreteStepInput<'a> {
     pub memory: &'a BTreeMap<u64, u8>,
     /// 独占写（如 RISC-V `SC.W`/`SC.D`）在参考模型上的实际成败结果：`Some(true)` 成功、`Some(false)` 失败、`None` 非独占写或未知。
     pub exclusive_write_succeeded: Option<bool>,
+    /// 当参考模型报告独占写成功时，记录实际提交的 `(addr, data_le, bytes)`，用于与路径激活写事件逐项核验。
+    pub exclusive_write_commit: Option<(u64, u128, u32)>,
 }
 
 /// 解析单行 Spike `--log-commits` 文本后的提交事件。
@@ -190,42 +192,87 @@ fn is_riscv_store_encoding(encoding: u32, width: u32) -> bool {
     expected_riscv_scalar_store_bytes(encoding, width).is_some() || (width == 32 && (encoding & 0x7f) == 0x27)
 }
 
-/// RISC-V 原子指令（AMO/SC）按 `funct3` 规定的内存写入宽度（`.W`=4B, `.D`=8B）。
+/// RISC-V 原子指令（AMO/SC）按 `funct3` 规定的内存写入宽度（Zabha `.B`=1B, `.H`=2B, `.W`=4B, `.D`=8B）。
 fn expected_riscv_atomic_write_bytes(encoding: u32, width: u32) -> Option<usize> {
     if width != 32 || (encoding & 0x7f) != 0x2f {
         return None;
     }
     match (encoding >> 12) & 0x7 {
+        0 => Some(1),
+        1 => Some(2),
         2 => Some(4),
         3 => Some(8),
         _ => None,
     }
 }
 
-/// 确定必然写回非零 `rd` 的 32 位标准整数/访存/原子指令：返回期望的非零目标寄存器编号。
+/// 确定必然写回非零 `rd` 的 32 位标准整数/访存/原子/CSR 及 16 位压缩整数指令：返回期望的非零目标寄存器编号。
 fn expected_riscv_guaranteed_rd(encoding: u32, width: u32) -> Option<usize> {
-    if width != 32 {
-        return None;
-    }
-    let opcode = encoding & 0x7f;
-    if matches!(opcode, 0x37 | 0x17 | 0x6f | 0x67 | 0x03 | 0x13 | 0x33 | 0x1b | 0x3b | 0x2f) {
-        let rd = ((encoding >> 7) & 0x1f) as usize;
-        if rd != 0 {
-            return Some(rd);
+    if width == 16 {
+        let quad = encoding & 0x3;
+        let funct3 = (encoding >> 13) & 0x7;
+        match (quad, funct3) {
+            // Quadrant 0: C.ADDI4SPN (非全 0 非法编码), C.LW, Zcb C.LBU/C.LHU/C.LH (funct3==4, top6 in 0b100000..=0b100001)
+            (0, 0) if encoding != 0 => Some((((encoding >> 2) & 7) + 8) as usize),
+            (0, 2) => Some((((encoding >> 2) & 7) + 8) as usize),
+            (0, 4) => {
+                let top6 = (encoding >> 10) & 0x3f;
+                if matches!(top6, 0b100000 | 0b100001) {
+                    Some((((encoding >> 2) & 7) + 8) as usize)
+                } else {
+                    None
+                }
+            }
+            // Quadrant 1: C.ADDI (rd!=0), C.LI (rd!=0), C.ADDI16SP/C.LUI (rd!=0), C.ALU (rd')
+            (1, 0 | 2 | 3) => {
+                let rd = ((encoding >> 7) & 0x1f) as usize;
+                (rd != 0).then_some(rd)
+            }
+            (1, 4) => Some((((encoding >> 7) & 7) + 8) as usize),
+            // Quadrant 2: C.SLLI (rd!=0), C.LWSP (rd!=0), C.MV/C.ADD (rs2!=0 && rd!=0), C.JALR (bit12==1 && rs2==0 && rs1!=0 -> x1)
+            (2, 0 | 2) => {
+                let rd = ((encoding >> 7) & 0x1f) as usize;
+                (rd != 0).then_some(rd)
+            }
+            (2, 4) => {
+                let bit12 = (encoding >> 12) & 1;
+                let rd = ((encoding >> 7) & 0x1f) as usize;
+                let rs2 = ((encoding >> 2) & 0x1f) as usize;
+                if rs2 != 0 && rd != 0 {
+                    Some(rd)
+                } else if bit12 == 1 && rs2 == 0 && rd != 0 {
+                    Some(1)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
+    } else {
+        let opcode = encoding & 0x7f;
+        let funct3 = (encoding >> 12) & 0x7;
+        let guaranteed = matches!(opcode, 0x37 | 0x17 | 0x6f | 0x67 | 0x03 | 0x13 | 0x33 | 0x1b | 0x3b | 0x2f)
+            || (opcode == 0x73 && funct3 != 0);
+        if guaranteed {
+            let rd = ((encoding >> 7) & 0x1f) as usize;
+            if rd != 0 {
+                return Some(rd);
+            }
+        }
+        None
     }
-    None
 }
 
 /// XLEN 相关提交完整性校验（在已知当前架构 XLEN 后、单步求值前执行）：
-/// 例如 RV64 下压缩双字存储 `C.SD` / `C.SDSP`（`funct3 == 7`, `quad` in `0|2`）必须产生 `>= 8` 字节写入，
-/// 而 RV32 下同编码为 `C.FSW` / `C.FSWSP`（`>= 4` 字节）。
+/// 例如 RV64 下压缩双字存储 `C.SD` / `C.SDSP`（`funct3 == 7`, `quad` in `0|2`）必须恰好产生 1 次 8 字节写入，
+/// 而 RV32 下同编码为 `C.FSW` / `C.FSWSP`（恰好 1 次 4 字节写入）。
 fn validate_commit_line_for_xlen(line: &SpikeCommitLine, xlen: u32) -> bool {
-    if xlen == 64 && line.width == 16 {
+    if line.width == 16 {
         let quad = line.encoding & 0x3;
         let funct3 = (line.encoding >> 13) & 0x7;
         if matches!((quad, funct3), (0 | 2, 7)) {
-            let max_write_bytes = line
+            let expected = if xlen == 64 { 8 } else { 4 };
+            let writes: Vec<usize> = line
                 .commits
                 .iter()
                 .filter_map(|c| match c {
@@ -233,9 +280,8 @@ fn validate_commit_line_for_xlen(line: &SpikeCommitLine, xlen: u32) -> bool {
                     SpikeCommit::MemWriteWide(_, bytes) => Some(bytes.len()),
                     _ => None,
                 })
-                .max()
-                .unwrap_or(0);
-            if max_write_bytes < 8 {
+                .collect();
+            if writes.as_slice() != [expected] {
                 return false;
             }
         }
@@ -244,31 +290,32 @@ fn validate_commit_line_for_xlen(line: &SpikeCommitLine, xlen: u32) -> bool {
 }
 
 /// 统一判定 SC 指令的提交一致性与实际成败：
-/// - `rd == 0` 时按是否存在完整宽度内存写判定；
-/// - `rd != 0` 时要求恰好存在一次 `XReg(rd, v)` 提交，且 `v == 0` 与完整宽度 `MemWrite` 严格一致；
-/// - 缺失、重复、截短写入或矛盾均返回 `Err(())`。
+/// - 写提交至多 1 次，且若发生写提交则字节数必须精确等于指令规定宽度（`.W`=4B, `.D`=8B）；
+/// - `rd != 0` 时要求恰好存在一次 `XReg(rd, v)` 提交，且 `v == 0` 与精确单次写严格一致；
+/// - 缺失、重复、截短/超宽写入或矛盾均返回 `Err(())`。
 fn extract_sc_commit_outcome(encoding: u32, width: u32, commits: &[SpikeCommit]) -> Result<Option<bool>, ()> {
     if !is_riscv_sc_encoding(encoding, width) {
         return Ok(None);
     }
-    let expected_bytes = expected_riscv_atomic_write_bytes(encoding, width).unwrap_or(4);
-    let max_write_bytes = commits
+    let Some(expected_bytes) = expected_riscv_atomic_write_bytes(encoding, width) else {
+        return Err(());
+    };
+    let writes: Vec<usize> = commits
         .iter()
         .filter_map(|c| match c {
             SpikeCommit::MemWrite(_, _, blen) => Some(*blen),
             SpikeCommit::MemWriteWide(_, bytes) => Some(bytes.len()),
             _ => None,
         })
-        .max()
-        .unwrap_or(0);
-    let has_any_write = max_write_bytes > 0;
-    let has_full_write = max_write_bytes >= expected_bytes;
+        .collect();
+    let has_any_write = !writes.is_empty();
+    let has_exact_single_write = writes.as_slice() == [expected_bytes];
     let rd = ((encoding >> 7) & 0x1f) as usize;
     if rd == 0 {
-        if has_any_write && !has_full_write {
+        if has_any_write && !has_exact_single_write {
             return Err(());
         }
-        return Ok(Some(has_full_write));
+        return Ok(Some(has_exact_single_write));
     }
     let mut rd_vals = commits.iter().filter_map(|c| match c {
         SpikeCommit::XReg(r, v) if *r == rd => Some(*v),
@@ -281,7 +328,7 @@ fn extract_sc_commit_outcome(encoding: u32, width: u32, commits: &[SpikeCommit])
         // 同一条 SC 出现重复的目标寄存器提交（如同时写 1 与 0）视为损坏提交。
         return Err(());
     }
-    match (first_val == 0, has_any_write, has_full_write) {
+    match (first_val == 0, has_any_write, has_exact_single_write) {
         (true, true, true) => Ok(Some(true)),
         (false, false, false) => Ok(Some(false)),
         _ => Err(()),
@@ -482,15 +529,14 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
         i += 1;
     }
 
-    let max_write_bytes = commits
+    let write_byte_lens: Vec<usize> = commits
         .iter()
         .filter_map(|c| match c {
             SpikeCommit::MemWrite(_, _, blen) => Some(*blen),
             SpikeCommit::MemWriteWide(_, bytes) => Some(bytes.len()),
             _ => None,
         })
-        .max()
-        .unwrap_or(0);
+        .collect();
     if unparsed_commits == 0 {
         // 校验通用/浮点寄存器重复提交（单条标量指令不得重复写回同一非零目标寄存器）。
         let mut seen_xregs = [false; 32];
@@ -524,14 +570,23 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
         }
     }
     if unparsed_commits == 0 {
-        if let Some(min_bytes) = expected_riscv_scalar_store_bytes(encoding, width) {
-            // 标量存储退休且未陷入时必然产生至少 min_bytes 字节的内存写；缺失或写值被截短均判为损坏提交。
-            if max_write_bytes < min_bytes {
+        let is_xlen_dep_cstore = width == 16 && matches!(encoding & 0x3, 0 | 2) && ((encoding >> 13) & 0x7) == 7;
+        if let Some(expected_bytes) = expected_riscv_scalar_store_bytes(encoding, width) {
+            if is_xlen_dep_cstore {
+                // `C.SD`/`C.FSW` 精确宽度由 `validate_commit_line_for_xlen` 按 XLEN 校验；此处先要求恰好 1 次且 >= 4B。
+                if write_byte_lens.len() != 1 || write_byte_lens[0] < expected_bytes {
+                    unparsed_commits += 1;
+                }
+            } else if write_byte_lens.as_slice() != [expected_bytes] {
+                // 固定宽度单次标量存储：缺失、截短、超宽或重复写均判为损坏提交。
                 unparsed_commits += 1;
             }
         } else if is_riscv_amo_encoding(encoding, width) {
-            let min_amo_bytes = expected_riscv_atomic_write_bytes(encoding, width).unwrap_or(4);
-            if max_write_bytes < min_amo_bytes {
+            if let Some(expected_amo_bytes) = expected_riscv_atomic_write_bytes(encoding, width) {
+                if write_byte_lens.as_slice() != [expected_amo_bytes] {
+                    unparsed_commits += 1;
+                }
+            } else if write_byte_lens.is_empty() {
                 unparsed_commits += 1;
             }
         } else if extract_sc_commit_outcome(encoding, width, &commits).is_err() {
@@ -689,6 +744,21 @@ impl SpikeRollingState {
         }
         let exclusive_write_succeeded =
             extract_sc_commit_outcome(line.encoding, line.width, &line.commits).ok().flatten();
+        let exclusive_write_commit = if exclusive_write_succeeded == Some(true) {
+            line.commits.iter().find_map(|c| match c {
+                SpikeCommit::MemWrite(addr, val, blen) => Some((*addr, u128::from(*val), *blen as u32)),
+                SpikeCommit::MemWriteWide(addr, bytes) if bytes.len() <= 16 => {
+                    let mut v = 0u128;
+                    for (idx, &b) in bytes.iter().enumerate() {
+                        v |= u128::from(b) << (idx * 8);
+                    }
+                    Some((*addr, v, bytes.len() as u32))
+                }
+                _ => None,
+            })
+        } else {
+            None
+        };
         let relocatable_regs = BTreeSet::from(["PC".into(), "pc".into(), "nextPC".into()]);
         ConcreteStepInput {
             encoding: line.encoding,
@@ -697,6 +767,7 @@ impl SpikeRollingState {
             relocatable_regs,
             memory: &self.memory,
             exclusive_write_succeeded,
+            exclusive_write_commit,
         }
     }
 
@@ -797,13 +868,18 @@ impl SpikeRollingState {
                         }
                     }
                     let shared_view_invalidation: &[&str] = match name.as_str() {
-                        "sstatus" => &["mstatus", "mstatush"],
-                        "mstatus" | "mstatush" => &["sstatus"],
-                        "sie" => &["mie"],
-                        "mie" => &["sie"],
-                        "sip" => &["mip"],
-                        "mip" => &["sip"],
-                        "mideleg" => &["sie", "sip"],
+                        "sstatus" => &["mstatus", "mstatush", "vsstatus"],
+                        "mstatus" | "mstatush" => &["sstatus", "vsstatus"],
+                        "hstatus" | "vsstatus" => &["mstatus", "mstatush", "sstatus"],
+                        "sie" => &["mie", "hie", "vsie"],
+                        "mie" => &["sie", "hie", "vsie"],
+                        "hie" => &["mie", "sie", "vsie"],
+                        "vsie" => &["mie", "sie", "hie"],
+                        "sip" => &["mip", "hip", "hvip", "vsip"],
+                        "mip" => &["sip", "hip", "hvip", "vsip"],
+                        "mideleg" => &["sie", "sip", "hie", "hip", "vsie", "vsip"],
+                        "hideleg" => &["vsie", "vsip", "hie", "hip", "mie", "mip"],
+                        "hvien" => &["vsie", "vsip"],
                         "tselect" => &[
                             "tdata1", "tdata2", "tdata3", "tinfo", "tdata1_0", "tdata1_1", "tdata1_2", "tdata1_3",
                             "tdata2_0", "tdata2_1", "tdata2_2", "tdata2_3", "tdata3_0", "tdata3_1", "tdata3_2",
@@ -2910,10 +2986,11 @@ fn exp_mentions_literal(root: &Exp<Sym>, targets: &[(u64, u32)]) -> bool {
     let mut stack = vec![root];
     while let Some(exp) = stack.pop() {
         match exp {
-            Exp::Bits64(bv) => {
-                let v = bv.lower_u64() & mask_u64(bv.len());
-                if targets.iter().any(|&(tv, tw)| tw == bv.len() && tv == v) {
-                    return true;
+            Exp::Bits64(_) | Exp::Bits(_) => {
+                if let Some((v, w)) = exp_to_u128(exp) {
+                    if targets.iter().any(|&(tv, tw)| tw == w && u128::from(tv) == v) {
+                        return true;
+                    }
                 }
             }
             Exp::Not(a)
@@ -2975,8 +3052,7 @@ fn exp_mentions_literal(root: &Exp<Sym>, targets: &[(u64, u32)]) -> bool {
                     stack.push(a);
                 }
             }
-            Exp::Var(_) | Exp::Bits(_) | Exp::Enum(_) | Exp::Bool(_) | Exp::FPConstant(..) | Exp::FPRoundingMode(_) => {
-            }
+            Exp::Var(_) | Exp::Enum(_) | Exp::Bool(_) | Exp::FPConstant(..) | Exp::FPRoundingMode(_) => {}
         }
     }
     false
@@ -3411,7 +3487,7 @@ impl<B: BV> CompiledResidentPath<B> {
                 // 未观测架构寄存器前态与显式 `ConcreteInputVal::Unknown` 完全对齐：
                 // 拒绝具体约束（Val::Bits/Enum/Vector 等）、派生定义符号及含具体段的 MixedBits；
                 // `Guarded` 交由守卫解析按 `Unknown` 校验；自由 `Symbolic`/`MixedBits` 禁止任何重复出现与断言反向推断。
-                let leaf_unobs = unwrap_single_field_struct(val);
+                let leaf_unobs = self.peel_const_guarded(unwrap_single_field_struct(val));
                 let mut deps = HashSet::new();
                 self.collect_free_deps_from_val(leaf_unobs, &mut deps);
                 forbidden_free_syms.extend(deps.iter().copied());
@@ -3444,9 +3520,9 @@ impl<B: BV> CompiledResidentPath<B> {
                 }
                 continue;
             };
-            let leaf_val = unwrap_single_field_struct(val);
-            // 对未知（异常失效）或部分已知的寄存器前态，在首次自由等式传播前即递归收集所有候选分支
-            // 及其 DefineConst 依赖链上的自由符号，禁止通过路径断言反向推断未观测位。
+            let leaf_val = self.peel_const_guarded(unwrap_single_field_struct(val));
+            // 对未知（异常失效）或部分已知的寄存器前态，先剥离静态恒真/恒假 Guarded 分支，
+            // 再递归收集有效候选分支及其 DefineConst 依赖链上的自由符号，避免未激活死分支阻断独立守卫缩写。
             if matches!(observed, ConcreteInputVal::Unknown | ConcreteInputVal::PartialBits { .. }) {
                 self.collect_free_deps_from_val(leaf_val, &mut forbidden_free_syms);
             }
@@ -3878,6 +3954,15 @@ impl<B: BV> CompiledResidentPath<B> {
                     let Ok(base) = u64::try_from(addr_u128) else {
                         return Err(ConcreteEvalResult::Unsupported("mem_write_addr_out_of_u64_range"));
                     };
+                    if exclusive_sym.is_some() {
+                        // 参考模型报告 SC 成功时，核验实际提交的写入宽度、数据与地址与路径激活独占写一致。
+                        if let Some((obs_addr, obs_data, obs_bytes)) = step.exclusive_write_commit {
+                            let mask = if *bytes >= 16 { u128::MAX } else { (1u128 << (*bytes * 8)) - 1 };
+                            if *bytes != obs_bytes || base != obs_addr || (data_u128 & mask) != (obs_data & mask) {
+                                return Ok(None);
+                            }
+                        }
+                    }
                     for b in 0..*bytes {
                         let Some(byte_addr) = base.checked_add(u64::from(b)) else {
                             return Err(ConcreteEvalResult::Unsupported("mem_write_addr_overflow"));
@@ -3938,6 +4023,9 @@ impl<B: BV> CompiledResidentPath<B> {
                                     None => return Err(ConcreteEvalResult::Unsupported("non_bv_bound_mem_read")),
                                 }
                             } else {
+                                if self.sym_lengths.get(val_sym).copied() != Some(*bytes * 8) {
+                                    return Err(ConcreteEvalResult::Unsupported("mismatched_mem_read_sym_decl"));
+                                }
                                 evaluator.bind(*val_sym, u128_to_exp(read_val, *bytes * 8));
                                 // 步内读取产生新绑定后立即传播依赖等式并解析新解锁的 Val::Guarded 前态，
                                 // 供后续访存事件的地址/守卫使用。
@@ -4301,6 +4389,32 @@ impl<B: BV> CompiledResidentPath<B> {
                 break;
             }
         }
+    }
+
+    /// 剥离顶层静态恒真/恒假 `Val::Guarded`（含沿 `DefineConst` 链求值为 `Exp::Bool(true/false)` 的选择器），
+    /// 避免未知/部分已知寄存器的死分支依赖污染 `forbidden_free_syms` 阻断独立守卫缩写。
+    fn peel_const_guarded<'p>(&'p self, mut cur: &'p Val<B>) -> &'p Val<B> {
+        while let Val::Guarded(guard_sym, branches) = cur {
+            let mut s = *guard_sym;
+            let mut seen = HashSet::new();
+            let mut const_bool = None;
+            while seen.insert(s) {
+                match self.defs.get(&s) {
+                    Some(Exp::Bool(b)) => {
+                        const_bool = Some(*b);
+                        break;
+                    }
+                    Some(Exp::Var(next)) => s = *next,
+                    _ => break,
+                }
+            }
+            match const_bool {
+                Some(true) => cur = unwrap_single_field_struct(&branches.0),
+                Some(false) => cur = unwrap_single_field_struct(&branches.1),
+                None => break,
+            }
+        }
+        cur
     }
 
     /// 收集寄存器前态（复用 `Val::collect_symbolic_variables` 完整覆盖全部 `Val<B>` 变体，含 `Guarded` 选择符与各分支、
@@ -5800,6 +5914,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             relocatable_regs: BTreeSet::new(),
             memory: &empty_mem,
             exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
         };
         assert_eq!(compiled_conflict.evaluate_step(&step), Ok(None));
 
@@ -5830,6 +5945,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             relocatable_regs: BTreeSet::new(),
             memory: &empty_mem,
             exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
         };
         assert_eq!(compiled_concrete_pre.evaluate_step(&step_mismatch), Ok(None));
 
@@ -5993,6 +6109,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             relocatable_regs: BTreeSet::from(["PC".into()]),
             memory: &mem,
             exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
         };
         // PC 相关路径（pc_independent = false）在不同 PC 下必须拒绝！
         assert_eq!(path_pc_dep.evaluate_step(&step_reloc), Ok(None));
@@ -6149,6 +6266,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             relocatable_regs: BTreeSet::new(),
             memory: &mem,
             exclusive_write_succeeded: Some(false),
+            exclusive_write_commit: None,
         };
         assert_eq!(
             compiled_m.evaluate_step(&step),
@@ -6282,6 +6400,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             relocatable_regs: BTreeSet::new(),
             memory: &mem,
             exclusive_write_succeeded: Some(true),
+            exclusive_write_commit: None,
         };
         assert_eq!(
             compiled.evaluate_step(&step),
@@ -6295,6 +6414,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             relocatable_regs: BTreeSet::new(),
             memory: &mem,
             exclusive_write_succeeded: Some(false),
+            exclusive_write_commit: None,
         };
         assert_eq!(compiled.evaluate_step(&step_sc_fail), Ok(None), "失败 SC 不得点亮成功守卫臂");
 
@@ -6382,6 +6502,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 relocatable_regs: BTreeSet::new(),
                 memory: &mem_wrong,
                 exclusive_write_succeeded: None,
+                exclusive_write_commit: None,
             }),
             Ok(None),
             "具体 ReadMem 字节不匹配（0x55 != 0xAA）必须拒绝"
@@ -6394,6 +6515,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 relocatable_regs: BTreeSet::new(),
                 memory: &mem_right,
                 exclusive_write_succeeded: None,
+                exclusive_write_commit: None,
             }),
             Ok(Some(DagClassKey::new("LOAD_CONC", 1, "")))
         );
@@ -6439,6 +6561,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 relocatable_regs: BTreeSet::new(),
                 memory: &empty_mem,
                 exclusive_write_succeeded: None,
+                exclusive_write_commit: None,
             }),
             Ok(None),
             "MixedBits 寄存器高 8 位混凝土位段不匹配必须拒绝"
@@ -6454,6 +6577,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 relocatable_regs: BTreeSet::new(),
                 memory: &empty_mem,
                 exclusive_write_succeeded: None,
+                exclusive_write_commit: None,
             }),
             Ok(Some(DagClassKey::new("MIXED_REG", 2, "")))
         );
@@ -6522,6 +6646,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 relocatable_regs: BTreeSet::new(),
                 memory: &mem3,
                 exclusive_write_succeeded: None,
+                exclusive_write_commit: None,
             }),
             Ok(Some(DagClassKey::new("LONG_CHAIN", 3, "")))
         );
@@ -6613,6 +6738,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 relocatable_regs: BTreeSet::new(),
                 memory: &empty_mem,
                 exclusive_write_succeeded: None,
+                exclusive_write_commit: None,
             }),
             Err(ConcreteEvalResult::Unsupported("missing_mem_read_bytes")),
             "活跃自由 ReadMem 缺少内存字节时必须返回 Unsupported，不得误命中"
@@ -6655,6 +6781,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 relocatable_regs: BTreeSet::new(),
                 memory: &mem_wrong,
                 exclusive_write_succeeded: None,
+                exclusive_write_commit: None,
             }),
             Ok(None),
             "DefineConst 约束为 0xAA 的 ReadMem 在实际内存为 0x55 时必须拒绝"
@@ -6667,6 +6794,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 relocatable_regs: BTreeSet::new(),
                 memory: &mem_right,
                 exclusive_write_succeeded: None,
+                exclusive_write_commit: None,
             }),
             Ok(Some(DagClassKey::new("DEF_READ", 4, "")))
         );
@@ -6707,6 +6835,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 relocatable_regs: BTreeSet::new(),
                 memory: &mem_right,
                 exclusive_write_succeeded: None,
+                exclusive_write_commit: None,
             }),
             Err(ConcreteEvalResult::Unsupported("unsupported_mem_read_width_gt_16"))
         ));
@@ -6755,6 +6884,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 relocatable_regs: BTreeSet::new(),
                 memory: &empty_mem,
                 exclusive_write_succeeded: None,
+                exclusive_write_commit: None,
             }),
             Ok(Some(DagClassKey::new("MIXED_DEF", 6, "")))
         );
@@ -6850,6 +6980,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 relocatable_regs: BTreeSet::new(),
                 memory: &empty_mem,
                 exclusive_write_succeeded: None,
+                exclusive_write_commit: None,
             }),
             Ok(Some(DagClassKey::new("GUARDED_FREE", 42, "")))
         );
@@ -7197,6 +7328,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 relocatable_regs: BTreeSet::new(),
                 memory: &empty_mem,
                 exclusive_write_succeeded: None,
+                exclusive_write_commit: None,
             }),
             Ok(Some(DagClassKey::new("BTYPE_DEF_EQ", 99, "")))
         );
@@ -7237,6 +7369,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 relocatable_regs: BTreeSet::new(),
                 memory: &empty_mem,
                 exclusive_write_succeeded: None,
+                exclusive_write_commit: None,
             }),
             Err(ConcreteEvalResult::Unbound(u_ms))
         );
@@ -7273,6 +7406,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 relocatable_regs: BTreeSet::new(),
                 memory: &empty_mem,
                 exclusive_write_succeeded: None,
+                exclusive_write_commit: None,
             }),
             Err(ConcreteEvalResult::Unsupported("oob_extract"))
         );
@@ -7351,6 +7485,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             relocatable_regs: BTreeSet::new(),
             memory: &empty_mem,
             exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
         };
         assert_eq!(
             c_sh_def.evaluate_step(&step_x1_only),
@@ -7445,7 +7580,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         assert_eq!(plus_line.unparsed_commits, 1);
         assert!(plus_line.commits.is_empty());
 
-        let odd_line = parse_spike_commit_line("core   0: 3 0x0000000080000000 (0x00000023) mem 0x1000 0x123").unwrap();
+        let odd_line = parse_spike_commit_line("core   0: 3 0x0000000080000000 (0x00001023) mem 0x1000 0x123").unwrap();
         assert_eq!(odd_line.unparsed_commits, 0);
         assert_eq!(odd_line.commits, vec![SpikeCommit::MemWrite(0x1000, 0x123, 2)]);
 
@@ -7540,6 +7675,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             relocatable_regs: BTreeSet::new(),
             memory: &empty_mem,
             exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
         };
         assert_eq!(
             c_part_shared.evaluate_step(&step_partial_shared),
@@ -7663,6 +7799,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             relocatable_regs: BTreeSet::new(),
             memory: &mem_with_hi,
             exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
         };
         assert_eq!(
             c_arr_part.evaluate_step(&step_arr_part),
@@ -7858,6 +7995,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             relocatable_regs: BTreeSet::new(),
             memory: &empty_mem,
             exclusive_write_succeeded: Some(false),
+            exclusive_write_commit: None,
         };
         assert_eq!(c_sc_der.evaluate_step(&step_sc_der_fail), Ok(None));
 
@@ -7934,6 +8072,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             relocatable_regs: BTreeSet::new(),
             memory: &empty_mem,
             exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
         };
         assert_eq!(
             c_two_unobs.evaluate_step(&step_empty_regs),
@@ -7970,6 +8109,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             relocatable_regs: BTreeSet::new(),
             memory: &empty_mem,
             exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
         };
         assert_eq!(c_bad_enum.evaluate_step(&step_priv), Err(ConcreteEvalResult::Unsupported("unknown_enum_prestate")));
 
@@ -7982,6 +8122,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             relocatable_regs: BTreeSet::new(),
             memory: &empty_mem,
             exclusive_write_succeeded: Some(true),
+            exclusive_write_commit: None,
         };
         assert_eq!(c_sc_der.evaluate_step(&step_sc_der_ok), Ok(Some(DagClassKey::new("SC_DERIVED_FAIL", 122, ""))));
 
@@ -8189,5 +8330,138 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         r_mip.apply_commits(&[SpikeCommit::Csr("mip".into(), 0)]);
         assert!(!r_mip.csrs.contains_key("mip"));
         assert_eq!(r_mip.prestate_for_line(&line).registers.get("mip"), Some(&ConcreteInputVal::Unknown));
+
+        // 23. r38 回归：
+        // (a) 压缩整数 C.LI 与 CSRRS 缺失 rd 提交、SW 超宽 8B 写与重复写均拒绝；合法 Zabha AMOADD.B 1B 写放行；
+        assert_eq!(parse_spike_commit_line("core   0: 3 0x80000000 (0x4085)").unwrap().unparsed_commits, 1);
+        assert_eq!(parse_spike_commit_line("core   0: 3 0x80000000 (0x300020f3)").unwrap().unparsed_commits, 1);
+        assert_eq!(
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x0020a023) mem 0x1000 0x1122334455667788")
+                .unwrap()
+                .unparsed_commits,
+            1
+        );
+        assert_eq!(
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x0020a023) mem 0x1000 0x00000001 mem 0x2000 0x00000002")
+                .unwrap()
+                .unparsed_commits,
+            1
+        );
+        assert_eq!(
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x002081af) x3 0x0 mem 0x1000 mem 0x1000 0x01")
+                .unwrap()
+                .unparsed_commits,
+            0
+        );
+
+        // (b) 成功 SC 写入数据与路径写入矛盾（观测写 2 vs 路径写 1）必须拒绝；
+        let step_sc_data_conflict = ConcreteStepInput {
+            encoding: 0x1820_a1af,
+            width: 32,
+            registers: BTreeMap::new(),
+            relocatable_regs: BTreeSet::new(),
+            memory: &empty_mem,
+            exclusive_write_succeeded: Some(true),
+            exclusive_write_commit: Some((0x1000, 2, 4)),
+        };
+        assert_eq!(c_sc_der.evaluate_step(&step_sc_data_conflict), Ok(None));
+
+        // (c) 虚拟化中断使能 CSR（mie/hie）共享视图失效；
+        let mut r_hie = SpikeRollingState::new(64, BTreeMap::new());
+        r_hie.apply_commits(&[SpikeCommit::Csr("mie".into(), 0), SpikeCommit::Csr("hie".into(), 0x4)]);
+        assert_eq!(r_hie.prestate_for_line(&line).registers.get("mie"), Some(&ConcreteInputVal::Unknown));
+
+        // (d) 自由 ReadMem 结果符号声明位宽不匹配（16 位声明 vs 1 字节读）返回 mismatched_mem_read_sym_decl；
+        let mut s_rm_bad = Solver::<B64>::new(&context);
+        let r16 = s_rm_bad.declare_const(Ty::BitVec(16), loc);
+        let res_rm_bad = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "READMEM_BAD_WIDTH".into(),
+            signature: 131,
+            checkpoint: checkpoint(&mut s_rm_bad),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Bits(B64::new(0x0000_0013, 32)))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: vec![isla_lib::smt::Event::ReadMem {
+                    value: Val::Symbolic(r16),
+                    read_kind: Val::Unit,
+                    address: Val::Bits(B64::new(0x1005, 64)),
+                    bytes: 1,
+                    tag_value: None,
+                    opts: isla_lib::smt::ReadOpts::default(),
+                    region: "ram",
+                }],
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_rm_bad = CompiledResidentPath::from_resident(&res_rm_bad, None, true);
+        let step_rm_bad = ConcreteStepInput {
+            encoding: 0x0000_0013,
+            width: 32,
+            registers: BTreeMap::new(),
+            relocatable_regs: BTreeSet::new(),
+            memory: &mem_with_hi,
+            exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
+        };
+        assert_eq!(
+            c_rm_bad.evaluate_step(&step_rm_bad),
+            Err(ConcreteEvalResult::Unsupported("mismatched_mem_read_sym_decl"))
+        );
+
+        // (e) 未知寄存器 Guarded(true, (s, d(g))) 死分支不阻断由已观测 x1 推导的守卫缩写 g；
+        let mut s_dead_g = Solver::<B64>::new(&context);
+        let x1_dg = s_dead_g.declare_const(Ty::BitVec(64), loc);
+        let g_dg = s_dead_g.declare_const(Ty::Bool, loc);
+        let s_dg = s_dead_g.declare_const(Ty::BitVec(64), loc);
+        let t_dg = s_dead_g.define_const(Exp::Bool(true), loc);
+        let d_dg = s_dead_g
+            .define_const(Exp::Ite(Box::new(Exp::Var(g_dg)), Box::new(bits64(1, 64)), Box::new(bits64(0, 64))), loc);
+        s_dead_g.assert(Exp::Eq(
+            Box::new(Exp::Var(g_dg)),
+            Box::new(Exp::Eq(Box::new(Exp::Var(x1_dg)), Box::new(bits64(1, 64)))),
+        ));
+        s_dead_g.assert(Exp::Var(g_dg));
+        let res_dead_g = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "GUARDED_DEAD_BRANCH".into(),
+            signature: 132,
+            checkpoint: checkpoint(&mut s_dead_g),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0000_0013, 32))),
+                    ("x1".into(), Val::Symbolic(x1_dg)),
+                    ("mepc".into(), Val::Guarded(t_dg, Box::new((Val::Symbolic(s_dg), Val::Symbolic(d_dg))))),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_dead_g = CompiledResidentPath::from_resident(&res_dead_g, None, true);
+        let step_dead_g = ConcreteStepInput {
+            encoding: 0x0000_0013,
+            width: 32,
+            registers: BTreeMap::from([
+                ("x1".into(), ConcreteInputVal::Bits { value: 1, width: 64 }),
+                ("mepc".into(), ConcreteInputVal::Unknown),
+            ]),
+            relocatable_regs: BTreeSet::new(),
+            memory: &empty_mem,
+            exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
+        };
+        assert_eq!(c_dead_g.evaluate_step(&step_dead_g), Ok(Some(DagClassKey::new("GUARDED_DEAD_BRANCH", 132, ""))));
     }
 }
