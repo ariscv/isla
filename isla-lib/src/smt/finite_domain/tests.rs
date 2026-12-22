@@ -2978,6 +2978,36 @@ fn scalar_resolver_certifies_declared_choice_arm_before_publish() {
 }
 
 #[test]
+fn scalar_resolver_rejects_missing_in_range_choice_at_exit() {
+    if !resolver_test("scalar_resolver_rejects_missing_in_range_choice_at_exit") {
+        return;
+    }
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let site = SourceLoc::unknown();
+    let mut s = Solver::<B64>::new(&ctx);
+    let flag = s.declare_const(Ty::Bool, site);
+    let input = s.declare_bitvector(8, site);
+    s.assert(Or(Box::new(equal(input, 2)), Box::new(equal(input, 16))));
+    let shift = s.declare_bitvector(8, site);
+    s.assert(Or(Box::new(equal(shift, 1)), Box::new(Or(Box::new(equal(shift, 4)), Box::new(equal(shift, 5))))));
+    // 另一臂只能产生 2、16、32。范围检查无法发现遗漏的 32。
+    let alt = Bvshl(Box::new(bits64(1, 8)), Box::new(Var(shift)));
+    let val = s.define_const(Ite(Box::new(Var(flag)), Box::new(Var(input)), Box::new(alt)), site);
+    let length = s.define_const(ZeroExtend(8, Box::new(Var(val))), site);
+    let root = s.start_transaction();
+    s.with_deferred_region_queries(|s| {
+        s.set_operand_bound(length, site, [0, 1, 2, 4, 8, 16, 32, 64, 128].map(|v| bits64(v, 16)).into());
+        let choice = s.resolve_scalar_choice(length, Some(OperandBounds::RequireWithin(1..=64)), true, site).unwrap();
+        assert_eq!(choice.values, [bits64(2, 16), bits64(16, 16)]);
+        assert!(!choice.requires_checked_replay);
+        assert_eq!(s.check_deferred_assertions(site), Some(SmtResult::Sat));
+    });
+    s.rollback_transaction(root);
+}
+
+#[test]
 fn narrowing_checks_the_range_before_projecting_unrelated_path_assertions() {
     if !resolver_test("narrowing_checks_the_range_before_projecting_unrelated_path_assertions") {
         return;
