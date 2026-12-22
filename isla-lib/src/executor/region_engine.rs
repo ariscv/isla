@@ -171,7 +171,17 @@ pub(super) fn close_arm<B: BV>(
         }
         Ok(Run::Suspended) => {
             let close_scope = super::stats::region_progress::QueryScope::enter("arm_close");
-            let close_result = solver.check_sat_for_arm(info);
+            // 终止臂会单独交回普通执行，根出口可满足不能证明这条臂可达。
+            // 在关闭保存点前检查冻结的完整条件，避免为死臂投影事件和派发任务。
+            let close_result = if solver.region_queries_deferred()
+                && matches!(
+                    arm.region_execution.as_ref().and_then(|execution| execution.ordinary_effect.as_ref()),
+                    Some(region_merge::ordinary_effect::Frontier::Terminal)
+                ) {
+                solver.check_active_arm(info)
+            } else {
+                solver.check_sat_for_arm(info)
+            };
             drop(close_scope);
             match close_result {
                 None | Some(SmtResult::Sat) => {

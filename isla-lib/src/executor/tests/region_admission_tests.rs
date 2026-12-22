@@ -37,6 +37,10 @@ fn deferred_terminal_call_only_closes_a_proven_dead_loop_arm() {
         Rebound,
         OrdinaryPrefix,
         NestedOnly,
+        TerminalExcluded,
+        TerminalReachable,
+        TerminalUnknown,
+        TerminalAssertion,
     }
     for case in [
         Case::Excluded,
@@ -46,20 +50,30 @@ fn deferred_terminal_call_only_closes_a_proven_dead_loop_arm() {
         Case::Rebound,
         Case::OrdinaryPrefix,
         Case::NestedOnly,
+        Case::TerminalExcluded,
+        Case::TerminalReachable,
+        Case::TerminalUnknown,
+        Case::TerminalAssertion,
     ] {
         let mut config = Config::new();
-        config.solver_options.no_smt = matches!(case, Case::NoSmt);
+        config.solver_options.no_smt = matches!(case, Case::NoSmt | Case::TerminalUnknown);
         let context = Context::new(config);
         let mut solver = Solver::<B64>::new(&context);
         let symbol = solver.declare_const(smtlib::Ty::Bool, info());
         let guard = Formula::Var(symbol);
-        if matches!(case, Case::Excluded | Case::OrdinaryPrefix | Case::NestedOnly) {
+        if matches!(case, Case::Excluded | Case::OrdinaryPrefix | Case::NestedOnly | Case::TerminalExcluded) {
             solver.assert(Formula::Not(Box::new(guard.clone())));
         }
         let root = solver.start_transaction();
         solver.with_deferred_region_queries(|solver| {
             let owner = solver.new_logical_arm(None);
             let mut arm = region_engine::branch_arm(&base, 2, guard.clone(), owner);
+            if matches!(
+                case,
+                Case::TerminalExcluded | Case::TerminalReachable | Case::TerminalUnknown | Case::TerminalAssertion
+            ) {
+                arm.region_execution.as_mut().unwrap().terminal_exits = true;
+            }
             if matches!(case, Case::OrdinaryPrefix | Case::NestedOnly) {
                 // 本层尚未汇合。只有整条祖先链都能交付普通续行时，才把拒绝交还给上层。
                 arm.region_execution.as_mut().unwrap().verified_prefix = Some(region_merge::prefix_commit::Cut {
@@ -77,7 +91,7 @@ fn deferred_terminal_call_only_closes_a_proven_dead_loop_arm() {
                     // 正文重绑不得改变进入臂时冻结的条件。
                     solver.add(smtlib::Def::DefineConst(symbol, Formula::Bool(false)));
                 }
-                if matches!(case, Case::FailedAssertion) {
+                if matches!(case, Case::FailedAssertion | Case::TerminalAssertion) {
                     // 断言反例可达，只有断言之后的正常续行不可达。
                     solver.defer_assertion(Formula::Bool(false), info());
                 }
@@ -95,9 +109,26 @@ fn deferred_terminal_call_only_closes_a_proven_dead_loop_arm() {
                 )
             });
             let live = region_engine::close_arm(result, tx, &mut arm, &shared, solver, info());
-            if matches!(case, Case::Excluded | Case::FailedAssertion | Case::NestedOnly) {
+            if matches!(case, Case::TerminalReachable | Case::TerminalUnknown) {
+                assert!(live.unwrap());
+                assert!(matches!(
+                    arm.region_execution.unwrap().ordinary_effect,
+                    Some(region_merge::ordinary_effect::Frontier::Terminal)
+                ));
+            } else if matches!(
+                case,
+                Case::Excluded
+                    | Case::FailedAssertion
+                    | Case::NestedOnly
+                    | Case::TerminalExcluded
+                    | Case::TerminalAssertion
+            ) {
                 assert!(!live.unwrap());
-                let expected = if matches!(case, Case::FailedAssertion) { SmtResult::Sat } else { SmtResult::Unsat };
+                let expected = if matches!(case, Case::FailedAssertion | Case::TerminalAssertion) {
+                    SmtResult::Sat
+                } else {
+                    SmtResult::Unsat
+                };
                 assert_eq!(solver.check_deferred_assertions(info()), Some(expected));
             } else {
                 assert_eq!(live.unwrap_err().rejection_reason(), Some(SpeculativeRejectReason::RegionEscaped));

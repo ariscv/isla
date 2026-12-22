@@ -2,6 +2,109 @@ use super::*;
 use std::sync::mpsc;
 
 #[test]
+fn memory_pressure_defers_new_contexts_without_losing_tasks() {
+    use crate::smt::{memory_reclaim::TEST_ESTIMATED_BYTES, test_queries, SolverOptions};
+    let shared = empty_shared_state();
+    let frame = make_frame(vec![Instr::End]);
+    let state = TaskState::new();
+    let watermark = 1024 * 1024;
+    for (budget, bytes, expected) in [(0, watermark, 2), (1, watermark - 1, 2), (1, watermark, 1)] {
+        let mut options = SolverOptions::default();
+        options.memory.budget_mb = budget;
+        test_queries::with_solver_options(options, || {
+            TEST_ESTIMATED_BYTES.set(Some(bytes));
+            let runtime = Arc::new(MultiRuntime::new(
+                2,
+                PathTimeout::unlimited(),
+                true,
+                &shared,
+                Arc::new(()),
+                &|_, _, _, _, _, _| {},
+            ));
+            thread::scope(|scope| {
+                let workers = runtime.workers.as_ref().unwrap();
+                let ids = [TaskId::fresh(), TaskId::fresh(), TaskId::fresh()];
+                for id in ids {
+                    runtime.submit(scope, frame.task_with_checkpoint(id, &state, Checkpoint::new()));
+                }
+                let counts = || {
+                    let permits = runtime.permits.lock().unwrap();
+                    (permits.active, permits.queued_tasks.len(), permits.pending_tasks)
+                };
+                assert_eq!(counts(), (expected, 3 - expected, 3));
+                let finish = |tid, id| {
+                    let Some(WorkerJob::Task(task)) = workers.take(tid, false) else { panic!() };
+                    assert_eq!(task.id, id);
+                    workers.advertise(tid, None);
+                    assert!(runtime.finish_job(scope, true, false).is_none());
+                };
+                finish(0, ids[0]);
+                if expected == 1 {
+                    // 高水位先派发最早等待的任务。回落后恢复其余名额并优先派发新分叉。
+                    assert_eq!(counts(), (1, 1, 2));
+                    TEST_ESTIMATED_BYTES.set(Some(0));
+                    let id = TaskId::fresh();
+                    runtime.submit(scope, frame.task_with_checkpoint(id, &state, Checkpoint::new()));
+                    assert_eq!(counts(), (2, 1, 3));
+                    finish(1, id);
+                    finish(1, ids[2]);
+                    finish(0, ids[1]);
+                } else {
+                    finish(1, ids[1]);
+                    finish(0, ids[2]);
+                }
+                assert_eq!(counts(), (0, 0, 0));
+                workers.close();
+            });
+            TEST_ESTIMATED_BYTES.set(None);
+        });
+    }
+}
+
+#[test]
+fn sustained_memory_pressure_dispatches_waiting_tasks_before_new_children() {
+    use crate::smt::{memory_reclaim::TEST_ESTIMATED_BYTES, test_queries, SolverOptions};
+    let shared = empty_shared_state();
+    let frame = make_frame(vec![Instr::End]);
+    let state = TaskState::new();
+    let mut options = SolverOptions::default();
+    options.memory.budget_mb = 1;
+    test_queries::with_solver_options(options, || {
+        TEST_ESTIMATED_BYTES.set(Some(1024 * 1024));
+        let runtime = Arc::new(MultiRuntime::new(
+            2,
+            PathTimeout::unlimited(),
+            true,
+            &shared,
+            Arc::new(()),
+            &|_, _, _, _, _, _| {},
+        ));
+        thread::scope(|scope| {
+            let workers = runtime.workers.as_ref().unwrap();
+            let [a, b, a1, b1, a2, b2] = std::array::from_fn(|_| TaskId::fresh());
+            let submit = |id| runtime.submit(scope, frame.task_with_checkpoint(id, &state, Checkpoint::new()));
+            submit(a);
+            submit(b);
+            for (expected, child) in
+                [(a, Some(a1)), (b, Some(b1)), (a1, Some(a2)), (b1, Some(b2)), (a2, None), (b2, None)]
+            {
+                let Some(WorkerJob::Task(task)) = workers.take(0, false) else { panic!() };
+                assert_eq!(task.id, expected);
+                if let Some(child) = child {
+                    submit(child);
+                }
+                assert_eq!(runtime.permits.lock().unwrap().active, 1);
+                workers.advertise(0, None);
+                assert!(runtime.finish_job(scope, true, false).is_none());
+            }
+            assert_eq!(runtime.permits.lock().unwrap().pending_tasks, 0);
+            workers.close();
+        });
+        TEST_ESTIMATED_BYTES.set(None);
+    });
+}
+
+#[test]
 fn per_task_spawner_enqueues_child_while_another_root_is_running() {
     use per_task::TestWorkerEvent::{Idle, Woken};
 

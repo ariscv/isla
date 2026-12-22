@@ -477,8 +477,8 @@ impl<'ctx> Prefix<'ctx> {
             }
             None => {
                 let mut session = Session::new(query.seed, interrupt);
-                // 只有并行整式需要额外记录重放数据。
-                if query.incremental.is_none() {
+                // 只有永久层非空才可能并行重放整式。
+                if query.incremental.is_none() && !base.is_empty() {
                     session.replay = Some(Box::default());
                 }
                 Prefix { session, roots: Vec::new(), seed: query.seed, retired: 0, arm: None }
@@ -518,7 +518,10 @@ impl<'ctx> Prefix<'ctx> {
             base.extend(guards);
         }
         let permanent = session.translated.clone();
-        bitwuzla_push(session.solver, 1);
+        // 没有可复用的断言时，retract 会直接释放会话。空作用域会阻碍整式预处理。
+        if !prefix.roots.is_empty() {
+            bitwuzla_push(session.solver, 1);
+        }
         if !session.assert_roots(z3, roots.iter().copied().filter(|term| !base.contains(term))) {
             return None;
         }
@@ -890,6 +893,28 @@ fn optional_bool_proof_stops_before_asserting_translated_root() {
         TEST_AFTER_TRANSLATE.set(Some(Box::new(move || sat::TEST_EXPIRED.set(until).unwrap())));
         assert!(Prefix::prepare(&query, None, [root].into_iter(), &[root], interrupt).is_none());
         assert_eq!(TEST_ASSERTIONS.get().1, 0);
+    }
+}
+
+#[test]
+fn bitwuzla_empty_prefix_needs_no_replay_or_retraction() {
+    use super::{query::tests::parse_assertion, Config, Z3Backend};
+    let ctx = Context::new(Config::new());
+    unsafe {
+        let base = parse_assertion(&ctx, c"(declare-const a Bool) (assert a)");
+        let goal = parse_assertion(&ctx, c"(declare-const b Bool) (assert b)");
+        let query = sat::Lowering::new(&ctx, None, Z3Backend::Bitwuzla, None);
+        // 稳定断言未进入本次整式时，交集仍为空。相反目标不得继承上一轮的约束。
+        let mut cache = None;
+        for target in [goal.clone(), goal.mk_not()] {
+            let interrupt = Interrupt { until: None, cancel: None };
+            let (prefix, permanent) =
+                Prefix::prepare(&query, cache, [base.z3_ast].into_iter(), &[target.z3_ast], interrupt).unwrap();
+            assert!(prefix.session.replay.is_none());
+            assert_eq!(bitwuzla_check_sat(prefix.session.solver), BITWUZLA_SAT);
+            cache = prefix.retract(permanent);
+            assert!(cache.is_none());
+        }
     }
 }
 

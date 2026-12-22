@@ -611,17 +611,24 @@ pub(super) fn subrange<B: BV>(
 }
 
 pub(super) fn supports_update_subrange<B: BV>(args: &[Val<B>], solver: &Solver<B>) -> bool {
-    let [target, Val::I64(_) | Val::I128(_) | Val::Symbolic(_), Val::Symbolic(index), Val::SymBits { .. }] = args
-    else {
+    let [target, Val::I64(_) | Val::I128(_) | Val::Symbolic(_), index, Val::SymBits { .. }] = args else {
         return false;
     };
-    matches!(solver.length(*index), Some(64 | 128))
-        && !solver.is_sail_bitvector(*index)
-        && match target {
-            Val::Bits(_) => true,
-            Val::Symbolic(target) => solver.length(*target).is_some(),
-            _ => false,
+    // 目标与写入值的长度可能来自同一选择。保留两者的实际长度，按原始索引检查边界。
+    match index {
+        Val::I64(_) | Val::I128(_) => return is_dynamic(target),
+        Val::Symbolic(index)
+            if matches!(solver.length(*index), Some(64 | 128)) && !solver.is_sail_bitvector(*index) =>
+        {
+            ()
         }
+        _ => return false,
+    }
+    match target {
+        Val::Bits(_) | Val::SymBits { .. } => true,
+        Val::Symbolic(target) => solver.length(*target).is_some(),
+        _ => false,
+    }
 }
 
 pub(super) fn update_subrange<B: BV>(
