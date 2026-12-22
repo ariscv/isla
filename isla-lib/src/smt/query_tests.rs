@@ -503,6 +503,19 @@ fn native_zero_remainder_batch_visits_only_new_prefix_assertions() {
         let choices = two.mk_or(&d.mk_eq(&bv(8)));
         let remainder = x.mk_bvurem(&d).mk_eq(&bv(0));
         let mut domains = DivisorDomains::default();
+        let comparison = x.mk_bvult(&d);
+        let mut reads = 0;
+        let interrupted = z3_timeout::with_interruptible_timeout(Duration::from_secs(60), || unsafe {
+            rewrite::narrow::lower_in_batch(&ctx, remainder.z3_ast, &mut domains, |first| {
+                assert_eq!(first, 0);
+                [comparison.z3_ast, choices.z3_ast].into_iter().inspect(|_| {
+                    reads += 1;
+                    z3_timeout::expire_soft_deadline_for_test();
+                })
+            })
+        });
+        assert!(interrupted.is_none());
+        assert_eq!(reads, 1, "比较式也必须响应软时限，不能继续读取后续前缀");
         let mut prefix = vec![choices.z3_ast];
         let mut scanned = 0;
         let mut install = |root: &Ast| {
@@ -6823,6 +6836,36 @@ fn 批量断言在构建期间响应停止() {
         assert_eq!(solver.asserts_since_check(), 0);
         assert!(solver.replay_assertions.is_none());
         assert_eq!(solver.check_sat_with(&Not(Box::new(Var(x))), loc), Sat);
+    });
+}
+
+#[test]
+fn 合取前缀扫描在首个字面量软超时后停止() {
+    in_default_process("合取前缀扫描在首个字面量软超时后停止", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let [a, b] = std::array::from_fn(|_| solver.declare_const(Ty::Bool, SourceLoc::unknown()));
+        let first = solver.translate_exp(&Var(a));
+        let root = first.mk_and(&solver.translate_exp(&Var(b)));
+        let mut visited = ahash::AHashSet::new();
+        let mut terms = Vec::new();
+        let result = z3_timeout::with_interruptible_timeout(Duration::from_secs(60), || unsafe {
+            query::visit_flattened_connective(
+                ctx.z3_ctx,
+                [root.z3_ast],
+                decl_kind::AND,
+                &mut visited,
+                z3_timeout::rewrite_stopped,
+                |term| {
+                    terms.push(term);
+                    z3_timeout::expire_soft_deadline_for_test();
+                    Some(())
+                },
+            )
+        });
+        assert_eq!(terms, [first.z3_ast]);
+        assert_eq!(visited.len(), 2);
+        assert_eq!(result, None);
     });
 }
 

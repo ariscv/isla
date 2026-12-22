@@ -145,6 +145,7 @@ impl<B: BV> Solver<'_, B> {
                 guards.map(|guard| guard.z3_ast),
                 decl_kind::AND,
                 &mut ahash::AHashSet::new(),
+                crate::executor::program_control::stopping,
                 |term| {
                     conflict = comparison(term).is_some_and(|(other, expected, truth)| {
                         value == other && if member == expected { positive != truth } else { positive && truth }

@@ -895,18 +895,27 @@ impl SatLoweringModel<'_> {
 /// 在正位置展开同类连接词，保持原顺序并避免重复遍历共享子式。
 pub(super) unsafe fn flatten_connective(ctx: Z3_context, roots: &[Z3_ast], connective: u32) -> Option<Vec<Z3_ast>> {
     let mut terms = Vec::new();
-    visit_flattened_connective(ctx, roots.iter().copied(), connective, &mut ahash::AHashSet::new(), |term| {
-        terms.push(term);
-        Some(())
-    })?;
+    visit_flattened_connective(
+        ctx,
+        roots.iter().copied(),
+        connective,
+        &mut ahash::AHashSet::new(),
+        stopping,
+        |term| {
+            terms.push(term);
+            Some(())
+        },
+    )?;
     Some(terms)
 }
 
+/// 普通展开只响应整场停止，改写前缀还需在展开宽连接词时逐项检查局部时限。
 pub(super) unsafe fn visit_flattened_connective(
     ctx: Z3_context,
     roots: impl IntoIterator<Item = Z3_ast>,
     connective: u32,
     visited: &mut ahash::AHashSet<Z3_ast>,
+    stopping: impl Fn() -> bool,
     mut visit: impl FnMut(Z3_ast) -> Option<()>,
 ) -> Option<()> {
     let mut pending = Vec::new();

@@ -337,18 +337,19 @@ pub(in crate::smt) fn lower_zero_remainders_in_batch<'ctx, I: IntoIterator<Item 
         // 首次遇到零余数测试才读前缀。随后只读上次扫描结束后新增的断言。
         let mut scanned = state.scanned;
         let facts = facts_from(scanned).into_iter().inspect(|_| scanned += 1);
-        let scanned_all = query::visit_flattened_connective(ctx, facts, decl_kind::AND, &mut state.visited, |term| {
-            if let Some((app, kind)) = application(ctx, term).filter(|(_, kind)| matches!(*kind, EQ | OR)) {
-                let bound = domain(ctx, app, kind, false);
-                if stopping() {
-                    return None;
+        let scanned_all =
+            query::visit_flattened_connective(ctx, facts, decl_kind::AND, &mut state.visited, stopping, |term| {
+                if let Some((app, kind)) = application(ctx, term).filter(|(_, kind)| matches!(*kind, EQ | OR)) {
+                    let bound = domain(ctx, app, kind, false);
+                    if stopping() {
+                        return None;
+                    }
+                    if let Some((symbol, bound)) = bound {
+                        state.contradictory = !intersect_domain(&mut state.bounds, symbol, bound)?;
+                    }
                 }
-                if let Some((symbol, bound)) = bound {
-                    state.contradictory = !intersect_domain(&mut state.bounds, symbol, bound)?;
-                }
-            }
-            (!state.contradictory).then_some(())
-        });
+                (!state.contradictory).then_some(())
+            });
         if stopping() {
             // 重试须重读已登记为访问过的合取，其中可能还有尚未处理的分量。
             *state = DivisorDomains::default();
