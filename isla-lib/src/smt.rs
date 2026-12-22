@@ -2621,6 +2621,8 @@ impl PerformanceInfo {
 thread_local! {
     pub(crate) static REPLAY_SOLVERS: Cell<usize> = const { Cell::new(0) };
     pub(crate) static REPLAY_SMT_EVENTS: Cell<usize> = const { Cell::new(0) };
+    static ASSERTION_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
+    static TEST_AFTER_NATIVE_ASSERT: Cell<Option<fn()>> = const { Cell::new(None) };
     static ARM_ENTRY_ASSERT_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
     static ARM_ENTRY_CONST_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
     static ARM_ENTRY_EXP_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
@@ -4109,6 +4111,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn assertion_ast(&self, exp: &Exp<Sym>, buffered: bool) -> Ast<'ctx> {
+        #[cfg(test)]
+        ASSERTION_TRANSLATIONS.set(ASSERTION_TRANSLATIONS.get() + 1);
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::ReplayAssert,
         );
@@ -4151,17 +4155,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn assert_native(&mut self, ast: Ast<'ctx>) {
-        self.assert_native_roots(&[ast.z3_ast]);
-        self.native_assertions.push(ast);
+        let lowered =
+            unsafe { rewrite::narrow::lower_with_prefix(self.ctx, &[ast.z3_ast], self.native_assertion_asts()) };
+        self.install_native(ast, lowered.as_ref().map(|terms| &terms[0]));
     }
 
-    fn assert_native_roots(&self, roots: &[Z3_ast]) {
-        unsafe {
-            let lowered = rewrite::narrow::lower_with_prefix(self.ctx, roots, self.native_assertion_asts());
-            for (index, &original) in roots.iter().enumerate() {
-                let assertion = lowered.as_ref().map_or(original, |terms| terms[index].z3_ast);
-                Z3_solver_assert(self.ctx.z3_ctx, self.z3_solver, assertion);
-            }
+    fn install_native(&mut self, ast: Ast<'ctx>, lowered: Option<&Ast<'ctx>>) {
+        let assertion = lowered.unwrap_or(&ast).z3_ast;
+        unsafe { Z3_solver_assert(self.ctx.z3_ctx, self.z3_solver, assertion) };
+        self.native_assertions.push(ast);
+        #[cfg(test)]
+        if let Some(run) = TEST_AFTER_NATIVE_ASSERT.take() {
+            run();
         }
     }
 
@@ -4172,6 +4177,38 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.add(Def::DefineEnum(id, size));
         }
         EnumId { id }
+    }
+
+    fn record_assertion(&mut self, exp: &Exp<Sym>, entry: Option<&arm_replay::EntryExpression>) {
+        if self.def_attrs.is_guard_abbreviation() {
+            let (symbol, guard) = abbreviation_parts(exp);
+            // 只沿原守卫选 RAM 和汇合值，原生绑定仍为独立常量。
+            let mut metadata = self.decls[&symbol].join.clone();
+            if let Some(entry) = entry {
+                let frozen = entry.self_references.then(|| self.frozen_choice_operand(symbol));
+                metadata.defer_guard_relation(self.ctx, entry.exp.guard(), frozen);
+            } else {
+                metadata.set_guard_relation(self.choice_guard(guard));
+            }
+            self.bind_join_metadata(symbol, metadata);
+        } else if self.def_attrs.is_value_abbreviation() {
+            let (symbol, old) = abbreviation_parts(exp);
+            let Exp::Var(old) = old else { unreachable!("值缩写必须保留原定义符号") };
+            self.bind_join_metadata(symbol, self.decls[old].join.clone());
+        }
+        self.knowledge.constrain();
+        self.asserts_since_check += 1;
+        self.clear_stashed_model();
+        if cfg!(feature = "smtperf") {
+            let vars = exp.variables();
+            for v1 in vars.iter() {
+                for v2 in vars.iter() {
+                    if v1 != v2 {
+                        self.performance_info.add_var_edge(v1, v2)
+                    }
+                }
+            }
+        }
     }
 
     /// 重放时调用方须保证 def 借自 replay 的封存事件。
@@ -4194,35 +4231,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         unsafe { replay.expression(exp, value_abbreviation, &self.floating_point_seen) };
                     (Some(entry), inputs)
                 });
-                if self.def_attrs.is_guard_abbreviation() {
-                    let (symbol, guard) = abbreviation_parts(exp);
-                    // 只沿原守卫选 RAM 和汇合值，原生绑定仍为独立常量。
-                    let mut metadata = self.decls[&symbol].join.clone();
-                    if let Some(entry) = &entry {
-                        let frozen = entry.self_references.then(|| self.frozen_choice_operand(symbol));
-                        metadata.defer_guard_relation(self.ctx, entry.exp.guard(), frozen);
-                    } else {
-                        metadata.set_guard_relation(self.choice_guard(guard));
-                    }
-                    self.bind_join_metadata(symbol, metadata);
-                } else if value_abbreviation {
-                    let (symbol, old) = abbreviation_parts(exp);
-                    let Exp::Var(old) = old else { unreachable!("值缩写必须保留原定义符号") };
-                    self.bind_join_metadata(symbol, self.decls[old].join.clone());
-                }
-                self.knowledge.constrain();
-                self.asserts_since_check += 1;
-                self.clear_stashed_model();
-                if cfg!(feature = "smtperf") {
-                    let vars = exp.variables();
-                    for v1 in vars.iter() {
-                        for v2 in vars.iter() {
-                            if v1 != v2 {
-                                self.performance_info.add_var_edge(v1, v2)
-                            }
-                        }
-                    }
-                }
+                self.record_assertion(exp, entry.as_ref());
                 // 活动保存点只缓冲断言，查询通过 assumptions 看到它们；
                 // Z3 push/pop 只承载臂条件，回滚不会留下臂内约束。
                 if let Some(entry) = entry {
@@ -4591,28 +4600,39 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.add(Def::Assert(exp))
     }
 
-    /// 同层断言共享前缀分析和子图改写。中断时只发布已经入迹的前缀，调用方须丢弃或回滚本次构建。
+    /// 翻译和改写不发布事件。中断时丢弃未提交的后缀，已提交的每条断言与执行迹同步。
     pub fn assert_batch(&mut self, assertions: Vec<Exp<Sym>>) -> Result<(), ExecError> {
         // 事务由最外层提交，错误叶翻译器由调用方消费。两者已有各自的缓冲。
-        let native = self.savepoints.is_empty() && self.replay_assertions.is_none();
-        if native {
-            self.replay_assertions = Some(Vec::with_capacity(assertions.len()));
-        }
-        let result = assertions.into_iter().try_for_each(|exp| {
-            check_interruptible_query()?;
-            self.assert(exp);
-            Ok::<_, ExecError>(())
-        });
-        if native {
-            let batch = self.replay_assertions.take().unwrap();
-            if !batch.is_empty() {
-                self.sync_arm_entry_z3();
-                let roots: Vec<_> = batch.iter().map(|ast| ast.z3_ast).collect();
-                self.assert_native_roots(&roots);
-                self.native_assertions.extend(batch);
+        if !self.savepoints.is_empty() || self.replay_assertions.is_some() {
+            for exp in assertions {
+                check_interruptible_query()?;
+                self.assert(exp);
             }
+            return check_interruptible_query();
         }
-        result?;
+
+        let mut batch = Vec::with_capacity(assertions.len());
+        let mut roots = Vec::with_capacity(assertions.len());
+        for exp in &assertions {
+            check_interruptible_query()?;
+            let ast = self.assertion_ast(exp, false);
+            roots.push(ast.z3_ast);
+            batch.push(ast);
+        }
+        check_interruptible_query()?;
+        if roots.is_empty() {
+            return Ok(());
+        }
+        if !self.sync_arm_entry_z3() {
+            return Err(ExecError::ProgramStopped);
+        }
+        let lowered = unsafe { rewrite::narrow::lower_native_batch(self.ctx, &roots, self.native_assertion_asts()) };
+        for (index, (exp, ast)) in assertions.into_iter().zip(batch).enumerate() {
+            check_interruptible_query()?;
+            self.install_native(ast, lowered.as_ref().map(|terms| &terms[index]));
+            self.record_assertion(&exp, None);
+            self.push_trace_event(Event::Smt(Def::Assert(exp), self.def_attrs, SourceLoc::unknown()), None);
+        }
         check_interruptible_query()
     }
 
@@ -4716,6 +4736,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         );
         let _ = &cost_scope;
         self.add_event_internal(EventInput::Recorded(&event));
+        self.push_trace_event(event, guard);
+    }
+
+    fn push_trace_event(&mut self, event: Event<B>, guard: Option<Exp<Sym>>) {
         if let Some(prefix) = &mut self.finite_prefix {
             let trace = finite_domain::TraceEvents::new(&self.trace);
             prefix.push(self.trace.checkpoints, self.trace.head.len(), &event, &trace, &[], None);

@@ -702,7 +702,7 @@ impl<'ctx> Ast<'ctx> {
         // Z3 5.4 的 expr_safe_replace 不检查取消。逐节点代入可及时停止，量词仍由 Z3 处理绑定。
         unsafe {
             (checks_enabled()
-                || z3_timeout::partition_active()
+                || z3_timeout::effective_local_deadline().is_some()
                 || BOOL_DEADLINE.get().is_some()
                 || z3_timeout::optional_bool_deadline().is_some())
                 && Z3_is_app(z3, self.z3_ast)

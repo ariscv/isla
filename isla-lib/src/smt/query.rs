@@ -1426,7 +1426,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         assertions: &[Z3_ast],
         arm: Option<Z3_ast>,
     ) -> Result<Option<QuerySolver<'ctx>>, SmtError> {
-        if !z3_timeout::continue_probe()? || z3_timeout::soft_deadline_expired() {
+        if !z3_timeout::continue_probe()? {
             return Ok(None);
         }
         let config = SMT_CONFIG.get().unwrap();

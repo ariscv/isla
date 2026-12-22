@@ -6796,6 +6796,14 @@ fn 随机见证恢复空检查点检查入口和返回预算() {
     });
 }
 
+fn native_assertion_count(solver: &Solver<B64>) -> u32 {
+    unsafe {
+        let z3 = solver.ctx.z3_ctx;
+        let assertions = sat::AstVector::retain(z3, Z3_solver_get_assertions(z3, solver.z3_solver));
+        Z3_ast_vector_size(z3, assertions.1)
+    }
+}
+
 #[test]
 fn 批量断言在构建期间响应停止() {
     in_default_process("批量断言在构建期间响应停止", || {
@@ -6804,11 +6812,73 @@ fn 批量断言在构建期间响应停止() {
         let mut solver = Solver::<B64>::new(&ctx);
         let loc = SourceLoc::unknown();
         let x = solver.declare_const(Ty::Bool, loc);
+        let before = ASSERTION_TRANSLATIONS.get();
         stop_after_checks(4, || {
             assert!(matches!(solver.assert_batch(vec![Var(x); 128]), Err(ExecError::ProgramStopped)));
-            assert!(solver.asserts_since_check() < 128);
-            assert_eq!(solver.asserts_since_check(), solver.native_assertions.len());
         });
+        assert_eq!(ASSERTION_TRANSLATIONS.get() - before, 4);
+        assert_eq!(solver.trace.head.len(), 1, "只保留声明");
+        assert_eq!(solver.native_assertions.len(), 0);
+        assert_eq!(native_assertion_count(&solver), 0);
+        assert_eq!(solver.asserts_since_check(), 0);
+        assert!(solver.replay_assertions.is_none());
+        assert_eq!(solver.check_sat_with(&Not(Box::new(Var(x))), loc), Sat);
+    });
+}
+
+#[test]
+fn 批量断言在代入期间软超时丢弃全部缓冲() {
+    in_default_process("批量断言在代入期间软超时丢弃全部缓冲", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let loc = SourceLoc::unknown();
+        let x = solver.declare_bitvector(8, loc);
+        let d = solver.declare_bitvector(8, loc);
+        solver.assert_eq(Var(d), smtlib::bits64(8, 8));
+        let rem = Eq(Box::new(Bvurem(Box::new(Var(x)), Box::new(Var(d)))), Box::new(smtlib::bits64(0, 8)));
+        let before = ASSERTION_TRANSLATIONS.get();
+        let result = with_interruptible_query(std::time::Duration::from_secs(60), || {
+            z3_timeout::TEST_ON_SUBSTITUTION.set(Some(Box::new(|| {
+                z3_timeout::expire_soft_deadline_for_test();
+                assert!(z3_timeout::rewrite_stopped());
+                assert!(!z3_timeout::continue_probe().unwrap(), "试探不能消费已取消的改写结果");
+            })));
+            solver.assert_batch(vec![rem; 4]).map(Some)
+        });
+        assert!(result.unwrap().is_none());
+        assert!(z3_timeout::TEST_ON_SUBSTITUTION.take().is_none());
+        assert_eq!(ASSERTION_TRANSLATIONS.get() - before, 4);
+        assert_eq!(solver.trace.head.len(), 3, "两条声明和已有断言");
+        assert_eq!(solver.native_assertions.len(), 1);
+        assert_eq!(native_assertion_count(&solver), 1);
+        assert_eq!(solver.asserts_since_check(), 1);
+    });
+}
+
+#[test]
+fn 批量断言在原生提交中软超时只保留独立前缀() {
+    in_default_process("批量断言在原生提交中软超时只保留独立前缀", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let loc = SourceLoc::unknown();
+        let x = solver.declare_bitvector(8, loc);
+        let d = solver.declare_bitvector(8, loc);
+        let bv = |n| Box::new(smtlib::bits64(n, 8));
+        let rem = Eq(Box::new(Bvurem(Box::new(Var(x)), Box::new(Var(d)))), bv(0));
+        let result = with_interruptible_query(std::time::Duration::from_secs(60), || {
+            TEST_AFTER_NATIVE_ASSERT.set(Some(z3_timeout::expire_soft_deadline_for_test));
+            solver.assert_batch(vec![rem.clone(), Eq(Box::new(Var(d)), bv(8))]).map(Some)
+        });
+        assert!(result.unwrap().is_none());
+        assert_eq!(solver.trace.head.len(), 3);
+        assert!(matches!(&solver.trace.head[2], Event::Smt(Def::Assert(exp), ..) if exp == &rem));
+        assert_eq!(solver.native_assertions.len(), 1);
+        assert_eq!(native_assertion_count(&solver), 1);
+        assert_eq!(solver.asserts_since_check(), 1);
+        // 未提交的 d = 8 不能把已提交的余数条件改写成低三位为零。
+        solver.assert_eq(Var(d), *bv(2));
+        assert_eq!(solver.check_sat_with(&Eq(Box::new(Var(x)), bv(2)), loc), Sat);
+        assert_eq!(solver.check_sat_with(&Eq(Box::new(Var(x)), bv(3)), loc), Unsat);
     });
 }
 

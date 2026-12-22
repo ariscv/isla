@@ -556,6 +556,16 @@ pub(in crate::smt) unsafe fn lower_with_prefix<'ctx>(
     lower_after_zero_remainders(ctx, roots, rewritten)
 }
 
+/// 可中断提交可能只安装批次的前几条。除数域只能由批次之前已安装的断言提供。
+pub(in crate::smt) unsafe fn lower_native_batch<'ctx>(
+    ctx: &'ctx Context,
+    roots: &[Z3_ast],
+    prefix: impl IntoIterator<Item = Z3_ast>,
+) -> Option<Vec<Ast<'ctx>>> {
+    let rewritten = singleton::lower_zero_remainders_in_batch(ctx, roots, &mut DivisorDomains::default(), |_| prefix);
+    lower_after_zero_remainders(ctx, roots, rewritten)
+}
+
 pub(in crate::smt) unsafe fn lower_in_batch<'ctx, I: IntoIterator<Item = Z3_ast>>(
     ctx: &'ctx Context,
     root: Z3_ast,
@@ -563,7 +573,9 @@ pub(in crate::smt) unsafe fn lower_in_batch<'ctx, I: IntoIterator<Item = Z3_ast>
     prefix_from: impl FnOnce(usize) -> I,
 ) -> Option<Ast<'ctx>> {
     let roots = [root];
-    let rewritten = singleton::lower_zero_remainders_in_batch(ctx, &roots, domains, prefix_from);
+    let rewritten = singleton::lower_zero_remainders_in_batch(ctx, &roots, domains, |scanned| {
+        prefix_from(scanned).into_iter().chain(roots)
+    });
     lower_after_zero_remainders(ctx, &roots, rewritten).map(|mut terms| terms.pop().unwrap())
 }
 
