@@ -4893,9 +4893,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         point: Checkpoint<B>,
         seed: u64,
     ) -> Result<Self, ExecError> {
-        Self::new_for_randomized_witness(ctx, seed)
+        z3_timeout::check_build_budget().map_err(ExecError::Smt)?;
+        let solver = Self::new_for_randomized_witness(ctx, seed)
             .restore_checkpoint(point, ReplayMode::History, true)
-            .map_err(ExecError::Smt)
+            .map_err(ExecError::Smt)?;
+        z3_timeout::check_build_budget().map_err(ExecError::Smt)?;
+        Ok(solver)
     }
 
     /// 场景观测核对定义形状，按执行时的消费次序构造未求解的断言集。

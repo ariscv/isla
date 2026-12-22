@@ -6778,6 +6778,25 @@ fn 随机见证恢复区分软时限和整场停止() {
 }
 
 #[test]
+fn 随机见证恢复空检查点检查入口和返回预算() {
+    in_default_process("随机见证恢复空检查点检查入口和返回预算", || {
+        use crate::executor::program_control::stop_after_checks;
+        let ctx = Context::new(Config::for_model());
+        let restore = || Solver::try_from_randomized_witness_checkpoint(&ctx, Checkpoint::<B64>::new(), 7);
+        let created = REPLAY_SOLVERS.get();
+        assert!(with_interruptible_query(std::time::Duration::ZERO, || restore().map(Some)).unwrap().is_none());
+        assert_eq!(REPLAY_SOLVERS.get(), created);
+        for checks in [0, 1] {
+            stop_after_checks(checks, || {
+                assert!(matches!(restore(), Err(ExecError::Smt(SmtError::ProgramStopped))));
+            });
+            assert_eq!(REPLAY_SOLVERS.get() - created, checks);
+        }
+        assert_eq!(restore().unwrap().asserts_since_check(), 0);
+    });
+}
+
+#[test]
 fn 批量断言在构建期间响应停止() {
     in_default_process("批量断言在构建期间响应停止", || {
         use crate::executor::program_control::stop_after_checks;
