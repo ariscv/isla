@@ -5971,4 +5971,5 @@ fn schedule_boosts_rare_entry_mode_and_priv_outcome_context_buckets() {
     let mut mixed_state = Schedule::new(vec![vec![e_hot, e_rare]], mixed_feedback, true, Instant::now());
     mixed_state.classes = vec![c_hot];
     assert_eq!(mixed_state.select_parent_entry(0, &[0], MutationOperator::Smt, None, false, false), Some(1));
+    assert_eq!(mixed_state.select_path_jump_entry(0, false, false), Some(1));
 }

@@ -404,9 +404,14 @@ impl<'a> CampaignOutput<'a> {
         for sample in corpus {
             let identity = directory.entry_identity(sample.sample_id);
             let index = classes.binary_search(identity).unwrap();
+            let is_journaled_admission = source_dir.is_some() && origins.contains_key(&sample.sample_id);
             let mut extracted_feat = None;
             if feedback.model.is_some() {
-                let feat = feedback::extract(sample, identity, isa.expect("模型覆盖需要指令集实现"));
+                let mut feat = feedback::extract(sample, identity, isa.expect("模型覆盖需要指令集实现"));
+                if is_journaled_admission {
+                    // 已接纳样本的完整上下文（含 entry_mode）由日志回放阶段统一恢复并计次，避免重复统计。
+                    feat.context = Default::default();
+                }
                 if let Some(model) = feedback.model.as_mut() {
                     use feedback::FeedbackSource;
                     model.record(&feat);
@@ -524,13 +529,8 @@ impl<'a> CampaignOutput<'a> {
                 }
                 history_max = report::recorded_max_sample_id(source, &source.join("difftest"));
             }
-            let mut chain_entries: BTreeMap<_, _> = state
-                .entries
-                .iter_mut()
-                .flatten()
-                .filter(|entry| entry.sample.shadow.as_ref().is_some_and(|s| s.chain_is_certified()))
-                .map(|entry| (entry.sample.sample_id, entry))
-                .collect();
+            let mut journal_entries: BTreeMap<_, _> =
+                state.entries.iter_mut().flatten().map(|entry| (entry.sample.sample_id, entry)).collect();
             let mut table = PointTable::load(source);
             for mut record in read_lines::<FeedbackRecord>(&source.join(JOURNAL)) {
                 if record.is_checkpoint() {
@@ -540,8 +540,17 @@ impl<'a> CampaignOutput<'a> {
                 let points = table.decode(&mut record);
                 journal_max = journal_max.max(record.sample_id);
                 if let Some((id, gain)) = record.chain_gain {
-                    if let Some(entry) = chain_entries.get_mut(&id) {
-                        entry.chain_credit = entry.chain_credit.saturating_add(gain);
+                    if let Some(entry) = journal_entries.get_mut(&id) {
+                        if entry.sample.shadow.as_ref().is_some_and(|s| s.chain_is_certified()) {
+                            entry.chain_credit = entry.chain_credit.saturating_add(gain);
+                        }
+                    }
+                }
+                if let (Some(id), Some(model)) = (record.sample_id, record.model.as_ref()) {
+                    if !model.context.is_empty() {
+                        if let Some(entry) = journal_entries.get_mut(&id) {
+                            entry.context = model.context.clone();
+                        }
                     }
                 }
                 let saved_path = record
@@ -996,7 +1005,8 @@ impl<'a> CampaignOutput<'a> {
                 || was_new_dynamic_class
                 || (effective && !state.feedback.mode.is_vector() && state.prior_tracker.is_enabled())
                 || (new_coverage != 0 && state.feedback.mode.is_vector())
-                || (new_coverage != 0 && state.feedback.model.is_some());
+                || (new_coverage != 0 && state.feedback.model.is_some())
+                || model.as_ref().is_some_and(|m| !m.context.is_empty());
             if global_score_changed {
                 state.update_scores(classes);
             } else {

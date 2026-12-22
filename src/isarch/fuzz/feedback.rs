@@ -468,19 +468,29 @@ impl FeedbackSource for ModelCoverage {
     }
 
     fn snapshot(&self) -> Value {
-        let entry_mode_counts: serde_json::Map<String, Value> =
-            self.entry_mode_counts.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-        let priv_outcome_counts: serde_json::Map<String, Value> =
-            self.priv_outcome_counts.iter().map(|((p, o), v)| (format!("{p}|{o}"), json!(v))).collect();
-        json!({
+        let mut obj = json!({
             "rounds": self.round,
-            "class_value_buckets":self.classes.values().map(|state| state.buckets.len()).sum::<usize>(),
-            "context_buckets": self.path_context_counts.len(),
-            "entry_mode_counts": entry_mode_counts,
-            "priv_outcome_counts": priv_outcome_counts,
-            "classes":self.classes.iter().map(|(key,state)|json!({"identity":key,"buckets":state.buckets,
-                "potential":state.potential,"last_new_round":state.last_new_round})).collect::<Vec<_>>(),
-        })
+            "class_value_buckets": self.classes.values().map(|state| state.buckets.len()).sum::<usize>(),
+            "classes": self.classes.iter().map(|(key, state)| json!({
+                "identity": key,
+                "buckets": state.buckets,
+                "potential": state.potential,
+                "last_new_round": state.last_new_round
+            })).collect::<Vec<_>>(),
+        });
+        if !self.path_context_counts.is_empty() {
+            let entry_mode_counts: serde_json::Map<String, Value> =
+                self.entry_mode_counts.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+            let priv_outcome_counts: Vec<Value> = self
+                .priv_outcome_counts
+                .iter()
+                .map(|((p, o), v)| json!({"privilege": p, "outcome": o, "count": v}))
+                .collect();
+            obj["context_buckets"] = json!(self.path_context_counts.len());
+            obj["entry_mode_counts"] = Value::Object(entry_mode_counts);
+            obj["priv_outcome_counts"] = Value::Array(priv_outcome_counts);
+        }
+        obj
     }
 }
 
@@ -868,6 +878,17 @@ impl FcovIsaTracker {
         u128::from_le_bytes(bytes)
     }
 
+    fn hash_opt(h: &mut Sha256, opt: Option<&str>) {
+        match opt {
+            None => h.input([0u8]),
+            Some(s) => {
+                h.input([1u8]);
+                h.input((s.len() as u64).to_le_bytes());
+                h.input(s.as_bytes());
+            }
+        }
+    }
+
     fn extract_signature_and_obligations(feature: &Feature) -> (u128, Vec<(u128, usize)>) {
         let cid = feature.identity.clause_id.as_bytes();
         let sig_bytes = feature.identity.path_signature.to_le_bytes();
@@ -885,14 +906,9 @@ impl FcovIsaTracker {
             full_h.input(b.as_bytes());
         }
         if !feature.context.is_empty() {
-            for field in [
-                feature.context.entry_mode.as_deref().unwrap_or(""),
-                feature.context.privilege.as_deref().unwrap_or(""),
-                feature.context.outcome.as_deref().unwrap_or(""),
-            ] {
-                full_h.input((field.len() as u64).to_le_bytes());
-                full_h.input(field.as_bytes());
-            }
+            Self::hash_opt(&mut full_h, feature.context.entry_mode.as_deref());
+            Self::hash_opt(&mut full_h, feature.context.privilege.as_deref());
+            Self::hash_opt(&mut full_h, feature.context.outcome.as_deref());
         }
         let digest = full_h.result();
         let mut raw = [0u8; 16];
@@ -903,10 +919,18 @@ impl FcovIsaTracker {
         // Guard-vector obligation on path
         obls.push((Self::hash128(&[b"guard", cid, &sig_bytes, gv]), UarchSubspace::RenameDispatchRob as usize));
         if !feature.context.is_empty() {
-            let em = feature.context.entry_mode.as_deref().unwrap_or("").as_bytes();
-            let pv = feature.context.privilege.as_deref().unwrap_or("").as_bytes();
-            let oc = feature.context.outcome.as_deref().unwrap_or("").as_bytes();
-            obls.push((Self::hash128(&[b"ctx", cid, &sig_bytes, em, pv, oc]), UarchSubspace::DecodeCtrlCsr as usize));
+            let mut ctx_h = Sha256::new();
+            ctx_h.input(b"ctx");
+            ctx_h.input((cid.len() as u64).to_le_bytes());
+            ctx_h.input(cid);
+            ctx_h.input(sig_bytes);
+            Self::hash_opt(&mut ctx_h, feature.context.entry_mode.as_deref());
+            Self::hash_opt(&mut ctx_h, feature.context.privilege.as_deref());
+            Self::hash_opt(&mut ctx_h, feature.context.outcome.as_deref());
+            let ctx_digest = ctx_h.result();
+            let mut ctx_raw = [0u8; 16];
+            ctx_raw.copy_from_slice(&ctx_digest[..16]);
+            obls.push((u128::from_le_bytes(ctx_raw), UarchSubspace::DecodeCtrlCsr as usize));
         }
 
         let mut per_cat: [Vec<&str>; CORE_SUBSPACE_COUNT] = Default::default();

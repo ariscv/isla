@@ -1080,23 +1080,27 @@ impl Schedule {
         let Some(model) = self.feedback.model.as_ref() else {
             return 1.0;
         };
-        let Some(class) = self.classes.get(parent) else {
+        let entry_ctx = &self.entries[parent][entry].context;
+        if entry_ctx.is_empty() {
             return 1.0;
-        };
-        model.context_rarity_boost(class.path_key(), &self.entries[parent][entry].context)
+        }
+        let class = self.classes.get(parent).expect("调度父类索引必须存在于类表中");
+        model.context_rarity_boost(class.path_key(), entry_ctx)
     }
 
     fn select_path_jump_entry(&self, parent: usize, feedback_none: bool, dag_available: bool) -> Option<usize> {
-        let candidates = (0..self.entries[parent].len()).filter(|&entry| {
-            let key = (parent, entry, parent, MutationOperator::Smt);
-            self.entries[parent][entry].smt_parent_eligible
-                && (dag_available
-                    || self.shadow_eligible(parent, entry, self.shadow_enabled)
-                    || !self.exhausted.contains(&key) && !self.generating.contains(&key))
-        });
+        let candidates: Vec<usize> = (0..self.entries[parent].len())
+            .filter(|&entry| {
+                let key = (parent, entry, parent, MutationOperator::Smt);
+                self.entries[parent][entry].smt_parent_eligible
+                    && (dag_available
+                        || self.shadow_eligible(parent, entry, self.shadow_enabled)
+                        || !self.exhausted.contains(&key) && !self.generating.contains(&key))
+            })
+            .collect();
         if self.feedback.mode.is_vector() {
             let w = self.feedback.dim_weights();
-            candidates.min_by(|&a, &b| {
+            candidates.into_iter().min_by(|&a, &b| {
                 let cost = |idx: usize| {
                     let item = &self.entries[parent][idx];
                     if feedback_none && !self.dag_guided_sched {
@@ -1111,8 +1115,8 @@ impl Schedule {
                 };
                 cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
             })
-        } else {
-            candidates.min_by(|&a, &b| {
+        } else if candidates.iter().any(|&idx| self.entry_context_rarity_boost(parent, idx) != 1.0) {
+            candidates.into_iter().min_by(|&a, &b| {
                 let cost = |idx: usize| {
                     let item = &self.entries[parent][idx];
                     if feedback_none && !self.dag_guided_sched {
@@ -1125,6 +1129,17 @@ impl Schedule {
                     }
                 };
                 cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
+            })
+        } else {
+            candidates.into_iter().min_by_key(|&entry| {
+                let item = &self.entries[parent][entry];
+                if feedback_none && !self.dag_guided_sched {
+                    item.selections
+                } else {
+                    let credit = item.children_novel_buckets + item.children_new_disagreements;
+                    let penalty = if self.dag_guided_sched { item.stale_near_streak.min(4) } else { 0 };
+                    item.selections.saturating_add(penalty).saturating_mul(8) / (8 + credit.min(8))
+                }
             })
         }
     }
@@ -1337,20 +1352,22 @@ impl Schedule {
         feedback_none: bool,
     ) -> Option<usize> {
         let require_smt_eligible = op.requires_smt_parent();
-        let candidates = (0..self.entries[parent].len()).filter(|&entry| {
-            let item = &self.entries[parent][entry];
-            if require_smt_eligible && !item.smt_parent_eligible {
-                return false;
-            }
-            (require_smt_eligible && self.shadow_eligible(parent, entry, shadow_enabled))
-                || targets.iter().any(|&target| {
-                    self.eligible(parent, entry, target, op, quota)
-                        && !self.generating.contains(&(parent, entry, target, op))
-                })
-        });
+        let candidates: Vec<usize> = (0..self.entries[parent].len())
+            .filter(|&entry| {
+                let item = &self.entries[parent][entry];
+                if require_smt_eligible && !item.smt_parent_eligible {
+                    return false;
+                }
+                (require_smt_eligible && self.shadow_eligible(parent, entry, shadow_enabled))
+                    || targets.iter().any(|&target| {
+                        self.eligible(parent, entry, target, op, quota)
+                            && !self.generating.contains(&(parent, entry, target, op))
+                    })
+            })
+            .collect();
         if self.feedback.mode.is_vector() {
             let w = self.feedback.dim_weights();
-            candidates.min_by(|&a, &b| {
+            candidates.into_iter().min_by(|&a, &b| {
                 let cost = |idx: usize| {
                     let item = &self.entries[parent][idx];
                     if feedback_none {
@@ -1364,8 +1381,8 @@ impl Schedule {
                 };
                 cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
             })
-        } else {
-            candidates.min_by(|&a, &b| {
+        } else if candidates.iter().any(|&idx| self.entry_context_rarity_boost(parent, idx) != 1.0) {
+            candidates.into_iter().min_by(|&a, &b| {
                 let cost = |idx: usize| {
                     let item = &self.entries[parent][idx];
                     if feedback_none {
@@ -1377,6 +1394,16 @@ impl Schedule {
                     }
                 };
                 cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
+            })
+        } else {
+            candidates.into_iter().min_by_key(|&entry| {
+                let item = &self.entries[parent][entry];
+                if feedback_none {
+                    item.selections
+                } else {
+                    let credit = item.children_novel_buckets + item.children_new_disagreements;
+                    item.selections.saturating_mul(8) / (8 + credit.min(8))
+                }
             })
         }
     }

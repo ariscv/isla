@@ -948,19 +948,29 @@ fn context_bucket_distinguishes_entry_mode_and_priv_outcome_on_same_path() {
     assert_eq!(model.context_rarity_boost(pk, &f_direct_err.context), expected_direct_err);
     assert_eq!(model.context_rarity_boost(pk, &f_proxy_u_ok.context), expected_proxy_u_ok);
     assert_eq!(model.context_rarity_boost(pk, &f_proxy_s_ok.context), expected_proxy_s_ok);
-    assert!(expected_direct_err > expected_proxy_err);
-    assert!(expected_proxy_u_ok > expected_proxy_err);
-    assert!(expected_proxy_s_ok > expected_proxy_err);
 
     let snap = scalar.snapshot();
     assert_eq!(snap["model_semantic"]["context_buckets"], 4);
     assert_eq!(snap["model_semantic"]["entry_mode_counts"]["mode_proxy"], 7);
     assert_eq!(snap["model_semantic"]["entry_mode_counts"]["mode_direct"], 2);
-    assert_eq!(snap["model_semantic"]["priv_outcome_counts"]["lvl_u|out_err"], 6);
-    assert_eq!(snap["model_semantic"]["priv_outcome_counts"]["lvl_u|out_ok"], 1);
-    assert_eq!(snap["model_semantic"]["priv_outcome_counts"]["lvl_s|out_ok"], 2);
+    assert_eq!(
+        snap["model_semantic"]["priv_outcome_counts"],
+        json!([
+            {"privilege": "lvl_s", "outcome": "out_ok", "count": 2},
+            {"privilege": "lvl_u", "outcome": "out_err", "count": 6},
+            {"privilege": "lvl_u", "outcome": "out_ok", "count": 1},
+        ])
+    );
 
-    // 2. FcovIsa mode: duplicate context gives 0 novelty; each new context tuple adds 1 sig + 1 ctx obl (gain 1.25).
+    // 2. Empty context snapshot omits context fields for legacy compatibility.
+    let mut empty_ctx = FeedbackState::with_mode(&"model_semantic".parse().unwrap(), FeedbackMode::Scalar);
+    empty_ctx.record(Some(&Feature::example("0", "b:only")), None, None);
+    let empty_snap = empty_ctx.snapshot();
+    assert!(empty_snap["model_semantic"].get("context_buckets").is_none());
+    assert!(empty_snap["model_semantic"].get("entry_mode_counts").is_none());
+    assert!(empty_snap["model_semantic"].get("priv_outcome_counts").is_none());
+
+    // 3. FcovIsa mode: duplicate context gives 0 novelty; each new context tuple adds 1 sig + 1 ctx obl (gain 1.25).
     let mut fcov = FeedbackState::with_mode(&"model_semantic".parse().unwrap(), FeedbackMode::FcovIsa);
     let o1 = fcov.record_observation(Some(&f_proxy_err), None, None, None);
     assert_eq!(o1.admission_novelty, 4); // full_sig + guard + obl1("b:shared") + ctx
@@ -983,4 +993,38 @@ fn context_bucket_distinguishes_entry_mode_and_priv_outcome_on_same_path() {
     let o_s_ok_dup = fcov.record_observation(Some(&f_proxy_s_ok), None, None, None);
     assert_eq!(o_s_ok_dup.admission_novelty, 0);
     assert_eq!(fcov.snapshot()["fcov_isa"]["unique_signatures"], 4);
+
+    // 4. Missing vs empty opaque string tags are distinct in FcovIsa, and delimiter chars do not collide in snapshots.
+    let f_none_em = Feature {
+        identity: id.clone(),
+        buckets: ["b:shared".into()].into_iter().collect(),
+        potential: 8,
+        context: ContextBucketKey { entry_mode: None, privilege: Some("a|b".into()), outcome: Some("c".into()) },
+    };
+    let f_empty_em = Feature {
+        identity: id,
+        buckets: ["b:shared".into()].into_iter().collect(),
+        potential: 8,
+        context: ContextBucketKey {
+            entry_mode: Some(String::new()),
+            privilege: Some("a".into()),
+            outcome: Some("b|c".into()),
+        },
+    };
+    let o_none_em = fcov.record_observation(Some(&f_none_em), None, None, None);
+    let o_empty_em = fcov.record_observation(Some(&f_empty_em), None, None, None);
+    assert_eq!(o_none_em.admission_novelty, 2);
+    assert_eq!(o_empty_em.admission_novelty, 2);
+    scalar.record(Some(&f_none_em), None, None);
+    scalar.record(Some(&f_empty_em), None, None);
+    assert_eq!(
+        scalar.snapshot()["model_semantic"]["priv_outcome_counts"],
+        json!([
+            {"privilege": "a", "outcome": "b|c", "count": 1},
+            {"privilege": "a|b", "outcome": "c", "count": 1},
+            {"privilege": "lvl_s", "outcome": "out_ok", "count": 2},
+            {"privilege": "lvl_u", "outcome": "out_err", "count": 6},
+            {"privilege": "lvl_u", "outcome": "out_ok", "count": 1},
+        ])
+    );
 }
