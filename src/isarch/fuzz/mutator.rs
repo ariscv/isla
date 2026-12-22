@@ -182,7 +182,7 @@ impl<'a, 'ctx, 'ir, B: BV> HotMutators<'a, 'ctx, 'ir, B> {
         mutator.invalid.set(true);
         mutator.replay.as_ref().map_err(Clone::clone)?;
         let result = f(&mut solver);
-        if !matches!(result, Err(_) | Ok(None | Some(CertifyOutcome::Unknown(UnknownReason::SoftTimeout)))) {
+        if !matches!(result, Err(_) | Ok(None | Some(CertifyOutcome::Unknown(_)))) {
             mutator.invalid.set(false);
         }
         result
@@ -242,7 +242,7 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
     ) -> Result<Result<T, MutationMiss<E>>, ExecError> {
         assert!(!self.invalid.replace(true), "不得使用中断后的变异求解器");
         let result = run();
-        if !matches!(result, Err(_) | Ok(Err(MutationMiss::Unknown(UnknownReason::SoftTimeout)))) {
+        if !matches!(result, Err(_) | Ok(Err(MutationMiss::Unknown(_)))) {
             self.invalid.set(false);
         }
         result
@@ -429,6 +429,37 @@ fn idle_mutation_does_not_defer_unproven_preference() {
     let _: Attempt<bool, ()> = solve_mutation(Duration::from_secs(60), || {
         solver.with_deferred_region_queries(|solver| solver.check_sat_for_witness(Some(Exp::Var(flag))).map(Ok))
     });
+}
+
+#[cfg(test)]
+#[test]
+fn 热槽在路径认证和变异未决后重建并继续复用() {
+    let ([path], [fact]) = super::tests::two_bit_input_path();
+    let shared = SharedState::empty(isla_lib::ir::Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let ctx = Context::new(isla_lib::smt::Config::for_model());
+    let key = ("", 123);
+    let histories = [(key, MutationHistory::default())].into();
+    let schemas = [(key, SchemaSlot::new())].into();
+    let mut cache = HotMutators::new(&histories, &schemas);
+    for (outcome, opens) in [
+        (CertifyOutcome::Unknown(UnknownReason::MissingInput), 1),
+        (CertifyOutcome::Accepted(()), 2),
+        (CertifyOutcome::Accepted(()), 2),
+    ] {
+        cache.with_path_solver(&path, Some(&fact), &ctx, &shared, &target, |_| Ok(Some(outcome))).unwrap();
+        assert_eq!(cache.opens, opens);
+    }
+    for (outcome, opens) in
+        [(Err(MutationMiss::<()>::Unknown(UnknownReason::StateConflict)), 2), (Ok(()), 3), (Ok(()), 3)]
+    {
+        let slot = cache.get_or_insert_with(key, |history, schema| {
+            SolverMutator::new(&path, Some(&fact), &ctx, history, schema, &shared, &target)
+        });
+        let expected = outcome.is_ok();
+        assert_eq!(slot.query(|| Ok(outcome)).unwrap().is_ok(), expected);
+        assert_eq!(cache.opens, opens);
+    }
 }
 
 #[cfg(test)]

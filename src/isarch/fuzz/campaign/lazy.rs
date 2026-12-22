@@ -67,6 +67,7 @@ pub(super) fn lazy_prestate<'ctx, B: BV>(
                 solver.rollback_transaction(tx);
                 result
             },
+            |outcome| !matches!(outcome, Err(MutationMiss::Unknown(_))),
         )
     })
 }

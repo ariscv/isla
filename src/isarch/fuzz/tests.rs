@@ -331,8 +331,7 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
     check_duplicate_paths(&sample, paths, facts, &shared);
 }
 
-#[test]
-fn 快档与认证档跨批次绑定确定的后态并在批末释放求解器() {
+pub(super) fn two_bit_input_path() -> ([ResidentPath<B64>; 1], [FastFacts; 1]) {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&context);
@@ -360,8 +359,12 @@ fn 快档与认证档跨批次绑定确定的后态并在批末释放求解器()
         records: Vec::new().into(),
         pure_definitions: vec![],
     }];
-    drop(solver);
-    drop(context);
+    (paths, facts)
+}
+
+#[test]
+fn 快档与认证档跨批次绑定确定的后态并在批末释放求解器() {
+    let (paths, facts) = two_bit_input_path();
     let shared = SharedState::empty(Symtab::new());
     let mut sample = example_sample();
     sample.pre_memory.clear();

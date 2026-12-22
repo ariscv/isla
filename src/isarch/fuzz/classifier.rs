@@ -1016,6 +1016,7 @@ pub(super) fn classify_step<B: BV>(
                     assert_eq!(solver.transaction_depth(), 0, "竞争认证遗留了未关闭的事务");
                     Ok(outcome)
                 },
+                |outcome| !matches!(outcome, Unknown(_)),
             ),
         }?;
         match outcome {
@@ -2080,6 +2081,41 @@ fn multi_worker_certify_corpus_soft_stop_does_not_reject_chained() {
     assert_eq!(err, "初始 corpus 认证因 time-limit 停止，未发布正式文件");
     assert!(rejected.is_empty(), "软停止中止认证不得把链式序列样本写入 rejected 映射：{rejected:?}");
     assert_eq!(corpus.len(), 4);
+}
+
+#[cfg(test)]
+#[test]
+fn 竞争认证缺失输入后重建并继续复用() {
+    let (paths, facts) = super::tests::two_bit_input_path();
+    let shared = SharedState::empty(isla_lib::ir::Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let clauses = live_clauses(&paths, &shared, &target);
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let ctx = Context::new(Config::for_model());
+    let mut cache = SolverCache::for_scan();
+    let mut input = super::tests::example_sample();
+    input.pre_memory.clear();
+    TEST_SCAN.set((0, 0, 0));
+    let mut classify = |input: &Sample| {
+        classify_step(
+            input,
+            Classification::Certified,
+            view,
+            Solvers::Cached(&ctx, &mut cache),
+            &shared,
+            &target,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    assert!(matches!(classify(&input), CertifyOutcome::Unknown(UnknownReason::MissingInput)));
+    assert_eq!(TEST_SCAN.get(), (0, 1, 1));
+    for bits in ["01", "10"] {
+        input.pre_registers.insert("x".into(), json!({"bits": bits}));
+        assert!(matches!(classify(&input), CertifyOutcome::Accepted(_)));
+        assert_eq!(TEST_SCAN.get(), (1, 1, 2));
+    }
 }
 
 #[cfg(test)]

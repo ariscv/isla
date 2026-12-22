@@ -32,6 +32,7 @@ impl<T> SolverCache<T> {
         key: PathKey<'_>,
         build: impl FnOnce() -> Result<T, ExecError>,
         visit: impl FnOnce(&mut T) -> Result<R, ExecError>,
+        can_reuse: impl FnOnce(&R) -> bool,
     ) -> Result<R, ExecError> {
         // 先取出，只有正常完成才放回。构造失败、中断、未决和异常展开都不会留下半成品。
         let mut entry = if let Some(i) = self.entries.iter().position(|e| (e.key.0.as_str(), e.key.1) == key) {
@@ -42,6 +43,9 @@ impl<T> SolverCache<T> {
             Entry { key: (key.0.to_owned(), key.1), restore_time: start.elapsed(), value }
         };
         let result = visit(&mut entry.value)?;
+        if !can_reuse(&result) {
+            return Ok(result);
+        }
         if self.entries.len() == self.capacity {
             if self.scan {
                 let (index, shortest) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.restore_time).unwrap();
@@ -101,12 +105,12 @@ mod tests {
                 assert_eq!(s.check_sat_with(&Exp::Not(Box::new(Exp::Var(hard))), loc), SmtResult::Unsat);
                 Ok(value)
             };
-            let actual = cache.with(key, build, visit).unwrap();
+            let actual = cache.with(key, build, visit, |_| true).unwrap();
             assert_eq!(actual, Exp::Bool(bit));
             assert_eq!(actual, visit(&mut Solver::from_checkpoint(&ctx, point.clone())).unwrap());
         }
         assert_eq!(opens.get(), 1);
-        cache.with(("B", 7), build, |_| Ok(())).unwrap();
+        cache.with(("B", 7), build, |_| Ok(()), |_| true).unwrap();
         assert_eq!(opens.get(), 2);
         for (i, error) in [
             ExecError::ProgramStopped,
@@ -116,20 +120,30 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let result: Result<(), _> = cache.with(key, build, |s| {
-                s.assert(Exp::Bool(false));
-                Err(error.clone())
-            });
+            let result: Result<(), _> = cache.with(
+                key,
+                build,
+                |s| {
+                    s.assert(Exp::Bool(false));
+                    Err(error.clone())
+                },
+                |_| true,
+            );
             assert_eq!(result.unwrap_err().to_string(), error.to_string());
             cache
-                .with(key, build, |s| {
-                    assert_eq!(s.check_sat(loc), SmtResult::Sat);
-                    Ok(())
-                })
+                .with(
+                    key,
+                    build,
+                    |s| {
+                        assert_eq!(s.check_sat(loc), SmtResult::Sat);
+                        Ok(())
+                    },
+                    |_| true,
+                )
                 .unwrap();
             assert_eq!(opens.get(), 3 + i);
         }
-        cache.with(("C", 7), build, |_| Ok(())).unwrap();
+        cache.with(("C", 7), build, |_| Ok(()), |_| true).unwrap();
         assert_eq!(cache.entries.len(), 2);
     }
 
@@ -137,21 +151,21 @@ mod tests {
     fn 全池扫描保留恢复最慢的路径且异常展开后重建() {
         let mut cache = SolverCache::for_scan();
         for i in 0..cache.capacity as u64 {
-            cache.with(("类", i), || Ok(i), |_| Ok(())).unwrap();
+            cache.with(("类", i), || Ok(i), |_| Ok(()), |_| true).unwrap();
         }
         // 使用固定成本，避免依赖测试机器的计时精度。
         for entry in &mut cache.entries {
             entry.restore_time = Duration::MAX;
         }
-        cache.with(("类", 100), || Ok(100), |_| Ok(())).unwrap();
+        cache.with(("类", 100), || Ok(100), |_| Ok(()), |_| true).unwrap();
         assert_eq!(cache.entries.len(), cache.capacity);
         let key = ("类", 0);
-        let hit = cache.with(key, || panic!("慢路径不应被逐出"), |v| Ok(*v)).unwrap();
+        let hit = cache.with(key, || panic!("慢路径不应被逐出"), |v| Ok(*v), |_| true).unwrap();
         assert_eq!(hit, 0);
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _: Result<(), _> = cache.with(key, || unreachable!(), |_| panic!("中断查询"));
+            let _: Result<(), _> = cache.with(key, || unreachable!(), |_| panic!("中断查询"), |_| true);
         }));
         assert!(unwind.is_err());
-        assert_eq!(cache.with(key, || Ok(42), |v| Ok(*v)).unwrap(), 42);
+        assert_eq!(cache.with(key, || Ok(42), |v| Ok(*v), |_| true).unwrap(), 42);
     }
 }
