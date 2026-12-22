@@ -30,6 +30,7 @@ pub use sample::{Harness, PagingExtension, PagingIsa, Pmp, Region, RiscvReplayCo
 pub enum EntryMode {
     Mprv,
     S,
+    Mret,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

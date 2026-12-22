@@ -1044,3 +1044,47 @@ fn multichain_rv64_c_addiw_clobbers_rd_and_is_not_branch() {
         "RV64 C.ADDIW 不是跳转指令，不应禁用 MPRV 代理"
     );
 }
+
+#[test]
+fn entry_mode_mret_disables_mprv_proxy_and_parses_runners() {
+    use crate::isarch::isa::{riscv::EntryMode, Privilege};
+
+    let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
+
+    // U 态标量访存样本：Mprv 下代理为 Machine，Mret 下保持 User。
+    let u_case = platform.isa().generate_case(&sample()).unwrap();
+    assert_eq!(runners::riscv::payload_privilege(&u_case, EntryMode::Mprv), Privilege::Machine);
+    assert_eq!(runners::riscv::payload_privilege(&u_case, EntryMode::Mret), Privilege::User);
+
+    // S 态标量访存样本：Mprv 下代理为 Machine，Mret 下保持 Supervisor。
+    let mut s_sample = sample();
+    s_sample.pre_registers.insert("cur_privilege".into(), json!({"enum": "Supervisor"}));
+    s_sample.post_registers.insert("cur_privilege".into(), json!({"enum": "Supervisor"}));
+    let s_case = platform.isa().generate_case(&s_sample).unwrap();
+    assert_eq!(runners::riscv::payload_privilege(&s_case, EntryMode::Mprv), Privilege::Machine);
+    assert_eq!(runners::riscv::payload_privilege(&s_case, EntryMode::Mret), Privilege::Supervisor);
+
+    // XiangShan 解析 entry_mode = "mret"（配置与 CLI 覆盖）及拒绝非法值。
+    let mut xs_mret = config();
+    xs_mret.runner_config.insert("entry_mode".into(), "mret".into());
+    assert!(runners::xiangshan::XiangShanRunner::new(Arc::new(xs_mret), &CliOverrides::default()).is_ok());
+    let cli_mret = CliOverrides { runner_entry_mode: Some("mret".into()), ..Default::default() };
+    assert!(runners::xiangshan::XiangShanRunner::new(Arc::new(config()), &cli_mret).is_ok());
+    let cli_bad = CliOverrides { runner_entry_mode: Some("bad".into()), ..Default::default() };
+    assert_eq!(
+        runners::xiangshan::XiangShanRunner::new(Arc::new(config()), &cli_bad).err().as_deref(),
+        Some("香山 [platform.runner_config].entry_mode 必须为 mprv、s 或 mret")
+    );
+
+    // Chipyard 解析 entry_mode = "mret"（配置与 CLI 覆盖）及拒绝非法值。
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let load_cy = || PlatformConfig::load(&root.join("configs/riscv64_rocket.toml"), None).unwrap().unwrap();
+    let mut cy_mret = load_cy();
+    cy_mret.runner_config.insert("entry_mode".into(), "mret".into());
+    assert!(runners::chipyard::ChipyardRunner::from_config(Arc::new(cy_mret), &CliOverrides::default()).is_ok());
+    assert!(runners::chipyard::ChipyardRunner::from_config(Arc::new(load_cy()), &cli_mret).is_ok());
+    assert_eq!(
+        runners::chipyard::ChipyardRunner::from_config(Arc::new(load_cy()), &cli_bad).err().as_deref(),
+        Some("Chipyard 入口必须为 mprv、s 或 mret")
+    );
+}

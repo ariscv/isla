@@ -593,7 +593,7 @@ fn isla_main() -> i32 {
     opts.optopt("", "difftest-scheduler-cores", "每次 emu 声明的资源核数，默认 4", "<number>");
     opts.optopt("", "difftest-max-cycles", "原生 emu 周期上限，缺省值由平台决定", "<number>");
     opts.optopt("", "testcase-compiler", "本机 RISC-V GCC，缺省沿用配置的工具链", "<path>");
-    opts.optopt("", "testcase-entry-mode", "测试程序入口：mprv（默认）或 s", "<mode>");
+    opts.optopt("", "testcase-entry-mode", "测试程序入口：mprv（默认）、s 或 mret", "<mode>");
     opts.optopt("", "difftest-timeout", "单例 emu 超时秒数，缺省值由平台决定", "<seconds>");
     opts.optopt("", "difftest-allowed-mismatches", "外部规范允许差异 JSON 数组（规则或精确 key）", "<path>");
     opts.optopt("", "difftest-known-bugs", "外部已知硬件缺陷 JSON 数组（规则或精确 key）", "<path>");

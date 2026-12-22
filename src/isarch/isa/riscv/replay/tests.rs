@@ -615,3 +615,48 @@ fn 具体子链先破坏后恢复取指页表或缺少时序时拒绝() {
 fn 香山短载荷的检查代码不占用下一页() {
     assert!(solve(3, 0, Some(0), Some([(0x98, 0x200009ff), (0, 0)]), None, false));
 }
+
+#[test]
+fn 纯mret模式拒绝空白pmp零根页表和mprv置位并允许合法分页() {
+    use isla_lib::smt::EnumMember;
+    let bv = |n| Val::Bits(B64::new(n, 64));
+    let pmp_cfg = |first: u8, second: u8, symbols: &mut isla_lib::ir::Symtab| {
+        let bits = symbols.intern("zbits");
+        let mut cfg = vec![0; 64];
+        cfg[0] = first;
+        cfg[1] = second;
+        Val::Vector(
+            cfg.into_iter()
+                .map(|v| Val::Struct([(bits, Val::Bits(B64::new(u64::from(v), 8)))].into_iter().collect()))
+                .collect(),
+        )
+    };
+    let check = |member: usize, status: u64, satp: u64, pmp: (u8, u8)| {
+        let (mut shared, mut path) = user_path();
+        let priv_id = shared.symtab.intern("zPrivilege");
+        let priv_val = Val::Enum(EnumMember { enum_id: isla_lib::smt::EnumId::from_name(priv_id), member });
+        let cfg = pmp_cfg(pmp.0, pmp.1, &mut shared.symtab);
+        path.pre.insert("cur_privilege".into(), priv_val.clone());
+        path.post.insert("cur_privilege".into(), priv_val);
+        path.pre.insert("mstatus".into(), bv(status));
+        path.pre.insert("satp".into(), bv(satp));
+        path.pre.insert("pmpcfg_n".into(), cfg);
+        let ctx = Context::new(Config::for_model());
+        let mut solver = Solver::new(&ctx);
+        let isa = Riscv64Isa::with_replay(config());
+        isa.bind_replay(&[&path], ReplayContext::default(), EntryMode::Mret, &shared, &mut solver).unwrap();
+        solver.check_sat_for_witness(None).unwrap()
+    };
+    // 空白 PMP：U/S 均必须 UNSAT。
+    assert_eq!(check(0, 0xa00000000, SATP, (0, 0)), false);
+    assert_eq!(check(1, 0xa00000000, SATP, (0, 0)), false);
+    // 零根页表 (Sv39 MODE=8, PPN=0)：U/S 均必须 UNSAT。
+    assert_eq!(check(0, 0xa00000000, 8 << 60, (0x1d, 0x19)), false);
+    assert_eq!(check(1, 0xa00000000, 8 << 60, (0x1d, 0x19)), false);
+    // MPRV=1：真实 mret 进入 S/U 会清零 MPRV，U/S 均必须 UNSAT。
+    assert_eq!(check(0, 0xa00020000, SATP, (0x1d, 0x19)), false);
+    assert_eq!(check(1, 0xa00020800, SATP, (0x1d, 0x19)), false);
+    // 合法 U/S Sv39 分页 + 非零 PMP + MPRV=0：均必须 SAT。
+    assert_eq!(check(0, 0xa00000000, SATP, (0x1d, 0x19)), true);
+    assert_eq!(check(1, 0xa00000800, SATP, (0x1d, 0x19)), true);
+}

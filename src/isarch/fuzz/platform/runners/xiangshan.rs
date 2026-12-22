@@ -47,7 +47,8 @@ impl XiangShanRunner {
         {
             Some("mprv") => EntryMode::Mprv,
             Some("s") => EntryMode::S,
-            _ => return Err("香山 [platform.runner_config].entry_mode 必须为 mprv 或 s".into()),
+            Some("mret") => EntryMode::Mret,
+            _ => return Err("香山 [platform.runner_config].entry_mode 必须为 mprv、s 或 mret".into()),
         };
         let observer = match &overrides.runner_observer {
             Some(path) => std::path::absolute(path).map_err(|error| error.to_string())?,
