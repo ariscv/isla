@@ -378,48 +378,36 @@ fn canonical_riscv_csr_name(csr_num: u16) -> Option<&'static str> {
     }
 }
 
-/// 校验 Spike `c<num>_<name>` 的 CSR 编号与名称是否一致（含动态编号段 `pmpcfg*`/`pmpaddr*`/`mhpmevent*`/`*hpmcounter*`）。
+/// 校验 Spike `c<num>_<name>` 的 CSR 编号与规范名称是否精确一致（按编号生成规范名称比对，拒绝 `pmpaddr00`/`pmpaddr+0`）。
 fn csr_num_matches_name(csr_num: u16, csr_name: &str) -> bool {
     if let Some(expected) = canonical_riscv_csr_name(csr_num) {
         return csr_name == expected;
     }
     if (0x3a0..=0x3af).contains(&csr_num) {
-        return csr_name.strip_prefix("pmpcfg").and_then(|s| s.parse::<u16>().ok()) == Some(csr_num - 0x3a0);
+        return csr_name == format!("pmpcfg{}", csr_num - 0x3a0);
     }
     if (0x3b0..=0x3ef).contains(&csr_num) {
-        return csr_name.strip_prefix("pmpaddr").and_then(|s| s.parse::<u16>().ok()) == Some(csr_num - 0x3b0);
+        return csr_name == format!("pmpaddr{}", csr_num - 0x3b0);
     }
     if (0x323..=0x33f).contains(&csr_num) {
-        return csr_name.strip_prefix("mhpmevent").and_then(|s| s.parse::<u16>().ok()) == Some(csr_num - 0x320);
+        return csr_name == format!("mhpmevent{}", csr_num - 0x320);
     }
     if (0x723..=0x73f).contains(&csr_num) {
-        return csr_name
-            .strip_prefix("mhpmevent")
-            .and_then(|s| s.strip_suffix('h'))
-            .and_then(|s| s.parse::<u16>().ok())
-            == Some(csr_num - 0x720);
+        return csr_name == format!("mhpmevent{}h", csr_num - 0x720);
     }
     if (0xb03..=0xb1f).contains(&csr_num) {
-        return csr_name.strip_prefix("mhpmcounter").and_then(|s| s.parse::<u16>().ok()) == Some(csr_num - 0xb00);
+        return csr_name == format!("mhpmcounter{}", csr_num - 0xb00);
     }
     if (0xb83..=0xb9f).contains(&csr_num) {
-        return csr_name
-            .strip_prefix("mhpmcounter")
-            .and_then(|s| s.strip_suffix('h'))
-            .and_then(|s| s.parse::<u16>().ok())
-            == Some(csr_num - 0xb80);
+        return csr_name == format!("mhpmcounter{}h", csr_num - 0xb80);
     }
     if (0xc03..=0xc1f).contains(&csr_num) {
-        return csr_name.strip_prefix("hpmcounter").and_then(|s| s.parse::<u16>().ok()) == Some(csr_num - 0xc00);
+        return csr_name == format!("hpmcounter{}", csr_num - 0xc00);
     }
     if (0xc83..=0xc9f).contains(&csr_num) {
-        return csr_name
-            .strip_prefix("hpmcounter")
-            .and_then(|s| s.strip_suffix('h'))
-            .and_then(|s| s.parse::<u16>().ok())
-            == Some(csr_num - 0xc80);
+        return csr_name == format!("hpmcounter{}h", csr_num - 0xc80);
     }
-    // 反向检查：若 csr_name 属于标准动态编号段 CSR 名称、已知标准静态 CSR 名称，或与非 CSR 架构寄存器冲突，一律拒绝。
+    // 反向检查：若 csr_name 属于标准动态编号段 CSR 名称、已知标准静态 CSR 名称，或与非 CSR 架构/模型寄存器冲突，一律拒绝。
     let is_dynamic_standard_csr_name = |name: &str| -> bool {
         name.strip_prefix("pmpcfg").and_then(|s| s.parse::<u16>().ok()).is_some_and(|n| n <= 15)
             || name.strip_prefix("pmpaddr").and_then(|s| s.parse::<u16>().ok()).is_some_and(|n| n <= 63)
@@ -437,10 +425,28 @@ fn csr_num_matches_name(csr_num: u16, csr_name: &str) -> bool {
                 .is_some_and(|n| (3..=31).contains(&n))
     };
     let is_arch_non_csr_reg = |name: &str| -> bool {
-        matches!(name, "PC" | "pc" | "nextPC" | "cur_privilege" | "$encoding" | "$instruction")
-            || name.strip_prefix('x').and_then(|s| s.parse::<usize>().ok()).is_some_and(|idx| idx < 32)
-            || name.strip_prefix('f').and_then(|s| s.parse::<usize>().ok()).is_some_and(|idx| idx < 32)
-            || name.strip_prefix('v').and_then(|s| s.parse::<usize>().ok()).is_some_and(|idx| idx < 32)
+        matches!(
+            name,
+            "PC" | "pc"
+                | "nextPC"
+                | "cur_privilege"
+                | "$encoding"
+                | "$instruction"
+                | "reservation_valid"
+                | "reservation_addr"
+                | "pc_reset_address"
+                | "verbosity"
+                | "pmpcfg_n"
+                | "pmpaddr_n"
+                | "mhpmevent"
+        ) || name.starts_with("plat_")
+            || name.starts_with("sys_")
+            || name.starts_with("rvfi_")
+            || name.starts_with("htif_")
+            || name.strip_prefix("vr").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            || name.strip_prefix('x').is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            || name.strip_prefix('f').is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            || name.strip_prefix('v').is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
     };
     !is_arch_non_csr_reg(csr_name)
         && !is_dynamic_standard_csr_name(csr_name)
@@ -469,12 +475,36 @@ fn csr_commit_matches_target(written_csr_nums: &[u16], target_csr: u16) -> bool 
     }
 }
 
+/// 判断是否为 Zicboz `CBO.ZERO` 指令（opcode=0x0f, funct3=2, rd=0, imm12=0x004）。
+fn is_riscv_cbo_zero(encoding: u32, width: u32) -> bool {
+    width == 32
+        && (encoding & 0x7f) == 0x0f
+        && ((encoding >> 12) & 0x7) == 2
+        && ((encoding >> 7) & 0x1f) == 0
+        && ((encoding >> 20) & 0xfff) == 0x004
+}
+
+/// 判断针对 `target_csr` 的 CSR 写指令是否允许产生对 `written_csr` 的提交（含合法别名与 FS/VS 脏位更新）。
+fn csr_write_commit_allowed(target_csr: u16, written_csr: u16) -> bool {
+    if written_csr == target_csr {
+        return true;
+    }
+    match target_csr {
+        0x001 | 0x002 | 0x003 => matches!(written_csr, 0x001 | 0x002 | 0x003 | 0x100 | 0x300),
+        0x008 | 0x009 | 0x00a | 0x00f => matches!(written_csr, 0x008 | 0x009 | 0x00a | 0x00f | 0x100 | 0x300),
+        0x100 | 0x300 | 0x310 => matches!(written_csr, 0x100 | 0x300 | 0x310),
+        0x104 | 0x304 => matches!(written_csr, 0x104 | 0x304),
+        0x144 | 0x344 => matches!(written_csr, 0x144 | 0x344),
+        _ => false,
+    }
+}
+
 /// 判断是否为已知绝不会产生内存写提交的标量 RISC-V 指令（用于拒绝损坏日志中凭空出现的 `mem addr val`）。
 fn is_riscv_guaranteed_no_mem_write(encoding: u32, width: u32) -> bool {
     if width == 16 {
         expected_riscv_scalar_store_bytes(encoding, 16).is_none()
     } else {
-        if expected_riscv_scalar_store_bytes(encoding, 32).is_some() {
+        if expected_riscv_scalar_store_bytes(encoding, 32).is_some() || is_riscv_cbo_zero(encoding, 32) {
             return false;
         }
         let opcode = encoding & 0x7f;
@@ -639,22 +669,36 @@ fn validate_commit_line_for_xlen(line: &SpikeCommitLine, xlen: u32) -> bool {
                 }
             }
         }
-        // RV32 不存在 64 位原子指令（LR.D/SC.D/AMO*.D）或 HSV.D。
-        if line.width == 32 && (line.encoding & 0x7f) == 0x2f && ((line.encoding >> 12) & 0x7) == 3 {
-            return false;
-        }
-        if line.width == 32
-            && (line.encoding & 0x7f) == 0x73
-            && ((line.encoding >> 12) & 0x7) == 4
-            && ((line.encoding >> 7) & 0x1f) == 0
-            && ((line.encoding >> 25) & 0x7f) == 0x37
-        {
-            return false;
+        // RV32 不存在 RV64 专属整数指令（OP-IMM-32/OP-32/LD/LWU/SD）、64 位原子指令（LR.D/SC.D/AMO*.D）或 HSV.D。
+        if line.width == 32 {
+            let opcode = line.encoding & 0x7f;
+            let funct3 = (line.encoding >> 12) & 0x7;
+            if matches!(opcode, 0x1b | 0x3b)
+                || (opcode == 0x03 && matches!(funct3, 3 | 6))
+                || (opcode == 0x23 && funct3 == 3)
+                || (opcode == 0x2f && funct3 == 3)
+            {
+                return false;
+            }
+            if opcode == 0x73
+                && funct3 == 4
+                && ((line.encoding >> 7) & 0x1f) == 0
+                && ((line.encoding >> 25) & 0x7f) == 0x37
+            {
+                return false;
+            }
         }
     }
     if line.width == 16 {
         let quad = line.encoding & 0x3;
         let funct3 = (line.encoding >> 13) & 0x7;
+        // RV64 下 (0|2, 3|7) 为纯整数压缩访存 C.LD/C.LDSP/C.SD/C.SDSP，不允许携带任何 CSR 提交。
+        if xlen == 64
+            && matches!((quad, funct3), (0 | 2, 3 | 7))
+            && line.commits.iter().any(|c| matches!(c, SpikeCommit::Csr(..)))
+        {
+            return false;
+        }
         if matches!((quad, funct3), (0 | 2, 7)) {
             let expected = if xlen == 64 { 8 } else { 4 };
             let writes: Vec<usize> = line
@@ -907,6 +951,11 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
                     if let Some(hex) = val_tok.strip_prefix("0x").or_else(|| val_tok.strip_prefix("0X")) {
                         if let Some(val) = parse_hex_u64(val_tok) {
                             let byte_len = hex.len().div_ceil(2).clamp(1, 8);
+                            if addr.checked_add((byte_len as u64).saturating_sub(1)).is_none() {
+                                unparsed_commits += 1;
+                                i += 3;
+                                continue;
+                            }
                             commits.push(SpikeCommit::MemWrite(addr, val, byte_len));
                             i += 3;
                             continue;
@@ -921,6 +970,11 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
                                 if let Ok(byte) = u8::from_str_radix(&padded[pos..pos + 2], 16) {
                                     le_bytes.push(byte);
                                 }
+                            }
+                            if addr.checked_add((le_bytes.len() as u64).saturating_sub(1)).is_none() {
+                                unparsed_commits += 1;
+                                i += 3;
+                                continue;
                             }
                             commits.push(SpikeCommit::MemWriteWide(addr, le_bytes));
                             i += 3;
@@ -1059,6 +1113,21 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
                     0x37 | 0x17 | 0x6f | 0x67 | 0x63 | 0x03 | 0x23 | 0x13 | 0x33 | 0x1b | 0x3b | 0x0f | 0x2f
                 ) {
                     csr_conflict = true;
+                } else if opcode == 0x73 {
+                    if funct3 == 4 {
+                        // H 扩展 HLV/HSV 绝不写 CSR。
+                        csr_conflict = true;
+                    } else if funct3 != 0 {
+                        if !is_riscv_guaranteed_csr_write(encoding, 32) {
+                            // 只读 CSR 操作（rs1/uimm == 0 的 CSRRS/CSRRC/CSRRSI/CSRRCI）绝不写 CSR。
+                            csr_conflict = true;
+                        } else {
+                            let target_csr = ((encoding >> 20) & 0xfff) as u16;
+                            if written_csr_commits.iter().any(|&(n, _)| !csr_write_commit_allowed(target_csr, n)) {
+                                csr_conflict = true;
+                            }
+                        }
+                    }
                 } else if (matches!(opcode, 0x07 | 0x27) && matches!(funct3, 1..=4))
                     || matches!(opcode, 0x43 | 0x47 | 0x4b | 0x4f | 0x53)
                 {
@@ -1102,6 +1171,21 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
             }
         } else if extract_sc_commit_outcome(encoding, width, &commits).is_err() {
             unparsed_commits += 1;
+        } else if is_riscv_cbo_zero(encoding, width) {
+            let total_zero_bytes: usize = commits
+                .iter()
+                .try_fold(0usize, |acc, c| match c {
+                    SpikeCommit::MemWrite(_, val, blen) if *val == 0 => acc.checked_add(*blen),
+                    SpikeCommit::MemWriteWide(_, bytes) if bytes.iter().all(|&b| b == 0) => {
+                        acc.checked_add(bytes.len())
+                    }
+                    SpikeCommit::MemWrite(..) | SpikeCommit::MemWriteWide(..) => None,
+                    _ => Some(acc),
+                })
+                .unwrap_or(0);
+            if total_zero_bytes == 0 || !total_zero_bytes.is_power_of_two() {
+                unparsed_commits += 1;
+            }
         } else if is_riscv_guaranteed_csr_write(encoding, width) {
             let target_csr = ((encoding >> 20) & 0xfff) as u16;
             if !csr_commit_matches_target(&written_csr_nums, target_csr) {
@@ -1228,7 +1312,7 @@ impl SpikeRollingState {
                 "mstatus" | "menvcfg" | "mseccfg" | "henvcfg" | "mcyclecfg" | "minstretcfg" | "stimecmp"
                 | "vstimecmp" => 64,
                 "mstatush" | "menvcfgh" | "mseccfgh" | "henvcfgh" | "mcyclecfgh" | "minstretcfgh" | "stimecmph"
-                | "vstimecmph" | "fcsr" => 32,
+                | "vstimecmph" | "fcsr" | "mcountinhibit" => 32,
                 "fflags" => 5,
                 "frm" => 3,
                 "vcsr" => 3,
@@ -1413,6 +1497,9 @@ impl SpikeRollingState {
                             "tdata2_0", "tdata2_1", "tdata2_2", "tdata2_3", "tdata3_0", "tdata3_1", "tdata3_2",
                             "tdata3_3",
                         ],
+                        "miselect" => &["mireg", "mireg2", "mireg3", "mireg4", "mireg5", "mireg6"],
+                        "siselect" => &["sireg", "sireg2", "sireg3", "sireg4", "sireg5", "sireg6"],
+                        "vsiselect" => &["vsireg", "vsireg2", "vsireg3", "vsireg4", "vsireg5", "vsireg6"],
                         "tdata1" => &["tdata1_0", "tdata1_1", "tdata1_2", "tdata1_3"],
                         "tdata2" => &["tdata2_0", "tdata2_1", "tdata2_2", "tdata2_3"],
                         "tdata3" => &["tdata3_0", "tdata3_1", "tdata3_2", "tdata3_3"],
@@ -1553,12 +1640,16 @@ impl SpikeRollingState {
                 SpikeCommit::MemRead(_) => {}
                 SpikeCommit::MemWrite(addr, val, byte_len) => {
                     for b in 0..*byte_len {
-                        self.memory.insert(addr.wrapping_add(b as u64), ((val >> (b * 8)) & 0xff) as u8);
+                        if let Some(a) = addr.checked_add(b as u64) {
+                            self.memory.insert(a, ((val >> (b * 8)) & 0xff) as u8);
+                        }
                     }
                 }
                 SpikeCommit::MemWriteWide(addr, bytes) => {
                     for (b, &byte) in bytes.iter().enumerate() {
-                        self.memory.insert(addr.wrapping_add(b as u64), byte);
+                        if let Some(a) = addr.checked_add(b as u64) {
+                            self.memory.insert(a, byte);
+                        }
                     }
                 }
             }
@@ -4269,6 +4360,14 @@ impl<B: BV> CompiledResidentPath<B> {
             if matches!(observed, ConcreteInputVal::Unknown | ConcreteInputVal::PartialBits { .. }) {
                 self.collect_free_deps_from_val(leaf_val, &mut forbidden_free_syms);
             }
+            if matches!(observed, ConcreteInputVal::Unknown)
+                && self.traced_unread_regs.contains(name)
+                && !matches!(leaf_val, Val::Poison)
+            {
+                // 异常入口失效的显式 Unknown 寄存器若已证明受跟踪且本路径完全未读取，
+                // 其自由符号仍已纳入 forbidden_free_syms，跳过非 Poison 前态校验，允许无关指令正常重放。
+                continue;
+            }
             match (leaf_val, observed) {
                 (Val::Bits(expected_bv), ConcreteInputVal::Bits { value, width }) => {
                     let w = expected_bv.len();
@@ -4962,10 +5061,14 @@ impl<B: BV> CompiledResidentPath<B> {
                     if !self.traced_unread_regs.is_empty() {
                         let relevant_syms = relevant_syms_opt.get_or_insert_with(|| {
                             let mut rel = HashSet::new();
+                            // 具体内存镜像支持的自由数组符号必须纳入相关集合，避免涉及 Select(M, ...) 的断言被错误投影。
+                            rel.extend(self.sym_array_val_bits.keys().copied());
                             for (rname, rval) in &self.pre {
+                                let has_concrete_obs =
+                                    step.registers.get(rname).is_some_and(|v| !matches!(v, ConcreteInputVal::Unknown));
                                 if rname == "$encoding"
                                     || rname == "$instruction"
-                                    || step.registers.contains_key(rname)
+                                    || has_concrete_obs
                                     || !self.traced_unread_regs.contains(rname)
                                 {
                                     self.collect_free_deps_from_val(rval, &mut rel);
@@ -10312,5 +10415,193 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             exclusive_write_commit: None,
         };
         assert_eq!(c_enc_arr.evaluate_step(&step_enc_ok), Ok(Some(DagClassKey::new("ENC_ARR_SELECT", 211, ""))));
+    }
+
+    #[test]
+    fn r43_fixes_cover_array_assert_projection_csr_rules_indirect_csr_trap_unread_rv32_and_cbo_zero() {
+        use isla_lib::executor::samples::SamplePath;
+        use isla_lib::smt::smtlib::Ty;
+        use isla_lib::smt::{checkpoint, Solver};
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let config = isla_lib::smt::Config::new();
+        let context = isla_lib::smt::Context::new(config);
+        let loc = isla_lib::source_loc::SourceLoc::unknown();
+
+        // P1-1: 涉及具体内存数组 Select(M, ...) 的断言不可被投影忽略（即使关联符号 u 来自未读取寄存器）。
+        let enc_u = zencode::encode("mstatus");
+        let enc_x1 = zencode::encode("x1");
+        let mut symtab = isla_lib::ir::Symtab::new();
+        let _id_u = symtab.intern(&enc_u);
+        let id_x1 = symtab.intern(&enc_x1);
+        let shared = SharedState::<B64>::empty(symtab);
+        let mut s_arr_proj = Solver::<B64>::new(&context);
+        let u_sym = s_arr_proj.declare_const(Ty::BitVec(8), loc);
+        let m_arr = s_arr_proj.declare_const(Ty::Array(Box::new(Ty::BitVec(64)), Box::new(Ty::BitVec(8))), loc);
+        s_arr_proj.assert(Exp::Bvule(Box::new(Exp::Var(u_sym)), Box::new(bits64(0, 8))));
+        s_arr_proj.assert(Exp::Eq(
+            Box::new(Exp::Bvadd(
+                Box::new(Exp::Var(u_sym)),
+                Box::new(Exp::Select(Box::new(Exp::Var(m_arr)), Box::new(bits64(0x1000, 64)))),
+            )),
+            Box::new(bits64(0, 8)),
+        ));
+        let res_arr_proj = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "MEM_ARR_NO_PROJ".into(),
+            signature: 220,
+            checkpoint: checkpoint(&mut s_arr_proj),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0050_0093, 32))),
+                    ("mstatus".into(), Val::Symbolic(u_sym)),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_arr_proj = CompiledResidentPath::from_resident(&res_arr_proj, Some(&shared), true);
+        let mem_one = BTreeMap::from([(0x1000u64, 1u8)]);
+        let step_mem_one = ConcreteStepInput {
+            encoding: 0x0050_0093,
+            width: 32,
+            registers: BTreeMap::new(),
+            relocatable_regs: BTreeSet::new(),
+            memory: &mem_one,
+            exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
+        };
+        assert!(matches!(c_arr_proj.evaluate_step(&step_mem_one), Err(ConcreteEvalResult::Unbound(_))));
+
+        // P2-1: 异常后显式 Unknown 的未读取寄存器（mstatus）若约束独立于内存/观测寄存器，仍可投影放行 ADDI。
+        let mut s_trap_proj = Solver::<B64>::new(&context);
+        let x1_tp = s_trap_proj.declare_const(Ty::BitVec(64), loc);
+        let ms_tp = s_trap_proj.declare_const(Ty::BitVec(64), loc);
+        s_trap_proj
+            .assert(Exp::Eq(Box::new(Exp::Extract(35, 32, Box::new(Exp::Var(ms_tp)))), Box::new(bits64(0xa, 4))));
+        s_trap_proj.add_event(isla_lib::smt::Event::ReadReg(id_x1, Vec::new(), Val::Symbolic(x1_tp)));
+        let res_trap_proj = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "POST_TRAP_UNREAD_PROJ".into(),
+            signature: 221,
+            checkpoint: checkpoint(&mut s_trap_proj),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0050_0093, 32))),
+                    ("x1".into(), Val::Symbolic(x1_tp)),
+                    ("mstatus".into(), Val::Symbolic(ms_tp)),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_trap_proj = CompiledResidentPath::from_resident(&res_trap_proj, Some(&shared), true);
+        let empty_mem = BTreeMap::new();
+        let step_post_trap = ConcreteStepInput {
+            encoding: 0x0050_0093,
+            width: 32,
+            registers: BTreeMap::from([
+                ("x1".into(), ConcreteInputVal::Bits { value: 1, width: 64 }),
+                ("mstatus".into(), ConcreteInputVal::Unknown),
+            ]),
+            relocatable_regs: BTreeSet::new(),
+            memory: &empty_mem,
+            exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
+        };
+        assert_eq!(
+            c_trap_proj.evaluate_step(&step_post_trap),
+            Ok(Some(DagClassKey::new("POST_TRAP_UNREAD_PROJ", 221, "")))
+        );
+
+        // P1-2: 只读 CSRRS 写回、CSRRW 额外无关 CSR、HSV.W 夹带 CSR、RV64 C.LD/C.SD 夹带 CSR 全部拒绝。
+        for bad in [
+            "core   0: 3 0x80000000 (0x340020f3) x1 0x0 c832_mscratch 0x1",
+            "core   0: 3 0x80000000 (0x34009073) c832_mscratch 0x0 c833_mepc 0x42",
+            "core   0: 3 0x80000000 (0x6a20c073) mem 0x1000 0x11223344 c832_mscratch 0x1",
+        ] {
+            assert!(parse_spike_commit_line(bad).unwrap().unparsed_commits > 0, "应拒绝：{bad}");
+        }
+        let cld_csr =
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x6000) x8 0x0 mem 0x1000 c1_fflags 0x1").unwrap();
+        assert!(!validate_commit_line_for_xlen(&cld_csr, 64));
+        let csd_csr =
+            parse_spike_commit_line("core   0: 3 0x80000000 (0xe000) mem 0x1000 0x1122334455667788 c768_mstatus 0x8")
+                .unwrap();
+        assert!(!validate_commit_line_for_xlen(&csd_csr, 64));
+
+        // P1-3 & P2-6: 拒绝未知 CSR 冒充 vr0/reservation_addr，拒绝 pmpaddr00 / pmpaddr+0 非规范后缀。
+        for bad in [
+            "core   0: 3 0x80000000 (0x7c009073) c1984_vr0 0x2a",
+            "core   0: 3 0x80000000 (0x7c009073) c1984_reservation_addr 0x42",
+            "core   0: 3 0x80000000 (0x3b009073) c944_pmpaddr00 0x1",
+            "core   0: 3 0x80000000 (0x3b009073) c944_pmpaddr+0 0x1",
+        ] {
+            assert!(parse_spike_commit_line(bad).unwrap().unparsed_commits > 0, "应拒绝：{bad}");
+        }
+
+        // P1-4: miselect 切换后立即失效 mireg。
+        let mut r_ind = SpikeRollingState::new(64, BTreeMap::new());
+        r_ind.apply_commits(&[
+            SpikeCommit::Csr("miselect".into(), 0x30),
+            SpikeCommit::Csr("mireg".into(), 0x55),
+            SpikeCommit::Csr("miselect".into(), 0x31),
+        ]);
+        let nop_line = parse_spike_commit_line("core   0: 3 0x80000000 (0x00000013)").unwrap();
+        assert_eq!(r_ind.prestate_for_line(&nop_line).registers.get("mireg"), Some(&ConcreteInputVal::Unknown));
+
+        // P2-2: RV32 拒绝 SD/LD/ADDIW/HSV.D。
+        for rv64_only in [
+            "core   0: 3 0x80000000 (0x0020b023) mem 0x1000 0x0000000000000001",
+            "core   0: 3 0x80000000 (0x0000b103) x2 0x1 mem 0x1000",
+            "core   0: 3 0x80000000 (0x0010809b) x1 0x2",
+            "core   0: 3 0x80000000 (0x6e20c073) mem 0x1000 0x0000000000000001",
+        ] {
+            let parsed = parse_spike_commit_line(rv64_only).unwrap();
+            assert!(!validate_commit_line_for_xlen(&parsed, 32), "RV32 应拒绝：{rv64_only}");
+        }
+
+        // P2-3: 内存写地址溢出回绕（0xffffffffffffffff 写 4B）被拒绝。
+        assert!(
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x0020a023) mem 0xffffffffffffffff 0x12345678")
+                .unwrap()
+                .unparsed_commits
+                > 0
+        );
+
+        // P2-4: RV64 下 mcountinhibit 位宽为 32 位。
+        let mut r_mci = SpikeRollingState::new(64, BTreeMap::new());
+        r_mci.apply_commits(&[SpikeCommit::Csr("mcountinhibit".into(), 0x5)]);
+        assert_eq!(
+            r_mci.prestate_for_line(&nop_line).registers.get("mcountinhibit"),
+            Some(&ConcreteInputVal::Bits { value: 0x5, width: 32 })
+        );
+
+        // P2-5: CBO.ZERO (0x0040a00f) 合法 64B 零写放行，缺失写或非零写拒绝。
+        let cbo_ok = parse_spike_commit_line(
+            "core   0: 3 0x80000000 (0x0040a00f) mem 0x1000 0x0000000000000000 mem 0x1008 0x0000000000000000 mem 0x1010 0x0000000000000000 mem 0x1018 0x0000000000000000 mem 0x1020 0x0000000000000000 mem 0x1028 0x0000000000000000 mem 0x1030 0x0000000000000000 mem 0x1038 0x0000000000000000",
+        )
+        .unwrap();
+        assert_eq!(cbo_ok.unparsed_commits, 0);
+        assert!(parse_spike_commit_line("core   0: 3 0x80000000 (0x0040a00f)").unwrap().unparsed_commits > 0);
+        assert!(
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x0040a00f) mem 0x1000 0x0000000000000001")
+                .unwrap()
+                .unparsed_commits
+                > 0
+        );
     }
 }
