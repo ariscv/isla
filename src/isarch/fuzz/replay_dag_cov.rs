@@ -138,11 +138,45 @@ fn parse_hex_u64(token: &str) -> Option<u64> {
     u64::from_str_radix(hex, 16).ok()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SpikeLineParse {
+    NotCommitLine,
+    MalformedCommitLine,
+    Parsed(SpikeCommitLine),
+}
+
+fn classify_spike_commit_line(line: &str) -> SpikeLineParse {
+    let trimmed = line.trim();
+    let Some(after_core) = trimmed.strip_prefix("core") else {
+        return SpikeLineParse::NotCommitLine;
+    };
+    let Some((core_id_part, after_colon)) = after_core.split_once(':') else {
+        return SpikeLineParse::NotCommitLine;
+    };
+    let core_id = core_id_part.trim();
+    if core_id.is_empty() || !core_id.bytes().all(|b| b.is_ascii_digit()) {
+        return SpikeLineParse::NotCommitLine;
+    }
+    let after_colon = after_colon.trim();
+    if after_colon.starts_with(">>>>") {
+        return SpikeLineParse::NotCommitLine;
+    }
+    match parse_spike_commit_after_colon(after_colon) {
+        Some(parsed) => SpikeLineParse::Parsed(parsed),
+        None => SpikeLineParse::MalformedCommitLine,
+    }
+}
+
 /// 解析 Spike `--log-commits` 单行输出：
 /// 兼容连续格式（`x1 0x...`、`f2 0x...`）与 `%c%2d` 空格填充格式（`x 1 0x...`、`f 2 0x...`）。
 pub fn parse_spike_commit_line(line: &str) -> Option<SpikeCommitLine> {
-    let trimmed = line.trim();
-    let after_colon = trimmed.strip_prefix("core")?.split_once(':')?.1.trim();
+    match classify_spike_commit_line(line) {
+        SpikeLineParse::Parsed(parsed) => Some(parsed),
+        SpikeLineParse::NotCommitLine | SpikeLineParse::MalformedCommitLine => None,
+    }
+}
+
+fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> {
     let mut tokens = after_colon.split_whitespace();
     let priv_tok = tokens.next()?;
     let privilege: u8 = priv_tok.parse().ok()?;
@@ -2189,12 +2223,13 @@ fn bind_encoding_bits<B: BV>(
                 bind_exp_from_bits(def, u64::from(encoding), width, defs, sym_lengths, env, partial_enc)
                     .map_err(|_| None)?;
             } else {
-                if let Some(&decl_w) = sym_lengths.get(sym) {
-                    if decl_w != width {
-                        return Err(None);
+                match sym_lengths.get(sym).copied() {
+                    Some(decl_w) if decl_w == width => {
+                        env.insert(*sym, bits64(u64::from(encoding), width));
                     }
+                    Some(_) => return Err(None),
+                    None => return Err(Some("unknown_encoding_sym_width")),
                 }
-                env.insert(*sym, bits64(u64::from(encoding), width));
             }
             Ok(())
         }
@@ -2290,10 +2325,8 @@ fn bind_exp_from_bits(
                                 stack.push(Task::Enter(def, value, width));
                             }
                         } else {
-                            if let Some(&decl_w) = sym_lengths.get(sym) {
-                                if decl_w != width {
-                                    return Err(false);
-                                }
+                            if sym_lengths.get(sym).copied() != Some(width) {
+                                return Err(false);
                             }
                             let bound = bits64(value & mask_u64(width), width);
                             if let Some(existing) = env.get(sym) {
@@ -2524,10 +2557,10 @@ fn verify_bound_encoding<B: BV>(
         Val::Bits(bv) => Ok(bv.len() == width && (bv.lower_u64() as u32 & (mask_u64(width) as u32)) == encoding),
         Val::Symbolic(enc_sym) => {
             if !defs.contains_key(enc_sym) {
-                if let Some(&decl_w) = sym_lengths.get(enc_sym) {
-                    if decl_w != width {
-                        return Ok(false);
-                    }
+                match sym_lengths.get(enc_sym).copied() {
+                    Some(decl_w) if decl_w == width => {}
+                    Some(_) => return Ok(false),
+                    None => return Err(ConcreteEvalResult::Unsupported("unknown_encoding_sym_width")),
                 }
             }
             let expected = bits64(u64::from(encoding), width);
@@ -2983,6 +3016,7 @@ impl<B: BV> CompiledResidentPath<B> {
         let mut forbidden_free_syms: HashSet<Sym> = HashSet::new();
         // 异常失效 CSR 直接引用的自由符号：若同时被其他真实观测寄存器绑定，等价于断言未知 CSR 等于该寄存器值，须报 Unsupported。
         let mut unknown_direct_syms: Vec<Sym> = Vec::new();
+        let mut partial_unknown_masks: HashMap<Sym, u64> = HashMap::new();
         let record_partial_sym = |sym: Sym,
                                   seg_mask: u64,
                                   seg_val: u64,
@@ -3060,7 +3094,14 @@ impl<B: BV> CompiledResidentPath<B> {
                         return Ok(None);
                     }
                 }
-                (Val::Symbolic(sym), ConcreteInputVal::PartialBits { known_mask, value, .. }) => {
+                (Val::Symbolic(sym), ConcreteInputVal::PartialBits { known_mask, value, width }) => {
+                    self.record_partial_unknown_sym(
+                        *sym,
+                        *known_mask,
+                        *width,
+                        &mut unknown_direct_syms,
+                        &mut partial_unknown_masks,
+                    );
                     if !record_partial_sym(
                         *sym,
                         *known_mask,
@@ -3101,6 +3142,15 @@ impl<B: BV> CompiledResidentPath<B> {
                         }
                         shift -= seg_w;
                         let seg_mask = if shift >= 64 { 0 } else { (*known_mask >> shift) & mask_u64(seg_w) };
+                        if let BitsSegment::Symbolic(sym) = seg {
+                            self.record_partial_unknown_sym(
+                                *sym,
+                                seg_mask,
+                                seg_w,
+                                &mut unknown_direct_syms,
+                                &mut partial_unknown_masks,
+                            );
+                        }
                         if seg_mask == 0 {
                             continue;
                         }
@@ -3255,6 +3305,10 @@ impl<B: BV> CompiledResidentPath<B> {
         if unknown_direct_syms
             .iter()
             .any(|s| env.contains_key(s) || partial_sym_known.get(s).is_some_and(|&(m, _)| m != 0))
+            || partial_unknown_masks.iter().any(|(s, &unk_mask)| {
+                unk_mask != 0
+                    && (env.contains_key(s) || partial_sym_known.get(s).is_some_and(|&(m, _)| (m & unk_mask) != 0))
+            })
         {
             return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
         }
@@ -3278,6 +3332,7 @@ impl<B: BV> CompiledResidentPath<B> {
             &mut evaluator,
             &mut forbidden_free_syms,
             &mut unknown_direct_syms,
+            &mut partial_unknown_masks,
             &mut derived_pre_checks,
             &mut derived_enum_checks,
             &mut partial_sym_known,
@@ -3422,6 +3477,7 @@ impl<B: BV> CompiledResidentPath<B> {
                                         &mut evaluator,
                                         &mut forbidden_free_syms,
                                         &mut unknown_direct_syms,
+                                        &mut partial_unknown_masks,
                                         &mut derived_pre_checks,
                                         &mut derived_enum_checks,
                                         &mut partial_sym_known,
@@ -3458,6 +3514,7 @@ impl<B: BV> CompiledResidentPath<B> {
                 &mut evaluator,
                 &mut forbidden_free_syms,
                 &mut unknown_direct_syms,
+                &mut partial_unknown_masks,
                 &mut derived_pre_checks,
                 &mut derived_enum_checks,
                 &mut partial_sym_known,
@@ -3471,6 +3528,11 @@ impl<B: BV> CompiledResidentPath<B> {
         if unknown_direct_syms
             .iter()
             .any(|s| evaluator.env.contains_key(s) || partial_sym_known.get(s).is_some_and(|&(m, _)| m != 0))
+            || partial_unknown_masks.iter().any(|(s, &unk_mask)| {
+                unk_mask != 0
+                    && (evaluator.env.contains_key(s)
+                        || partial_sym_known.get(s).is_some_and(|&(m, _)| (m & unk_mask) != 0))
+            })
         {
             return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
         }
@@ -3851,6 +3913,34 @@ impl<B: BV> CompiledResidentPath<B> {
         }
     }
 
+    /// 记录在 `PartialBits` 寄存器中被部分或全部未观测到的自由符号位掩码：
+    /// - 若符号为 `DefineConst`，或其全部位均未观测（`known_mask == 0`），其传递自由依赖不得被其他来源绑定；
+    /// - 若自由符号仅有部分位未观测（`unk_mask != 0`），则该符号不得被其他来源完整绑定或补全未观测位。
+    fn record_partial_unknown_sym(
+        &self,
+        sym: Sym,
+        known_mask: u64,
+        width: u32,
+        unknown_direct_syms: &mut Vec<Sym>,
+        partial_unknown_masks: &mut HashMap<Sym, u64>,
+    ) {
+        let w = self.sym_lengths.get(&sym).copied().unwrap_or(width);
+        let full_mask = mask_u64(w);
+        let unk_mask = full_mask & !known_mask;
+        if unk_mask == 0 {
+            return;
+        }
+        if self.defs.contains_key(&sym) {
+            let mut deps = HashSet::new();
+            self.collect_free_deps_from_val(&Val::Symbolic(sym), &mut deps);
+            unknown_direct_syms.extend(deps);
+        } else if (known_mask & full_mask) == 0 {
+            unknown_direct_syms.push(sym);
+        } else {
+            *partial_unknown_masks.entry(sym).or_insert(0) |= unk_mask;
+        }
+    }
+
     /// 迭代解析 `Val::Guarded` 寄存器前态，复用与普通前态一致的自由符号/枚举/MixedBits 绑定与冲突校验。
     /// 返回 `Ok(true)` 表示全部已解析分支与观测一致，`Ok(false)` 表示不匹配（拒绝路径），`Err` 表示求值诊断错误。
     #[allow(clippy::too_many_arguments)]
@@ -3860,6 +3950,7 @@ impl<B: BV> CompiledResidentPath<B> {
         evaluator: &mut ConcreteEvaluator<'_>,
         forbidden_free_syms: &mut HashSet<Sym>,
         unknown_direct_syms: &mut Vec<Sym>,
+        partial_unknown_masks: &mut HashMap<Sym, u64>,
         derived_pre_checks: &mut Vec<(Sym, Exp<Sym>)>,
         derived_enum_checks: &mut Vec<(Sym, String)>,
         partial_sym_known: &mut HashMap<Sym, (u64, u64)>,
@@ -3947,6 +4038,13 @@ impl<B: BV> CompiledResidentPath<B> {
                         }
                     }
                     (Val::Symbolic(sym), ConcreteInputVal::PartialBits { known_mask, value, width }) => {
+                        self.record_partial_unknown_sym(
+                            *sym,
+                            *known_mask,
+                            *width,
+                            unknown_direct_syms,
+                            partial_unknown_masks,
+                        );
                         let w = self.sym_lengths.get(sym).copied().unwrap_or(*width);
                         let mask = *known_mask & mask_u64(w);
                         let val = *value & mask;
@@ -4106,6 +4204,15 @@ impl<B: BV> CompiledResidentPath<B> {
                             }
                             shift -= seg_w;
                             let seg_mask = if shift >= 64 { 0 } else { (*known_mask >> shift) & mask_u64(seg_w) };
+                            if let BitsSegment::Symbolic(sym) = seg {
+                                self.record_partial_unknown_sym(
+                                    *sym,
+                                    seg_mask,
+                                    seg_w,
+                                    unknown_direct_syms,
+                                    partial_unknown_masks,
+                                );
+                            }
                             if seg_mask == 0 {
                                 continue;
                             }
@@ -4260,16 +4367,27 @@ impl<B: BV> OfflineReplayEvaluator<B> {
                 diag.trap_events += 1;
                 continue;
             }
-            let Some(parsed) = parse_spike_commit_line(&line) else {
-                continue;
-            };
-            diag.unparsed_spike_commits += parsed.unparsed_commits;
-            let prestate = rolling.prestate_for_line(&parsed);
-            if let Some(obs) = self.evaluate_single_step(&prestate, diag) {
-                observations.push(obs);
+            match classify_spike_commit_line(&line) {
+                SpikeLineParse::NotCommitLine => continue,
+                SpikeLineParse::MalformedCommitLine => {
+                    // 损坏的 commit 行可能遗漏寄存器/内存写入，记录诊断并终止该 ELF 后续可信重放，防止过期状态误点亮。
+                    diag.unparsed_spike_commits += 1;
+                    break;
+                }
+                SpikeLineParse::Parsed(parsed) => {
+                    diag.unparsed_spike_commits += parsed.unparsed_commits;
+                    let prestate = rolling.prestate_for_line(&parsed);
+                    if let Some(obs) = self.evaluate_single_step(&prestate, diag) {
+                        observations.push(obs);
+                    }
+                    if parsed.unparsed_commits > 0 {
+                        // 本步存在未解析的写入提交，滚动内存/寄存器不再可信，停止后续步骤重放。
+                        break;
+                    }
+                    rolling.apply_commits(&parsed.commits);
+                    step_count += 1;
+                }
             }
-            rolling.apply_commits(&parsed.commits);
-            step_count += 1;
         }
         Ok(observations)
     }
@@ -4311,22 +4429,34 @@ fn stream_spike_and_evaluate<B: BV>(
     let mut observations = Vec::new();
     let mut step_count = 0usize;
     let mut stopped_by_limit = false;
+    let mut aborted_untrusted = false;
     let mut read_error: Option<String> = None;
 
-    let mut process_line = |line: &str, step_count: &mut usize| {
+    let mut process_line = |line: &str, step_count: &mut usize| -> bool {
         if is_spike_exception_line(line) {
             rolling.invalidate_trap_affected_csrs();
             diag.trap_events += 1;
-            return;
+            return true;
         }
-        if let Some(parsed) = parse_spike_commit_line(line) {
-            diag.unparsed_spike_commits += parsed.unparsed_commits;
-            let prestate = rolling.prestate_for_line(&parsed);
-            if let Some(obs) = evaluator.evaluate_single_step(&prestate, diag) {
-                observations.push(obs);
+        match classify_spike_commit_line(line) {
+            SpikeLineParse::NotCommitLine => true,
+            SpikeLineParse::MalformedCommitLine => {
+                diag.unparsed_spike_commits += 1;
+                false
             }
-            rolling.apply_commits(&parsed.commits);
-            *step_count += 1;
+            SpikeLineParse::Parsed(parsed) => {
+                diag.unparsed_spike_commits += parsed.unparsed_commits;
+                let prestate = rolling.prestate_for_line(&parsed);
+                if let Some(obs) = evaluator.evaluate_single_step(&prestate, diag) {
+                    observations.push(obs);
+                }
+                if parsed.unparsed_commits > 0 {
+                    return false;
+                }
+                rolling.apply_commits(&parsed.commits);
+                *step_count += 1;
+                true
+            }
         }
     };
 
@@ -4369,8 +4499,10 @@ fn stream_spike_and_evaluate<B: BV>(
                 Ok(0) => {
                     if !pending.is_empty() && step_count < config.max_steps_per_elf {
                         let line = String::from_utf8_lossy(&pending);
-                        process_line(line.trim_end_matches('\r'), &mut step_count);
-                        if step_count >= config.max_steps_per_elf {
+                        if !process_line(line.trim_end_matches('\r'), &mut step_count) {
+                            aborted_untrusted = true;
+                            kill_process_group(&mut child);
+                        } else if step_count >= config.max_steps_per_elf {
                             stopped_by_limit = true;
                             kill_process_group(&mut child);
                         }
@@ -4382,14 +4514,18 @@ fn stream_spike_and_evaluate<B: BV>(
                     while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
                         let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
                         let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
-                        process_line(line.trim_end_matches('\r'), &mut step_count);
+                        if !process_line(line.trim_end_matches('\r'), &mut step_count) {
+                            aborted_untrusted = true;
+                            kill_process_group(&mut child);
+                            break;
+                        }
                         if step_count >= config.max_steps_per_elf {
                             stopped_by_limit = true;
                             kill_process_group(&mut child);
                             break;
                         }
                     }
-                    if stopped_by_limit {
+                    if stopped_by_limit || aborted_untrusted {
                         break;
                     }
                 }
@@ -4419,7 +4555,13 @@ fn stream_spike_and_evaluate<B: BV>(
                 return Err(format!("Spike 执行 {} 超时（{:?}）", elf_path.display(), config.spike_timeout));
             }
             match line {
-                Ok(l) => process_line(&l, &mut step_count),
+                Ok(l) => {
+                    if !process_line(&l, &mut step_count) {
+                        aborted_untrusted = true;
+                        kill_process_group(&mut child);
+                        break;
+                    }
+                }
                 Err(e) => {
                     read_error = Some(format!("读取 Spike stderr 失败：{e}"));
                     kill_process_group(&mut child);
@@ -4429,7 +4571,7 @@ fn stream_spike_and_evaluate<B: BV>(
         }
     }
 
-    let status = if stopped_by_limit || read_error.is_some() {
+    let status = if stopped_by_limit || aborted_untrusted || read_error.is_some() {
         child.wait().map_err(|e| format!("等待 Spike 进程退出失败：{e}"))?
     } else {
         // 即使子进程提前关闭 stderr，仍须严格遵守 spike_timeout，绝不无限制阻塞在 wait()。
@@ -4451,7 +4593,7 @@ fn stream_spike_and_evaluate<B: BV>(
     if let Some(err) = read_error {
         return Err(err);
     }
-    if !stopped_by_limit && !status.success() {
+    if !stopped_by_limit && !aborted_untrusted && !status.success() {
         return Err(format!("Spike 执行 {} 异常退出（{status}）", elf_path.display()));
     }
     Ok(observations)
@@ -6666,5 +6808,121 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         };
         let c_enc64 = CompiledResidentPath::from_resident(&res_enc64, None, true);
         assert_eq!(c_enc64.evaluate_step(&step_x1_only), Ok(None));
+
+        // 17. r32b 回归：
+        // (a) 自由 `$encoding` 声明为 Bool（缺少位向量宽度声明）必须拒绝；
+        let mut s_enc_bool = Solver::<B64>::new(&context);
+        let enc_bool = s_enc_bool.declare_const(Ty::Bool, loc);
+        let res_enc_bool = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "FREE_ENC_BOOL".into(),
+            signature: 114,
+            checkpoint: checkpoint(&mut s_enc_bool),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Symbolic(enc_bool))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_enc_bool = CompiledResidentPath::from_resident(&res_enc_bool, None, true);
+        assert_eq!(
+            c_enc_bool.evaluate_step(&step_x1_only),
+            Err(ConcreteEvalResult::Unsupported("unknown_encoding_sym_width"))
+        );
+
+        // (b) 部分已知寄存器（RV32 mstatus 低 32 位已知、高 32 位未知）与已观测 x1 共享高 32 位符号，必须拒绝；
+        let mut s_part = Solver::<B64>::new(&context);
+        let hi_sym = s_part.declare_const(Ty::BitVec(32), loc);
+        let res_part_shared = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "PARTIAL_SHARED_SYM".into(),
+            signature: 115,
+            checkpoint: checkpoint(&mut s_part),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0000_0013, 32))),
+                    ("x1".into(), Val::Symbolic(hi_sym)),
+                    (
+                        "mstatus".into(),
+                        Val::MixedBits(vec![BitsSegment::Symbolic(hi_sym), BitsSegment::Concrete(B64::new(0, 32))]),
+                    ),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_part_shared = CompiledResidentPath::from_resident(&res_part_shared, None, true);
+        let step_partial_shared = ConcreteStepInput {
+            encoding: 0x0000_0013,
+            width: 32,
+            registers: BTreeMap::from([
+                ("x1".into(), ConcreteInputVal::Bits { value: 1, width: 32 }),
+                (
+                    "mstatus".into(),
+                    ConcreteInputVal::PartialBits { known_mask: 0x0000_0000_ffff_ffff, value: 0, width: 64 },
+                ),
+            ]),
+            relocatable_regs: BTreeSet::new(),
+            memory: &empty_mem,
+        };
+        assert_eq!(
+            c_part_shared.evaluate_step(&step_partial_shared),
+            Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"))
+        );
+
+        // (c) 未解析内存写与损坏 commit 行必须记录 unparsed_spike_commits 并立即停止后续重放（不沿用过期内存）；
+        let mut s_nop = Solver::<B64>::new(&context);
+        let res_nop = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "ADDI_NOP".into(),
+            signature: 116,
+            checkpoint: checkpoint(&mut s_nop),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Bits(B64::new(0x0000_0013, 32)))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let eval_nop = OfflineReplayEvaluator::new_with_tracking(&[res_nop], None, true);
+        let log_bad_mem = concat!(
+            "core   0: 3 0x0000000080000000 (0x00000023) mem 0x1000 0x+1\n",
+            "core   0: 3 0x0000000080000004 (0x00000013)\n",
+        );
+        let mut r_bad_mem = SpikeRollingState::new(64, BTreeMap::from([(0x1000u64, 0x55u8)]));
+        let mut diag_bad_mem = ReplayEvalDiagnostics::default();
+        let obs_bad_mem = eval_nop
+            .evaluate_commitlog_stream(std::io::Cursor::new(log_bad_mem), &mut r_bad_mem, 16, &mut diag_bad_mem)
+            .unwrap();
+        assert_eq!(diag_bad_mem.unparsed_spike_commits, 1);
+        assert!(obs_bad_mem.is_empty(), "未解析内存写后不得继续重放后续步骤");
+
+        let log_malformed =
+            concat!("core   0: 3 0x0000000080000000 (0x+1) x1 0x5\n", "core   0: 3 0x0000000080000004 (0x00000013)\n",);
+        let mut r_malformed = SpikeRollingState::new(64, BTreeMap::new());
+        let mut diag_malformed = ReplayEvalDiagnostics::default();
+        let obs_malformed = eval_nop
+            .evaluate_commitlog_stream(std::io::Cursor::new(log_malformed), &mut r_malformed, 16, &mut diag_malformed)
+            .unwrap();
+        assert_eq!(diag_malformed.unparsed_spike_commits, 1);
+        assert!(obs_malformed.is_empty(), "损坏 commit 行必须记录诊断并终止后续重放");
     }
 }

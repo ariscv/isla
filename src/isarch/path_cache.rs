@@ -2268,15 +2268,33 @@ pub fn with_offline_replay_cache<B: BV, R>(
     let mut first_names_json: Option<String> = None;
     let mut first_pre_state_json: Option<String> = None;
     let mut layouts: Vec<(String, Option<ManifestMemoryLayout>)> = Vec::with_capacity(dirs.len());
+    let mut detected_xlen: Option<(u32, String)> = None;
 
     for dir in dirs {
         let raw = read_manifest(dir);
         let loaded = load_inner::<B>(dir, encoding, crosscheck, None, stages, true, raw);
+        let dir_label = dir.display().to_string();
+        for p in &loaded.paths {
+            if let Some(w) = p.path.pre.get("PC").or_else(|| p.path.pre.get("pc")).and_then(|v| match v {
+                isla_lib::ir::Val::Bits(bv) if bv.len() == 32 || bv.len() == 64 => Some(bv.len()),
+                _ => None,
+            }) {
+                if let Some((prev_w, prev_src)) = &detected_xlen {
+                    if *prev_w != w {
+                        return Err(format!(
+                            "多缓存 PC/XLEN 位宽不一致：{dir_label} 含 {w} 位 PC，而 {prev_src} 含 {prev_w} 位 PC"
+                        ));
+                    }
+                } else {
+                    detected_xlen = Some((w, dir_label.clone()));
+                }
+            }
+        }
         let names_json = serde_json::to_string(&loaded.manifest.names)
             .map_err(|e| format!("序列化缓存 {} 的符号环境失败：{e}", dir.display()))?;
         let pre_state_json = serde_json::to_string(&loaded.manifest.pre_state)
             .map_err(|e| format!("序列化缓存 {} 的前态环境失败：{e}", dir.display()))?;
-        layouts.push((dir.display().to_string(), loaded.manifest.memory_layout.clone()));
+        layouts.push((dir_label, loaded.manifest.memory_layout.clone()));
 
         if let Some(first) = &first_manifest {
             if loaded.manifest.bit_width != first.bit_width {
@@ -2316,28 +2334,27 @@ pub fn with_offline_replay_cache<B: BV, R>(
     let manifest = first_manifest.expect("非空缓存目录列表必须加载到至少一个清单");
     let pc_tracking_verified = manifest.names.has_verified_untraced_registers();
     let shared = manifest.names.restore::<B>();
-    let detected_xlen = resident_paths
-        .iter()
-        .find_map(|p| {
-            p.path.pre.get("PC").or_else(|| p.path.pre.get("pc")).and_then(|v| match v {
-                isla_lib::ir::Val::Bits(bv) if bv.len() == 32 || bv.len() == 64 => Some(bv.len()),
-                _ => None,
-            })
-        })
-        .or_else(|| {
-            manifest.pre_state.iter().find_map(|(name_id, val)| {
-                let decoded = isla_lib::zencode::decode(shared.symtab.to_str(*name_id));
-                if decoded == "PC" || decoded == "pc" {
-                    let ir_val: isla_lib::ir::Val<B> = val.clone().into();
-                    match ir_val {
-                        isla_lib::ir::Val::Bits(bv) if bv.len() == 32 || bv.len() == 64 => Some(bv.len()),
-                        _ => None,
+    for (name_id, val) in &manifest.pre_state {
+        let decoded = isla_lib::zencode::decode(shared.symtab.to_str(*name_id));
+        if decoded == "PC" || decoded == "pc" {
+            let ir_val: isla_lib::ir::Val<B> = val.clone().into();
+            if let isla_lib::ir::Val::Bits(bv) = ir_val {
+                if bv.len() == 32 || bv.len() == 64 {
+                    if let Some((prev_w, prev_src)) = &detected_xlen {
+                        if *prev_w != bv.len() {
+                            return Err(format!(
+                                "多缓存 PC/XLEN 位宽不一致：清单 pre_state 含 {} 位 PC，而 {prev_src} 含 {prev_w} 位 PC",
+                                bv.len()
+                            ));
+                        }
+                    } else {
+                        detected_xlen = Some((bv.len(), "manifest.pre_state".to_owned()));
                     }
-                } else {
-                    None
                 }
-            })
-        });
+            }
+        }
+    }
+    let detected_xlen = detected_xlen.map(|(w, _)| w);
     f(&resident_paths, &shared, detected_xlen, pc_tracking_verified)
 }
 
