@@ -539,15 +539,58 @@ fn virtualized_s_to_vs_csr(csr_num: u16) -> Option<u16> {
     }
 }
 
+/// 将 RV32 高半部代理 CSR（对齐 Spike `csr_init.cc` 全部 `rv32_high_csr_t`/`aia_rv32_high_csr_t` 注册）映射为其底层 64 位基础 CSR。
+fn rv32_high_csr_base(csr: u16) -> Option<u16> {
+    match csr {
+        0x310 => Some(0x300),               // mstatush -> mstatus
+        0xb80 => Some(0xb00),               // mcycleh -> mcycle
+        0xb82 => Some(0xb02),               // minstreth -> minstret
+        0xb83..=0xb9f => Some(csr - 0x80),  // mhpmcounter3h..31h -> mhpmcounter3..31
+        0x721 => Some(0x321),               // mcyclecfgh -> mcyclecfg
+        0x722 => Some(0x322),               // minstretcfgh -> minstretcfg
+        0x723..=0x73f => Some(csr - 0x400), // mhpmevent3h..31h -> mhpmevent3..31
+        0x314 => Some(0x304),               // mieh -> mie
+        0x354 => Some(0x344),               // miph -> mip
+        0x254 => Some(0x244),               // vsiph -> vsip
+        0x154 => Some(0x144),               // siph -> sip
+        0x655 => Some(0x645),               // hviph -> hvip
+        0x214 => Some(0x204),               // vsieh -> vsie
+        0x114 => Some(0x104),               // sieh -> sie
+        0x312 => Some(0x302),               // medelegh -> medeleg
+        0x313 => Some(0x303),               // midelegh -> mideleg
+        0x613 => Some(0x603),               // hidelegh -> hideleg
+        0x31a => Some(0x30a),               // menvcfgh -> menvcfg
+        0x615 => Some(0x605),               // htimedeltah -> htimedelta
+        0x757 => Some(0x747),               // mseccfgh -> mseccfg
+        0x61a => Some(0x60a),               // henvcfgh -> henvcfg
+        0x31c..=0x31f => Some(csr - 0x10),  // mstateen0h..3h -> mstateen0..3
+        0x61c..=0x61f => Some(csr - 0x10),  // hstateen0h..3h -> hstateen0..3
+        0x15d => Some(0x14d),               // stimecmph -> stimecmp
+        0x25d => Some(0x24d),               // vstimecmph -> vstimecmp
+        0x318 => Some(0x308),               // mvienh -> mvien
+        0x319 => Some(0x309),               // mviph -> mvip
+        0x618 => Some(0x608),               // hvienh -> hvien
+        0x656 => Some(0x646),               // hviprio1h -> hviprio1
+        0x657 => Some(0x647),               // hviprio2h -> hviprio2
+        _ => None,
+    }
+}
+
 /// 按写入方向与完整位域覆盖关系校验目标 CSR 提交：
 /// - 目标编号直接命中；
+/// - RV32 高半部代理 CSR（`rv32_high_csr_base`）转发到底层基础 CSR 校验；
 /// - 写组合 CSR `fcsr(0x003)` 时若未直接提交 `fcsr`，必须同时提交 `fflags(0x001)` 与 `frm(0x002)`；
 /// - 写组合 CSR `vcsr(0x00f)` 时若未直接提交 `vcsr`，必须同时提交 `vxsat(0x009)` 与 `vxrm(0x00a)`；
-/// - 写子视图/代理视图（`fflags`/`frm`、`vxsat`/`vxrm`、`sstatus`、`sie`/`sieh`、`sip`/`siph`、`hie`/`hieh`、`hip`/`hiph`、`vsie`/`vsieh`、`vsip`/`vsiph`）允许由对应父级/底层代理视图提交覆盖；
+/// - 写子视图/代理视图（`fflags`/`frm`、`vxsat`/`vxrm`、`sstatus`、`sie`/`hie`/`vsie`、`sip`/`hip`/`vsip`/`hvip`）允许由对应父级/底层代理视图提交覆盖；
 /// - `vsstatus(0x200)` 具有独立状态，不得由 `mstatus(0x300)` 替代。
 fn csr_commit_matches_target(written_csr_nums: &[u16], target_csr: u16) -> bool {
     if written_csr_nums.contains(&target_csr) {
         return true;
+    }
+    if let Some(base) = rv32_high_csr_base(target_csr) {
+        if csr_commit_matches_target(written_csr_nums, base) {
+            return true;
+        }
     }
     match target_csr {
         0x003 => written_csr_nums.contains(&0x001) && written_csr_nums.contains(&0x002),
@@ -559,7 +602,6 @@ fn csr_commit_matches_target(written_csr_nums: &[u16], target_csr: u16) -> bool 
         0x114 | 0x214 | 0x614 => written_csr_nums.contains(&0x314) || written_csr_nums.contains(&0x304),
         0x144 | 0x644 => written_csr_nums.contains(&0x344),
         0x154 | 0x654 => written_csr_nums.contains(&0x354) || written_csr_nums.contains(&0x344),
-        0x15d => written_csr_nums.contains(&0x14d),
         0x244 => written_csr_nums.contains(&0x344) || written_csr_nums.contains(&0x645),
         0x254 => {
             written_csr_nums.contains(&0x354)
@@ -567,7 +609,6 @@ fn csr_commit_matches_target(written_csr_nums: &[u16], target_csr: u16) -> bool 
                 || written_csr_nums.contains(&0x655)
                 || written_csr_nums.contains(&0x645)
         }
-        0x25d => written_csr_nums.contains(&0x24d),
         0x645 => written_csr_nums.contains(&0x344),
         0x655 => {
             written_csr_nums.contains(&0x354) || written_csr_nums.contains(&0x344) || written_csr_nums.contains(&0x645)
@@ -585,10 +626,15 @@ fn is_riscv_cbo_zero(encoding: u32, width: u32) -> bool {
         && ((encoding >> 20) & 0xfff) == 0x004
 }
 
-/// 判断针对 `target_csr` 的显式 CSR 写指令是否允许产生对 `written_csr` 的提交（按有向父子位域关系与 FS/VS 脏位更新校验，禁止兄弟/独立位域互写）。
+/// 判断针对 `target_csr` 的显式 CSR 写指令是否允许产生对 `written_csr` 的提交（按有向父子位域关系、RV32 高半部代理与 FS/VS 脏位更新校验，禁止兄弟/独立位域互写）。
 fn csr_write_commit_allowed(target_csr: u16, written_csr: u16) -> bool {
     if written_csr == target_csr {
         return true;
+    }
+    if let Some(base) = rv32_high_csr_base(target_csr) {
+        if written_csr == base || csr_write_commit_allowed(base, written_csr) {
+            return true;
+        }
     }
     match target_csr {
         // fflags(0x001) 与 frm(0x002) 为独立兄弟位域：写任一者仅允许同步父视图 fcsr(0x003) 与 FS 脏位(mstatus/sstatus/vsstatus)，禁止改写兄弟位域。
@@ -3492,17 +3538,23 @@ impl SpikeRollingState {
                         self.invalidated_csrs.remove("misa");
                     }
                 }
-            } else if self.xlen == 32 && matches!(target_csr, 0x15d | 0x25d) {
-                // RV32 写 stimecmph/vstimecmph 时 Spike 仅记录底层 stimecmp/vstimecmp（32 位截断低半部）：
-                // 失效高半部及完整 64 位寄存器视图，防止把低半部误当高半部。
-                let (base, hi) = if target_csr == 0x15d && eff_v != Some(true) {
-                    ("stimecmp", "stimecmph")
+            } else if self.xlen == 32 {
+                // RV32 高半部代理 CSR（rv32_high_csr_t）写回时 Spike 往往仅记录底层基础 CSR 的 32 位截断值：
+                // 若日志未显式记录高半部本身，保守失效高半部与完整 64 位基础视图，防止将低半部误当高半部。
+                let eff_csr = if eff_v == Some(true) {
+                    virtualized_s_to_vs_csr(target_csr).unwrap_or(target_csr)
                 } else {
-                    ("vstimecmp", "vstimecmph")
+                    target_csr
                 };
-                if !has_csr(hi) {
-                    self.invalidate_csr_entry(hi);
-                    self.invalidate_csr_entry(base);
+                if let Some(base_csr) = rv32_high_csr_base(eff_csr) {
+                    if let Some(hi_name) = canonical_standard_csr_name(eff_csr) {
+                        if !has_csr(&hi_name) {
+                            self.invalidate_csr_entry(&hi_name);
+                            if let Some(base_name) = canonical_standard_csr_name(base_csr) {
+                                self.invalidate_csr_entry(&base_name);
+                            }
+                        }
+                    }
                 }
             }
         } else if line.width == 32
@@ -14118,5 +14170,16 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             parse_spike_commit_line("core   0: 3 0x80000000 (0x7b200073) c512_vsstatus 0x0 c768_mstatus 0x0").unwrap();
         assert_eq!(dret_ok.unparsed_commits, 0);
         assert!(validate_commit_line_for_xlen(&dret_ok, 64));
+
+        // 通用 RV32 高半部代理 CSR（mieh/miph/menvcfgh 等）写入底层 64 位基础 CSR 放行且不误用低半部。
+        let mieh_ok = parse_spike_commit_line("core   0: 3 0x80000000 (0x31409073) c772_mie 0x0").unwrap();
+        assert_eq!(mieh_ok.unparsed_commits, 0);
+        assert!(validate_commit_line_for_xlen(&mieh_ok, 32));
+        let miph_ok = parse_spike_commit_line("core   0: 3 0x80000000 (0x35409073) c836_mip 0x0").unwrap();
+        assert_eq!(miph_ok.unparsed_commits, 0);
+        assert!(validate_commit_line_for_xlen(&miph_ok, 32));
+        let menvcfgh_ok = parse_spike_commit_line("core   0: 3 0x80000000 (0x31a09073) c778_menvcfg 0x0").unwrap();
+        assert_eq!(menvcfgh_ok.unparsed_commits, 0);
+        assert!(validate_commit_line_for_xlen(&menvcfgh_ok, 32));
     }
 }
