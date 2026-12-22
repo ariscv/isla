@@ -487,6 +487,35 @@ fn native_zero_remainder_keeps_prefix_rewrites_out_of_the_context_cache() {
 }
 
 #[test]
+fn checkpoint_lowers_shared_remainder_dag_once() {
+    in_default_process("checkpoint_lowers_shared_remainder_dag_once", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_bitvector(8, info);
+        let d = solver.declare_bitvector(8, info);
+        let bv = |v| Box::new(smtlib::bits64(v, 8));
+        solver.assert(Eq(Box::new(Var(d)), bv(8)));
+        let rem = Eq(Box::new(Bvurem(Box::new(Var(x)), Box::new(Var(d)))), bv(0));
+        let wide = Bvule(Box::new(ZeroExtend(120, Box::new(Var(x)))), Box::new(crate::primop_util::smt_i128(42)));
+        let goal = And(Box::new(rem), Box::new(wide));
+        for _ in 0..4 {
+            solver.assert(goal.clone());
+        }
+        let point = checkpoint(&mut solver);
+        let other = Context::new(Config::new());
+        let hits = || rewrite::diagnostics()["effective-width"].as_u64().unwrap();
+        let before = hits();
+        let mut restored = Solver::from_checkpoint(&other, point);
+        assert_eq!(hits() - before, 1, "检查点内四条断言共用一次位宽缩减");
+        assert_eq!(restored.native_assertion_asts().count(), 5);
+        for (value, expected) in [(40, Sat), (41, Unsat), (48, Unsat)] {
+            assert_eq!(restored.check_sat_with(&Eq(Box::new(Var(x)), bv(value)), info), expected);
+        }
+    });
+}
+
+#[test]
 fn native_zero_remainder_batch_visits_only_new_prefix_assertions() {
     in_default_process("native_zero_remainder_batch_visits_only_new_prefix_assertions", || {
         use finite_domain::singleton::DivisorDomains;

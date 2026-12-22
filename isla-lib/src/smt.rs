@@ -2756,6 +2756,8 @@ enum ReplayMode {
     None,
     /// 历史轨迹用原始操作数恢复绑定，定义在恢复后按需化简。
     History,
+    /// 完整检查点的断言在各自的绑定处翻译，恢复结束时一起提交。
+    Checkpoint,
     /// 臂入口沿用原始操作数，并按入口规则处理断言。
     ArmEntry,
 }
@@ -4144,6 +4146,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     fn publish_assertion(&mut self, ast: Ast<'ctx>) {
         if let Some(assertions) = &mut self.replay_assertions {
             assertions.push(ast);
+        } else if self.replay_mode == ReplayMode::Checkpoint {
+            self.native_assertions.push(ast);
         } else {
             self.sync_arm_entry_z3();
             self.assert_native(ast);
@@ -4151,14 +4155,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn assert_native(&mut self, ast: Ast<'ctx>) {
-        let original = ast.z3_ast;
-        unsafe {
-            let lowered = rewrite::narrow::lower_with_prefix(self.ctx, &[original], self.native_assertion_asts());
-            let assertion = lowered.as_ref().map_or(original, |terms| terms[0].z3_ast);
-            // 单条发布必须和活动原生作用域的断言记录配对。
-            Z3_solver_assert(self.ctx.z3_ctx, self.z3_solver, assertion);
-        }
+        self.install_native_assertions(&[ast.z3_ast], self.native_assertion_asts());
         self.native_assertions.push(ast);
+    }
+
+    // 主求解器即使停止改写也必须装入全部原式，不能留下只安装了一部分的检查点。
+    fn install_native_assertions(&self, roots: &[Z3_ast], prefix: impl Iterator<Item = Z3_ast>) {
+        unsafe {
+            let lowered = rewrite::narrow::lower_with_prefix(self.ctx, roots, prefix);
+            for (index, &original) in roots.iter().enumerate() {
+                let assertion = lowered.as_ref().map_or(original, |terms| terms[index].z3_ast);
+                Z3_solver_assert(self.ctx.z3_ctx, self.z3_solver, assertion);
+            }
+        }
     }
 
     pub fn get_enum(&mut self, id: Name, size: usize) -> EnumId {
@@ -4850,12 +4859,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub fn from_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
-        Self::new(ctx).restore_checkpoint(point, ReplayMode::History, false).unwrap()
+        Self::new(ctx).restore_checkpoint(point, ReplayMode::Checkpoint, false).unwrap()
     }
 
     /// 从检查点恢复并启用随机相位求解器，使同一条 SAT 路径在不同种子下可抽样出不同的具体模型。
     pub fn from_randomized_witness_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>, seed: u64) -> Self {
-        Self::new_for_randomized_witness(ctx, seed).restore_checkpoint(point, ReplayMode::History, false).unwrap()
+        Self::new_for_randomized_witness(ctx, seed).restore_checkpoint(point, ReplayMode::Checkpoint, false).unwrap()
     }
 
     /// 场景观测核对定义形状，按执行时的消费次序构造未求解的断言集。
@@ -4883,6 +4892,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.replay_mode = replay_mode;
         self.replay(num, trace, interruptible)?;
         self.replay_mode = ReplayMode::None;
+        if replay_mode == ReplayMode::Checkpoint {
+            // 全部根同属不可撤销的基础层。共享一次代入和位宽缩减，原始断言仍按迹顺序保留。
+            let roots: Vec<_> = self.native_assertion_asts().collect();
+            self.install_native_assertions(&roots, std::iter::empty());
+        }
         self.next_var = next_var;
         self.cycles = cycles;
         if replay_mode != ReplayMode::None {
