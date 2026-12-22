@@ -823,7 +823,7 @@ mod tests {
             ("25000", "50000", true),
             ("300", "600", true),
             ("mret", "s", true),
-            ("mprv", "mret", true),
+            ("mprv", "mret", false),
             ("8192", "12288", false),
             ("Zvbb", "Zvbc", false),
             ("cv64a6_imafdc_sv39", "profile_rva20s64", false),
@@ -2533,42 +2533,34 @@ fn 活前导缓存要求完整来源和全部子句路径() {
 
 fn dag_config_hash(mut config: toml::Value) -> String {
     use sha2::{Digest, Sha256};
-    // 只排除回放和运行器参数。reserved 注入禁探区间，disabled_extensions 和 profile 会改写模型。
+    // 只排除 platform.harness 中的回放参数。reserved 注入禁探区间，disabled_extensions 和 profile 会改写模型。
     if let Some(platform) = config.get_mut("platform").and_then(toml::Value::as_table_mut) {
-        for (section, keys) in [
-            (
-                "harness",
-                &[
-                    "mstatus_clear_mask",
-                    "m_trap_mstatus_set_mask",
-                    "max_cycles",
-                    "timeout_seconds",
-                    "entry_mode",
-                    "payload_addr",
-                    "leaf_ppn_bits",
-                    "vlen_bits",
-                    "elen_bits",
-                    "pmp_address_bits",
-                    "strict_pmp",
-                    "menvcfg_reset_zero",
-                    "paging",
-                    "csr_init",
-                    "zifencei",
-                    "ram_size",
-                    "exit_address",
-                    "have_fs_dirty",
-                    "shadow",
-                ][..],
-            ),
-            ("runner_config", &["entry_mode"][..]),
-        ] {
-            if let Some(table) = platform.get_mut(section).and_then(toml::Value::as_table_mut) {
-                for key in keys {
-                    table.remove(*key);
-                }
-                if table.is_empty() {
-                    platform.remove(section);
-                }
+        if let Some(harness) = platform.get_mut("harness").and_then(toml::Value::as_table_mut) {
+            for key in [
+                "mstatus_clear_mask",
+                "m_trap_mstatus_set_mask",
+                "max_cycles",
+                "timeout_seconds",
+                "entry_mode",
+                "payload_addr",
+                "leaf_ppn_bits",
+                "vlen_bits",
+                "elen_bits",
+                "pmp_address_bits",
+                "strict_pmp",
+                "menvcfg_reset_zero",
+                "paging",
+                "csr_init",
+                "zifencei",
+                "ram_size",
+                "exit_address",
+                "have_fs_dirty",
+                "shadow",
+            ] {
+                harness.remove(key);
+            }
+            if harness.is_empty() {
+                platform.remove("harness");
             }
         }
         if platform.is_empty() {
