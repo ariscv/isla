@@ -489,7 +489,15 @@ impl Options {
             stall_seconds: threshold("fuzz-stall-seconds")?,
             time_limit_seconds: threshold("fuzz-time-limit")?,
             known_bug_policy,
-            dag_cov_enabled: matches.opt_defined("fuzz-dag-cov") && matches.opt_present("fuzz-dag-cov"),
+            dag_cov_enabled: {
+                let enabled = matches.opt_defined("fuzz-dag-cov") && matches.opt_present("fuzz-dag-cov");
+                if !enabled && (option("fuzz-dag-cov-interval").is_some() || option("fuzz-dag-cov-output").is_some()) {
+                    return Err(
+                        "指定 --fuzz-dag-cov-interval 或 --fuzz-dag-cov-output 时必须同时开启 --fuzz-dag-cov".into()
+                    );
+                }
+                enabled
+            },
             dag_cov_interval_secs: match option("fuzz-dag-cov-interval") {
                 None => 120,
                 Some(value) => {

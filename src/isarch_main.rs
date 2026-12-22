@@ -118,6 +118,12 @@ fn parse_subcommand(matches: &getopts::Matches) -> Result<Subcommand, String> {
                         .into(),
                 );
             }
+            if matches.opt_defined("replay-timeseries-output")
+                && matches.opt_present("replay-timeseries-output")
+                && !(matches.opt_defined("interval") && matches.opt_present("interval"))
+            {
+                return Err("指定 --replay-timeseries-output 时必须同时指定 --interval <secs>".into());
+            }
             Ok(Subcommand::ReplayDagCov)
         }
         "solve-state" | "fuzz" => {
@@ -1781,6 +1787,7 @@ mod tests {
         opts.optopt("", "replay-manifest", "", "<path>");
         opts.optopt("", "replay-output", "", "<path>");
         opts.optopt("", "interval", "", "<secs>");
+        opts.optopt("", "replay-timeseries-output", "", "<path>");
         opts.optmulti("", "filter-model-exception", "", "<constructor>");
 
         // Missing required flags -> error.
@@ -1816,6 +1823,22 @@ mod tests {
             ])
             .unwrap();
         assert!(parse_subcommand(&m_filter).is_err());
+
+        // --replay-timeseries-output without --interval is rejected.
+        let m_ts_no_interval = opts
+            .parse([
+                "--path-cache-read",
+                "/tmp/cache",
+                "--replay-manifest",
+                "/tmp/elves.txt",
+                "--replay-output",
+                "/tmp/out.jsonl",
+                "--replay-timeseries-output",
+                "/tmp/ts.jsonl",
+                "replay-dag-cov",
+            ])
+            .unwrap();
+        assert!(parse_subcommand(&m_ts_no_interval).is_err());
     }
 
     #[test]
@@ -1914,5 +1937,30 @@ mod tests {
             "--fuzz-dag-cov",
         ];
         assert!(isarch::fuzz::Options::parse(&opts.parse(replay_log).unwrap()).is_err());
+
+        // --fuzz-dag-cov-output / --fuzz-dag-cov-interval without --fuzz-dag-cov are rejected.
+        let orphan_out = [
+            "--fuzz-mode",
+            "campaign",
+            "--fuzz-scenario",
+            "S",
+            "--fuzz-output",
+            "/tmp/fuzz-out",
+            "--fuzz-dag-cov-output",
+            "/tmp/ts.jsonl",
+        ];
+        assert!(isarch::fuzz::Options::parse(&opts.parse(orphan_out).unwrap()).is_err());
+
+        let orphan_interval = [
+            "--fuzz-mode",
+            "campaign",
+            "--fuzz-scenario",
+            "S",
+            "--fuzz-output",
+            "/tmp/fuzz-out",
+            "--fuzz-dag-cov-interval",
+            "30",
+        ];
+        assert!(isarch::fuzz::Options::parse(&opts.parse(orphan_interval).unwrap()).is_err());
     }
 }

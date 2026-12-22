@@ -601,6 +601,59 @@ impl DagCovTimeseriesPoint {
     }
 }
 
+/// 在追加写入时间序列前修复上次异常中断留下的尾行：
+/// - 完整末行缺换行时补写 `\n` 以保留已有记录；
+/// - 截断的半条 JSON / 不完整 UTF-8 尾行按行首偏移截断；
+/// - 文件不存在时视为空文件直接返回 `Ok(())`。
+fn repair_timeseries_jsonl(path: &std::path::Path) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("打开 DAG 覆盖率输出文件 {} 失败：{error}", path.display())),
+    };
+    let mut reader = BufReader::new(file);
+    let mut row = Vec::new();
+    let mut offset = 0u64;
+    let mut line = 1usize;
+    loop {
+        row.clear();
+        let read = reader
+            .read_until(b'\n', &mut row)
+            .map_err(|e| format!("读取 DAG 覆盖率输出文件 {} 失败：{e}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        let complete = row.ends_with(b"\n");
+        let parsed = serde_json::from_slice::<serde_json::Value>(&row);
+        if let Err(error) = &parsed {
+            let partial_utf8 = std::str::from_utf8(&row).is_err_and(|e| {
+                e.error_len().is_none()
+                    && serde_json::from_slice::<serde_json::Value>(&row[..e.valid_up_to()]).is_err_and(|e| e.is_eof())
+            });
+            if complete || (!error.is_eof() && !partial_utf8) {
+                return Err(format!("DAG 覆盖率输出文件 {} 第 {} 行损坏：{error}", path.display(), line));
+            }
+        }
+        if !complete {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .append(true)
+                .open(path)
+                .map_err(|e| format!("修复 DAG 覆盖率输出文件 {} 失败：{e}", path.display()))?;
+            if parsed.is_err() {
+                file.set_len(offset).map_err(|e| format!("截断 DAG 覆盖率残行 {} 失败：{e}", path.display()))?;
+            } else {
+                file.write_all(b"\n").map_err(|e| format!("补全 DAG 覆盖率尾行换行 {} 失败：{e}", path.display()))?;
+            }
+            break;
+        }
+        offset += read as u64;
+        line += 1;
+    }
+    Ok(())
+}
+
 fn write_timeseries_point(file: &mut File, point: &DagCovTimeseriesPoint) -> Result<(), String> {
     let line = serde_json::to_string(point).map_err(|e| format!("序列化 DAG 覆盖率时间序列失败：{e}"))?;
     writeln!(file, "{line}").and_then(|()| file.flush()).map_err(|e| format!("写入 DAG 覆盖率时间序列失败：{e}"))
@@ -648,6 +701,7 @@ impl DagCovTimeseriesSampler {
                     .map_err(|e| format!("创建 DAG 覆盖率输出目录 {} 失败：{e}", parent.display()))?;
             }
         }
+        repair_timeseries_jsonl(&output_path)?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -1196,5 +1250,68 @@ mod tests {
         assert_eq!(model.extract_active_arms("001"), None);
         assert_eq!(model.extract_active_arms("101"), Some(vec![(0, 10, GuardArm::Then), (2, 20, GuardArm::Then)]));
         assert_eq!(model.extract_active_arms("110"), None);
+    }
+
+    #[test]
+    fn repair_timeseries_jsonl_truncates_partial_tail_adds_newline_and_preserves_valid_rows() {
+        let dir = std::env::temp_dir().join(format!("dag_cov_repair_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. 截断的半条 JSON 尾行：保留首条完整行，截断残行，续写新帧后三行均为合法 JSON。
+        let p_trunc = dir.join("trunc.jsonl");
+        let valid_row = r#"{"covered_guards":1,"total_guards":4,"fraction":"1/4","ratio":0.25,"elapsed_sec":0.0,"core_hours":0.0,"samples":1,"covered_paths":1,"total_paths":1,"unique_guard_vectors":1}"#;
+        fs::write(&p_trunc, format!("{valid_row}\n{{\"covered_guards\":2,\"trun")).unwrap();
+        let sampler = DagCovTimeseriesSampler::start(p_trunc.clone(), Duration::from_secs(60), || DagCovLiveSnapshot {
+            report: DagCoverageReport {
+                covered_guards: 2,
+                total_guards: 4,
+                fraction: "2/4".into(),
+                ratio: 0.5,
+                percentage: 50.0,
+                percentage_formatted: "50.00%".into(),
+                covered_paths: 1,
+                total_paths: 1,
+                unique_guard_vectors: 2,
+                rejected_observations: 0,
+            },
+            core_hours: 0.0,
+            samples: 2,
+        })
+        .unwrap();
+        sampler.finish().unwrap();
+        let lines: Vec<serde_json::Value> =
+            fs::read_to_string(&p_trunc).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["covered_guards"], 1);
+        assert_eq!(lines[1]["covered_guards"], 2);
+
+        // 2. 完整末行缺换行：补写换行保留原记录，续写新帧不拼接损坏。
+        let p_nonl = dir.join("nonl.jsonl");
+        fs::write(&p_nonl, valid_row).unwrap();
+        let sampler2 = DagCovTimeseriesSampler::start(p_nonl.clone(), Duration::from_secs(60), || DagCovLiveSnapshot {
+            report: DagCoverageReport {
+                covered_guards: 3,
+                total_guards: 4,
+                fraction: "3/4".into(),
+                ratio: 0.75,
+                percentage: 75.0,
+                percentage_formatted: "75.00%".into(),
+                covered_paths: 1,
+                total_paths: 1,
+                unique_guard_vectors: 3,
+                rejected_observations: 0,
+            },
+            core_hours: 0.0,
+            samples: 3,
+        })
+        .unwrap();
+        sampler2.finish().unwrap();
+        let lines2: Vec<serde_json::Value> =
+            fs::read_to_string(&p_nonl).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines2.len(), 3);
+        assert_eq!(lines2[0]["covered_guards"], 1);
+        assert_eq!(lines2[1]["covered_guards"], 3);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
