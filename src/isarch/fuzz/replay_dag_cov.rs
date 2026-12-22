@@ -509,9 +509,16 @@ fn canonical_riscv_csr_name(csr_num: u16) -> Option<&'static str> {
         0x35c => Some("mtopei"),
         0x721 => Some("mcyclecfgh"),
         0x722 => Some("minstretcfgh"),
+        0x740 => Some("mnscratch"),
+        0x741 => Some("mnepc"),
+        0x742 => Some("mncause"),
         0x744 => Some("mnstatus"),
         0x747 => Some("mseccfg"),
         0x757 => Some("mseccfgh"),
+        0xda0 => Some("scountovf"),
+        0xdb0 => Some("stopi"),
+        0xeb0 => Some("vstopi"),
+        0xfb0 => Some("mtopi"),
         0x7a0 => Some("tselect"),
         0x7a1 => Some("tdata1"),
         0x7a2 => Some("tdata2"),
@@ -3341,6 +3348,8 @@ pub struct SpikeRollingState {
     /// 目标 ELF 入口 PC 与是否已离开 Spike 启动 ROM 进入 ELF（用于排除 0x1000..0x1010 启动 ROM 指令）。
     pub elf_entry_pc: Option<u64>,
     pub entered_elf: bool,
+    /// 顺序执行指令的可确定下一条 PC（用于检测整对反汇编+提交行丢失；分支/跳转/返回/陷阱处重置为 `None`）。
+    pub expected_next_pc: Option<u64>,
     /// 当前 Spike `--isa` 是否启用了 `Zvtbase`（启用时向量配置指令会合法清零并记录 `mtype(0xc23)`，且支持 `sstatus.MS`）。
     pub zvtbase_enabled: bool,
     /// Zvt 矩阵子扩展与 TE（对齐 Spike `vector_unit.cc:55-64`、`isa_parser.cc:525-531`）。
@@ -3467,6 +3476,7 @@ impl SpikeRollingState {
             lr_reservation_addr: None,
             elf_entry_pc: None,
             entered_elf: true,
+            expected_next_pc: None,
             zvtbase_enabled: false,
             zvt8e_enabled: false,
             zvt16e_enabled: false,
@@ -6066,7 +6076,10 @@ impl SpikeRollingState {
                         || is_fmvp
                         || matches!(f7, 0x68..=0x6b)
                         || (matches!(f7, 0x78..=0x7b) && rs2 == 0 && f3 == 0));
-                let uses_rs1 = matches!(op, 0x03 | 0x07 | 0x13 | 0x1b | 0x23 | 0x27 | 0x2f | 0x33 | 0x3b | 0x63 | 0x67)
+                let is_p_pli =
+                    self.p_ext_enabled && op == 0x1b && f3 == 2 && lookup_riscv_p_ext_op(line.encoding).is_some();
+                let uses_rs1 = (!is_p_pli
+                    && matches!(op, 0x03 | 0x07 | 0x13 | 0x1b | 0x23 | 0x27 | 0x2f | 0x33 | 0x3b | 0x63 | 0x67))
                     || (op == 0x73 && matches!(f3, 1 | 2 | 3))
                     || is_riscv_hlv_hsv_encoding(line.encoding, 32)
                     || is_riscv_cbo_zero(line.encoding, 32)
@@ -6166,6 +6179,20 @@ impl SpikeRollingState {
                         .get("mstatus")
                         .and_then(|&(pm, pv)| ((pm & (1 << 7)) != 0).then_some((pv >> 7) & 1))
                 });
+                let old_mpv = if self.xlen == 64 {
+                    self.csrs.get("mstatus").map(|&ms| (ms >> 39) & 1).or_else(|| {
+                        self.partial_csrs
+                            .get("mstatus")
+                            .and_then(|&(pm, pv)| ((pm & (1 << 39)) != 0).then_some((pv >> 39) & 1))
+                    })
+                } else {
+                    self.csrs.get("mstatush").map(|&msh| (msh >> 7) & 1).or_else(|| {
+                        self.partial_csrs
+                            .get("mstatush")
+                            .and_then(|&(pm, pv)| ((pm & (1 << 7)) != 0).then_some((pv >> 7) & 1))
+                    })
+                };
+                let mret_clears_sdt = old_mpp == Some(0) || (old_mpv == Some(1) && old_mpp.is_some_and(|p| p != 3));
                 if line.commits.iter().any(|c| match c {
                     SpikeCommit::Csr(n, v) if n == "mstatus" => {
                         ((*v >> 11) & 3) != 0
@@ -6173,6 +6200,7 @@ impl SpikeRollingState {
                             || (self.xlen == 64
                                 && (((*v >> 39) & 1) != 0 || ((*v >> 41) & 1) != 0 || ((*v >> 42) & 1) != 0))
                             || (old_mpp.is_some_and(|p| p != 3) && ((*v >> 17) & 1) != 0)
+                            || (mret_clears_sdt && ((*v >> 24) & 1) != 0)
                             || (old_mpie.is_some_and(|mpie| ((*v >> 3) & 1) != mpie))
                     }
                     SpikeCommit::Csr(n, v) if self.xlen == 32 && n == "mstatush" => {
@@ -6210,6 +6238,31 @@ impl SpikeRollingState {
                             .and_then(|&(pm, pv)| ((pm & (1 << 5)) != 0).then_some((pv >> 5) & 1))
                     })
                 };
+                let old_spp = if eff_virtualized == Some(true) {
+                    self.csrs.get("vsstatus").map(|&v| (v >> 8) & 1).or_else(|| {
+                        self.partial_csrs
+                            .get("vsstatus")
+                            .and_then(|&(pm, pv)| ((pm & (1 << 8)) != 0).then_some((pv >> 8) & 1))
+                    })
+                } else {
+                    self.csrs.get("mstatus").or_else(|| self.csrs.get("sstatus")).map(|&v| (v >> 8) & 1).or_else(|| {
+                        self.partial_csrs
+                            .get("mstatus")
+                            .or_else(|| self.partial_csrs.get("sstatus"))
+                            .and_then(|&(pm, pv)| ((pm & (1 << 8)) != 0).then_some((pv >> 8) & 1))
+                    })
+                };
+                let old_spv = if self.h_ext_disabled() {
+                    Some(0)
+                } else {
+                    self.csrs.get("hstatus").map(|&v| (v >> 7) & 1).or_else(|| {
+                        self.partial_csrs
+                            .get("hstatus")
+                            .and_then(|&(pm, pv)| ((pm & (1 << 7)) != 0).then_some((pv >> 7) & 1))
+                    })
+                };
+                let sret_clears_sdt =
+                    line.privilege == 1 || (line.privilege == 3 && (old_spp == Some(0) || old_spv == Some(1)));
                 let hidden_sdt =
                     if eff_virtualized == Some(true) { self.hidden_vsdt_possible } else { self.hidden_sdt_possible };
                 if line.commits.iter().any(|c| match c {
@@ -6227,7 +6280,7 @@ impl SpikeRollingState {
                         let new_sie = (*v >> 1) & 1;
                         let new_sdt = (*v >> 24) & 1;
                         let spelp_bad = is_primary && ((*v >> 23) & 1) != 0;
-                        let s_mode_sdt_bad = is_primary && line.privilege == 1 && new_sdt != 0;
+                        let s_mode_sdt_bad = is_primary && sret_clears_sdt && new_sdt != 0;
                         let sie_bad = is_primary
                             && if new_sdt != 0 {
                                 new_sie != 0
@@ -6314,12 +6367,18 @@ impl SpikeRollingState {
                         .get("mnstatus")
                         .and_then(|&(pm, pv)| ((pm & (3 << 11)) == (3 << 11)).then_some((pv >> 11) & 3))
                 });
+                let old_mnpv = self.csrs.get("mnstatus").map(|&v| (v >> 7) & 1).or_else(|| {
+                    self.partial_csrs
+                        .get("mnstatus")
+                        .and_then(|&(pm, pv)| ((pm & (1 << 7)) != 0).then_some((pv >> 7) & 1))
+                });
+                let mnret_clears_sdt = old_mnpp.is_some_and(|p| p != 3) && (old_mnpp == Some(0) || old_mnpv == Some(1));
                 if line.commits.iter().any(|c| match c {
                     SpikeCommit::Csr(n, v) if n == "mnstatus" => ((*v >> 3) & 1) == 0 || ((*v >> 9) & 1) != 0,
                     SpikeCommit::Csr(n, v) if n == "mstatus" && old_mnpp.is_some_and(|p| p != 3) => {
                         ((*v >> 17) & 1) != 0
                             || (self.xlen == 64 && ((*v >> 42) & 1) != 0)
-                            || (old_mnpp == Some(0) && ((*v >> 24) & 1) != 0)
+                            || (mnret_clears_sdt && ((*v >> 24) & 1) != 0)
                     }
                     SpikeCommit::Csr(n, v)
                         if self.xlen == 32 && n == "mstatush" && old_mnpp.is_some_and(|p| p != 3) =>
@@ -6441,6 +6500,23 @@ impl SpikeRollingState {
         let mut resolved_misa_old: Option<u64> = None;
         if is_csr_access {
             let target_csr = ((line.encoding >> 20) & 0xfff) as u16;
+            // 未注册的标准 CSR 编号（如 0x000）在已配置 ISA 下必须拒绝（含只读 CSRR 访问）。
+            if self.isa_configured && canonical_standard_csr_name(target_csr).is_none() {
+                let is_custom_csr = matches!(
+                    target_csr,
+                    0x5c0..=0x5ff
+                        | 0x7c0..=0x7ff
+                        | 0x800..=0x8ff
+                        | 0x9c0..=0x9ff
+                        | 0xbc0..=0xbff
+                        | 0xcc0..=0xcff
+                        | 0xdc0..=0xdff
+                        | 0xfc0..=0xfff
+                );
+                if !(is_custom_csr && (self.isa_misa_known_val & (1 << 23)) != 0) {
+                    return false;
+                }
+            }
             // HS 专属 CSR（csr[9:8] == 2）：VS 态或未启用 H 扩展时一律拒绝（覆盖 M/HS/VS 上下文）。
             if ((target_csr >> 8) & 0x3) == 2 && (eff_virtualized == Some(true) || self.h_ext_disabled()) {
                 return false;
@@ -7015,13 +7091,22 @@ impl SpikeRollingState {
                     _ => None,
                 };
                 if let Some(cname) = stable_csr_name {
+                    let full_mask = if self.xlen == 64 { u64::MAX } else { 0xffff_ffffu64 };
                     if let Some(&known_val) = self.csrs.get(cname) {
-                        let full_mask = if self.xlen == 64 { u64::MAX } else { 0xffff_ffffu64 };
                         let exp_rd = known_val & full_mask;
                         if line
                             .commits
                             .iter()
                             .any(|c| matches!(c, SpikeCommit::XReg(r, v) if *r == rd && (*v & full_mask) != exp_rd))
+                        {
+                            return false;
+                        }
+                    } else if let Some(&(pmask, pval)) = self.partial_csrs.get(cname) {
+                        let check_mask = pmask & full_mask;
+                        if check_mask != 0
+                            && line.commits.iter().any(|c| {
+                                matches!(c, SpikeCommit::XReg(r, v) if *r == rd && (*v & check_mask) != (pval & check_mask))
+                            })
                         {
                             return false;
                         }
@@ -8197,6 +8282,39 @@ impl SpikeRollingState {
                             .commits
                             .iter()
                             .any(|c| matches!(c, SpikeCommit::XReg(r, v) if *r == rd && (*v & full_mask) == exp_val))
+                        {
+                            return false;
+                        }
+                    }
+                } else if self.isa_configured
+                    && opcode == 0x53
+                    && matches!(funct7, 0x70..=0x73)
+                    && rs2 == 0
+                    && funct3 == 1
+                {
+                    // FCLASS.* 结果必须是低 10 位独热值（0x001..=0x200 中恰有 1 位为 1）。
+                    let rd = ((line.encoding >> 7) & 0x1f) as usize;
+                    if rd != 0 {
+                        let full_mask = if self.xlen == 64 { u64::MAX } else { 0xffff_ffffu64 };
+                        if !line.commits.iter().any(|c| match c {
+                            SpikeCommit::XReg(r, v) if *r == rd => {
+                                let mv = *v & full_mask;
+                                mv <= 0x200 && mv.count_ones() == 1
+                            }
+                            _ => false,
+                        }) {
+                            return false;
+                        }
+                    }
+                } else if self.isa_configured && opcode == 0x53 && matches!(funct7, 0x50..=0x53) {
+                    // FLE / FLT / FEQ / FLEQ / FLTQ 比较结果只能为 0 或 1。
+                    let rd = ((line.encoding >> 7) & 0x1f) as usize;
+                    if rd != 0 {
+                        let full_mask = if self.xlen == 64 { u64::MAX } else { 0xffff_ffffu64 };
+                        if !line
+                            .commits
+                            .iter()
+                            .any(|c| matches!(c, SpikeCommit::XReg(r, v) if *r == rd && (*v & full_mask) <= 1))
                         {
                             return false;
                         }
@@ -11758,6 +11876,7 @@ impl SpikeRollingState {
     /// 立即失效所有受异常入口影响的 CSR 与虚拟化标志，防止后续指令沿用过期状态错误点亮守卫臂。
     pub fn invalidate_trap_affected_csrs(&mut self) {
         self.lr_reservation_addr = None;
+        self.expected_next_pc = None;
         self.virtualized = if self.h_ext_disabled() { Some(false) } else { None };
         // 启用 H 时陷阱入口可能改变 V（即使跟踪状态此前已为 None），须保守失效 senvcfg.SSE(bit 3)（保留 PMM）与已写入的 sstateen0。
         if !self.h_ext_disabled() {
@@ -16382,18 +16501,18 @@ impl<B: BV> OfflineReplayEvaluator<B> {
         step_count: &mut usize,
     ) -> bool {
         if is_spike_exception_line(line) {
-            // 同步异常行若包含明确 `epc 0x...` 且与待配对反汇编前导行 PC 矛盾，说明前一条指令提交行丢失，立即中止重放。
-            if line.contains("exception ") {
-                if let Some((dis_pc, _)) = rolling.last_disasm_insn {
-                    if let Some(epc_rest) = line.split("epc ").nth(1) {
-                        if let Some(epc_tok) = epc_rest.split_whitespace().next() {
-                            let epc_clean = epc_tok.trim_end_matches(',');
-                            if let Some(epc) = parse_hex_u64(epc_clean) {
-                                if epc != dis_pc {
-                                    diag.unparsed_spike_commits += 1;
-                                    return false;
-                                }
-                            }
+            // 同步异常行若包含明确 `epc ` 字段：十六进制解析失败或与待配对反汇编前导行 PC 矛盾均立即中止重放。
+            if let Some(epc_rest) = line.split("epc ").nth(1) {
+                let epc_clean = epc_rest.split_whitespace().next().unwrap_or("").trim_end_matches(',');
+                let Some(epc) = parse_hex_u64(epc_clean) else {
+                    diag.unparsed_spike_commits += 1;
+                    return false;
+                };
+                if line.contains("exception ") {
+                    if let Some((dis_pc, _)) = rolling.last_disasm_insn {
+                        if epc != dis_pc {
+                            diag.unparsed_spike_commits += 1;
+                            return false;
                         }
                     }
                 }
@@ -16446,6 +16565,12 @@ impl<B: BV> OfflineReplayEvaluator<B> {
                         return false;
                     }
                 }
+                if let Some(exp_pc) = rolling.expected_next_pc {
+                    if parsed.pc != exp_pc {
+                        diag.unparsed_spike_commits += 1;
+                        return false;
+                    }
+                }
                 rolling.invalidate_memory_if_svadu_active(&parsed);
                 if !rolling.validate_commit_line(&parsed) {
                     diag.unparsed_spike_commits += 1;
@@ -16467,6 +16592,25 @@ impl<B: BV> OfflineReplayEvaluator<B> {
                 }
                 rolling.apply_line_commits(&parsed);
                 rolling.last_disasm_insn = None;
+                let full_mask = if rolling.xlen == 64 { u64::MAX } else { 0xffff_ffffu64 };
+                rolling.expected_next_pc = if parsed.width == 32 {
+                    let op = parsed.encoding & 0x7f;
+                    let is_ctrl = matches!(op, 0x63 | 0x67 | 0x6f)
+                        || (op == 0x73
+                            && matches!(
+                                parsed.encoding,
+                                0x0000_0073 | 0x0010_0073 | 0x1020_0073 | 0x3020_0073 | 0x7020_0073 | 0x7b20_0073
+                            ));
+                    (!is_ctrl).then_some(parsed.pc.wrapping_add(4) & full_mask)
+                } else {
+                    let q = parsed.encoding & 0x3;
+                    let f3 = (parsed.encoding >> 13) & 0x7;
+                    let is_c_ctrl = (q == 1 && matches!(f3, 5 | 6 | 7))
+                        || (q == 1 && f3 == 1 && rolling.xlen == 32)
+                        || (q == 2 && f3 == 4 && ((parsed.encoding >> 2) & 0x1f) == 0)
+                        || (q == 2 && matches!(parsed.encoding & 0xfc03, 0xa002 | 0xbc02 | 0xbe02));
+                    (!is_c_ctrl).then_some(parsed.pc.wrapping_add(2) & full_mask)
+                };
                 true
             }
         }
@@ -25163,6 +25307,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         let rom_stream = "\
 core   0: 3 0x0000000000001000 (0x00000297) x5 0x0000000000001000
 core   0: 3 0x0000000000001004 (0x02828613) x12 0x0000000000001028
+core   0: 3 0x0000000000001008 (0x00028067)
 core   0: 3 0x0000000080000000 (0x00500093) x1 0x0000000000000005
 ";
         let _ = empty_eval.evaluate_commitlog_stream(rom_stream.as_bytes(), &mut r_rom, 1, &mut diag_rom);
@@ -25349,5 +25494,88 @@ core   0: exception trap_machine_ecall, epc 0x0000000080000004
         let trailing_dis = "core   0: 0x0000000080000000 (0x00100093) li ra, 1\n";
         let _ = empty_eval.evaluate_commitlog_stream(trailing_dis.as_bytes(), &mut r_eof, 10, &mut diag_eof);
         assert_eq!(diag_eof.unparsed_spike_commits, 1, "正常 EOF 残留未配对反汇编必须记为异常");
+    }
+
+    #[test]
+    fn r85_fixes_ep_pli_unreg_csr_rv32_partial_rd_sdt_clears_fclass_feq_bad_epc_and_pc_continuity() {
+        // P1-1: rv32ep / rv64ep 下 pli.h sp,264 (0xb108211b, [19:15] 属于立即数) 必须放行。
+        let r_ep32 = SpikeRollingState::new_with_isa(32, BTreeMap::new(), "rv32ep");
+        let r_ep64 = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64ep");
+        assert!(r_ep32.validate_commit_line(
+            &parse_spike_commit_line("core   0: 3 0x80000000 (0xb108211b) x2 0x01080108").unwrap()
+        ));
+        assert!(r_ep64.validate_commit_line(
+            &parse_spike_commit_line("core   0: 3 0x80000000 (0xb108211b) x2 0x0108010801080108").unwrap()
+        ));
+
+        // P2-2: 未注册标准 CSR 0x000 只读访问必须拒绝。
+        let r_gc = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gc");
+        assert!(
+            !r_gc.validate_commit_line(&parse_spike_commit_line("core   0: 3 0x80000000 (0x000020f3) x1 0x5").unwrap())
+        );
+
+        // P2-3: RV32 partial_csrs (mstatus 低 32 位已知) 读回矛盾必须拒绝。
+        let mut r_rv32 = SpikeRollingState::new_with_isa(32, BTreeMap::new(), "rv32imac");
+        r_rv32.apply_commits(&[SpikeCommit::Csr("mstatus".into(), 0x8)]);
+        assert!(!r_rv32
+            .validate_commit_line(&parse_spike_commit_line("core   0: 3 0x80000000 (0x300020f3) x1 0x3").unwrap()));
+        assert!(r_rv32
+            .validate_commit_line(&parse_spike_commit_line("core   0: 3 0x80000000 (0x300020f3) x1 0x8").unwrap()));
+
+        // P2-4: MRET/SRET/MNRET 返回 U 或虚拟化上下文时必须清除 mstatus.SDT。
+        let mut r_sdt = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gch_ssdbltrp_smrnmi");
+        r_sdt.apply_commits(&[
+            SpikeCommit::Csr("menvcfg".into(), 1u64 << 59),
+            SpikeCommit::Csr("mstatus".into(), 0x0000_000a_0100_0000), // MPP=U, SPP=U, SDT=1
+            SpikeCommit::Csr("mnstatus".into(), (1u64 << 11) | (1u64 << 7)), // MNPP=S, MNPV=1
+        ]);
+        assert!(!r_sdt.validate_commit_line(
+            &parse_spike_commit_line("core   0: 3 0x80000000 (0x30200073) c768_mstatus 0x0000000a01000080").unwrap()
+        ));
+        assert!(!r_sdt.validate_commit_line(
+            &parse_spike_commit_line("core   0: 3 0x80000004 (0x10200073) c768_mstatus 0x0000000a01000020").unwrap()
+        ));
+        assert!(!r_sdt.validate_commit_line(
+            &parse_spike_commit_line(
+                "core   0: 3 0x80000008 (0x70200073) c768_mstatus 0x0000000a01000000 c1860_mnstatus 0x8"
+            )
+            .unwrap()
+        ));
+
+        // P2-5: FCLASS 必须独热于低 10 位，FEQ 只能返回 0 或 1。
+        let mut r_fp = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gc");
+        r_fp.apply_commits(&[SpikeCommit::Csr("mstatus".into(), 1u64 << 13)]);
+        assert!(
+            !r_fp.validate_commit_line(&parse_spike_commit_line("core   0: 3 0x80000000 (0xe00010d3) x1 0x3").unwrap())
+        );
+        assert!(r_fp
+            .validate_commit_line(&parse_spike_commit_line("core   0: 3 0x80000000 (0xe00010d3) x1 0x200").unwrap()));
+        assert!(
+            !r_fp.validate_commit_line(&parse_spike_commit_line("core   0: 3 0x80000004 (0xa00020d3) x1 0x3").unwrap())
+        );
+        assert!(
+            r_fp.validate_commit_line(&parse_spike_commit_line("core   0: 3 0x80000004 (0xa00020d3) x1 0x0").unwrap())
+        );
+
+        // P2-6 & P2-7: 格式损坏的异常 EPC 必须立即拒绝；顺序指令缺失中间对导致 PC 不连续必须拒绝。
+        let empty_eval = OfflineReplayEvaluator::<B64>::new(&[], None);
+        let mut r_bad_epc = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64g");
+        let mut diag_epc = ReplayEvalDiagnostics::default();
+        let bad_epc_stream = "\
+core   0: 0x0000000080000000 (0x00100093) li ra, 1
+core   0: exception trap_illegal_instruction, epc 0xZZ
+core   0: 3 0x0000000080000004 (0x00108113) x2 0x1
+";
+        let _ = empty_eval.evaluate_commitlog_stream(bad_epc_stream.as_bytes(), &mut r_bad_epc, 10, &mut diag_epc);
+        assert_eq!(diag_epc.unparsed_spike_commits, 1, "格式损坏的异常 EPC 必须中止重放");
+
+        let mut r_gap = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64g");
+        let mut diag_gap = ReplayEvalDiagnostics::default();
+        let gap_stream = "\
+core   0: 3 0x0000000080000000 (0x00100093) x1 0x0000000000000001
+core   0: 3 0x0000000080000008 (0x00300113) x2 0x0000000000000003
+";
+        let _ = empty_eval.evaluate_commitlog_stream(gap_stream.as_bytes(), &mut r_gap, 10, &mut diag_gap);
+        assert_eq!(diag_gap.unparsed_spike_commits, 1, "顺序指令 PC 跳变(丢失中间指令对)必须拒绝");
     }
 }
