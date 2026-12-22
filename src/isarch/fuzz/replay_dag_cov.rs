@@ -3138,11 +3138,14 @@ impl SpikeRollingState {
     }
 
     fn effective_zca_enabled(&self) -> bool {
-        self.zca_enabled && !self.csrs.get("misa").is_some_and(|&m| (m & (1 << 2)) == 0)
+        // Spike `csrs.cc:917`: 仅当初始 ISA 启用 'C' 时清除 misa.C 才会关闭 Zca；独立启用 Zca/Zclsd 时不受 misa.C=0 影响。
+        let c_originally_enabled = (self.isa_misa_known_val & (1 << 2)) != 0;
+        self.zca_enabled && !(c_originally_enabled && self.csrs.get("misa").is_some_and(|&m| (m & (1 << 2)) == 0))
     }
 
     fn effective_zcf_enabled(&self) -> bool {
-        self.zcf_enabled && !self.csrs.get("misa").is_some_and(|&m| (m & (1 << 2)) == 0)
+        // Spike `csrs.cc:918`: Zcf 依赖有效 Zca 且 misa.F(bit 5) != 0。
+        self.zcf_enabled && self.effective_zca_enabled() && !self.csrs.get("misa").is_some_and(|&m| (m & (1 << 5)) == 0)
     }
 
     fn effective_virtualized(&self, privilege: u8) -> Option<bool> {
@@ -6759,13 +6762,43 @@ impl SpikeRollingState {
                 self.mark_status_dirty(13, eff_v, &has_csr);
             }
         }
-        // 启用 AIA 时，任何内存写回可能命中 IMSIC MMIO (`seteipnum_le`) 并改变 `*topei`，保守失效已缓存的 `*topei`。
-        if self.ssaia_enabled
-            && line.commits.iter().any(|c| matches!(c, SpikeCommit::MemWrite(..) | SpikeCommit::MemWriteWide(..)))
-        {
-            for k in ["mtopei", "stopei", "vstopei"] {
-                if !has_csr(k) && (self.csrs.contains_key(k) || self.partial_csrs.contains_key(k)) {
-                    self.invalidate_csr_entry(k);
+        // 启用 AIA 时，内存写回可能命中 IMSIC MMIO (`0x2400_0000..0x2c00_0000`, `seteipnum_le`) 并改变 `*topei`/`*ireg`/`*ip`，
+        // 且 IMSIC MMIO 地址读回为 0 而非写入值：保守失效相关 CSR 视图并清除落入 IMSIC MMIO 窗口的内存缓存。
+        if self.ssaia_enabled {
+            let mut had_mem_write = false;
+            for c in &line.commits {
+                match c {
+                    SpikeCommit::MemWrite(addr, _, blen) => {
+                        had_mem_write = true;
+                        for off in 0..(*blen as u64) {
+                            if let Some(a) = addr.checked_add(off) {
+                                if (0x2400_0000..0x2c00_0000).contains(&a) {
+                                    self.memory.remove(&a);
+                                }
+                            }
+                        }
+                    }
+                    SpikeCommit::MemWriteWide(addr, bytes) => {
+                        had_mem_write = true;
+                        for off in 0..(bytes.len() as u64) {
+                            if let Some(a) = addr.checked_add(off) {
+                                if (0x2400_0000..0x2c00_0000).contains(&a) {
+                                    self.memory.remove(&a);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if had_mem_write {
+                for k in [
+                    "mtopei", "stopei", "vstopei", "mireg", "sireg", "vsireg", "mip", "miph", "sip", "siph", "vsip",
+                    "vsiph",
+                ] {
+                    if !has_csr(k) && (self.csrs.contains_key(k) || self.partial_csrs.contains_key(k)) {
+                        self.invalidate_csr_entry(k);
+                    }
                 }
             }
         }
