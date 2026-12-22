@@ -332,7 +332,7 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
 }
 
 #[test]
-fn 快档与认证档跨批次绑定确定的后态并逐路径释放求解器() {
+fn 快档与认证档跨批次绑定确定的后态并在批末释放求解器() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&context);
@@ -393,7 +393,7 @@ fn check_duplicate_paths(
     facts: [FastFacts; 1],
     shared: &SharedState<B64>,
 ) {
-    // 两条路径都接纳此输入。第二次判定必须在第一个求解器释放后进行。
+    // 两条路径都接纳此输入。独立扫描逐条释放，生产批次保留两个求解器并重复检查歧义。
     let [first] = paths;
     let second = ResidentPath {
         coverage: crate::isarch::resident::ClauseCoverage::complete(2),
@@ -426,11 +426,13 @@ fn check_duplicate_paths(
         assert_eq!(TEST_SCAN.get(), (0, 1, 2));
         TEST_SCAN.set((0, 0, 0));
         with_campaign_classifier(&paths, &facts, shared, &RV64::default(), None, |classify| {
-            assert!(
-                matches!(classify(sample, mode), Err(ExecError::Type(message, _)) if message == format!("输入 {} 被多条路径接纳", sample.sample_id))
-            );
+            for _ in 0..2 {
+                assert!(
+                    matches!(classify(sample, mode), Err(ExecError::Type(message, _)) if message == format!("输入 {} 被多条路径接纳", sample.sample_id))
+                );
+            }
         });
-        assert_eq!(TEST_SCAN.get(), (0, 1, 2));
+        assert_eq!(TEST_SCAN.get(), (0, 2, 2));
     }
 }
 

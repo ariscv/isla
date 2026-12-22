@@ -3,6 +3,7 @@
 use super::mutator::solve_attempt;
 use super::{
     balance::{AutoBalancer, DutCpuParallelismGuard, DynamicConcurrencyGate, GatePermit},
+    classifier::Solvers,
     corpus::{self, ClassIdentity, Directory},
     data_diversity::DataObservation,
     difftest::{self, DifftestExecutor, ExecutionResult, Selection},
@@ -12,6 +13,7 @@ use super::{
     prior::{SemanticPriorClass, SemanticPriorTracker},
     random_stream,
     shadow::ShadowCatalog,
+    solver_cache::SolverCache,
     FlushSlots, Mode, Options, ReplayScheduler, Scheduler,
 };
 use crate::isarch::{resident::ResidentPath, target::Target};
@@ -25,7 +27,7 @@ use isla_lib::{
     },
     ir::SharedState,
     log,
-    smt::{Config, Context, ManagedContext, ScopeAction, ScopeBudget},
+    smt::{Config, Context, ManagedContext, ScopeAction},
 };
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -34,6 +36,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+mod lazy;
 mod output;
 mod timing;
 #[cfg(test)]
@@ -1701,7 +1704,7 @@ fn certify_candidate<B: BV>(
     sample: &Sample,
     record: &mut Value,
     view: super::classifier::ResidentView<'_, B>,
-    context: &mut ManagedContext,
+    solvers: Solvers<'_, '_, B>,
     shared: &SharedState<B>,
     target: &dyn Target<B>,
     replay: Option<&dyn crate::isarch::isa::Isa>,
@@ -1712,7 +1715,7 @@ fn certify_candidate<B: BV>(
         sample,
         Classification::Certified,
         view,
-        context,
+        solvers,
         shared,
         target,
         replay,
@@ -2471,11 +2474,9 @@ pub(super) fn run_with_chain_classes<B: BV>(
                 };
                 // 休眠等待门控时不持有 Z3 上下文，配合 --z3-memory-budget 避免内存空占。
                 let mut context = ManagedContext::new(Config::for_model());
-                let mut batch = |ctx: &Context,
-                                 budget: &mut ScopeBudget<'_>,
-                                 scan: &mut super::classifier::Classify<'_>|
-                 -> ScopeAction<ProduceExit> {
-                    let mut classify = |sample: &Sample, certified| {
+                let mut managed = ManagedContext::new(Config::for_model());
+                let exit = managed.run_scopes(|ctx, budget| {
+                    let classify = |sample: &Sample, certified, solvers: Solvers<'_, '_, B>| {
                         #[cfg(test)]
                         if paths.is_empty() {
                             let mut executor = test_executor.lock().unwrap();
@@ -2483,7 +2484,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             return Ok(executor.drain().pop().unwrap().1);
                         }
                         let mode = super::classifier::Classification::for_mutant(certified);
-                        scan(sample, mode)
+                        super::classifier::classify_with(sample, mode, view, solvers, shared, target, replay_isa)
                     };
                     let submit_prepared = |submission: Submission, work_timer: ProduceWorkTimer<'_>| -> bool {
                         let elapsed = work_timer.finish();
@@ -2495,6 +2496,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         }
                         true
                     };
+                    let mut lazy_solvers = SolverCache::new(4);
+                    let mut certification = SolverCache::for_scan();
                     let mut mutators = super::mutator::HotMutators::new(histories, schemas);
                     mutators.isa = isa;
                     #[cfg(feature = "fuzz-ablation")]
@@ -3522,7 +3525,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     &candidate,
                                     &mut job.record,
                                     view,
-                                    &mut context,
+                                    Solvers::Cached(ctx, &mut certification),
                                     shared,
                                     target,
                                     replay_isa,
@@ -3959,57 +3962,16 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 let attempt = if force_deferred {
                                     Attempt::Deferred
                                 } else {
-                                    context.with_ephemeral_context(|isolated| {
-                                        solve_mutation(smt_timeout, || {
-                                            let mut solver = isla_lib::smt::Solver::from_randomized_witness_checkpoint(
-                                                isolated,
-                                                resident.checkpoint.clone(),
-                                                witness_seed,
-                                            );
-                                            crate::isarch::samples::bind_payload(&resident.path, target, &mut solver);
-                                            let replay = target.bind_replay(
-                                                &[&resident.path],
-                                                Default::default(),
-                                                shared,
-                                                &mut solver,
-                                            )?;
-                                            let idle = crate::isarch::samples::idle_preference(
-                                                &resident.path,
-                                                target,
-                                                shared,
-                                                &solver,
-                                            );
-                                            if !solver.check_sat_for_witness(idle)? {
-                                                return Ok(Err(MutationMiss::Exhausted(())));
-                                            }
-                                            let sample = {
-                                                let mut model = isla_lib::smt::Model::new(&solver);
-                                                model.set_complete_model(true);
-                                                let mode = if resident.records.is_empty() { "fork" } else { "merge" };
-                                                let mut sample = resident.path.materialize(
-                                                    &mut model,
-                                                    shared,
-                                                    mode,
-                                                    resident.signature,
-                                                    None,
-                                                )?;
-                                                replay.concretize(&mut sample, &mut model)?;
-                                                sample.clause_id.clone_from(&resident.clause_id);
-                                                sample.isa_state = crate::isarch::samples::isa_state(
-                                                    target, &sample, &mut model, shared,
-                                                )?;
-                                                sample.path_signature = 0;
-                                                sample.class_id = None;
-                                                sample.post_registers.clear();
-                                                sample.post_tags.clear();
-                                                sample.result = Value::Null;
-                                                sample.ret_val.clear();
-                                                sample.sample_id = sample_id_hint;
-                                                sample
-                                            };
-                                            Ok(Ok(sample))
-                                        })
-                                    })
+                                    lazy::lazy_prestate(
+                                        &mut lazy_solvers,
+                                        ctx,
+                                        resident,
+                                        shared,
+                                        target,
+                                        witness_seed,
+                                        sample_id_hint,
+                                        smt_timeout,
+                                    )
                                 };
                                 preparation.lazy_prestate.solve.record(solve_started.elapsed());
                                 if is_retry && !matches!(attempt, Attempt::Stopped) {
@@ -4482,8 +4444,15 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             || in_place_judged.is_some()
                         {
                             let started = Instant::now();
-                            let result =
-                                certify_candidate(&sample, &mut record, view, &mut context, shared, target, replay_isa);
+                            let result = certify_candidate(
+                                &sample,
+                                &mut record,
+                                view,
+                                Solvers::Cached(ctx, &mut certification),
+                                shared,
+                                target,
+                                replay_isa,
+                            );
                             preparation.certify.record(started.elapsed());
                             let Some(proof) = until_program_stop(result, "候选竞争认证失败") else { break };
                             let (row, typed_sample) = match proof {
@@ -4514,7 +4483,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         } else {
                             let certified = options.difftest.is_some() && !options.certify_all;
                             let classification_started = Instant::now();
-                            let judged = until_program_stop(classify(&sample, certified), "fuzz 判定失败");
+                            let judged = until_program_stop(classify(&sample, certified, Solvers::Cached(ctx, &mut certification)), "fuzz 判定失败");
                             if certified {
                                 preparation.certify.record(classification_started.elapsed());
                             } else {
@@ -4578,7 +4547,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             judged.clone()
                         } else if needs_certificate {
                             let started = Instant::now();
-                            let certified = until_program_stop(classify(&sample, true), "fuzz 认证判定失败");
+                            let certified = until_program_stop(classify(&sample, true, Solvers::Cached(ctx, &mut certification)), "fuzz 认证判定失败");
                             preparation.certify.record(started.elapsed());
                             let Some(certified) = certified else {
                                 break;
@@ -4651,12 +4620,6 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         }
                     }
                     ScopeAction::Done(ProduceExit::Done)
-                };
-                let mut managed = ManagedContext::new(Config::for_model());
-                let exit = managed.run_scopes(|ctx, budget| {
-                    super::classifier::with_resident_classifier(view, shared, target, replay_isa, |scan| {
-                        batch(ctx, budget, scan)
-                    })
                 });
                 drop(managed);
                 drop(context);
