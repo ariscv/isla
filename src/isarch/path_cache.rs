@@ -773,6 +773,134 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    #[test]
+    fn 缓存来源只忽略回放参数变化() {
+        let root = TempDiscoveryDir::new("source");
+        let config = r#"
+            [platform.harness]
+            reserved = [4096, 8192]
+            disabled_extensions = ["Zvbb"]
+            profile = "cv64a6_imafdc_sv39"
+            mstatus_clear_mask = "0x0000040001000000"
+            max_cycles = 25000
+            timeout_seconds = 300
+            entry_mode = "mret"
+            [platform.runner_config]
+            entry_mode = "mprv"
+            [[pma_regions]]
+            name = "ram"
+            base = 16384
+            size = 4096
+            attr = "ram"
+            [[memory_regions]]
+            name = "hole"
+            base = 0
+            size = 1024
+            region_type = "excluded"
+            [constraints]
+            initial = ["= x #x00"]
+            [const_primops]
+            feature = true
+            [symbolic_registers]
+            x = "symbolic"
+        "#;
+        let arch = root.join("ir");
+        fs::write(&arch, "ir").unwrap();
+        let inputs = |name: &str, contents: &str, arch_key: &str, config_key: &str| {
+            let path = root.join(name);
+            fs::write(&path, contents).unwrap();
+            let args = [arch_key.into(), arch.display().to_string(), config_key.into(), path.display().to_string()];
+            Value::Object(dag_inputs(&args, &contents.parse().unwrap()))
+        };
+        let source: SourceRecord = serde_json::from_value(json!({
+            "command":[], "binary":{"path":"test","sha256":"binary"},
+            "inputs":inputs("original.toml", config, "-A", "-C")
+        }))
+        .unwrap();
+        let mut legacy = source.clone();
+        legacy.inputs.get_mut("-C").unwrap().dag_sha256 = None;
+        for (before, after, expected) in [
+            ("0x0000040001000000", "0x000004c001000000", true),
+            ("25000", "50000", true),
+            ("300", "600", true),
+            ("mret", "s", true),
+            ("mprv", "mret", false),
+            ("8192", "12288", false),
+            ("Zvbb", "Zvbc", false),
+            ("cv64a6_imafdc_sv39", "profile_rva20s64", false),
+            ("16384", "32768", false),
+            ("1024", "2048", false),
+            ("= x #x00", "= x #x01", false),
+            ("true", "false", false),
+            (r#"x = "symbolic""#, r#"y = "symbolic""#, false),
+        ] {
+            let changed = config.replace(before, after);
+            assert_ne!(changed, config);
+            let current = inputs("current.toml", &changed, "--arch", "--config");
+            assert_eq!(source_matches(&legacy, &current), expected, "旧缓存 {before} → {after}");
+            assert_eq!(source_matches(&source, &current), expected, "新缓存 {before} → {after}");
+        }
+        let changed = config.replace("8192", "12288");
+        let current = inputs("original.toml", &changed, "--arch", "--config");
+        assert!(!source_matches(&legacy, &current), "原路径已被覆盖，不能用新文件证明旧配置");
+        fs::remove_file(root.join("original.toml")).unwrap();
+        let mut inputs = inputs("current.toml", &config.replace("25000", "50000"), "--arch", "--config");
+        assert!(!source_matches(&legacy, &inputs));
+        assert!(source_matches(&source, &inputs));
+        inputs["--arch"]["sha256"] = json!("other-ir");
+        assert!(!source_matches(&source, &inputs));
+    }
+
+    #[test]
+    fn 缓存来源按合并后的配置判定() {
+        let root = TempDiscoveryDir::new("includes");
+        let base = root.join("base.toml");
+        let path = root.join("main.toml");
+        fs::write(&path, r#"includes = ["base.toml"]"#).unwrap();
+        let arch = root.join("ir");
+        fs::write(&arch, "ir").unwrap();
+        let args = ["-A".into(), arch.display().to_string(), "-C".into(), path.display().to_string()];
+        let inputs = |end, cycles| {
+            fs::write(&base, format!("[platform.harness]\nreserved = [4096, {end}]\nmax_cycles = {cycles}")).unwrap();
+            Value::Object(dag_inputs(&args, &isla_lib::config::read_merged_config(&path).unwrap()))
+        };
+        let source: SourceRecord = serde_json::from_value(json!({
+            "command":[], "binary":{"path":"test","sha256":"binary"}, "inputs":inputs(8192, 100)
+        }))
+        .unwrap();
+        assert!(source_matches(&source, &inputs(8192, 200)));
+        assert!(!source_matches(&source, &inputs(12288, 100)));
+    }
+
+    #[test]
+    fn 缓存来源保留探索开始时加载的外部约束() {
+        let root = TempDiscoveryDir::new("changed-include");
+        let arch = root.join("ir");
+        fs::write(&arch, "ir").unwrap();
+        let path = root.join("main.toml");
+        let base = root.join("base.toml");
+        let args = ["-A".into(), arch.display().to_string(), "-C".into(), path.display().to_string()];
+        fs::write(&path, r#"includes = ["base.toml"]"#).unwrap();
+        fs::write(&base, "[constraints]\ninitial = ['= x #x00']").unwrap();
+        let loaded = isla_lib::config::read_merged_config(&path).unwrap();
+        let original = Value::Object(dag_inputs(&args, &loaded));
+        // 即使外部文件在记录来源前就发生变化，也只能使用本次探索已加载的约束。
+        fs::write(&base, "[constraints]\ninitial = ['= x #x01']").unwrap();
+        let options = Options { source_inputs: dag_inputs(&args, &loaded), ..Default::default() };
+        let changed = Value::Object(dag_inputs(&args, &isla_lib::config::read_merged_config(&path).unwrap()));
+        fs::remove_file(&base).unwrap();
+        let saved: SourceRecord = serde_json::from_value(current_source(&options)).unwrap();
+        assert_eq!(
+            saved.inputs["-C"].dag_sha256.as_deref(),
+            Some("83822473f69c317b846b335690d4d80474c4b82ccbf515f624cb5daa66369370")
+        );
+        assert!(!source_matches(&saved, &changed), "探索期间改写的约束不能匹配已生成的路径");
+        assert!(source_matches(&saved, &original));
+        let mut legacy = saved;
+        legacy.inputs.get_mut("-C").unwrap().dag_sha256 = None;
+        assert!(!source_matches(&legacy, &original), "旧清单未记录外部约束");
+    }
+
     pub(super) struct TempDiscoveryDir(PathBuf);
     impl TempDiscoveryDir {
         pub(super) fn new(label: &str) -> Self {
@@ -1749,6 +1877,8 @@ pub enum Encoding {
 }
 #[derive(Clone, Debug, Default)]
 pub struct Options {
+    /// 探索前固定的输入文件哈希及实际加载的合并配置哈希，供所有子句共用。
+    pub source_inputs: serde_json::Map<String, Value>,
     pub read: Option<PathBuf>,
     pub extra_reads: Vec<PathBuf>,
     pub force_cache: Vec<PathBuf>,
@@ -1771,6 +1901,12 @@ impl Options {
 
     pub fn enabled(&self) -> bool {
         self.read.is_some() || self.write.is_some()
+    }
+    pub fn with_merged_config(mut self, config: &toml::Value) -> Self {
+        if self.enabled() {
+            self.source_inputs = dag_inputs(&std::env::args().collect::<Vec<_>>(), config);
+        }
+        self
     }
     pub fn read_roots(&self) -> Vec<PathBuf> {
         self.read.iter().chain(&self.extra_reads).cloned().collect()
@@ -1836,6 +1972,7 @@ impl Options {
             "--path-cache-only 需要 --path-cache-write"
         );
         Self {
+            source_inputs: Default::default(),
             dag_only: matches.opt_present("path-cache-only"),
             read,
             extra_reads,
@@ -1869,6 +2006,9 @@ struct Envelope<T> {
 pub struct SourceFile {
     pub path: PathBuf,
     pub sha256: String,
+    /// 仅配置文件记录合并后的 DAG 语义，sha256 仍用于核对原始文件。
+    #[serde(default)]
+    pub dag_sha256: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SourceRecord {
@@ -2428,9 +2568,58 @@ fn 活前导缓存要求完整来源和全部子句路径() {
     assert!(!coverage.permits(1));
 }
 
+fn dag_config_hash(mut config: toml::Value) -> String {
+    use sha2::{Digest, Sha256};
+    // 只排除 platform.harness 中的回放参数。reserved 注入禁探区间，disabled_extensions 和 profile 会改写模型。
+    if let Some(platform) = config.get_mut("platform").and_then(toml::Value::as_table_mut) {
+        if let Some(harness) = platform.get_mut("harness").and_then(toml::Value::as_table_mut) {
+            for key in [
+                "mstatus_clear_mask",
+                "m_trap_mstatus_set_mask",
+                "max_cycles",
+                "timeout_seconds",
+                "entry_mode",
+                "payload_addr",
+                "leaf_ppn_bits",
+                "vlen_bits",
+                "elen_bits",
+                "pmp_address_bits",
+                "strict_pmp",
+                "menvcfg_reset_zero",
+                "paging",
+                "csr_init",
+                "zifencei",
+                "ram_size",
+                "exit_address",
+                "have_fs_dirty",
+                "shadow",
+            ] {
+                harness.remove(key);
+            }
+            if harness.is_empty() {
+                platform.remove("harness");
+            }
+        }
+        if platform.is_empty() {
+            config.as_table_mut().unwrap().remove("platform");
+        }
+    }
+    format!("{:x}", Sha256::digest(config.to_string().as_bytes()))
+}
+
+fn dag_inputs(args: &[String], merged_config: &toml::Value) -> serde_json::Map<String, Value> {
+    let mut inputs = super::solve_summary::input_files(args);
+    for key in ["-C", "--config"] {
+        if let Some(file) = inputs.get_mut(key) {
+            file["dag_sha256"] = json!(dag_config_hash(merged_config.clone()));
+        }
+    }
+    inputs
+}
+
 fn source_matches(source: &SourceRecord, current: &Value) -> bool {
-    let normalize = |inputs: &Value| {
-        let mut hashes = std::collections::BTreeMap::new();
+    fn normalize(inputs: &Value) -> Option<BTreeMap<&str, &Value>> {
+        let mut files = BTreeMap::new();
         for (key, file) in inputs.as_object()? {
             let key = match key.as_str() {
                 "-A" => "--arch",
@@ -2438,25 +2627,53 @@ fn source_matches(source: &SourceRecord, current: &Value) -> bool {
                 other => other,
             };
             let hash = file["sha256"].as_str()?;
-            if hash.is_empty() || hashes.insert(key.to_owned(), hash.to_owned()).is_some() {
+            if hash.is_empty() || files.insert(key, file).is_some() {
                 return None;
             }
         }
-        (hashes.contains_key("--arch") && hashes.contains_key("--config")).then_some(hashes)
+        (files.contains_key("--arch") && files.contains_key("--config")).then_some(files)
+    }
+    let saved = json!(source.inputs);
+    let (Some(saved), Some(current)) = (normalize(&saved), normalize(current)) else {
+        return false;
     };
-    normalize(current).is_some_and(|hashes| normalize(&json!(source.inputs)) == Some(hashes))
+    if saved.keys().ne(current.keys())
+        || saved.iter().any(|(&key, file)| key != "--config" && file["sha256"] != current[key]["sha256"])
+    {
+        return false;
+    }
+    let (saved, current) = (saved["--config"], current["--config"]);
+    let Some(hash) = current["dag_sha256"].as_str() else {
+        return saved["sha256"] == current["sha256"] && saved["dag_sha256"].is_null();
+    };
+    if let Some(stored) = saved["dag_sha256"].as_str() {
+        return !hash.is_empty() && stored == hash;
+    }
+    // 旧清单只记录主文件字节。先验证原文，不能用已覆盖的文件或未记录的 includes 证明旧配置。
+    use sha2::{Digest, Sha256};
+    let file = if saved["sha256"] == current["sha256"] { current } else { saved };
+    let path = Path::new(file["path"].as_str().expect("缓存配置缺少路径"));
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(path) else { return false };
+    if format!("{:x}", Sha256::digest(text.as_bytes())) != saved["sha256"] {
+        return false;
+    }
+    let Ok(config) = text.parse::<toml::Value>() else { return false };
+    config.get("includes").is_none() && dag_config_hash(config) == hash
 }
 
-pub fn current_source() -> Value {
+pub fn current_source(options: &Options) -> Value {
     use sha2::{Digest, Sha256};
-    let mut source = super::solve_summary::input_manifest();
+    let mut source = json!({"command":std::env::args().collect::<Vec<_>>(), "inputs":options.source_inputs});
     let executable = std::env::current_exe().expect("读取可执行文件路径失败");
     // Linux 上运行期间可能重新构建同名文件；始终读取本进程实际执行的 inode。
     #[cfg(target_os = "linux")]
     let image = Path::new("/proc/self/exe");
     #[cfg(not(target_os = "linux"))]
     let image = executable.as_path();
-    // 同一进程发布多个子句时运行镜像不变，各子句的模型、配置输入仍逐次核对。
+    // 同一进程发布多个子句时运行镜像不变。
     static BINARY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let hash = BINARY.get_or_init(|| {
         let bytes = fs::read(image).expect("读取可执行文件失败");
@@ -2680,7 +2897,7 @@ fn load_checked<B: BV>(
         dir,
         options.encoding.unwrap(),
         options.crosscheck,
-        Some((shared, clause)),
+        Some((shared, clause, &options.source_inputs)),
         stages,
         allow_uncertified,
         read_manifest(dir),
@@ -2754,7 +2971,7 @@ fn load_inner<B: BV>(
     dir: &Path,
     encoding: Encoding,
     crosscheck: bool,
-    current: Option<(&SharedState<B>, Option<&str>)>,
+    current: Option<(&SharedState<B>, Option<&str>, &serde_json::Map<String, Value>)>,
     stages: &Stages,
     allow_uncertified: bool,
     (started, mut raw): (Instant, Value),
@@ -2788,7 +3005,7 @@ fn load_inner<B: BV>(
         assert!(manifest.path_signatures.is_empty(), "空编码域的缓存不得包含路径");
     }
     assert_eq!(manifest.completeness, manifest.errors.completeness(), "缓存完整性与摘要不一致");
-    if let Some((shared, clause)) = current {
+    if let Some((shared, clause, _)) = current {
         if let Some(expected) = clause {
             assert_eq!(manifest.clause, expected, "缓存 clause 不一致");
         } else {
@@ -2904,8 +3121,7 @@ fn load_inner<B: BV>(
     let started = Instant::now();
     let reader = TraceReader::from_linked(&segments);
     let mut facts = Vec::new();
-    let current_inputs = super::solve_summary::input_manifest();
-    let source_matches = source_matches(&manifest.source, &current_inputs["inputs"]);
+    let source_matches = current.is_some_and(|(_, _, inputs)| source_matches(&manifest.source, &json!(inputs)));
     let complete = manifest.completeness == "complete"
         && !manifest.errors.uncertified
         && manifest.errors.stop_reason.is_none()

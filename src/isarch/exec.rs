@@ -3647,7 +3647,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             target,
             current_memory_layout.clone(),
             &state.summary.json(),
-            &super::path_cache::current_source(),
+            &super::path_cache::current_source(&samples.path_cache),
             &mut timing,
             &cache.stages,
         );

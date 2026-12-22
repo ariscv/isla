@@ -1019,7 +1019,7 @@ fn isla_main() -> i32 {
                 } else {
                     isa_config.execution.execution_limits.filter_model_exceptions.clone()
                 },
-                path_cache: isarch::path_cache::Options::parse(&matches),
+                path_cache: isarch::path_cache::Options::parse(&matches).with_merged_config(&merged_config),
                 fuzz: fuzz_options,
                 check: matches.opt_str("check-samples").map(std::path::PathBuf::from),
                 limit: match matches.opt_str("check-samples-limit").map(|text| text.parse::<usize>()) {

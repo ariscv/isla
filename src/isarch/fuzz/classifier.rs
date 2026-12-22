@@ -1224,7 +1224,7 @@ pub fn run<B: BV>(
                 target,
                 cache.memory_layout.clone(),
                 &cache.summary.json(),
-                &crate::isarch::path_cache::current_source(),
+                &crate::isarch::path_cache::current_source(&cache.options),
                 &mut Default::default(),
                 &cache.stages,
             );
@@ -1456,7 +1456,7 @@ pub fn run<B: BV>(
     let view = ResidentView { paths: &paths, facts: &facts, clauses };
     cache.stages.record("fast_facts", facts_started.elapsed().as_secs_f64(), json!({"paths":paths.len(),"recomputed":cache.loaded.is_none() || cache.options.recompute_facts,"z3_replay_seconds":cache_timing.facts_replay_seconds,"analysis_seconds":cache_timing.facts_seconds}));
     if cache.options.enabled() {
-        let source = crate::isarch::path_cache::current_source();
+        let source = crate::isarch::path_cache::current_source(&cache.options);
         if cache.options.write.is_some() {
             crate::isarch::path_cache::save(
                 &cache.options,
