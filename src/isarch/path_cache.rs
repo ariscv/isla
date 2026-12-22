@@ -2270,10 +2270,59 @@ pub fn with_offline_replay_cache<B: BV, R>(
     let mut layouts: Vec<(String, Option<ManifestMemoryLayout>)> = Vec::with_capacity(dirs.len());
     let mut detected_xlen: Option<(u32, String)> = None;
 
+    fn infer_pc_sym_width(
+        root: isla_lib::smt::Sym,
+        decl_widths: &std::collections::HashMap<isla_lib::smt::Sym, u32>,
+        defs: &std::collections::HashMap<isla_lib::smt::Sym, isla_lib::smt::smtlib::Exp<isla_lib::smt::Sym>>,
+    ) -> Option<u32> {
+        use isla_lib::smt::smtlib::Exp;
+        fn exp_w(
+            e: &Exp<isla_lib::smt::Sym>,
+            decl_widths: &std::collections::HashMap<isla_lib::smt::Sym, u32>,
+            defs: &std::collections::HashMap<isla_lib::smt::Sym, Exp<isla_lib::smt::Sym>>,
+            visited: &mut std::collections::HashSet<isla_lib::smt::Sym>,
+        ) -> Option<u32> {
+            match e {
+                Exp::Bits64(bv) => Some(bv.len()),
+                Exp::Bits(bits) => u32::try_from(bits.len()).ok(),
+                Exp::Extract(hi, lo, _) => hi.checked_sub(*lo).and_then(|d| d.checked_add(1)),
+                Exp::ZeroExtend(ext, inner) | Exp::SignExtend(ext, inner) => {
+                    exp_w(inner, decl_widths, defs, visited)?.checked_add(*ext)
+                }
+                Exp::Concat(a, b) => {
+                    exp_w(a, decl_widths, defs, visited)?.checked_add(exp_w(b, decl_widths, defs, visited)?)
+                }
+                Exp::Ite(_, t, _) => exp_w(t, decl_widths, defs, visited),
+                Exp::Var(s) => {
+                    if let Some(&w) = decl_widths.get(s) {
+                        return Some(w);
+                    }
+                    if !visited.insert(*s) {
+                        return None;
+                    }
+                    let res = defs.get(s).and_then(|def| exp_w(def, decl_widths, defs, visited));
+                    visited.remove(s);
+                    res
+                }
+                _ => None,
+            }
+        }
+        let mut visited = std::collections::HashSet::new();
+        exp_w(&Exp::Var(root), decl_widths, defs, &mut visited)
+    }
+
     for dir in dirs {
         let raw = read_manifest(dir);
         let loaded = load_inner::<B>(dir, encoding, crosscheck, None, stages, true, raw);
         let dir_label = dir.display().to_string();
+        let cache_shared = loaded.manifest.names.restore::<B>();
+        let mut manifest_pc_vals: Vec<isla_lib::ir::Val<B>> = Vec::new();
+        for (name_id, val) in &loaded.manifest.pre_state {
+            let decoded = isla_lib::zencode::decode(cache_shared.symtab.to_str(*name_id));
+            if decoded == "PC" || decoded == "pc" {
+                manifest_pc_vals.push(val.clone().into());
+            }
+        }
         for p in &loaded.paths {
             let mut record_pc_width = |w: u32| -> Result<(), String> {
                 if let Some((prev_w, prev_src)) = &detected_xlen {
@@ -2287,41 +2336,63 @@ pub fn with_offline_replay_cache<B: BV, R>(
                 }
                 Ok(())
             };
-            let mut sym_bitvec_widths: Option<std::collections::HashMap<isla_lib::smt::Sym, u32>> = None;
-            for key in ["PC", "pc"] {
-                let Some(val) = p.path.pre.get(key) else {
-                    continue;
-                };
+            let mut sym_env: Option<(
+                std::collections::HashMap<isla_lib::smt::Sym, u32>,
+                std::collections::HashMap<isla_lib::smt::Sym, isla_lib::smt::smtlib::Exp<isla_lib::smt::Sym>>,
+            )> = None;
+            for val in ["PC", "pc"].into_iter().filter_map(|k| p.path.pre.get(k)).chain(manifest_pc_vals.iter()) {
                 match val {
                     isla_lib::ir::Val::Bits(bv) if bv.len() == 32 || bv.len() == 64 => {
                         record_pc_width(bv.len())?;
                     }
                     isla_lib::ir::Val::Symbolic(sym) => {
-                        let widths = sym_bitvec_widths.get_or_insert_with(|| {
-                            let mut map = std::collections::HashMap::new();
+                        let (widths, defs) = sym_env.get_or_insert_with(|| {
+                            let mut widths = std::collections::HashMap::new();
+                            let mut defs = std::collections::HashMap::new();
                             if let Some(trace) = p.checkpoint.trace() {
                                 for event in trace.to_vec().into_iter().rev() {
-                                    if let isla_lib::smt::Event::Smt(
-                                        isla_lib::smt::smtlib::Def::DeclareConst(
-                                            s,
-                                            isla_lib::smt::smtlib::Ty::BitVec(w),
-                                        ),
-                                        ..,
-                                    ) = event
-                                    {
-                                        map.insert(*s, *w);
+                                    if let isla_lib::smt::Event::Smt(def, ..) = event {
+                                        match def {
+                                            isla_lib::smt::smtlib::Def::DeclareConst(
+                                                s,
+                                                isla_lib::smt::smtlib::Ty::BitVec(w),
+                                            ) => {
+                                                widths.insert(*s, *w);
+                                            }
+                                            isla_lib::smt::smtlib::Def::DefineConst(s, exp) => {
+                                                defs.insert(*s, exp.clone());
+                                            }
+                                            _ => {}
+                                        }
                                     }
                                 }
                             }
-                            map
+                            (widths, defs)
                         });
-                        if let Some(&w) = widths.get(sym) {
+                        if let Some(w) = infer_pc_sym_width(*sym, widths, defs) {
                             if w == 32 || w == 64 {
                                 record_pc_width(w)?;
                             }
                         }
                     }
                     _ => {}
+                }
+            }
+        }
+        // 即使某缓存不含路径，也核验其 manifest.pre_state 中的具体 PC 位宽。
+        for val in &manifest_pc_vals {
+            if let isla_lib::ir::Val::Bits(bv) = val {
+                if bv.len() == 32 || bv.len() == 64 {
+                    if let Some((prev_w, prev_src)) = &detected_xlen {
+                        if *prev_w != bv.len() {
+                            return Err(format!(
+                                "多缓存 PC/XLEN 位宽不一致：{dir_label} 清单 pre_state 含 {} 位 PC，而 {prev_src} 含 {prev_w} 位 PC",
+                                bv.len()
+                            ));
+                        }
+                    } else {
+                        detected_xlen = Some((bv.len(), dir_label.clone()));
+                    }
                 }
             }
         }
