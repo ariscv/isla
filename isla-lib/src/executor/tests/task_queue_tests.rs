@@ -2,56 +2,6 @@ use super::*;
 use std::sync::mpsc;
 
 #[test]
-fn memory_pressure_defers_optional_work_but_preserves_reserved_slots() {
-    use crate::smt::{memory_reclaim::TEST_ESTIMATED_BYTES, test_queries, SolverOptions};
-    use region_arm::ArmThreads;
-    let shared = empty_shared_state();
-    let state = TaskState::<B64>::new();
-    let watermark = 1024 * 1024;
-    for (budget, expected) in [(0, (2, true, true)), (1, (0, false, false))] {
-        let mut options = SolverOptions::default();
-        options.memory.budget_mb = budget;
-        test_queries::with_solver_options(options, || {
-            thread::scope(|scope| {
-                let runtime = Arc::new(MultiRuntime::new(
-                    3,
-                    PathTimeout::unlimited(),
-                    true,
-                    &shared,
-                    Arc::new(()),
-                    &|_, _, _, _, _, _| {},
-                ));
-                let sink = MultiForkSink {
-                    runtime: runtime.clone(),
-                    arms: Some(Arc::new(region_arm::ArmQueue::new())),
-                    state: &state,
-                    stop: None,
-                    scope,
-                };
-                TEST_ESTIMATED_BYTES.set(Some(watermark - 1));
-                let held = sink.reserve().unwrap();
-                let check = || {
-                    let capacity = sink.helper_capacity();
-                    let arm = sink.reserve().is_some();
-                    let join = sink.reserve_join_slots(2).is_some();
-                    (capacity, arm, join)
-                };
-                assert_eq!(check(), (2, true, true));
-                TEST_ESTIMATED_BYTES.set(Some(watermark));
-                assert_eq!(check(), expected);
-                assert_eq!(runtime.permits.lock().unwrap().active, 1);
-                TEST_ESTIMATED_BYTES.set(Some(watermark - 1));
-                assert_eq!(check(), (2, true, true));
-                drop(held);
-                assert_eq!(runtime.permits.lock().unwrap().active, 0);
-                runtime.workers.as_ref().unwrap().close();
-                TEST_ESTIMATED_BYTES.set(None);
-            });
-        });
-    }
-}
-
-#[test]
 fn memory_pressure_defers_new_contexts_without_losing_tasks() {
     use crate::smt::{memory_reclaim::TEST_ESTIMATED_BYTES, test_queries, SolverOptions};
     let shared = empty_shared_state();

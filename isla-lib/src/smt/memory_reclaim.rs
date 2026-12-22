@@ -85,12 +85,6 @@ pub(crate) fn estimated_bytes() -> u64 {
     MemorySample::current().estimated_bytes()
 }
 
-/// 执行线程共用进程预算。未设置水位时不必读取进程统计。
-pub(crate) fn budget_reached() -> bool {
-    let memory = super::SolverOptions::current().memory;
-    memory.budget_mb != 0 && memory.under_pressure(estimated_bytes())
-}
-
 pub(super) fn trim_process_heap(memory: PathMergeMemoryConfig, native_bytes: u64, source: &'static str) {
     #[cfg(all(test, has_bitwuzla))]
     record_reclaim_event(source);

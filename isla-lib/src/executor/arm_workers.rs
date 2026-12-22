@@ -282,7 +282,8 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                     if resident {
                         queue.advertise(tid, None);
                     }
-                    let pressure = memory_reclaim::budget_reached();
+                    let memory = crate::smt::SolverOptions::current().memory;
+                    let pressure = memory.budget_mb != 0 && memory.under_pressure(memory_reclaim::estimated_bytes());
                     if pressure {
                         queue.wake_idle_caches();
                     }
