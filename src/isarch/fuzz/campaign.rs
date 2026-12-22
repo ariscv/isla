@@ -1769,6 +1769,19 @@ fn prepared_capacity(workers: usize, producers: usize) -> usize {
     workers.max(producers).max(1)
 }
 
+/// 同一跳转计划的各目标、重复候选重试和类内回退共用截止时间。
+fn solve_jump_target<T, E>(
+    deadline: Instant,
+    now: Instant,
+    solve: impl FnOnce() -> Result<Result<T, MutationMiss<E>>, ExecError>,
+) -> Attempt<T, E> {
+    let remaining = deadline.saturating_duration_since(now);
+    if remaining.is_zero() {
+        return Attempt::Deferred;
+    }
+    solve_mutation(remaining, solve)
+}
+
 /// 单路径求解只提供见证。正式签发前对同一安装入口执行完整竞争认证。
 fn certify_candidate<B: BV>(
     sample: &Sample,
@@ -4120,6 +4133,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     .to_owned();
                                 let sample_id_hint = job.record["sample_id"].as_u64().unwrap();
                                 let generate_started = Instant::now();
+                                let deadline = generate_started.checked_add(smt_timeout).expect("跳转计划截止时间溢出");
                                 let mut jumped = None;
                                 let mut stopped = false;
 
@@ -4156,7 +4170,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 GuardTarget::Any { avoid: &avoid_gvs }
                                             }
                                         };
-                                        let cross_res = solve_mutation(smt_timeout, || {
+                                        let cross_res = solve_jump_target(deadline, Instant::now(), || {
                                             let mutator =
                                                 mutators.for_path(resident, facts.get(pidx), ctx, shared, target)?;
                                             mutator.generate_cross_path(
@@ -4181,6 +4195,10 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                         resident.clause_id, resident.signature
                                                     )
                                                 );
+                                                if Instant::now() >= deadline {
+                                                    preparation.mutate.record(generate_started.elapsed());
+                                                    continue 'produce;
+                                                }
                                                 break;
                                             }
                                             Attempt::ProvenExhausted(()) => {
@@ -4296,7 +4314,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         "operator": "A",
                                         "target_identity": &within_id,
                                     });
-                                    let candidate = solve_mutation(smt_timeout, || {
+                                    let candidate = solve_jump_target(deadline, Instant::now(), || {
                                         let mutator =
                                             mutators.for_path(resident, facts.get(pidx), ctx, shared, target)?;
                                         mutator.generate_with_reason(&job.parent, &within_record, &mut job.rng)

@@ -3412,6 +3412,27 @@ fn 跨路径阴影使用认证后态和真实回放配置() {
 }
 
 #[test]
+fn 跳转计划共享截止时间且不启动已超时的目标() {
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(10);
+    let mut invoked = Vec::new();
+    // 前两个目标依次耗尽，第三个目标和类内回退到达时预算已用完。
+    for (target, elapsed) in [(0, 0), (1, 6), (2, 10), (3, 11)] {
+        let now = started + Duration::from_secs(elapsed);
+        let attempt: Attempt<(), ()> = solve_jump_target(deadline, now, || {
+            invoked.push(target);
+            Ok(Err(MutationMiss::Exhausted(())))
+        });
+        match target {
+            0 | 1 => assert!(matches!(attempt, Attempt::ProvenExhausted(()))),
+            2 | 3 => assert!(matches!(attempt, Attempt::Deferred)),
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(invoked, [0, 1]);
+}
+
+#[test]
 fn 类内耗尽只关闭任务且软超时释放预约() {
     let schedule = Arc::new(test_schedule(2));
     let key = (0, 0, 0, MutationOperator::Smt);
