@@ -487,6 +487,99 @@ fn native_zero_remainder_keeps_prefix_rewrites_out_of_the_context_cache() {
 }
 
 #[test]
+fn checkpoint_lowers_shared_remainder_dag_once() {
+    in_default_process("checkpoint_lowers_shared_remainder_dag_once", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_bitvector(8, info);
+        let d = solver.declare_bitvector(8, info);
+        let bv = |v| Box::new(smtlib::bits64(v, 8));
+        solver.assert(Eq(Box::new(Var(d)), bv(8)));
+        let rem = Eq(Box::new(Bvurem(Box::new(Var(x)), Box::new(Var(d)))), bv(0));
+        let wide = Bvule(Box::new(ZeroExtend(120, Box::new(Var(x)))), Box::new(crate::primop_util::smt_i128(42)));
+        let goal = And(Box::new(rem), Box::new(wide));
+        for _ in 0..4 {
+            solver.assert(goal.clone());
+        }
+        let point = checkpoint(&mut solver);
+        let other = Context::new(Config::new());
+        let hits = || rewrite::diagnostics()["effective-width"].as_u64().unwrap();
+        let before = hits();
+        let mut restored = Solver::from_checkpoint_for_scan(&other, point.clone()).unwrap();
+        assert_eq!(hits() - before, 1, "检查点内四条断言共用一次位宽缩减");
+        assert_eq!(restored.native_assertion_asts().count(), 5);
+        let random_ctx = Context::new(Config::new());
+        let before = hits();
+        let mut random = Solver::from_randomized_witness_checkpoint(&random_ctx, point, 7);
+        assert_eq!(hits() - before, 4, "固定种子的见证必须保持逐条改写顺序");
+        assert_eq!(random.check_sat(info), Sat);
+        assert_eq!(Model::new(&random).get_var(x).unwrap().unwrap_exp(), smtlib::bits64(16, 8));
+        for (value, expected) in [(40, Sat), (41, Unsat), (48, Unsat)] {
+            let condition = Eq(Box::new(Var(x)), bv(value));
+            assert_eq!(restored.check_sat_with(&condition, info), expected);
+            assert_eq!(random.check_sat_with(&condition, info), expected);
+        }
+    });
+}
+
+#[test]
+fn checkpoint_scan_keeps_assertion_order_across_rebindings() {
+    in_default_process("checkpoint_scan_keeps_assertion_order_across_rebindings", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_const(Ty::Bool, info);
+        let y = solver.declare_const(Ty::Bool, info);
+        let alias = solver.define_const(Var(x), info);
+        solver.assert(Var(alias));
+        checkpoint(&mut solver);
+        solver.add(Def::DefineConst(alias, Var(y)));
+        solver.assert(Not(Box::new(Var(alias))));
+        let other = Context::new(Config::new());
+        let mut restored = Solver::from_checkpoint_for_scan(&other, checkpoint(&mut solver)).unwrap();
+        // 旧断言仍指向 x，新断言才使用 y。检查保留的原式和实际提交给 Z3 的顺序。
+        let first = restored.translate_exp(&Var(x));
+        let second = restored.translate_exp(&Not(Box::new(Var(y))));
+        let expected = [first.z3_ast, second.z3_ast];
+        assert_eq!(restored.native_assertion_asts().collect::<Vec<_>>(), expected);
+        unsafe {
+            let z3 = other.z3_ctx;
+            let installed = sat::AstVector::retain(z3, Z3_solver_get_assertions(z3, restored.z3_solver));
+            assert_eq!(Z3_ast_vector_size(z3, installed.1), 2);
+            assert_eq!([0, 1].map(|i| Z3_ast_vector_get(z3, installed.1, i)), expected);
+        }
+        assert_eq!(restored.check_sat(info), Sat);
+        let mut model = Model::new(&restored);
+        assert_eq!(model.get_var(x).unwrap().unwrap_exp(), Bool(true));
+        assert_eq!(model.get_var(y).unwrap().unwrap_exp(), Bool(false));
+    });
+}
+
+#[test]
+fn checkpoint_scan_discards_interrupted_replay() {
+    in_default_process("checkpoint_scan_discards_interrupted_replay", || {
+        use crate::executor::program_control::stop_after_checks;
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let flag = solver.declare_const(Ty::Bool, info);
+        solver.assert(Var(flag));
+        solver.assert(Not(Box::new(Var(flag))));
+        let point = checkpoint(&mut solver);
+        let other = Context::new(Config::new());
+        // 覆盖创建前、事件重放中和批量安装断言时的停止。
+        for checks in [0, 3, 8] {
+            let result = stop_after_checks(checks, || Solver::from_checkpoint_for_scan(&other, point.clone()));
+            assert!(matches!(result, Err(SmtError::ProgramStopped)), "停止前检查次数为 {checks}");
+        }
+        let mut restored = Solver::from_checkpoint_for_scan(&other, point).unwrap();
+        assert_eq!(restored.native_assertion_asts().count(), 2);
+        assert_eq!(restored.check_sat(info), Unsat);
+    });
+}
+
+#[test]
 fn native_zero_remainder_batch_visits_only_new_prefix_assertions() {
     in_default_process("native_zero_remainder_batch_visits_only_new_prefix_assertions", || {
         use finite_domain::singleton::DivisorDomains;
