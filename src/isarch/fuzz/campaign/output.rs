@@ -430,6 +430,9 @@ impl<'a> CampaignOutput<'a> {
                 if shadow_enabled { ShadowSlots::inspect(sample, replay_isa) } else { ShadowSlots::Unreplayable };
             let smt_parent_eligible = !super::is_hardware_only_sample(sample);
             let mut entry = CorpusEntry::new(sample.clone(), input_id, origin, slots, smt_parent_eligible);
+            if let Some(feat) = &extracted_feat {
+                entry.context = feat.context.clone();
+            }
             if let Some(chain_steps) = initial_chain_classes.get(&sample.sample_id) {
                 entry.chain_step_classes = chain_steps.clone();
             }
@@ -948,6 +951,9 @@ impl<'a> CampaignOutput<'a> {
                             new_coverage,
                             &input.payload_chain_classes,
                         );
+                        if let Some(feat) = &model {
+                            new_entry.context = feat.context.clone();
+                        }
                         new_entry.configure_shadow(state.dead_enabled, state.chain_limit, self.replay_isa);
                         new_entry.born_from_near = input.record["operator"] == "near_jump";
                         let entry_idx = state.entries[class].len();
@@ -1149,10 +1155,13 @@ impl<'a> CampaignOutput<'a> {
         assert!(input.judged.is_some() || input.hardware_only, "非硬件专用差分执行必须有模型认证结果");
         let (observed, finding, new_bug) =
             self.hardware.classify(&result.observation, &input.record["actual_identity"], result.submit_index);
-        let model = input.feature.clone().filter(|_| {
+        let mut model = input.feature.clone().filter(|_| {
             completed
                 && finding.as_ref().is_none_or(|finding| finding["filtered"] != true && finding["duplicate"] != true)
         });
+        if let (Some(feature), Some(entry_mode)) = (model.as_mut(), result.entry_mode) {
+            feature.context.entry_mode = Some(entry_mode);
+        }
         PreparedFields {
             model,
             points: points.filter(|_| completed),
@@ -1421,7 +1430,12 @@ fn dag_coverage_resume_and_import_never_lights_incomplete_difftest_and_restores_
         let legacy_model_only = FeedbackRecord {
             sample_id: Some(5),
             dag_payload_classes: None,
-            model: Some(Feature { identity: id_legacy_model.clone(), buckets: BTreeSet::new(), potential: 1 }),
+            model: Some(Feature {
+                identity: id_legacy_model.clone(),
+                buckets: BTreeSet::new(),
+                potential: 1,
+                context: Default::default(),
+            }),
             ..FeedbackRecord::default()
         };
         for rec in [new_incomplete, legacy_incomplete, legacy_completed, legacy_model_only] {

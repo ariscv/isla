@@ -1754,6 +1754,7 @@ fn check_stub_campaign(stop_on_round: bool) {
             identity: identity.clone(),
             buckets: BTreeSet::from(["new-point".into()]),
             potential: 4,
+            context: Default::default(),
         });
         sender
             .send(Submission {
@@ -5874,4 +5875,100 @@ fn 初始语料跳过仅后缀可达的路径并保留下一条路径() {
         assert_eq!(rows[0]["path_signature"], 2);
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn schedule_boosts_rare_entry_mode_and_priv_outcome_context_buckets() {
+    use crate::isarch::isa::ContextBucketKey;
+
+    let make_class = |gv: &str| ClassIdentity {
+        scenario_config_id: "scen".into(),
+        clause_id: "op_mem".into(),
+        path_signature: 11,
+        guard_vector: gv.into(),
+    };
+    let c_hot = make_class("0");
+    let c_rare = make_class("1");
+    let classes = vec![c_hot.clone(), c_rare.clone()];
+
+    let ctx_hot = ContextBucketKey {
+        entry_mode: Some("mode_proxy".into()),
+        privilege: Some("lvl_u".into()),
+        outcome: Some("out_err".into()),
+    };
+    let ctx_rare = ContextBucketKey {
+        entry_mode: Some("mode_direct".into()),
+        privilege: Some("lvl_s".into()),
+        outcome: Some("out_ok".into()),
+    };
+
+    let mut feedback = FeedbackState::new(&"model_semantic".parse().unwrap());
+    let f_hot = Feature {
+        identity: c_hot.clone(),
+        buckets: ["b:shared".into()].into_iter().collect(),
+        potential: 8,
+        context: ctx_hot.clone(),
+    };
+    let f_rare = Feature {
+        identity: c_rare.clone(),
+        buckets: ["b:shared".into()].into_iter().collect(),
+        potential: 8,
+        context: ctx_rare.clone(),
+    };
+    for _ in 0..4 {
+        feedback.record(Some(&f_hot), None, None);
+    }
+    feedback.record(Some(&f_rare), None, None);
+
+    let mut e_hot = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "e_hot".into(),
+        "initial",
+        ShadowSlots::Unreplayable,
+        true,
+    );
+    e_hot.context = ctx_hot;
+    e_hot.selections = 2;
+
+    let mut e_rare = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "e_rare".into(),
+        "novel",
+        ShadowSlots::Unreplayable,
+        true,
+    );
+    e_rare.context = ctx_rare;
+    e_rare.selections = 2;
+
+    let mut state = Schedule::new(vec![vec![e_hot.clone()], vec![e_rare.clone()]], feedback, true, Instant::now());
+    state.classes = classes.clone();
+
+    let base_coverage = 1.0 + 4.0 * 7.0 / 8.0; // potential=8, buckets.len()=1
+    let expected_hot = base_coverage * (1.0 + 1.0 / 4.0_f64.sqrt()).powi(3);
+    let expected_rare = base_coverage * (1.0 + 1.0 / 1.0_f64.sqrt()).powi(3);
+    assert_eq!(state.compute_class_score(0, &c_hot), expected_hot);
+    assert_eq!(state.compute_class_score(1, &c_rare), expected_rare);
+
+    // Within a single class holding both saturated and rare entries at equal selection counts,
+    // select_parent_entry prefers the rare-context entry (index 1).
+    let mut mixed_feedback = FeedbackState::new(&"model_semantic".parse().unwrap());
+    let f_mixed_hot = Feature {
+        identity: c_hot.clone(),
+        buckets: ["b:shared".into()].into_iter().collect(),
+        potential: 8,
+        context: e_hot.context.clone(),
+    };
+    let f_mixed_rare = Feature {
+        identity: c_hot.clone(),
+        buckets: ["b:shared".into()].into_iter().collect(),
+        potential: 8,
+        context: e_rare.context.clone(),
+    };
+    for _ in 0..4 {
+        mixed_feedback.record(Some(&f_mixed_hot), None, None);
+    }
+    mixed_feedback.record(Some(&f_mixed_rare), None, None);
+    let mut mixed_state = Schedule::new(vec![vec![e_hot, e_rare]], mixed_feedback, true, Instant::now());
+    mixed_state.classes = vec![c_hot];
+    assert_eq!(mixed_state.select_parent_entry(0, &[0], MutationOperator::Smt, None, false, false), Some(1));
 }

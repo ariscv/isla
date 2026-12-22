@@ -266,6 +266,9 @@ impl Platform {
                                 &directory,
                                 ExecutionRequest { submit_index: index, stop, feedback },
                             );
+                            if result.entry_mode.is_none() {
+                                result.entry_mode = self.runner.entry_mode_label(&generated.case).map(str::to_owned);
+                            }
                             self.rules.apply(&generated.case, &mut result.observation);
                             Ok(result)
                         };

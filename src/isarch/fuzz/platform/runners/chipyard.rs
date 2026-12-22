@@ -96,6 +96,10 @@ impl PlatformRunner for ChipyardRunner {
         channels
     }
 
+    fn entry_mode_label(&self, case: &GeneratedCase) -> Option<&'static str> {
+        Some(riscv::entry_mode_label(case, self.entry_mode))
+    }
+
     fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {
         let sys = case.riscv();
         if !matches!(sys.satp >> 60, 0 | 8) {

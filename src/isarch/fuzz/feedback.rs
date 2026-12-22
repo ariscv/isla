@@ -3,7 +3,7 @@ use super::{
     corpus::ClassIdentity,
     data_diversity::{DataDiversityTracker, DataObservation},
 };
-use crate::isarch::isa::FeedbackExtractor;
+use crate::isarch::isa::{ContextBucketKey, FeedbackExtractor};
 use isla_lib::executor::samples::Sample;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -328,6 +328,8 @@ pub struct Feature {
     pub identity: ClassIdentity,
     pub buckets: BTreeSet<String>,
     pub potential: usize,
+    #[serde(default, skip_serializing_if = "ContextBucketKey::is_empty")]
+    pub context: ContextBucketKey,
 }
 
 impl Feature {
@@ -342,6 +344,7 @@ impl Feature {
             },
             buckets: [bucket.into()].into_iter().filter(|bucket: &String| !bucket.is_empty()).collect(),
             potential: 9,
+            context: ContextBucketKey::default(),
         }
     }
 }
@@ -349,7 +352,12 @@ impl Feature {
 pub fn extract(sample: &Sample, identity: &ClassIdentity, isa: &dyn FeedbackExtractor) -> Feature {
     let coverage = isa.extract_coverage(sample);
     assert!(coverage.potential > 0 && !coverage.buckets.is_empty(), "认证样本缺少语义覆盖域");
-    Feature { identity: identity.clone(), buckets: coverage.buckets, potential: coverage.potential }
+    Feature {
+        identity: identity.clone(),
+        buckets: coverage.buckets,
+        potential: coverage.potential,
+        context: coverage.context,
+    }
 }
 
 #[derive(Default)]
@@ -362,13 +370,47 @@ struct ClassCoverage {
 #[derive(Default)]
 pub struct ModelCoverage {
     classes: BTreeMap<ClassIdentity, ClassCoverage>,
+    path_context_counts: BTreeMap<(String, u64, ContextBucketKey), u64>,
+    entry_mode_counts: BTreeMap<String, u64>,
+    priv_outcome_counts: BTreeMap<(String, String), u64>,
     pub(super) round: usize,
 }
 
 impl ModelCoverage {
     pub fn is_novel(&self, feature: &Feature) -> bool {
-        !feature.buckets.is_empty()
-            && self.classes.get(&feature.identity).is_none_or(|state| !feature.buckets.is_subset(&state.buckets))
+        let bucket_novel = !feature.buckets.is_empty()
+            && self.classes.get(&feature.identity).is_none_or(|state| !feature.buckets.is_subset(&state.buckets));
+        let context_novel = !feature.context.is_empty()
+            && !self.path_context_counts.contains_key(&(
+                feature.identity.clause_id.clone(),
+                feature.identity.path_signature,
+                feature.context.clone(),
+            ));
+        bucket_novel || context_novel
+    }
+
+    /// 通用低频提权乘子：对 `(clause_id, path_signature, entry_mode, privilege, outcome)`、
+    /// `entry_mode` 以及 `(privilege, outcome)` 三个维度按逆平方根频次加权。
+    pub(super) fn context_rarity_boost(&self, path_key: (&str, u64), context: &ContextBucketKey) -> f64 {
+        if context.is_empty() {
+            return 1.0;
+        }
+        let mut boost = 1.0;
+        let key = (path_key.0.to_owned(), path_key.1, context.clone());
+        if let Some(&count) = self.path_context_counts.get(&key) {
+            boost *= 1.0 + 1.0 / (count as f64).sqrt();
+        }
+        if let Some(em) = context.entry_mode.as_deref() {
+            if let Some(&count) = self.entry_mode_counts.get(em) {
+                boost *= 1.0 + 1.0 / (count as f64).sqrt();
+            }
+        }
+        if let Some((p, o)) = context.priv_outcome_key() {
+            if let Some(&count) = self.priv_outcome_counts.get(&(p.to_owned(), o.to_owned())) {
+                boost *= 1.0 + 1.0 / (count as f64).sqrt();
+            }
+        }
+        boost
     }
 
     pub(super) fn score(&self, identity: &ClassIdentity, known: bool, unknown: bool) -> f64 {
@@ -397,19 +439,45 @@ impl FeedbackSource for ModelCoverage {
 
     fn record(&mut self, feature: &Feature) -> usize {
         let state = self.classes.entry(feature.identity.clone()).or_default();
-        let added = feature.buckets.difference(&state.buckets).count();
+        let mut added = feature.buckets.difference(&state.buckets).count();
         if added != 0 {
-            state.last_new_round = self.round;
             state.buckets.extend(feature.buckets.iter().cloned());
         }
         state.potential = state.potential.max(feature.potential);
+        if !feature.context.is_empty() {
+            let ctx_key =
+                (feature.identity.clause_id.clone(), feature.identity.path_signature, feature.context.clone());
+            let count = self.path_context_counts.entry(ctx_key).or_default();
+            *count = count.saturating_add(1);
+            if *count == 1 {
+                added += 1;
+            }
+            if let Some(em) = feature.context.entry_mode.as_deref() {
+                let c = self.entry_mode_counts.entry(em.to_owned()).or_default();
+                *c = c.saturating_add(1);
+            }
+            if let Some((p, o)) = feature.context.priv_outcome_key() {
+                let c = self.priv_outcome_counts.entry((p.to_owned(), o.to_owned())).or_default();
+                *c = c.saturating_add(1);
+            }
+        }
+        if added != 0 {
+            state.last_new_round = self.round;
+        }
         added
     }
 
     fn snapshot(&self) -> Value {
+        let entry_mode_counts: serde_json::Map<String, Value> =
+            self.entry_mode_counts.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        let priv_outcome_counts: serde_json::Map<String, Value> =
+            self.priv_outcome_counts.iter().map(|((p, o), v)| (format!("{p}|{o}"), json!(v))).collect();
         json!({
             "rounds": self.round,
             "class_value_buckets":self.classes.values().map(|state| state.buckets.len()).sum::<usize>(),
+            "context_buckets": self.path_context_counts.len(),
+            "entry_mode_counts": entry_mode_counts,
+            "priv_outcome_counts": priv_outcome_counts,
             "classes":self.classes.iter().map(|(key,state)|json!({"identity":key,"buckets":state.buckets,
                 "potential":state.potential,"last_new_round":state.last_new_round})).collect::<Vec<_>>(),
         })
@@ -816,14 +884,30 @@ impl FcovIsaTracker {
             full_h.input((b.len() as u64).to_le_bytes());
             full_h.input(b.as_bytes());
         }
+        if !feature.context.is_empty() {
+            for field in [
+                feature.context.entry_mode.as_deref().unwrap_or(""),
+                feature.context.privilege.as_deref().unwrap_or(""),
+                feature.context.outcome.as_deref().unwrap_or(""),
+            ] {
+                full_h.input((field.len() as u64).to_le_bytes());
+                full_h.input(field.as_bytes());
+            }
+        }
         let digest = full_h.result();
         let mut raw = [0u8; 16];
         raw.copy_from_slice(&digest[..16]);
         let full_sig = u128::from_le_bytes(raw);
 
-        let mut obls = Vec::with_capacity(feature.buckets.len() + 16);
+        let mut obls = Vec::with_capacity(feature.buckets.len() + 17);
         // Guard-vector obligation on path
         obls.push((Self::hash128(&[b"guard", cid, &sig_bytes, gv]), UarchSubspace::RenameDispatchRob as usize));
+        if !feature.context.is_empty() {
+            let em = feature.context.entry_mode.as_deref().unwrap_or("").as_bytes();
+            let pv = feature.context.privilege.as_deref().unwrap_or("").as_bytes();
+            let oc = feature.context.outcome.as_deref().unwrap_or("").as_bytes();
+            obls.push((Self::hash128(&[b"ctx", cid, &sig_bytes, em, pv, oc]), UarchSubspace::DecodeCtrlCsr as usize));
+        }
 
         let mut per_cat: [Vec<&str>; CORE_SUBSPACE_COUNT] = Default::default();
         for b in &feature.buckets {

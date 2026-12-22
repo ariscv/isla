@@ -192,6 +192,17 @@ pub(in crate::isarch::fuzz::platform) fn payload_privilege(case: &GeneratedCase,
     }
 }
 
+pub(in crate::isarch::fuzz::platform) fn entry_mode_label(case: &GeneratedCase, mode: EntryMode) -> &'static str {
+    let sys = case.riscv();
+    if payload_privilege(case, mode) != Privilege::Machine {
+        "mret"
+    } else if sys.privilege != Privilege::Machine {
+        "mprv"
+    } else {
+        "direct"
+    }
+}
+
 fn prepare_memory(
     case: &GeneratedCase,
     mode: EntryMode,
