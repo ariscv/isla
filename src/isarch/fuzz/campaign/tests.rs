@@ -1,5 +1,8 @@
 use super::*;
-use crate::isarch::{fuzz::KnownBugPolicy, target::PreStateCtx};
+use crate::isarch::{
+    fuzz::{platform::observation::RunStatus, KnownBugPolicy},
+    target::PreStateCtx,
+};
 use isla_lib::{
     bitvector::b64::B64,
     executor::samples::SamplePath,
@@ -19,6 +22,182 @@ fn budget_warning_requires_less_than_the_initial_corpus_size() {
     for budget in [Some(12), Some(13), None] {
         assert_eq!(budget_warning(budget, 12), None);
     }
+}
+
+#[test]
+fn outcome_execution_zero_generated_emits_no_warning() {
+    let summary = output::OutcomeExecutionStats::default().summary_json();
+    assert_eq!(
+        summary,
+        json!({
+            "by_ctor": {},
+            "retire": {"generated":0,"hardware_executed":0,"unobserved":0,
+                "top_rejection_reason":null,"top_rejection_count":0}
+        })
+    );
+    assert_eq!(retire_unobserved_stop_warning(&summary), None);
+}
+
+#[test]
+fn outcome_execution_all_completed_emits_no_warning() {
+    let mut stats = output::OutcomeExecutionStats::default();
+    for _ in 0..20 {
+        assert_eq!(stats.record("Retire_Success", true, &RunStatus::Completed), None);
+    }
+    let summary = stats.summary_json();
+    assert_eq!(
+        summary,
+        json!({
+            "by_ctor": {"Retire_Success":{"can_retire":true,"generated":20,"hardware_executed":20,"unobserved":0,
+                "top_rejection_reason":null,"top_rejection_count":0}},
+            "retire": {"generated":20,"hardware_executed":20,"unobserved":0,
+                "top_rejection_reason":null,"top_rejection_count":0}
+        })
+    );
+    assert_eq!(retire_unobserved_stop_warning(&summary), None);
+}
+
+#[test]
+fn outcome_execution_warns_once_at_threshold_with_top_reason() {
+    let mut stats = output::OutcomeExecutionStats::default();
+    let blocked = RunStatus::Unreplayable("U 态测试桩取指映射".into());
+    let other = RunStatus::Unreplayable("其他原因".into());
+    for _ in 0..10 {
+        assert_eq!(stats.record("Retire_Success", true, &blocked), None);
+    }
+    for _ in 0..5 {
+        assert_eq!(stats.record("Retire_Success", true, &other), None);
+    }
+    assert_eq!(
+        stats.record("Retire_Success", true, &blocked).as_deref(),
+        Some("[FUZZ_WARNING] 警告：已生成 16 条可退休结果样本（Retire_Success），但实际进入硬件执行为 0 条（16 条 unobserved/unreplayable）；Top 1 拦截原因：U 态测试桩取指映射（11 条）。fuzz 可能未按预期在硬件上执行目标指令。")
+    );
+    assert_eq!(stats.record("Retire_Success", true, &blocked), None);
+    let summary = stats.summary_json();
+    assert_eq!(
+        summary,
+        json!({
+            "by_ctor": {"Retire_Success":{"can_retire":true,"generated":17,"hardware_executed":0,"unobserved":17,
+                "top_rejection_reason":"U 态测试桩取指映射","top_rejection_count":12}},
+            "retire": {"generated":17,"hardware_executed":0,"unobserved":17,
+                "top_rejection_reason":"U 态测试桩取指映射","top_rejection_count":12}
+        })
+    );
+    assert_eq!(
+        retire_unobserved_stop_warning(&summary).as_deref(),
+        Some("[FUZZ_WARNING] 停机警告：本次共生成 17 条可退休结果样本，但实际进入硬件执行为 0 条（17 条 unobserved/unreplayable）；Top 1 拦截原因：U 态测试桩取指映射（12 条）。")
+    );
+}
+
+#[test]
+fn outcome_execution_low_execution_rate_warns_only_at_stop() {
+    let mut stats = output::OutcomeExecutionStats::default();
+    assert_eq!(stats.record("Retire_Success", true, &RunStatus::Completed), None);
+    let blocked = RunStatus::Unreplayable("U 态测试桩取指映射".into());
+    for _ in 0..19 {
+        assert_eq!(stats.record("Retire_Success", true, &blocked), None);
+    }
+    assert_eq!(
+        retire_unobserved_stop_warning(&stats.summary_json()).as_deref(),
+        Some("[FUZZ_WARNING] 停机警告：本次共生成 20 条可退休结果样本，但实际进入硬件执行仅 1 条（19 条 unobserved/unreplayable，执行率低于 10%）；Top 1 拦截原因：U 态测试桩取指映射（19 条）。")
+    );
+}
+
+#[test]
+fn outcome_execution_non_retire_unreplayable_does_not_trigger_retire_warning() {
+    let mut stats = output::OutcomeExecutionStats::default();
+    let blocked = RunStatus::Unreplayable("缺少内存映射".into());
+    for _ in 0..20 {
+        assert_eq!(stats.record("Memory_Exception", false, &blocked), None);
+    }
+    let summary = stats.summary_json();
+    assert_eq!(
+        summary,
+        json!({
+            "by_ctor": {"Memory_Exception":{"can_retire":false,"generated":20,"hardware_executed":0,"unobserved":20,
+                "top_rejection_reason":"缺少内存映射","top_rejection_count":20}},
+            "retire": {"generated":0,"hardware_executed":0,"unobserved":0,
+                "top_rejection_reason":null,"top_rejection_count":0}
+        })
+    );
+    assert_eq!(retire_unobserved_stop_warning(&summary), None);
+}
+
+#[test]
+fn outcome_execution_merges_reasons_and_breaks_ties_in_lexical_order() {
+    let mut stats = output::OutcomeExecutionStats::default();
+    assert_eq!(stats.record("C", false, &RunStatus::Completed), None);
+    for (ctor, reason, count) in [("B", "y", 4), ("B", "x", 4), ("A", "y", 4), ("A", "x", 3)] {
+        for _ in 0..count {
+            assert_eq!(stats.record(ctor, true, &RunStatus::Unreplayable(reason.into())), None);
+        }
+    }
+    assert_eq!(
+        stats.record("A", true, &RunStatus::Unreplayable("x".into())).as_deref(),
+        Some("[FUZZ_WARNING] 警告：已生成 16 条可退休结果样本（A、B），但实际进入硬件执行为 0 条（16 条 unobserved/unreplayable）；Top 1 拦截原因：x（8 条）。fuzz 可能未按预期在硬件上执行目标指令。")
+    );
+    let summary = stats.summary_json();
+    assert_eq!(summary["by_ctor"]["B"]["top_rejection_reason"], "x");
+    assert_eq!(summary["retire"]["top_rejection_reason"], "x");
+    assert_eq!(summary["retire"]["top_rejection_count"], 8);
+}
+
+#[test]
+fn outcome_execution_counts_cancelled_and_infra_only_as_generated() {
+    let mut stats = output::OutcomeExecutionStats::default();
+    for _ in 0..8 {
+        assert_eq!(stats.record("A", true, &RunStatus::Cancelled), None);
+        assert_eq!(stats.record("A", true, &RunStatus::InfraError("超时".into())), None);
+    }
+    assert_eq!(
+        retire_unobserved_stop_warning(&stats.summary_json()).as_deref(),
+        Some("[FUZZ_WARNING] 停机警告：本次共生成 16 条可退休结果样本，但实际进入硬件执行为 0 条（0 条 unobserved/unreplayable）；Top 1 拦截原因：无。")
+    );
+    assert_eq!(
+        stats.record("A", true, &RunStatus::Unreplayable(String::new())).as_deref(),
+        Some("[FUZZ_WARNING] 警告：已生成 17 条可退休结果样本（A），但实际进入硬件执行为 0 条（1 条 unobserved/unreplayable）；Top 1 拦截原因：<empty>（1 条）。fuzz 可能未按预期在硬件上执行目标指令。")
+    );
+}
+
+#[test]
+fn outcome_execution_low_rate_excludes_small_batches_and_exactly_ten_percent() {
+    let mut stats = output::OutcomeExecutionStats::default();
+    assert_eq!(stats.record("A", true, &RunStatus::Completed), None);
+    for _ in 0..14 {
+        assert_eq!(stats.record("A", true, &RunStatus::Cancelled), None);
+    }
+    assert_eq!(retire_unobserved_stop_warning(&stats.summary_json()), None);
+    assert_eq!(stats.record("A", true, &RunStatus::Completed), None);
+    for _ in 0..4 {
+        assert_eq!(stats.record("A", true, &RunStatus::Cancelled), None);
+    }
+    assert_eq!(retire_unobserved_stop_warning(&stats.summary_json()), None);
+}
+
+#[test]
+fn write_stop_persists_outcome_execution_summary() {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("isla-outcome-execution-{nonce}"));
+    std::fs::create_dir(&root).unwrap();
+    let mut stats = output::OutcomeExecutionStats::default();
+    assert_eq!(stats.record("Retire_Success", true, &RunStatus::Unreplayable("拦截".into())), None);
+    let summary = stats.summary_json();
+    assert_eq!(
+        retire_unobserved_stop_warning(&summary).as_deref(),
+        Some("[FUZZ_WARNING] 停机警告：本次共生成 1 条可退休结果样本，但实际进入硬件执行为 0 条（1 条 unobserved/unreplayable）；Top 1 拦截原因：拦截（1 条）。")
+    );
+    write_stop(&test_options(&root), &json!({"stages":{}, "outcome_execution":summary}));
+    let stop: Value = serde_json::from_reader(std::fs::File::open(root.join("campaign-stop.json")).unwrap()).unwrap();
+    assert_eq!(
+        stop["outcome_execution"],
+        json!({
+            "by_ctor": {"Retire_Success":{"can_retire":true,"generated":1,"hardware_executed":0,"unobserved":1,
+                "top_rejection_reason":"拦截","top_rejection_count":1}},
+            "retire": {"generated":1,"hardware_executed":0,"unobserved":1,
+                "top_rejection_reason":"拦截","top_rejection_count":1}
+        })
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 pub(in crate::isarch::fuzz) struct NoModel;
@@ -1329,6 +1508,16 @@ sys.exit(7)
         assert_eq!(timing["stages"]["certify"]["count"], 3);
     }
     let stages = read_summary("campaign-stop.json");
+    assert_eq!(
+        stages["outcome_execution"],
+        json!({
+            "by_ctor": {"Memory_Exception":{"can_retire":false,"generated":executed,
+                "hardware_executed":if cancel.is_some() { 0 } else { 3 },"unobserved":0,
+                "top_rejection_reason":null,"top_rejection_count":0}},
+            "retire": {"generated":0,"hardware_executed":0,"unobserved":0,
+                "top_rejection_reason":null,"top_rejection_count":0}
+        })
+    );
     assert_eq!(read_summary("run-manifest.json")["stages"], stages["stages"]);
     assert_eq!(read_summary("feedback-summary.json")["stages"], stages["stages"]);
     let feedback = read_summary("feedback-summary.json");

@@ -1944,11 +1944,42 @@ fn budget_warning(budget: Option<usize>, initial_corpus_len: usize) -> Option<St
     ))
 }
 
+fn retire_unobserved_stop_warning(outcome_execution: &Value) -> Option<String> {
+    let retire = &outcome_execution["retire"];
+    let generated = retire["generated"].as_u64().unwrap();
+    let hardware_executed = retire["hardware_executed"].as_u64().unwrap();
+    let unobserved = retire["unobserved"].as_u64().unwrap();
+    let count = retire["top_rejection_count"].as_u64().unwrap();
+    let reason_text = match &retire["top_rejection_reason"] {
+        Value::Null => "无".to_owned(),
+        Value::String(reason) => format!("{reason}（{count} 条）"),
+        _ => panic!("拦截原因必须是字符串或 null"),
+    };
+    if generated > 0 && hardware_executed == 0 {
+        Some(format!(
+            "[FUZZ_WARNING] 停机警告：本次共生成 {generated} 条可退休结果样本，但实际进入硬件执行为 0 条\
+             （{unobserved} 条 unobserved/unreplayable）；Top 1 拦截原因：{reason_text}。"
+        ))
+    } else if generated >= output::RETIRE_UNOBSERVED_WARN_THRESHOLD as u64
+        && hardware_executed.saturating_mul(10) < generated
+    {
+        Some(format!(
+            "[FUZZ_WARNING] 停机警告：本次共生成 {generated} 条可退休结果样本，但实际进入硬件执行仅 {hardware_executed} 条\
+             （{unobserved} 条 unobserved/unreplayable，执行率低于 10%）；Top 1 拦截原因：{reason_text}。"
+        ))
+    } else {
+        None
+    }
+}
+
 fn write_stop(options: &Options, timing: &Value) {
     let mut manifest = options.difftest.as_ref().map_or_else(|| json!({"schema_version":1}), Selection::manifest);
     manifest["stages"] = timing["stages"].clone();
     super::io::write_json(&options.output.join("run-manifest.json"), &manifest);
     super::io::write_json(&options.output.join("campaign-stop.json"), timing);
+    if let Some(warning) = retire_unobserved_stop_warning(&timing["outcome_execution"]) {
+        eprintln!("{warning}");
+    }
     eprintln!("[FUZZ_CAMPAIGN_STOP] {timing}");
 }
 
@@ -1984,6 +2015,7 @@ pub(super) fn finish_empty<B: BV>(
             "solver_attempts":0,"duplicate_candidates":0,"exhausted_requests":0,"certified":0,"corpus_added":0,
             "completed_samples":0,"stalled":0,"consecutive_invalid":0,"attempts":0,"rounds":0,"mutants":0,
             "dag_coverage":dag_coverage,
+            "outcome_execution":output::OutcomeExecutionStats::default().summary_json(),
             "cancelled":false,"stop_reason":reason,"stop_signal":null,"panic":null
         }),
     );
@@ -4763,6 +4795,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
         "stalled":state.progress.stalled,"consecutive_invalid":state.progress.consecutive_invalid,
         "attempts":writer.attempts,"rounds":state.rounds.completed,"mutants":writer.attempts,
         "dag_coverage":state.dag_coverage.to_json(),
+        "outcome_execution":writer.outcome_execution_summary(),
         "cancelled":cancelled.is_some(),"stop_reason":stop_reason,"stop_signal":stop_signal,"panic":panic_message
     });
     if let Some(err) = &fatal_error {
