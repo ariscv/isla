@@ -369,7 +369,7 @@ pub(crate) use timeout_report::set_smt_timeout_trace_path;
 pub(crate) use timeout_report::silent_smt_timeout_enabled;
 pub use timeout_report::{SmtTimeoutAction, SmtTimeoutDumpConfig, SMT_TIMEOUT_PANIC_PREFIX};
 mod z3_timeout;
-pub use z3_timeout::{with_interruptible_query, with_interruptible_timeout};
+pub use z3_timeout::{check_interruptible_query, with_interruptible_query, with_interruptible_timeout};
 mod z3_version;
 use dump::{timeout_dump_from_checkpoint, SmtDumpRequest, Z3SymbolNamer};
 use smtlib::*;
@@ -2730,7 +2730,7 @@ pub struct Solver<'ctx, B> {
     loop_exit_witness: Option<loop_exit::LoopExitWitness<'ctx>>,
     savepoints: Vec<SolverSavepoint<'ctx, B>>,
     declaration_undo: DeclarationUndoLog<'ctx>,
-    // 批量错误叶认证独占的翻译器。每条断言在当时的符号绑定下冻结。
+    // 错误叶认证和批量提交共用翻译缓冲。每条断言在当时的符号绑定下冻结。
     replay_assertions: Option<Vec<Ast<'ctx>>>,
     arm_entry_z3: arm_replay::ArmEntryZ3Sync<'ctx>,
     /// 臂入口重放的符号范围为 0..arm_entry_end。该范围之外的绑定保留片内的消费次序。
@@ -4117,7 +4117,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // 只有直接交给原生求解器的断言只消费真值。缓冲断言还要供事务、
         // 结构查询和重放读取；有界上下文也保留原来的化简及失败行为。
         let arm_entry = self.replay_mode == ReplayMode::ArmEntry;
-        let native = self.replay_assertions.is_none() && !arm_entry && self.ctx.has_unbounded_rewriting();
+        let native = !arm_entry && self.ctx.has_unbounded_rewriting();
         let mut ast = match dedup::literal(exp).filter(|_| native) {
             Some((sym, positive)) => {
                 let value = self.constant_binding(sym).unwrap().current_ast();
@@ -4151,14 +4151,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn assert_native(&mut self, ast: Ast<'ctx>) {
-        let original = ast.z3_ast;
-        unsafe {
-            let lowered = rewrite::narrow::lower_with_prefix(self.ctx, &[original], self.native_assertion_asts());
-            let assertion = lowered.as_ref().map_or(original, |terms| terms[0].z3_ast);
-            // 单条发布必须和活动原生作用域的断言记录配对。
-            Z3_solver_assert(self.ctx.z3_ctx, self.z3_solver, assertion);
-        }
+        self.assert_native_roots(&[ast.z3_ast]);
         self.native_assertions.push(ast);
+    }
+
+    fn assert_native_roots(&self, roots: &[Z3_ast]) {
+        unsafe {
+            let lowered = rewrite::narrow::lower_with_prefix(self.ctx, roots, self.native_assertion_asts());
+            for (index, &original) in roots.iter().enumerate() {
+                let assertion = lowered.as_ref().map_or(original, |terms| terms[index].z3_ast);
+                Z3_solver_assert(self.ctx.z3_ctx, self.z3_solver, assertion);
+            }
+        }
     }
 
     pub fn get_enum(&mut self, id: Name, size: usize) -> EnumId {
@@ -4587,6 +4591,31 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.add(Def::Assert(exp))
     }
 
+    /// 同层断言共享前缀分析和子图改写。中断时只发布已经入迹的前缀，调用方须丢弃或回滚本次构建。
+    pub fn assert_batch(&mut self, assertions: Vec<Exp<Sym>>) -> Result<(), ExecError> {
+        // 事务由最外层提交，错误叶翻译器由调用方消费。两者已有各自的缓冲。
+        let native = self.savepoints.is_empty() && self.replay_assertions.is_none();
+        if native {
+            self.replay_assertions = Some(Vec::with_capacity(assertions.len()));
+        }
+        let result = assertions.into_iter().try_for_each(|exp| {
+            check_interruptible_query()?;
+            self.assert(exp);
+            Ok::<_, ExecError>(())
+        });
+        if native {
+            let batch = self.replay_assertions.take().unwrap();
+            if !batch.is_empty() {
+                self.sync_arm_entry_z3();
+                let roots: Vec<_> = batch.iter().map(|ast| ast.z3_ast).collect();
+                self.assert_native_roots(&roots);
+                self.native_assertions.extend(batch);
+            }
+        }
+        result?;
+        check_interruptible_query()
+    }
+
     pub(crate) fn assert_sail_condition(&mut self, exp: Exp<Sym>) {
         let mut attrs = self.def_attrs;
         if self.region_queries_deferred() {
@@ -4835,8 +4864,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let trace_events = trace.as_ref().as_ref().map(finite_domain::TraceEvents::new);
         for (segment, trace) in checkpoints.into_iter().rev().enumerate() {
             for (offset, event) in trace.head_events().enumerate() {
-                if interruptible && crate::executor::program_control::stopping() {
-                    return Err(SmtError::ProgramStopped);
+                if interruptible {
+                    z3_timeout::check_build_budget()?;
                 }
                 self.add_event_internal(EventInput::Recorded(event));
                 if let Some(prefix) = &mut self.finite_prefix {
@@ -4856,6 +4885,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 从检查点恢复并启用随机相位求解器，使同一条 SAT 路径在不同种子下可抽样出不同的具体模型。
     pub fn from_randomized_witness_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>, seed: u64) -> Self {
         Self::new_for_randomized_witness(ctx, seed).restore_checkpoint(point, ReplayMode::History, false).unwrap()
+    }
+
+    /// 可中断的随机见证恢复。中断时丢弃未完成的求解器。
+    pub fn try_from_randomized_witness_checkpoint(
+        ctx: &'ctx Context,
+        point: Checkpoint<B>,
+        seed: u64,
+    ) -> Result<Self, ExecError> {
+        Self::new_for_randomized_witness(ctx, seed)
+            .restore_checkpoint(point, ReplayMode::History, true)
+            .map_err(ExecError::Smt)
     }
 
     /// 场景观测核对定义形状，按执行时的消费次序构造未求解的断言集。

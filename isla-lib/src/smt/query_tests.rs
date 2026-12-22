@@ -6712,3 +6712,105 @@ fn run_scopes_进程停止后释放且不再创建上下文() {
         drop(control);
     });
 }
+
+#[test]
+fn 回放批次共享改写且保留前缀和每条断言() {
+    in_default_process("回放批次共享改写且保留前缀和每条断言", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let loc = SourceLoc::unknown();
+        let x = solver.declare_bitvector(8, loc);
+        let d = solver.declare_bitvector(8, loc);
+        let bv = |n| Box::new(smtlib::bits64(n, 8));
+        solver.assert_eq(Var(d), *bv(8));
+        let remainder = Eq(Box::new(Bvurem(Box::new(Var(x)), Box::new(Var(d)))), bv(0));
+        let bound = Bvule(Box::new(ZeroExtend(120, Box::new(Var(x)))), Box::new(smtlib::bits64(42, 128)));
+        let root = And(Box::new(remainder), Box::new(bound));
+        let hits = || rewrite::diagnostics()["effective-width"].as_u64().unwrap();
+        let before = hits();
+        let assertions = vec![root; 4];
+        solver.assert_batch(assertions).unwrap();
+        assert_eq!(hits() - before, 1);
+        assert_eq!(solver.native_assertions.len(), 5);
+        assert_eq!(solver.asserts_since_check(), 5);
+        for (n, expected) in [(0, Sat), (40, Sat), (41, Unsat), (48, Unsat)] {
+            assert_eq!(solver.check_sat_with(&Eq(Box::new(Var(x)), bv(n)), loc), expected);
+        }
+    });
+}
+
+#[test]
+fn 批量断言服从保存点和回滚() {
+    in_default_process("批量断言服从保存点和回滚", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let loc = SourceLoc::unknown();
+        let x = solver.declare_const(Ty::Bool, loc);
+        let y = solver.declare_const(Ty::Bool, loc);
+        solver.assert(Var(x));
+        let tx = solver.start_transaction();
+        solver.assert_batch(vec![Var(y), Not(Box::new(Var(x)))]).unwrap();
+        assert_eq!(solver.native_assertions.len(), 1);
+        assert_eq!(solver.check_sat(loc), Unsat);
+        solver.rollback_transaction(tx);
+        assert_eq!(solver.check_sat_with(&Not(Box::new(Var(y))), loc), Sat);
+        assert_eq!(solver.check_sat_with(&Not(Box::new(Var(x))), loc), Unsat);
+    });
+}
+
+#[test]
+fn 随机见证恢复区分软时限和整场停止() {
+    in_default_process("随机见证恢复区分软时限和整场停止", || {
+        use crate::executor::program_control::stop_after_checks;
+        let ctx = Context::new(Config::for_model());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let loc = SourceLoc::unknown();
+        let x = solver.declare_const(Ty::Bool, loc);
+        solver.assert(Var(x));
+        let point = checkpoint(&mut solver);
+        let restore = || Solver::try_from_randomized_witness_checkpoint(&ctx, point.clone(), 7);
+        assert!(with_interruptible_query(std::time::Duration::ZERO, || restore().map(Some)).unwrap().is_none());
+        stop_after_checks(1, || {
+            assert!(matches!(restore(), Err(ExecError::Smt(SmtError::ProgramStopped))));
+        });
+        assert_eq!(restore().unwrap().check_sat_with(&Not(Box::new(Var(x))), loc), Unsat);
+    });
+}
+
+#[test]
+fn 批量断言在构建期间响应停止() {
+    in_default_process("批量断言在构建期间响应停止", || {
+        use crate::executor::program_control::stop_after_checks;
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let loc = SourceLoc::unknown();
+        let x = solver.declare_const(Ty::Bool, loc);
+        stop_after_checks(4, || {
+            assert!(matches!(solver.assert_batch(vec![Var(x); 128]), Err(ExecError::ProgramStopped)));
+            assert!(solver.asserts_since_check() < 128);
+            assert_eq!(solver.asserts_since_check(), solver.native_assertions.len());
+        });
+    });
+}
+
+#[test]
+fn 混合批次仅缓存不依赖前缀的缩窄() {
+    in_default_process("混合批次仅缓存不依赖前缀的缩窄", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let loc = SourceLoc::unknown();
+        let x = solver.declare_bitvector(8, loc);
+        let d = solver.declare_bitvector(8, loc);
+        solver.assert_eq(Var(d), smtlib::bits64(8, 8));
+        let bound = Bvule(Box::new(ZeroExtend(120, Box::new(Var(x)))), Box::new(smtlib::bits64(42, 128)));
+        let rem = Eq(Box::new(Bvurem(Box::new(Var(x)), Box::new(Var(d)))), Box::new(smtlib::bits64(0, 8)));
+        let stable = solver.translate_exp(&bound);
+        let dependent = solver.translate_exp(&rem);
+        solver.assert_batch(vec![bound, rem]).unwrap();
+        let hits = || rewrite::diagnostics()["effective-width"].as_u64().unwrap();
+        let before = hits();
+        assert!(unsafe { rewrite::narrow::lower(&ctx, &[stable.z3_ast]) }.is_some());
+        assert_eq!(hits(), before, "无前提的根必须与逐条提交一样命中缓存");
+        assert!(unsafe { rewrite::narrow::lower(&ctx, &[dependent.z3_ast]) }.is_none());
+    });
+}

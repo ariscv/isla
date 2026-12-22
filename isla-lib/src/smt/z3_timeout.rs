@@ -561,6 +561,24 @@ pub fn with_interruptible_query<T>(
     })
 }
 
+/// 构建阶段和原生查询共享外层软时限，整场停止优先于本次未决。
+pub(super) fn check_build_budget() -> Result<(), SmtError> {
+    if crate::executor::program_control::stopping() {
+        return Err(SmtError::ProgramStopped);
+    }
+    if soft_deadline_expired() {
+        return Err(SmtError::DeferredQuery { source_loc: SourceLoc::unknown(), purpose: "interruptible_timeout" });
+    }
+    Ok(())
+}
+
+pub fn check_interruptible_query() -> Result<(), crate::error::ExecError> {
+    check_build_budget().map_err(|error| match error {
+        SmtError::ProgramStopped => crate::error::ExecError::ProgramStopped,
+        error => crate::error::ExecError::Smt(error),
+    })
+}
+
 pub(super) fn soft_deadline_expired() -> bool {
     SOFT_QUERY_DEADLINE.get().is_some_and(|d| Instant::now() >= d.until)
 }

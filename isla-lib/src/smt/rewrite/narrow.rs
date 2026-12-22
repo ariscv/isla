@@ -572,17 +572,38 @@ unsafe fn lower_after_zero_remainders<'ctx>(
     roots: &[Z3_ast],
     rewritten: Option<Vec<Ast<'ctx>>>,
 ) -> Option<Vec<Ast<'ctx>>> {
-    let Some(rewritten) = rewritten else { return lower(ctx, roots) };
-    let mut roots = Vec::with_capacity(rewritten.len());
-    for term in &rewritten {
+    let Some(mut rewritten) = rewritten else { return lower(ctx, roots) };
+    if let [term] = rewritten.as_slice() {
+        let lowered = lower_terms(ctx, &[term.z3_ast], &mut AHashMap::new(), false);
+        return (!stopping()).then(|| lowered.unwrap_or(rewritten));
+    }
+    // 同批中未发生代入的根仍是无前提改写。与逐条提交一样，在上下文中记录它们，
+    // 供增量后端识别稳定断言。依赖前缀的根和中间项只在本次调用内持有。
+    let mut stable = Vec::new();
+    let mut dependent = Vec::new();
+    for (index, term) in rewritten.iter().enumerate() {
         if stopping() {
             return None;
         }
-        roots.push(term.z3_ast);
+        if term.z3_ast == roots[index] {
+            stable.push(index);
+        } else {
+            dependent.push(index);
+        }
     }
-    // 前缀改写的根和中间项都只在本次调用内持有。
-    let lowered = lower_terms(ctx, &roots, &mut AHashMap::new(), false);
-    (!stopping()).then(|| lowered.unwrap_or(rewritten))
+    for (indices, cache) in [(stable, true), (dependent, false)] {
+        if indices.is_empty() {
+            continue;
+        }
+        let terms: Vec<_> = indices.iter().map(|&index| rewritten[index].z3_ast).collect();
+        let lowered = if cache { lower(ctx, &terms) } else { lower_terms(ctx, &terms, &mut AHashMap::new(), false) };
+        if let Some(lowered) = lowered {
+            for (index, term) in indices.into_iter().zip(lowered) {
+                rewritten[index] = term;
+            }
+        }
+    }
+    (!stopping()).then_some(rewritten)
 }
 
 /// 返回是否已安装完整批次。中断的批次不能用于求解或保存为可复用的基础层。
