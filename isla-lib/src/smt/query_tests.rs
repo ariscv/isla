@@ -506,7 +506,7 @@ fn checkpoint_lowers_shared_remainder_dag_once() {
         let other = Context::new(Config::new());
         let hits = || rewrite::diagnostics()["effective-width"].as_u64().unwrap();
         let before = hits();
-        let mut restored = Solver::from_checkpoint_for_scan(&other, point.clone());
+        let mut restored = Solver::from_checkpoint_for_scan(&other, point.clone()).unwrap();
         assert_eq!(hits() - before, 1, "检查点内四条断言共用一次位宽缩减");
         assert_eq!(restored.native_assertion_asts().count(), 5);
         let random_ctx = Context::new(Config::new());
@@ -537,7 +537,7 @@ fn checkpoint_scan_keeps_assertion_order_across_rebindings() {
         solver.add(Def::DefineConst(alias, Var(y)));
         solver.assert(Not(Box::new(Var(alias))));
         let other = Context::new(Config::new());
-        let mut restored = Solver::from_checkpoint_for_scan(&other, checkpoint(&mut solver));
+        let mut restored = Solver::from_checkpoint_for_scan(&other, checkpoint(&mut solver)).unwrap();
         // 旧断言仍指向 x，新断言才使用 y。检查保留的原式和实际提交给 Z3 的顺序。
         let first = restored.translate_exp(&Var(x));
         let second = restored.translate_exp(&Not(Box::new(Var(y))));
@@ -553,6 +553,29 @@ fn checkpoint_scan_keeps_assertion_order_across_rebindings() {
         let mut model = Model::new(&restored);
         assert_eq!(model.get_var(x).unwrap().unwrap_exp(), Bool(true));
         assert_eq!(model.get_var(y).unwrap().unwrap_exp(), Bool(false));
+    });
+}
+
+#[test]
+fn checkpoint_scan_discards_interrupted_replay() {
+    in_default_process("checkpoint_scan_discards_interrupted_replay", || {
+        use crate::executor::program_control::stop_after_checks;
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let flag = solver.declare_const(Ty::Bool, info);
+        solver.assert(Var(flag));
+        solver.assert(Not(Box::new(Var(flag))));
+        let point = checkpoint(&mut solver);
+        let other = Context::new(Config::new());
+        // 覆盖创建前、事件重放中和批量安装断言时的停止。
+        for checks in [0, 3, 8] {
+            let result = stop_after_checks(checks, || Solver::from_checkpoint_for_scan(&other, point.clone()));
+            assert!(matches!(result, Err(SmtError::ProgramStopped)), "停止前检查次数为 {checks}");
+        }
+        let mut restored = Solver::from_checkpoint_for_scan(&other, point).unwrap();
+        assert_eq!(restored.native_assertion_asts().count(), 2);
+        assert_eq!(restored.check_sat(info), Unsat);
     });
 }
 

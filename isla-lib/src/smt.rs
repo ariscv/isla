@@ -4835,6 +4835,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             match next {
                 None => break,
                 Some(tr) => {
+                    if interruptible && crate::executor::program_control::stopping() {
+                        return Err(SmtError::ProgramStopped);
+                    }
                     checkpoints.push(tr);
                     next = &*tr.tail
                 }
@@ -4864,8 +4867,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 竞争认证只需判定给定输入，允许联合改写整个基础层。生成随机见证时仍逐条
     /// 提交，以免改变固定种子下求解器选择的代表值。
-    pub fn from_checkpoint_for_scan(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
-        Self::new(ctx).restore_checkpoint(point, ReplayMode::Checkpoint, false).unwrap()
+    pub fn from_checkpoint_for_scan(ctx: &'ctx Context, point: Checkpoint<B>) -> Result<Self, SmtError> {
+        z3_timeout::check_query()?;
+        let solver = Self::new(ctx).restore_checkpoint(point, ReplayMode::Checkpoint, true)?;
+        z3_timeout::check_query()?;
+        Ok(solver)
     }
 
     /// 从检查点恢复并启用随机相位求解器，使同一条 SAT 路径在不同种子下可抽样出不同的具体模型。
@@ -4900,8 +4906,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.replay_mode = ReplayMode::None;
         if replay_mode == ReplayMode::Checkpoint {
             // 全部根同属不可撤销的基础层。共享一次代入和位宽缩减，原始断言仍按迹顺序保留。
-            let roots: Vec<_> = self.native_assertion_asts().collect();
-            self.install_native_assertions(&roots, std::iter::empty());
+            let mut roots = Vec::with_capacity(self.native_assertions.len());
+            for root in self.native_assertion_asts() {
+                z3_timeout::check_query()?;
+                roots.push(root);
+            }
+            // 扫描求解器尚未交给调用方，安装中断时连同已提交的部分一起丢弃。
+            if !unsafe { rewrite::narrow::assert_all(self.ctx, self.z3_solver, &roots) } {
+                z3_timeout::check_query()?;
+                return Err(SmtError::ProgramStopped);
+            }
         }
         self.next_var = next_var;
         self.cycles = cycles;

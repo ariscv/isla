@@ -96,12 +96,15 @@ fn evaluate<const PARTIAL: bool, K: Copy, I: Hash + Eq>(
     mut term: impl FnMut(K) -> Option<Term<K>>,
     mut skip: impl FnMut(K),
     memo: &mut ahash::AHashMap<I, Option<Option<Value>>>,
-) -> Option<Value> {
+) -> Result<Option<Value>, SmtError> {
     let mut pending = vec![Step::Visit(root)];
     let mut values = Vec::new();
     while let Some(step) = pending.pop() {
-        if stopping() {
-            return None;
+        if program_control::stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
+        if bool_expired() {
+            return Ok(None);
         }
         match step {
             Step::Visit(node) => {
@@ -114,7 +117,7 @@ fn evaluate<const PARTIAL: bool, K: Copy, I: Hash + Eq>(
                 pending.push(Step::Save(node));
                 match term(node) {
                     None if PARTIAL => values.push(None),
-                    None => return None,
+                    None => return Ok(None),
                     Some(Term::Constant(value)) => {
                         values.push(Some(value));
                     }
@@ -167,7 +170,7 @@ fn evaluate<const PARTIAL: bool, K: Copy, I: Hash + Eq>(
                     _ => args.iter().copied().collect::<Option<Vec<_>>>().and_then(|args| op.apply(&args)),
                 };
                 if !PARTIAL && value.is_none() {
-                    return None;
+                    return Ok(None);
                 }
                 values.truncate(start);
                 values.push(value);
@@ -190,7 +193,7 @@ fn evaluate<const PARTIAL: bool, K: Copy, I: Hash + Eq>(
                     pending.push(Step::Visit(no));
                     pending.push(Step::Visit(yes));
                 } else {
-                    return None;
+                    return Ok(None);
                 }
             }
             Step::Save(node) => {
@@ -198,7 +201,7 @@ fn evaluate<const PARTIAL: bool, K: Copy, I: Hash + Eq>(
             }
         }
     }
-    values.pop().expect("求值栈必须保留根节点结果")
+    Ok(values.pop().expect("求值栈必须保留根节点结果"))
 }
 
 impl Op {
@@ -336,15 +339,21 @@ impl Op {
 impl<B: BV> Checkpoint<B> {
     /// 只在已知入口值能证伪某条断言时排除路径。未绑定符号、未支持的运算和
     /// 同名重绑都不能当作冲突。整个检查点共用一次求值表，不跨输入保留。
-    pub fn refutes_input(&self, mut input: impl FnMut(Sym, &Ty) -> Option<Exp<Sym>>) -> bool {
-        let Some(trace) = self.trace() else { return false };
+    pub fn refutes_input(&self, mut input: impl FnMut(Sym, &Ty) -> Option<Exp<Sym>>) -> Result<bool, SmtError> {
+        if program_control::stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
+        let Some(trace) = self.trace() else { return Ok(false) };
         let mut seen = ahash::AHashSet::new();
         let mut definitions = ahash::AHashMap::new();
         let mut assigned = ahash::AHashMap::new();
         let mut assertions = Vec::new();
         for event in trace.events_rev() {
-            if stopping() || event.defines().is_some_and(|symbol| !seen.insert(symbol)) {
-                return false;
+            if program_control::stopping() {
+                return Err(SmtError::ProgramStopped);
+            }
+            if event.defines().is_some_and(|symbol| !seen.insert(symbol)) {
+                return Ok(false);
             }
             match event {
                 Event::Smt(Def::DeclareConst(symbol, ty), ..) => {
@@ -366,15 +375,22 @@ impl<B: BV> Checkpoint<B> {
             }
         }
         let mut memo = ahash::AHashMap::new();
-        assertions.into_iter().rev().any(|root| {
-            evaluate::<true, _, _>(
+        for root in assertions.into_iter().rev() {
+            let value = evaluate::<true, _, _>(
                 root,
                 |node| node as *const Exp<Sym>,
                 |exp| exp_term(exp, |node| node, |sym| assigned.get(&sym).or_else(|| definitions.get(&sym).copied())),
                 |_| (),
                 &mut memo,
-            ) == Some(Value::Bool(false))
-        })
+            )?;
+            if value == Some(Value::Bool(false)) {
+                return Ok(true);
+            }
+        }
+        if program_control::stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
+        Ok(false)
     }
 }
 
@@ -407,6 +423,8 @@ fn eval_value<'a>(
         |_| (),
         &mut ahash::AHashMap::new(),
     )
+    .ok()
+    .flatten()
 }
 
 #[derive(Clone, Copy)]
@@ -429,7 +447,7 @@ pub(super) fn eval_candidate<'a>(
         Symbol(sym) => (std::ptr::null(), Some(sym)),
     };
     let mut visited = Vec::new();
-    let value = evaluate::<true, _, _>(
+    let Ok(value) = evaluate::<true, _, _>(
         root,
         key,
         |node| match node {
@@ -448,7 +466,9 @@ pub(super) fn eval_candidate<'a>(
         },
         |_| (),
         &mut memo,
-    );
+    ) else {
+        return (None, Vec::new());
+    };
     if stopping() {
         return (None, Vec::new());
     }
@@ -613,7 +633,8 @@ impl<'a> AstEvaluator<'a> {
                 }
             },
             &mut ahash::AHashMap::new(),
-        )?
+        )
+        .ok()??
         .boolean()?;
         // 命中标记覆盖整个同时代入式。求值已命中时，无需检查跳过的子图。
         let changed = changed.get() || (!skipped.is_empty() && self.skipped_replacements_hit(skipped, replacements)?);

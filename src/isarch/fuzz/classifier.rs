@@ -324,22 +324,34 @@ impl Classification {
 
 #[cfg(test)]
 thread_local! {
-    // 分类的当前求解器数、峰值和恢复检查点次数。
+    // 分类的当前求解器数、峰值和尝试恢复检查点的次数。
     pub(super) static TEST_SCAN: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
     static TEST_ON_BIND: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) struct ScanSolver<'ctx, B: BV>(Solver<'ctx, B>);
 
+fn scan_error(error: SmtError) -> ExecError {
+    match error {
+        SmtError::ProgramStopped => ExecError::ProgramStopped,
+        other => ExecError::Smt(other),
+    }
+}
+
 impl<'ctx, B: BV> ScanSolver<'ctx, B> {
-    fn open(ctx: &'ctx Context, path: &ResidentPath<B>) -> Self {
-        let solver = Solver::from_checkpoint_for_scan(ctx, path.checkpoint.clone());
+    fn open(ctx: &'ctx Context, path: &ResidentPath<B>) -> Result<Self, ExecError> {
         #[cfg(test)]
         {
-            let (active, peak, opened) = TEST_SCAN.get();
-            TEST_SCAN.set((active + 1, peak.max(active + 1), opened + 1));
+            let (active, peak, attempts) = TEST_SCAN.get();
+            TEST_SCAN.set((active, peak, attempts + 1));
         }
-        Self(solver)
+        let solver = Solver::from_checkpoint_for_scan(ctx, path.checkpoint.clone()).map_err(scan_error)?;
+        #[cfg(test)]
+        {
+            let (active, peak, attempts) = TEST_SCAN.get();
+            TEST_SCAN.set((active + 1, peak.max(active + 1), attempts));
+        }
+        Ok(Self(solver))
     }
 }
 
@@ -962,9 +974,12 @@ pub(super) fn classify_step<B: BV>(
                 continue;
             }
             if !leaves.is_empty()
-                && path.checkpoint.refutes_input(|sym, ty| {
-                    isla_lib::executor::samples::leaf_json_to_exp(ty, leaves.get(&sym)?, shared)
-                })
+                && path
+                    .checkpoint
+                    .refutes_input(|sym, ty| {
+                        isla_lib::executor::samples::leaf_json_to_exp(ty, leaves.get(&sym)?, shared)
+                    })
+                    .map_err(scan_error)?
             {
                 continue;
             }
@@ -1048,10 +1063,10 @@ pub(super) fn classify_step<B: BV>(
             Ok::<_, ExecError>(outcome)
         };
         let outcome = match &mut solvers {
-            Solvers::Scan(context) => context.with_context(|ctx| visit(&mut ScanSolver::open(ctx, path).0)),
+            Solvers::Scan(context) => context.with_context(|ctx| visit(&mut ScanSolver::open(ctx, path)?.0)),
             Solvers::Cached(ctx, cache) => cache.with(
                 (&path.clause_id, path.signature),
-                || Ok(ScanSolver::open(ctx, path)),
+                || ScanSolver::open(ctx, path),
                 |ScanSolver(solver)| {
                     let outcome = visit(solver)?;
                     assert_eq!(solver.transaction_depth(), 0, "竞争认证遗留了未关闭的事务");
@@ -2182,6 +2197,55 @@ fn 竞争认证只跳过前态已证伪的断言() {
     input.pre_registers.remove("x");
     assert!(matches!(classify(&input, None), CertifyOutcome::Unknown(UnknownReason::MissingInput)));
     assert_eq!(TEST_SCAN.get(), (0, 1, 3));
+}
+
+#[cfg(test)]
+#[test]
+fn 竞争认证前态证伪停止时不打开或缓存求解器() {
+    use isla_lib::executor::program_control::{request_soft_stop, CheckScope, SoftStopGuard};
+    if !super::campaign::tests::run_in_program_control_process(concat!(
+        module_path!(),
+        "::竞争认证前态证伪停止时不打开或缓存求解器"
+    )) {
+        return;
+    }
+    let (paths, facts) = super::tests::two_bit_input_path();
+    let shared = SharedState::empty(isla_lib::ir::Symtab::new());
+    let target = crate::isarch::input_plan_tests::TestTarget::default();
+    let clauses = live_clauses(&paths, &shared, &target);
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let ctx = Context::new(Config::for_model());
+    let mut cache = SolverCache::for_scan();
+    let mut input = super::tests::example_sample();
+    input.pre_memory.clear();
+    // 最后一条路径的位宽不匹配，若丢失停止信号，完整判定会在查询前拒绝输入。
+    input.pre_registers.insert("x".into(), json!({"bits":"1"}));
+    TEST_SCAN.set((0, 0, 0));
+    let mut classify = |sample: &Sample| {
+        classify_step(
+            sample,
+            Classification::Certified,
+            view,
+            Solvers::Cached(&ctx, &mut cache),
+            &shared,
+            &target,
+            None,
+            None,
+        )
+    };
+    let guard = SoftStopGuard::new();
+    let checks = CheckScope::enter(true);
+    TEST_ON_BIND.set(Some(request_soft_stop));
+    assert!(matches!(classify(&input), Err(ExecError::ProgramStopped)));
+    assert_eq!(TEST_SCAN.get(), (0, 0, 0));
+    drop(checks);
+    drop(guard);
+    // 停止解除后的首次认证必须重新构造，只有完整求解器可以复用。
+    for bits in ["01", "10"] {
+        input.pre_registers.insert("x".into(), json!({"bits":bits}));
+        assert!(matches!(classify(&input), Ok(CertifyOutcome::Accepted(_))));
+        assert_eq!(TEST_SCAN.get(), (1, 1, 1));
+    }
 }
 
 #[cfg(test)]

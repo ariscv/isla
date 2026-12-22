@@ -474,15 +474,41 @@ fn checkpoint_refutation_preserves_unknowns_and_rebindings() {
             }
         }
     };
-    assert!(!point.refutes_input(bind(0, None)));
-    assert!(!point.refutes_input(bind(0, Some(true))));
-    assert!(point.refutes_input(bind(0, Some(false))));
-    assert!(!point.refutes_input(bind(255, Some(false))));
+    assert_eq!(point.refutes_input(bind(0, None)), Ok(false));
+    assert_eq!(point.refutes_input(bind(0, Some(true))), Ok(false));
+    assert_eq!(point.refutes_input(bind(0, Some(false))), Ok(true));
+    assert_eq!(point.refutes_input(bind(255, Some(false))), Ok(false));
     solver.add(Def::DefineConst(x, bits64(0, 8)));
     let rebound = checkpoint(&mut solver);
     // 新的 x=0 不能代入旧断言。原绑定仍可取 255。
-    assert!(!rebound.refutes_input(bind(0, Some(false))));
+    assert_eq!(rebound.refutes_input(bind(0, Some(false))), Ok(false));
     assert_eq!(solver.check_sat_with(&Not(Box::new(Var(flag))), loc), SmtResult::Sat);
+}
+
+#[test]
+fn checkpoint_refutation_propagates_stop_during_collection_and_evaluation() {
+    use crate::executor::program_control::stop_after_checks;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let x = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+    solver.assert(Var(x));
+    solver.assert(Not(Box::new(Var(x))));
+    let point = checkpoint(&mut solver);
+    let events = point.trace().as_ref().unwrap().events_rev().count();
+    // 分别在入口、逆序收集事件和首条断言求值中停止。后续的假断言不能覆盖停止错误。
+    for (checks, expected_bindings) in [(0, 0), (events, 0), (events + 2, 1)] {
+        let mut bindings = 0;
+        let result = stop_after_checks(checks, || {
+            point.refutes_input(|_, _| {
+                bindings += 1;
+                Some(Bool(true))
+            })
+        });
+        assert_eq!(result, Err(SmtError::ProgramStopped));
+        assert_eq!(bindings, expected_bindings);
+    }
+    assert_eq!(point.refutes_input(|_, _| Some(Bool(true))), Ok(true));
 }
 
 #[test]
