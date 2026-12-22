@@ -123,3 +123,25 @@ fn witness_preference_rolls_back_cancellation() {
     assert_eq!(solver.transaction_depth(), 0);
     assert_eq!(solver.check_sat_with(&Exp::Not(Box::new(Exp::Var(flag))), loc), SmtResult::Sat);
 }
+
+#[test]
+fn 重设见证种子保留基础约束并撤销本轮偏好() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::for_model());
+    let mut solver = Solver::<B64>::new_for_randomized_witness(&ctx, 1);
+    let loc = SourceLoc::unknown();
+    let x = solver.declare_const(Ty::Bool, loc);
+    let y = solver.declare_const(Ty::Bool, loc);
+    solver.assert_eq(Exp::Var(x), Exp::Not(Box::new(Exp::Var(y))));
+    for (seed, expected) in [(3, false), (7, true), (11, false)] {
+        solver.reseed_randomized_witness(seed);
+        assert_eq!(solver.seed.value(), Some(seed as u32));
+        let tx = solver.start_transaction();
+        let pref = Exp::Eq(Box::new(Exp::Var(x)), Box::new(Exp::Bool(expected)));
+        assert!(solver.check_sat_for_witness(Some(pref)).unwrap());
+        assert_eq!(Model::new(&solver).get_var(y).unwrap().unwrap_exp(), Exp::Bool(!expected));
+        solver.rollback_transaction(tx);
+        assert_eq!(solver.transaction_depth(), 0);
+        assert!(!solver.has_stashed_model());
+    }
+}
