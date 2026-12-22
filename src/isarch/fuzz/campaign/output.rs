@@ -398,26 +398,35 @@ impl<'a> CampaignOutput<'a> {
                 );
             }
         }
+        let journal_model_context_ids: BTreeSet<u64> = source_dir
+            .map(|source| {
+                read_lines::<FeedbackRecord>(&source.join(JOURNAL))
+                    .into_iter()
+                    .filter_map(|record| {
+                        let id = record.sample_id?;
+                        record.model.as_ref().is_some_and(|m| !m.context.is_empty()).then_some(id)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let replay_isa = options.difftest.as_ref().map(|selection| selection.platform.isa());
         let mut entries = classes.iter().map(|_| Vec::new()).collect::<Vec<_>>();
         let mut initial_class_priors = vec![SemanticPriorClass::PlainAlu; classes.len()];
         for sample in corpus {
             let identity = directory.entry_identity(sample.sample_id);
             let index = classes.binary_search(identity).unwrap();
-            let is_journaled_admission = source_dir.is_some() && origins.contains_key(&sample.sample_id);
+            let replayed_with_context = journal_model_context_ids.contains(&sample.sample_id);
             let mut extracted_feat = None;
             if feedback.model.is_some() {
-                let mut feat = feedback::extract(sample, identity, isa.expect("模型覆盖需要指令集实现"));
-                if is_journaled_admission {
-                    // 已接纳样本的完整上下文（含 entry_mode）由日志回放阶段统一恢复并计次，避免重复统计。
-                    feat.context = Default::default();
-                }
-                if let Some(model) = feedback.model.as_mut() {
-                    use feedback::FeedbackSource;
-                    model.record(&feat);
-                }
-                if let Some(fcov) = feedback.fcov_isa.as_mut() {
-                    let _ = fcov.record_feature(&feat);
+                let feat = feedback::extract(sample, identity, isa.expect("模型覆盖需要指令集实现"));
+                if !replayed_with_context {
+                    if let Some(model) = feedback.model.as_mut() {
+                        use feedback::FeedbackSource;
+                        model.record(&feat);
+                    }
+                    if let Some(fcov) = feedback.fcov_isa.as_mut() {
+                        let _ = fcov.record_feature(&feat);
+                    }
                 }
                 extracted_feat = Some(feat);
             }

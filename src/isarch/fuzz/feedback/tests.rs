@@ -994,29 +994,52 @@ fn context_bucket_distinguishes_entry_mode_and_priv_outcome_on_same_path() {
     assert_eq!(o_s_ok_dup.admission_novelty, 0);
     assert_eq!(fcov.snapshot()["fcov_isa"]["unique_signatures"], 4);
 
-    // 4. Missing vs empty opaque string tags are distinct in FcovIsa, and delimiter chars do not collide in snapshots.
+    // 4. Missing vs empty entry_mode are distinct in FcovIsa even when all other fields match.
     let f_none_em = Feature {
         identity: id.clone(),
         buckets: ["b:shared".into()].into_iter().collect(),
         potential: 8,
-        context: ContextBucketKey { entry_mode: None, privilege: Some("a|b".into()), outcome: Some("c".into()) },
+        context: ContextBucketKey { entry_mode: None, privilege: Some("lvl_u".into()), outcome: Some("out_ok".into()) },
     };
     let f_empty_em = Feature {
-        identity: id,
+        identity: id.clone(),
         buckets: ["b:shared".into()].into_iter().collect(),
         potential: 8,
         context: ContextBucketKey {
             entry_mode: Some(String::new()),
-            privilege: Some("a".into()),
-            outcome: Some("b|c".into()),
+            privilege: Some("lvl_u".into()),
+            outcome: Some("out_ok".into()),
         },
     };
     let o_none_em = fcov.record_observation(Some(&f_none_em), None, None, None);
     let o_empty_em = fcov.record_observation(Some(&f_empty_em), None, None, None);
     assert_eq!(o_none_em.admission_novelty, 2);
     assert_eq!(o_empty_em.admission_novelty, 2);
-    scalar.record(Some(&f_none_em), None, None);
-    scalar.record(Some(&f_empty_em), None, None);
+    assert_eq!(fcov.snapshot()["fcov_isa"]["unique_signatures"], 6);
+
+    // 5. Delimiter chars in opaque labels do not collide in structured priv_outcome_counts snapshots.
+    let f_delim_a = Feature {
+        identity: id.clone(),
+        buckets: ["b:shared".into()].into_iter().collect(),
+        potential: 8,
+        context: ContextBucketKey {
+            entry_mode: Some("mode_proxy".into()),
+            privilege: Some("a|b".into()),
+            outcome: Some("c".into()),
+        },
+    };
+    let f_delim_b = Feature {
+        identity: id,
+        buckets: ["b:shared".into()].into_iter().collect(),
+        potential: 8,
+        context: ContextBucketKey {
+            entry_mode: Some("mode_proxy".into()),
+            privilege: Some("a".into()),
+            outcome: Some("b|c".into()),
+        },
+    };
+    scalar.record(Some(&f_delim_a), None, None);
+    scalar.record(Some(&f_delim_b), None, None);
     assert_eq!(
         scalar.snapshot()["model_semantic"]["priv_outcome_counts"],
         json!([
