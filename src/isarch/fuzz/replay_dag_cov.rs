@@ -268,7 +268,12 @@ fn canonical_riscv_csr_name(csr_num: u16) -> Option<&'static str> {
         0x14d => Some("stimecmp"),
         0x150 => Some("siselect"),
         0x151 => Some("sireg"),
+        0x152 => Some("sireg2"),
+        0x153 => Some("sireg3"),
         0x154 => Some("siph"),
+        0x155 => Some("sireg4"),
+        0x156 => Some("sireg5"),
+        0x157 => Some("sireg6"),
         0x15c => Some("stopei"),
         0x15d => Some("stimecmph"),
         0x180 => Some("satp"),
@@ -286,7 +291,12 @@ fn canonical_riscv_csr_name(csr_num: u16) -> Option<&'static str> {
         0x24d => Some("vstimecmp"),
         0x250 => Some("vsiselect"),
         0x251 => Some("vsireg"),
+        0x252 => Some("vsireg2"),
+        0x253 => Some("vsireg3"),
         0x254 => Some("vsiph"),
+        0x255 => Some("vsireg4"),
+        0x256 => Some("vsireg5"),
+        0x257 => Some("vsireg6"),
         0x25c => Some("vstopei"),
         0x25d => Some("vstimecmph"),
         0x280 => Some("vsatp"),
@@ -342,10 +352,16 @@ fn canonical_riscv_csr_name(csr_num: u16) -> Option<&'static str> {
         0x34b => Some("mtval2"),
         0x350 => Some("miselect"),
         0x351 => Some("mireg"),
+        0x352 => Some("mireg2"),
+        0x353 => Some("mireg3"),
         0x354 => Some("miph"),
+        0x355 => Some("mireg4"),
+        0x356 => Some("mireg5"),
+        0x357 => Some("mireg6"),
         0x35c => Some("mtopei"),
         0x721 => Some("mcyclecfgh"),
         0x722 => Some("minstretcfgh"),
+        0x744 => Some("mnstatus"),
         0x747 => Some("mseccfg"),
         0x757 => Some("mseccfgh"),
         0x7a0 => Some("tselect"),
@@ -355,6 +371,10 @@ fn canonical_riscv_csr_name(csr_num: u16) -> Option<&'static str> {
         0x7a4 => Some("tinfo"),
         0x7a5 => Some("tcontrol"),
         0x7a8 => Some("mcontext"),
+        0x7b0 => Some("dcsr"),
+        0x7b1 => Some("dpc"),
+        0x7b2 => Some("dscratch0"),
+        0x7b3 => Some("dscratch1"),
         // Counters / Vector RO / Machine ID
         0xb00 => Some("mcycle"),
         0xb02 => Some("minstret"),
@@ -378,34 +398,42 @@ fn canonical_riscv_csr_name(csr_num: u16) -> Option<&'static str> {
     }
 }
 
-/// 校验 Spike `c<num>_<name>` 的 CSR 编号与规范名称是否精确一致（按编号生成规范名称比对，拒绝 `pmpaddr00`/`pmpaddr+0`）。
-fn csr_num_matches_name(csr_num: u16, csr_name: &str) -> bool {
+/// 返回标准静态或动态编号段 CSR 的规范名称；未知/自定义编号返回 `None`。
+fn canonical_standard_csr_name(csr_num: u16) -> Option<String> {
     if let Some(expected) = canonical_riscv_csr_name(csr_num) {
-        return csr_name == expected;
+        return Some(expected.to_owned());
     }
     if (0x3a0..=0x3af).contains(&csr_num) {
-        return csr_name == format!("pmpcfg{}", csr_num - 0x3a0);
+        return Some(format!("pmpcfg{}", csr_num - 0x3a0));
     }
     if (0x3b0..=0x3ef).contains(&csr_num) {
-        return csr_name == format!("pmpaddr{}", csr_num - 0x3b0);
+        return Some(format!("pmpaddr{}", csr_num - 0x3b0));
     }
     if (0x323..=0x33f).contains(&csr_num) {
-        return csr_name == format!("mhpmevent{}", csr_num - 0x320);
+        return Some(format!("mhpmevent{}", csr_num - 0x320));
     }
     if (0x723..=0x73f).contains(&csr_num) {
-        return csr_name == format!("mhpmevent{}h", csr_num - 0x720);
+        return Some(format!("mhpmevent{}h", csr_num - 0x720));
     }
     if (0xb03..=0xb1f).contains(&csr_num) {
-        return csr_name == format!("mhpmcounter{}", csr_num - 0xb00);
+        return Some(format!("mhpmcounter{}", csr_num - 0xb00));
     }
     if (0xb83..=0xb9f).contains(&csr_num) {
-        return csr_name == format!("mhpmcounter{}h", csr_num - 0xb80);
+        return Some(format!("mhpmcounter{}h", csr_num - 0xb80));
     }
     if (0xc03..=0xc1f).contains(&csr_num) {
-        return csr_name == format!("hpmcounter{}", csr_num - 0xc00);
+        return Some(format!("hpmcounter{}", csr_num - 0xc00));
     }
     if (0xc83..=0xc9f).contains(&csr_num) {
-        return csr_name == format!("hpmcounter{}h", csr_num - 0xc80);
+        return Some(format!("hpmcounter{}h", csr_num - 0xc80));
+    }
+    None
+}
+
+/// 校验 Spike `c<num>_<name>` 的 CSR 编号与规范名称是否精确一致（按编号生成规范名称比对，拒绝 `pmpaddr00`/`pmpaddr+0`）。
+fn csr_num_matches_name(csr_num: u16, csr_name: &str) -> bool {
+    if let Some(expected) = canonical_standard_csr_name(csr_num) {
+        return csr_name == expected;
     }
     // 反向检查：若 csr_name 属于标准动态编号段 CSR 名称、已知标准静态 CSR 名称，或与非 CSR 架构/模型寄存器冲突，一律拒绝。
     let is_dynamic_standard_csr_name = |name: &str| -> bool {
@@ -443,6 +471,14 @@ fn csr_num_matches_name(csr_num: u16, csr_name: &str) -> bool {
             || name.starts_with("sys_")
             || name.starts_with("rvfi_")
             || name.starts_with("htif_")
+            || name.starts_with("tdata1_")
+            || name.starts_with("tdata2_")
+            || name.starts_with("tdata3_")
+            || name.starts_with("tinfo_")
+            || name.starts_with("pmpcfg_")
+            || name.starts_with("pmpaddr_")
+            || name.starts_with("mhpmevent_")
+            || name.starts_with("__custom_csr_")
             || name.strip_prefix("vr").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
             || name.strip_prefix('x').is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
             || name.strip_prefix('f').is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
@@ -484,22 +520,38 @@ fn is_riscv_cbo_zero(encoding: u32, width: u32) -> bool {
         && ((encoding >> 20) & 0xfff) == 0x004
 }
 
-/// 判断针对 `target_csr` 的 CSR 写指令是否允许产生对 `written_csr` 的提交（含合法别名与 FS/VS 脏位更新）。
+/// 判断针对 `target_csr` 的显式 CSR 写指令是否允许产生对 `written_csr` 的提交（按有向父子位域关系与 FS/VS 脏位更新校验，禁止兄弟/独立位域互写）。
 fn csr_write_commit_allowed(target_csr: u16, written_csr: u16) -> bool {
     if written_csr == target_csr {
         return true;
     }
     match target_csr {
-        0x001 | 0x002 | 0x003 => matches!(written_csr, 0x001 | 0x002 | 0x003 | 0x100 | 0x300),
-        0x008 | 0x009 | 0x00a | 0x00f => matches!(written_csr, 0x008 | 0x009 | 0x00a | 0x00f | 0x100 | 0x300),
-        0x100 | 0x300 | 0x310 => matches!(written_csr, 0x100 | 0x300 | 0x310),
-        0x104 | 0x304 => matches!(written_csr, 0x104 | 0x304),
-        0x144 | 0x344 => matches!(written_csr, 0x144 | 0x344),
+        // fflags(0x001) 与 frm(0x002) 为独立兄弟位域：写任一者仅允许同步父视图 fcsr(0x003) 与 FS 脏位(mstatus/sstatus)，禁止改写兄弟位域。
+        0x001 | 0x002 => matches!(written_csr, 0x003 | 0x100 | 0x300),
+        // 写父视图 fcsr(0x003) 允许同步子视图 fflags/frm 与 FS 脏位(mstatus/sstatus)。
+        0x003 => matches!(written_csr, 0x001 | 0x002 | 0x100 | 0x300),
+        // vstart(0x008) 独立于 vcsr/vxsat/vxrm：仅允许同步 VS 脏位(mstatus/sstatus)。
+        0x008 => matches!(written_csr, 0x100 | 0x300),
+        // vxsat(0x009) 与 vxrm(0x00a) 为独立兄弟位域：写任一者仅允许同步父视图 vcsr(0x00f) 与 VS 脏位(mstatus/sstatus)。
+        0x009 | 0x00a => matches!(written_csr, 0x00f | 0x100 | 0x300),
+        // 写父视图 vcsr(0x00f) 允许同步子视图 vxsat/vxrm 与 VS 脏位(mstatus/sstatus)，禁止改写 vstart。
+        0x00f => matches!(written_csr, 0x009 | 0x00a | 0x100 | 0x300),
+        0x100 => matches!(written_csr, 0x300),
+        0x300 => matches!(written_csr, 0x100),
+        0x104 => matches!(written_csr, 0x304),
+        0x304 => matches!(written_csr, 0x104),
+        0x144 => matches!(written_csr, 0x344),
+        0x344 => matches!(written_csr, 0x144),
         _ => false,
     }
 }
 
-/// 判断是否为已知绝不会产生内存写提交的标量 RISC-V 指令（用于拒绝损坏日志中凭空出现的 `mem addr val`）。
+/// 判断是否为 RVV 向量配置指令 `vsetvli`/`vsetivli`/`vsetvl`（opcode=0x57, funct3=7，复用 `isa::riscv::vector::is_vector_configuration` 语义）。
+fn is_riscv_vector_config(encoding: u32, width: u32) -> bool {
+    width == 32 && crate::isarch::isa::riscv::vector::is_vector_configuration(&encoding.to_le_bytes())
+}
+
+/// 判断是否为已知绝不会产生内存写提交的标量 RISC-V 指令（含向量配置指令 `vsetvl*`，用于拒绝损坏日志中凭空出现的 `mem addr val`）。
 fn is_riscv_guaranteed_no_mem_write(encoding: u32, width: u32) -> bool {
     if width == 16 {
         expected_riscv_scalar_store_bytes(encoding, 16).is_none()
@@ -529,6 +581,7 @@ fn is_riscv_guaranteed_no_mem_write(encoding: u32, width: u32) -> bool {
                 | 0x53
         ) || (opcode == 0x07 && matches!(funct3, 1..=4))
             || (opcode == 0x2f && ((encoding >> 27) & 0x1f) == 0x02) // LR
+            || is_riscv_vector_config(encoding, 32)
     }
 }
 
@@ -562,10 +615,11 @@ fn is_riscv_guaranteed_no_reg_write(encoding: u32, width: u32) -> bool {
         if opcode == 0x73 && funct3 == 0 {
             return true;
         }
-        // 写通用寄存器但 rd == 0 的标准标量指令不产生任何 XReg/FReg 写回。
+        // 写通用寄存器但 rd == 0 的标准标量/向量配置指令不产生任何 XReg/FReg 写回。
         if rd == 0 {
             if matches!(opcode, 0x37 | 0x17 | 0x6f | 0x67 | 0x03 | 0x13 | 0x33 | 0x1b | 0x3b | 0x2f)
                 || (opcode == 0x73 && funct3 != 0)
+                || is_riscv_vector_config(encoding, 32)
             {
                 return true;
             }
@@ -631,9 +685,10 @@ fn expected_riscv_guaranteed_dest(encoding: u32, width: u32) -> Option<ExpectedR
         let opcode = encoding & 0x7f;
         let funct3 = (encoding >> 12) & 0x7;
         let rd = ((encoding >> 7) & 0x1f) as usize;
-        // 标量整数 / 访存 / 原子 / CSR（写非零 x<rd>）
+        // 标量整数 / 访存 / 原子 / CSR / 向量配置（写非零 x<rd>）
         let guaranteed_xreg = matches!(opcode, 0x37 | 0x17 | 0x6f | 0x67 | 0x03 | 0x13 | 0x33 | 0x1b | 0x3b | 0x2f)
-            || (opcode == 0x73 && funct3 != 0);
+            || (opcode == 0x73 && funct3 != 0)
+            || is_riscv_vector_config(encoding, 32);
         if guaranteed_xreg {
             return (rd != 0).then_some(ExpectedRegWrite::XReg(rd));
         }
@@ -680,12 +735,15 @@ fn validate_commit_line_for_xlen(line: &SpikeCommitLine, xlen: u32) -> bool {
             {
                 return false;
             }
-            if opcode == 0x73
-                && funct3 == 4
-                && ((line.encoding >> 7) & 0x1f) == 0
-                && ((line.encoding >> 25) & 0x7f) == 0x37
-            {
-                return false;
+            if opcode == 0x73 && funct3 == 4 {
+                let funct7 = (line.encoding >> 25) & 0x7f;
+                let rs2 = (line.encoding >> 20) & 0x1f;
+                let rd = (line.encoding >> 7) & 0x1f;
+                // RV32 不存在 RV64 专属 H 扩展访存：HSV.D (funct7=0x37, rd=0)、HLV.D (funct7=0x36, rs2=0)、HLV.WU (funct7=0x34, rs2=1)。
+                // 保留合法的 RV32 HLV.W (funct7=0x34, rs2=0) 与 HLVX.WU (funct7=0x34, rs2=3)。
+                if (funct7 == 0x37 && rd == 0) || (funct7 == 0x36 && rs2 == 0) || (funct7 == 0x34 && rs2 == 1) {
+                    return false;
+                }
             }
         }
     }
@@ -1007,7 +1065,13 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
                         if csr_num <= 0xfff && csr_num_matches_name(csr_num, csr_name) {
                             if let Some(val) = rest.get(i + 1).and_then(|v| parse_hex_u64(v)) {
                                 written_csr_commits.push((csr_num, val));
-                                commits.push(SpikeCommit::Csr(csr_name.to_owned(), val));
+                                // 未知/自定义 CSR 编号隔离到独立命名空间，杜绝覆写任何架构或模型内部寄存器前态。
+                                let state_key = if canonical_standard_csr_name(csr_num).is_some() {
+                                    csr_name.to_owned()
+                                } else {
+                                    format!("__custom_csr_{csr_num:#x}_{csr_name}")
+                                };
+                                commits.push(SpikeCommit::Csr(state_key, val));
                                 i += 2;
                                 continue;
                             }
@@ -1114,19 +1178,45 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
                 ) {
                     csr_conflict = true;
                 } else if opcode == 0x73 {
-                    if funct3 == 4 {
+                    if funct3 == 0 {
+                        // SYSTEM 特权指令（funct3 == 0）：仅特权返回指令允许对应状态 CSR 更新，WFI/SFENCE.VMA/HFENCE.*/SINVAL.*/ECALL/EBREAK 等绝不写 CSR。
+                        let allowed = match encoding {
+                            0x3020_0073 => written_csr_commits
+                                .iter()
+                                .all(|&(n, _)| matches!(n, 0x100 | 0x200 | 0x300 | 0x310 | 0x600)), // MRET
+                            0x1020_0073 => {
+                                written_csr_commits.iter().all(|&(n, _)| matches!(n, 0x100 | 0x200 | 0x300 | 0x600))
+                            } // SRET
+                            0x7020_0073 => {
+                                written_csr_commits.iter().all(|&(n, _)| matches!(n, 0x100 | 0x300 | 0x600 | 0x744))
+                            } // MNRET
+                            0x7b20_0073 => {
+                                written_csr_commits.iter().all(|&(n, _)| matches!(n, 0x100 | 0x300 | 0x600 | 0x7b0))
+                            } // DRET
+                            _ => false,
+                        };
+                        if !allowed {
+                            csr_conflict = true;
+                        }
+                    } else if funct3 == 4 {
                         // H 扩展 HLV/HSV 绝不写 CSR。
                         csr_conflict = true;
-                    } else if funct3 != 0 {
-                        if !is_riscv_guaranteed_csr_write(encoding, 32) {
-                            // 只读 CSR 操作（rs1/uimm == 0 的 CSRRS/CSRRC/CSRRSI/CSRRCI）绝不写 CSR。
+                    } else if !is_riscv_guaranteed_csr_write(encoding, 32) {
+                        // 只读 CSR 操作（rs1/uimm == 0 的 CSRRS/CSRRC/CSRRSI/CSRRCI）绝不写 CSR。
+                        csr_conflict = true;
+                    } else {
+                        let target_csr = ((encoding >> 20) & 0xfff) as u16;
+                        // 显式写只读 CSR 地址（csr[11:10] == 0b11，如 vl/vtype/cycle/mvendorid）必然非法。
+                        if (target_csr >> 10) == 0b11
+                            || written_csr_commits.iter().any(|&(n, _)| !csr_write_commit_allowed(target_csr, n))
+                        {
                             csr_conflict = true;
-                        } else {
-                            let target_csr = ((encoding >> 20) & 0xfff) as u16;
-                            if written_csr_commits.iter().any(|&(n, _)| !csr_write_commit_allowed(target_csr, n)) {
-                                csr_conflict = true;
-                            }
                         }
+                    }
+                } else if is_riscv_vector_config(encoding, 32) {
+                    // 向量配置指令 vsetvl[i]/vsetivli 仅允许更新 vl/vtype/vstart 与 VS 脏位(mstatus/sstatus)。
+                    if written_csr_commits.iter().any(|&(n, _)| !matches!(n, 0x008 | 0x100 | 0x300 | 0xc20 | 0xc21)) {
+                        csr_conflict = true;
                     }
                 } else if (matches!(opcode, 0x07 | 0x27) && matches!(funct3, 1..=4))
                     || matches!(opcode, 0x43 | 0x47 | 0x4b | 0x4f | 0x53)
@@ -1172,24 +1262,53 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
         } else if extract_sc_commit_outcome(encoding, width, &commits).is_err() {
             unparsed_commits += 1;
         } else if is_riscv_cbo_zero(encoding, width) {
-            let total_zero_bytes: usize = commits
-                .iter()
-                .try_fold(0usize, |acc, c| match c {
-                    SpikeCommit::MemWrite(_, val, blen) if *val == 0 => acc.checked_add(*blen),
-                    SpikeCommit::MemWriteWide(_, bytes) if bytes.iter().all(|&b| b == 0) => {
-                        acc.checked_add(bytes.len())
+            let mut intervals: Vec<(u64, u64)> = Vec::new();
+            let mut valid = true;
+            for c in &commits {
+                match c {
+                    SpikeCommit::MemWrite(addr, val, blen) if *val == 0 && *blen > 0 => {
+                        intervals.push((*addr, *blen as u64));
                     }
-                    SpikeCommit::MemWrite(..) | SpikeCommit::MemWriteWide(..) => None,
-                    _ => Some(acc),
-                })
-                .unwrap_or(0);
-            if total_zero_bytes == 0 || !total_zero_bytes.is_power_of_two() {
+                    SpikeCommit::MemWriteWide(addr, bytes) if !bytes.is_empty() && bytes.iter().all(|&b| b == 0) => {
+                        intervals.push((*addr, bytes.len() as u64));
+                    }
+                    SpikeCommit::MemWrite(..) | SpikeCommit::MemWriteWide(..) => {
+                        valid = false;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !valid || intervals.is_empty() {
                 unparsed_commits += 1;
+            } else {
+                intervals.sort_unstable_by_key(|&(a, _)| a);
+                let start = intervals[0].0;
+                let mut total_len = 0u64;
+                for (a, len) in intervals {
+                    let Some(expected_addr) = start.checked_add(total_len) else {
+                        valid = false;
+                        break;
+                    };
+                    if a != expected_addr {
+                        valid = false;
+                        break;
+                    }
+                    let Some(next_total) = total_len.checked_add(len) else {
+                        valid = false;
+                        break;
+                    };
+                    total_len = next_total;
+                }
+                // 要求写入区间无重叠、无空洞、总长度为 2 的幂且起始地址按块大小对齐。
+                if !valid || total_len == 0 || !total_len.is_power_of_two() || (start & (total_len - 1)) != 0 {
+                    unparsed_commits += 1;
+                }
             }
         } else if is_riscv_guaranteed_csr_write(encoding, width) {
             let target_csr = ((encoding >> 20) & 0xfff) as u16;
-            if !csr_commit_matches_target(&written_csr_nums, target_csr) {
-                // 必然写 CSR 的指令缺失目标 CSR（或其合法别名）提交时阻断重放。
+            if (target_csr >> 10) == 0b11 || !csr_commit_matches_target(&written_csr_nums, target_csr) {
+                // 显式写只读 CSR（csr[11:10] == 0b11）或缺失目标 CSR（或其合法别名）提交时阻断重放。
                 unparsed_commits += 1;
             }
         }
@@ -10602,6 +10721,96 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 .unwrap()
                 .unparsed_commits
                 > 0
+        );
+    }
+
+    #[test]
+    fn r44_fixes_cover_system_funct3_0_directional_csr_aliases_custom_csr_namespace_vsetvl_cbo_zero_hlv_and_ro_csr() {
+        // P1-1: SYSTEM funct3 == 0（WFI/SFENCE.VMA）拒绝任意 CSR 提交；MRET 放行合法 mstatus 更新并拒绝无关 mscratch。
+        for bad in [
+            "core   0: 3 0x80000000 (0x10500073) c832_mscratch 0x1", // WFI + mscratch
+            "core   0: 3 0x80000000 (0x12000073) c832_mscratch 0x1", // SFENCE.VMA + mscratch
+            "core   0: 3 0x80000000 (0x30200073) c832_mscratch 0x1", // MRET + mscratch
+        ] {
+            assert!(parse_spike_commit_line(bad).unwrap().unparsed_commits > 0, "应拒绝：{bad}");
+        }
+        assert_eq!(
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x30200073) c768_mstatus 0x80").unwrap().unparsed_commits,
+            0
+        );
+
+        // P1-2: CSR 别名有向性——写 fflags 不得改写 frm，写 vstart 不得改写 vcsr；写 fcsr 允许拆分为 fflags+frm。
+        for bad in [
+            "core   0: 3 0x80000000 (0x00109073) c1_fflags 0x0 c2_frm 0x3",
+            "core   0: 3 0x80000000 (0x00809073) c8_vstart 0x1 c15_vcsr 0x7",
+            "core   0: 3 0x80000000 (0x00909073) c9_vxsat 0x1 c10_vxrm 0x2",
+        ] {
+            assert!(parse_spike_commit_line(bad).unwrap().unparsed_commits > 0, "应拒绝：{bad}");
+        }
+        assert_eq!(
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x00309073) c1_fflags 0x1 c2_frm 0x2")
+                .unwrap()
+                .unparsed_commits,
+            0
+        );
+
+        // P1-3: 未知 CSR 不得冒充 mireg2..6 / tdata1_0，且合法未知自定义 CSR 隔离在独立命名空间不污染架构前态。
+        for bad in [
+            "core   0: 3 0x80000004 (0x7c009073) c1984_mireg2 0x42",
+            "core   0: 3 0x80000004 (0x7c009073) c1984_tdata1_0 0x42",
+        ] {
+            assert!(parse_spike_commit_line(bad).unwrap().unparsed_commits > 0, "应拒绝：{bad}");
+        }
+        let custom_line = parse_spike_commit_line("core   0: 3 0x80000004 (0x7c009073) c1984_vendor_aux 0x99").unwrap();
+        assert_eq!(custom_line.unparsed_commits, 0);
+        let mut r_custom = SpikeRollingState::new(64, BTreeMap::new());
+        r_custom.apply_commits(&custom_line.commits);
+        let nop_line = parse_spike_commit_line("core   0: 3 0x80000008 (0x00000013)").unwrap();
+        assert!(!r_custom.prestate_for_line(&nop_line).registers.contains_key("vendor_aux"));
+
+        // P1-4: VSETVLI (0x0000f157, rd=x2) 要求写 x2 且拒绝内存写/无关 CSR，放行合法 vl/vtype 提交。
+        for bad in [
+            "core   0: 3 0x80000000 (0x0000f157)",
+            "core   0: 3 0x80000000 (0x0000f157) mem 0x1008 0x01 c832_mscratch 0x9",
+            "core   0: 3 0x80000000 (0x0000f157) x2 0x4 c832_mscratch 0x9",
+        ] {
+            assert!(parse_spike_commit_line(bad).unwrap().unparsed_commits > 0, "应拒绝：{bad}");
+        }
+        assert_eq!(
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x0000f157) x2 0x4 c3104_vl 0x4 c3105_vtype 0x0")
+                .unwrap()
+                .unparsed_commits,
+            0
+        );
+
+        // P2-1: CBO.ZERO 拒绝重叠、空洞及未对齐清零区间。
+        for bad in [
+            "core   0: 3 0x80000000 (0x0040a00f) mem 0x1000 0x0000000000000000 mem 0x1000 0x0000000000000000",
+            "core   0: 3 0x80000000 (0x0040a00f) mem 0x1000 0x00 mem 0x1010 0x00",
+            "core   0: 3 0x80000000 (0x0040a00f) mem 0x1008 0x0000000000000000 mem 0x1010 0x0000000000000000",
+        ] {
+            assert!(parse_spike_commit_line(bad).unwrap().unparsed_commits > 0, "应拒绝：{bad}");
+        }
+
+        // P2-2: RV32 拒绝 HLV.D (0x6c00c173) 和 HLV.WU (0x6810c173)，保留合法 RV32 HLV.W (0x6800c173) 和 HLVX.WU (0x6830c173)。
+        for bad in [
+            "core   0: 3 0x80000000 (0x6c00c173) x2 0x1 mem 0x1000",
+            "core   0: 3 0x80000000 (0x6810c173) x2 0x1 mem 0x1000",
+        ] {
+            let parsed = parse_spike_commit_line(bad).unwrap();
+            assert!(!validate_commit_line_for_xlen(&parsed, 32), "RV32 应拒绝：{bad}");
+        }
+        for ok in [
+            "core   0: 3 0x80000000 (0x6800c173) x2 0x1 mem 0x1000",
+            "core   0: 3 0x80000000 (0x6830c173) x2 0x1 mem 0x1000",
+        ] {
+            let parsed = parse_spike_commit_line(ok).unwrap();
+            assert!(validate_commit_line_for_xlen(&parsed, 32), "RV32 应放行：{ok}");
+        }
+
+        // P2-3: 显式写只读 CSR（csr[11:10] == 0b11，如 CSRRW vl）一律拒绝。
+        assert!(
+            parse_spike_commit_line("core   0: 3 0x80000000 (0xc2009073) c3104_vl 0x40").unwrap().unparsed_commits > 0
         );
     }
 }
