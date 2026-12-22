@@ -66,6 +66,7 @@ pub struct Pmp {
     /// 参与模型权限判断的前缀，其余可写硬件槽只能安装关闭状态。
     pub usable_entries: usize,
     pub strict: bool,
+    pub(crate) mailbox: Option<replay::Mailbox>,
     pub address_bits: u8,
     pub grain: u8,
 }
@@ -803,6 +804,16 @@ pub(super) fn decode_trap(result: &Value, xlen: usize) -> Result<Option<(u64, Op
     }))
 }
 
+pub(super) fn hardware_exception(ctor: &str) -> bool {
+    matches!(
+        ctor,
+        "Ext_CSR_Check_Failure"
+            | "Ext_ControlAddr_Check_Failure"
+            | "Ext_DataAddr_Check_Failure"
+            | "Ext_XRET_Priv_Failure"
+    )
+}
+
 pub(super) fn expected_outcome(sample: &Sample, xlen: usize) -> Result<ExpectedOutcome, CaseGenerationError> {
     for name in ["PC", "nextPC"] {
         if sample.checks.nondeterministic_registers.contains(name) {
@@ -843,12 +854,7 @@ pub(super) fn expected_outcome(sample: &Sample, xlen: usize) -> Result<ExpectedO
             })
         }
         "Enter_Wait" if sample.result["value"]["enum"].is_string() => Ok(ExpectedOutcome::WaitForEvent),
-        "Ext_CSR_Check_Failure"
-        | "Ext_ControlAddr_Check_Failure"
-        | "Ext_DataAddr_Check_Failure"
-        | "Ext_XRET_Priv_Failure"
-            if sample.result["value"] == serde_json::json!({"unit":true}) =>
-        {
+        name if hardware_exception(name) && sample.result["value"] == serde_json::json!({"unit":true}) => {
             Ok(ExpectedOutcome::UnmodeledSailException { location: ctor.into() })
         }
         _ => Err(format!("无效的 Sail 结局 {ctor}").into()),
@@ -1353,6 +1359,7 @@ pub(super) fn generate_case(
             post_values: sample.post_registers.clone(),
             scalar_access,
             any_scalar_access,
+            step_writes: sample.shadow.as_ref().map(|s| s.step_writes.clone()).unwrap_or_default(),
             satp,
             status,
             menvcfg,
@@ -1363,6 +1370,9 @@ pub(super) fn generate_case(
             replay: Arc::clone(platform),
         }),
     };
+    if !case.chained_suffix.is_empty() && !sample.checks.written_memory.is_empty() && !replay::proxy_allowed(&case) {
+        replay::validate_payload(&case, privilege)?;
+    }
     if !case.prelude.is_empty() {
         let start = pc.checked_sub(case.prelude_bytes().len() as u64).unwrap();
         if crate::isarch::fuzz::platform::runners::riscv::untaken_branch_target(&case)

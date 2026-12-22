@@ -12,6 +12,8 @@ use isla_lib::{
     },
     source_loc::SourceLoc,
 };
+mod layout;
+pub(crate) use layout::{HarnessLayout, Mailbox};
 #[cfg(test)]
 mod tests;
 
@@ -23,11 +25,6 @@ impl RiscvReplayConfig {
         self.paging
             .as_ref()
             .map_or(0, |p| ((1u64 << self.harness.leaf_ppn_bits()) - 1) | (((1u64 << p.asid_bits) - 1) << 44))
-    }
-
-    pub(crate) fn snapshot_addr(&self) -> Option<u64> {
-        // 固定可写快照段，使链接器与求解器使用同一个地址，尾部留给栈和退出邮箱。
-        (self.pmp.is_some() && self.xlen == 64).then(|| self.harness.reserved[1] - 0x4000)
     }
 }
 
@@ -42,6 +39,9 @@ pub(crate) fn validate_state(
         || satp & ((1 << 60) - 1) & !config.satp_mask() != 0
     {
         return Err(format!("satp {satp:#x} 的 MODE、ASID 或 PPN 无法原值安装"));
+    }
+    if status & config.mstatus_clear_mask != 0 {
+        return Err(format!("mstatus {status:#x} 含入口必须清零的位，无法原值安装"));
     }
     if (status >> 11) & 3 == 2 {
         return Err("mstatus.MPP 为保留值".into());
@@ -75,7 +75,9 @@ pub(crate) fn entry_status(sys: &RiscvSystemState, source: Privilege) -> Result<
     } else {
         status
     };
-    let installed = installed & !sys.replay.mstatus_clear_mask;
+    if (installed | status) & sys.replay.mstatus_clear_mask != 0 {
+        return Err(CaseGenerationError::UnobservableState("入口不能原值安装 mstatus".into()));
+    }
     // MRET 恢复 MIE、置 MPIE，返回低特权级时清除 MPRV 和 MPP。
     let active = if source != Privilege::Machine {
         (installed & !((3 << 11) | 8 | MPRV)) | ((installed >> 4) & 8) | 128
@@ -90,7 +92,20 @@ pub(crate) fn entry_status(sys: &RiscvSystemState, source: Privilege) -> Result<
     Ok(installed)
 }
 
-/// 固定样本只能核对已有页表。退出时读取指令执行后的内容。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FetchStage {
+    Payload,
+    Exit,
+    Landing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FetchOutcome {
+    Executable(u64),
+    Fault(u64),
+}
+
+/// 先按实际时刻走表，再检查物理取指。只有跳转落点允许用异常取证。
 pub(crate) fn validate_fetch(
     config: &RiscvReplayConfig,
     entries: &[PmpEntry],
@@ -100,68 +115,148 @@ pub(crate) fn validate_fetch(
     pc: u64,
     bytes: u64,
     writes: &[MemoryWrite],
-    post: bool,
-) -> Result<Vec<u64>, CaseGenerationError> {
+    stage: FetchStage,
+) -> Result<(FetchOutcome, Vec<u64>), CaseGenerationError> {
     use sample::{
         is_canonical, leaf_physical_address, pmp_allows_m_instruction_fetch, pmp_allows_s_access,
         pmp_allows_s_instruction_fetch, pte_address,
     };
+    let landing = stage == FetchStage::Landing;
     let end = pc.checked_add(bytes).ok_or("取指地址回绕")?;
-    if let Some(p) = config.pmp.as_ref().filter(|p| p.entries != 0) {
-        let allowed = if privilege == Privilege::Machine {
-            pmp_allows_m_instruction_fetch(entries, p.address_bits, p.grain, pc, end)
-        } else {
-            !entries.is_empty() && pmp_allows_s_instruction_fetch(entries, p.address_bits, p.grain, pc, end)
-        };
-        if !allowed {
-            return Err(CaseGenerationError::UnobservableState("PMP 阻止测试桩取指或写入快照".into()));
-        }
-    }
     let mut visited = Vec::new();
-    if privilege == Privilege::Machine || satp >> 60 == 0 {
-        return Ok(visited);
-    }
     let error = || {
         CaseGenerationError::UnobservableState(
             if privilege == Privilege::User { "U 态测试桩取指映射" } else { "S 态测试桩取指映射" }.into(),
         )
     };
-    let paging = config.paging.as_ref().ok_or_else(error)?;
-    let levels = if satp >> 60 == 8 { 3 } else { 4 };
-    for va in (pc & !4095..end).step_by(4096) {
-        if !is_canonical(va, 12 + 9 * levels) {
+    let page_fault = |visited| if landing { Ok((FetchOutcome::Fault(12), visited)) } else { Err(error()) };
+    let allowed = |physical, n| {
+        config.pmp.as_ref().filter(|p| p.entries != 0).is_none_or(|p| {
+            if privilege == Privilege::Machine {
+                pmp_allows_m_instruction_fetch(entries, p.address_bits, p.grain, physical, physical + n)
+            } else {
+                !entries.is_empty()
+                    && pmp_allows_s_instruction_fetch(entries, p.address_bits, p.grain, physical, physical + n)
+            }
+        })
+    };
+    let denied = || CaseGenerationError::UnobservableState("PMP 阻止测试桩取指或写入快照".into());
+    if !landing && !allowed(pc, bytes) {
+        return Err(denied());
+    }
+    let mut physical = pc;
+    if privilege != Privilege::Machine && satp >> 60 != 0 {
+        if landing && pc >> 12 != (end - 1) >> 12 {
             return Err(error());
         }
-        let mut table = (satp & PPN) << 12;
-        for level in (0..levels).rev() {
-            let a = pte_address(table, va, level);
-            if !config.ram(a)
-                || config.pmp.as_ref().is_some_and(|p| !pmp_allows_s_access(entries, p.address_bits, p.grain, a, 8, 1))
-            {
-                return Err(error());
+        let paging = config.paging.as_ref().ok_or_else(error)?;
+        let levels = if satp >> 60 == 8 { 3 } else { 4 };
+        for page in (pc & !4095..end).step_by(4096) {
+            let va = page.max(pc);
+            if !is_canonical(va, 12 + 9 * levels) {
+                return page_fault(visited);
             }
-            visited.push(a);
-            let slot = writes.iter().find(|w| w.address == a).ok_or_else(error)?;
-            let pte = RiscvPte { bits: if post { slot.expected_value } else { slot.value } };
-            let (invalid, nonleaf) = paging.pte_kind(&pte, level, menvcfg);
-            if invalid || pte.ppn() >> config.harness.leaf_ppn_bits() != 0 || nonleaf && level == 0 {
-                return Err(error());
+            let mut table = (satp & PPN) << 12;
+            for level in (0..levels).rev() {
+                let a = pte_address(table, va, level);
+                if !config.ram(a)
+                    || config
+                        .pmp
+                        .as_ref()
+                        .is_some_and(|p| !pmp_allows_s_access(entries, p.address_bits, p.grain, a, 8, 1))
+                {
+                    return Err(error());
+                }
+                let slot = writes.iter().find(|w| w.address == a).ok_or_else(error)?;
+                visited.push(a);
+                let pte =
+                    RiscvPte { bits: if stage == FetchStage::Payload { slot.value } else { slot.expected_value } };
+                let (invalid, nonleaf) = paging.pte_kind(&pte, level, menvcfg);
+                if invalid || nonleaf && level == 0 {
+                    return page_fault(visited);
+                }
+                if pte.ppn() >> config.harness.leaf_ppn_bits() != 0 {
+                    return Err(error());
+                }
+                if nonleaf {
+                    table = pte.ppn() << 12;
+                    continue;
+                }
+                if !pte.has_execute() || (pte.bits & 16 != 0) != (privilege == Privilege::User) {
+                    return page_fault(visited);
+                }
+                if pte.bits & 64 == 0 {
+                    if paging.svadu && menvcfg & (1 << 61) != 0 {
+                        return Err(error());
+                    }
+                    return page_fault(visited);
+                }
+                let Some(translated) = leaf_physical_address(&pte, va, level) else { return page_fault(visited) };
+                if landing {
+                    physical = translated;
+                } else if translated != va {
+                    return Err(error());
+                }
+                break;
             }
-            if nonleaf {
-                table = pte.ppn() << 12;
-                continue;
-            }
-            if !pte.has_execute()
-                || (pte.bits & 16 != 0) != (privilege == Privilege::User)
-                || pte.bits & 64 == 0
-                || leaf_physical_address(&pte, va, level) != Some(va)
-            {
-                return Err(error());
-            }
-            break;
         }
     }
-    Ok(visited)
+    if landing {
+        let region = config.region(physical, bytes).ok_or_else(error)?;
+        if !region.attributes.executable || !allowed(physical, 2) {
+            return Ok((FetchOutcome::Fault(1), visited));
+        }
+        if !allowed(physical, bytes) {
+            return Err(denied());
+        }
+    }
+    Ok((FetchOutcome::Executable(physical), visited))
+}
+
+/// 每条指令先取指，再提交本步写入。只有末态的旧链无法证明页表别名写的先后关系。
+pub(crate) fn validate_payload(case: &GeneratedCase, source: Privilege) -> Result<u64, CaseGenerationError> {
+    let sys = case.riscv();
+    let mut pc = sys.pc.checked_sub(case.prelude_bytes().len() as u64).ok_or("测试桩前导地址回绕")?;
+    let mut memory = std::borrow::Cow::Borrowed(case.memory_writes.as_slice());
+    let chained = !case.chained_suffix.is_empty();
+    let trace = &sys.step_writes;
+    if chained && !trace.is_empty() && trace.len() != case.chained_suffix.len() + 1 {
+        return Err("链式提交记录长度错误".into());
+    }
+    for (index, bytes) in case.prelude.iter().map(Vec::as_slice).chain(case.all_instructions()).enumerate() {
+        let len = bytes.len() as u64;
+        let (_, slots) = validate_fetch(
+            &sys.replay,
+            &sys.pmp_entries,
+            sys.satp,
+            sys.menvcfg,
+            source,
+            pc,
+            len,
+            &memory,
+            FetchStage::Payload,
+        )?;
+        pc += len;
+        if !chained || source == Privilege::Machine || sys.satp >> 60 == 0 {
+            continue;
+        }
+        if trace.is_empty() {
+            if case
+                .expected
+                .checks()
+                .is_some_and(|checks| checks.written_memory.iter().any(|a| slots.contains(&(a & !7))))
+            {
+                return Err(CaseGenerationError::UnobservableState("链式取指页表别名写缺少逐步认证记录".into()));
+            }
+            continue;
+        }
+        for (&address, &byte) in &trace[index] {
+            let slot = memory.to_mut().iter_mut().find(|w| w.address == address & !7).expect("提交写缺少安装槽");
+            let shift = (address & 7) * 8;
+            slot.value = (slot.value & !(255 << shift)) | (u64::from(byte) << shift);
+        }
+    }
+    Ok(pc)
 }
 
 /// 复认证沿实际入口和落点重新走表，只取原输入中的完整槽，不接受无关的额外字节。
@@ -199,23 +294,29 @@ pub(super) fn restore_inputs(config: &RiscvReplayConfig, input: &Sample, judged:
     let mut slots = std::collections::BTreeSet::new();
     let mut collect = |reg: &BTreeMap<String, Value>, pc, len, post| {
         let Some(privilege) = reg.get("cur_privilege").and_then(|v| sample::privilege(v).ok()) else { return };
-        if let Ok(walk) =
+        if let Ok((_, walk)) =
             validate_fetch(config, &entries, satp, read("menvcfg").unwrap_or(0), privilege, pc, len, &writes, post)
         {
             slots.extend(walk);
         }
     };
-    collect(pre, pc, bytes.len() as u64, false);
+    collect(pre, pc, bytes.len() as u64, FetchStage::Payload);
     if judged.result["ctor"] == "Retire_Success" {
         if let Some(next) = judged.post_registers.get("nextPC").and_then(|v| sample::csr_value(v).ok()) {
-            collect(&judged.post_registers, next, 4, true);
+            let stage =
+                if pc.checked_add(bytes.len() as u64) == Some(next) { FetchStage::Exit } else { FetchStage::Landing };
+            collect(&judged.post_registers, next, 4, stage);
         }
     }
     for cell in input.pre_memory.iter().filter(|c| slots.contains(&(c.address & !7))) {
-        for cells in [&mut judged.pre_memory, &mut judged.post_memory] {
-            if !cells.iter().any(|c| c.address == cell.address) {
-                cells.push(cell.clone());
-            }
+        // 首次访问为写会留下空初值，真实后态和提交写集合由判定路径独立给出。
+        match judged.pre_memory.iter_mut().find(|c| c.address == cell.address) {
+            Some(existing) if existing.value.is_none() => existing.value = cell.value,
+            Some(_) => (),
+            None => judged.pre_memory.push(cell.clone()),
+        }
+        if !judged.post_memory.iter().any(|c| c.address == cell.address) {
+            judged.post_memory.push(cell.clone());
         }
     }
     judged.pre_memory.sort_by_key(|c| c.address);
@@ -270,6 +371,8 @@ struct State {
     status: Expr,
     satp: Expr,
     menvcfg: Expr,
+    misa_reads: [Expr; 2],
+    hardware_only: Expr,
     pmp: Vec<(Expr, Expr)>,
 }
 
@@ -365,11 +468,7 @@ impl State {
         let native = eq(self.privilege.clone(), machine.clone());
         // 代理设置 MPP 为原特权级。MRET 则清 MPRV，不能据此丢掉原有的权限依赖。
         solver.assert(or(or(native.clone(), field(&self.status, MPRV, 0)), eq(mpp, self.privilege.clone())));
-        solver.assert(field(
-            &self.status,
-            config.mstatus_clear_mask & ((1 << 18) | (1 << 19) | (1 << 36) | (1 << 37) | (1 << 6)),
-            0,
-        ));
+        solver.assert(field(&self.status, config.mstatus_clear_mask, 0));
         let ranges = self.ranges(config, solver);
         let entry = define(solver, ite(proxy.clone(), machine.clone(), self.privilege.clone()));
         let exit = define(solver, ite(proxy, machine.clone(), post));
@@ -388,19 +487,7 @@ impl State {
                 solver.assert(or(not(guard.clone()), allows(&ranges, &slot, 8, 1, Exp::Bool(true), true)));
             }
         }
-        if let Some(snapshot) = config.snapshot_addr() {
-            solver.assert(allows(&ranges, &word(start), 4, 4, Exp::Bool(true), false));
-            // 入口装载内存在安装权限之前。快照逐字写入，最后一次见证读取在清除未锁定项之后。
-            let grain = config.pmp.as_ref().unwrap().grain;
-            let step = if grain >= 10 { 304 } else { 8 };
-            for offset in (0..304).step_by(step) {
-                let address = word(snapshot + offset);
-                for perm in [1, 2] {
-                    solver.assert(allows(&ranges, &address, step as u64, perm, Exp::Bool(true), false));
-                }
-            }
-            solver.assert(allows(&ranges, &word(snapshot + 264), 8, 1, Exp::Bool(true), true));
-        }
+        let layout = config.harness_layout(fetches.iter().map(|(_, len, _)| len).sum());
         let mut pages = Vec::new();
         for (pc, len, at) in fetches {
             solver.assert(not(lt(pc.clone(), word(start))));
@@ -469,6 +556,32 @@ impl State {
                     and(jump.clone(), active.clone()),
                     and(lt(next.clone(), plus(slot, 8)), lt(slot.clone(), plus(&next, 4))),
                 )));
+            }
+        }
+        if let Some(layout) = layout {
+            // 每个实际安装的字只占一个地址和值对，重复访问不增加检查表长度。
+            if !ranges.is_empty() {
+                let mut words: Vec<(Expr, Expr)> = Vec::new();
+                let mut offset = word(layout.expected);
+                for (slot, guard) in
+                    seen.iter().map(|(a, g, _)| (a, g)).chain(plan.slots.iter().map(|(g, a, _)| (a, g)))
+                {
+                    let mut first = guard.clone();
+                    for (a, g) in &words {
+                        first = and(first, not(and(g.clone(), eq(a.clone(), slot.clone()))));
+                    }
+                    let first = define(solver, first);
+                    words.push((slot.clone(), guard.clone()));
+                    // 仅硬件取证时只读取地址，常规后态检查还读取期望值。
+                    for (a, guard) in [
+                        (offset.clone(), first.clone()),
+                        (plus(&offset, 8), and(first.clone(), not(self.hardware_only.clone()))),
+                    ] {
+                        solver.assert(or(not(guard), allows(&ranges, &a, 8, 1, Exp::Bool(true), true)));
+                    }
+                    offset = define(solver, ite(first, plus(&offset, 16), offset));
+                }
+                layout.constrain(solver, &ranges, self, offset, words.len());
             }
         }
         plan
@@ -550,12 +663,20 @@ impl State {
                 }
                 // 每个字节按路径顺序与最近一次写绑定。未触及的字节由联合模型决定。
                 let mut current = initial.clone();
-                let mut occupied = Exp::Bool(false);
+                let mut observed = word(0);
+                let mut written = word(0);
                 let mut pte = initial.clone();
                 for (index, (a, v, commit, read)) in accesses.iter().enumerate() {
                     let hit = define(solver, and(commit.clone(), eq(mask(a, !7), address.clone())));
-                    occupied = or(occupied, hit.clone());
                     let pos = shl(&mask(a, 7), 3);
+                    // 只有首次写入之前的读才能确定安装初值。后续读看到的是写后值。
+                    let byte_mask = ite(hit.clone(), Exp::Bvshl(word(255).into(), pos.clone().into()), word(0));
+                    if *read {
+                        let original = Exp::Bvand(byte_mask.into(), Exp::Bvnot(written.clone().into()).into());
+                        observed = define(solver, Exp::Bvor(observed.into(), original.into()));
+                    } else {
+                        written = define(solver, Exp::Bvor(written.into(), byte_mask.into()));
+                    }
                     if *read {
                         let byte = Exp::Extract(7, 0, Exp::Bvlshr(current.clone().into(), pos.into()).into());
                         solver.assert(or(not(and(visit.clone(), hit)), eq(byte, v.clone())));
@@ -602,7 +723,10 @@ impl State {
                 let legal = and(field(&pte, reserved | 1, 1), not(field(&pte, 6, 4)));
                 solver.assert(or(not(visit.clone()), and(legal, ite(nonleaf.clone(), directory, leaf))));
                 // 空槽可直接建立超级页，也可下钻到独占的 RAM 页。已存在的目录可与数据翻译共享。
-                let new_page = define(solver, and(and(visit.clone(), nonleaf.clone()), not(occupied)));
+                let pointer = (((1u64 << config.harness.leaf_ppn_bits()) - 1) << 10) | 15;
+                let existing =
+                    and(field(&observed, pointer, pointer), eq(mask(&initial, pointer), mask(&pte, pointer)));
+                let new_page = define(solver, and(and(visit.clone(), nonleaf.clone()), not(existing)));
                 ancestors.push(table.clone());
                 solver
                     .assert(or(not(new_page.clone()), installation_range(config, &next, 4096, sample::Region::is_ram)));
@@ -760,7 +884,43 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
                 return Err(ExecError::Type("回放路径缺少 PMP 配置数组".into(), info));
             }
         }
+        let anchors = [context.prefix, context.suffix];
+        let has_misa = reg("misa").is_some() || anchors.iter().flatten().any(|s| s.pre_registers.contains_key("misa"));
+        let misa_reads = if has_misa && config.pmp.is_some() && XLEN == 64 {
+            let mut preserved =
+                Exp::Bool(anchors.iter().flatten().any(|s| s.checks.preserved_registers.contains("misa")));
+            for path in paths {
+                if let Some(write) = path.register_write_guards.get("misa") {
+                    preserved = or(preserved, not(write.clone()));
+                }
+            }
+            config.misa_reads(&get("misa")?, preserved)
+        } else {
+            [Exp::Bool(false), Exp::Bool(false)]
+        };
+        fn hardware_only<B: BV>(result: &Val<B>, shared: &SharedState<B>) -> Expr {
+            match result {
+                Val::Ctor(name, _) => {
+                    Exp::Bool(sample::hardware_exception(&isla_lib::zencode::decode(shared.symtab.to_str(*name))))
+                }
+                Val::Guarded(guard, arms) => {
+                    ite(Exp::Var(*guard), hardware_only(&arms.0, shared), hardware_only(&arms.1, shared))
+                }
+                _ => Exp::Bool(false),
+            }
+        }
         let state = State {
+            hardware_only: if let Some(suffix) = context.suffix {
+                Exp::Bool(matches!(
+                    sample::expected_outcome(suffix, XLEN),
+                    Ok(ExpectedOutcome::UnmodeledSailException { .. })
+                ))
+            } else if matches!(last.terminal, isla_lib::executor::samples::Terminal::SailException { .. }) {
+                Exp::Bool(true)
+            } else {
+                hardware_only(&last.result, shared)
+            },
+            misa_reads,
             privilege: privilege.clone(),
             status: get("mstatus")?,
             satp: get("satp")?,
@@ -774,18 +934,30 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
                      memory: &mut Vec<MemoryAccess>|
          -> Result<(), ExecError> {
             let bytes = sample::instruction_encoding(sample).map_err(|e| ExecError::Type(format!("{e:?}"), info))?;
-            for b in std::iter::once(&bytes).chain(sample.shadow.iter().flat_map(|s| &s.chained_suffix)) {
-                let n = b.iter().rev().fold(0, |v, b| (v << 8) | u64::from(*b));
-                insns.push((word(n), b.len() as u64, memory.len()));
-            }
             for cell in &sample.pre_memory {
                 if let Some(v) = cell.value {
                     memory.push((word(cell.address), bits64(v as u64, 8), Exp::Bool(true), true));
                 }
             }
-            for cell in &sample.post_memory {
-                if sample.checks.written_memory.contains(&cell.address) {
-                    memory.push((word(cell.address), bits64(cell.value.unwrap() as u64, 8), Exp::Bool(true), false));
+            let shadow = sample.shadow.as_ref();
+            let steps = shadow.map_or(1, |s| s.chain_len());
+            let trace = shadow.map_or(&[][..], |s| s.step_writes.as_slice());
+            assert!(trace.is_empty() || trace.len() == steps, "链式提交记录长度错误");
+            let final_bytes = sample.committed_bytes();
+            for (index, b) in
+                std::iter::once(&bytes).chain(shadow.into_iter().flat_map(|s| &s.chained_suffix)).enumerate()
+            {
+                let n = b.iter().rev().fold(0, |v, b| (v << 8) | u64::from(*b));
+                insns.push((word(n), b.len() as u64, memory.len()));
+                let changes = if !trace.is_empty() {
+                    &trace[index]
+                } else if index + 1 == steps {
+                    &final_bytes
+                } else {
+                    continue;
+                };
+                for (&address, &byte) in changes {
+                    memory.push((word(address), bits64(byte.into(), 8), Exp::Bool(true), false));
                 }
             }
             Ok(())
@@ -864,6 +1036,15 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
         };
         proxy = define(solver, and(and(proxy, scalar_access), or(not(retired.clone()), eq(post.clone(), privilege))));
         let mut plan = state.constrain(config, solver, &accesses, proxy, &fetches, post, retired, next);
+        for fixed in [context.prefix, context.suffix].into_iter().flatten() {
+            if fixed.shadow.as_ref().is_some_and(|s| s.is_chained() && s.step_writes.is_empty()) {
+                for (active, slot, _) in &plan.slots {
+                    for a in &fixed.checks.written_memory {
+                        solver.assert(not(and(active.clone(), eq(slot.clone(), word(a & !7)))));
+                    }
+                }
+            }
+        }
         if let Some(prefix) = context.prefix {
             // 本步与前缀的连接点使用前缀写后的值，链的初值仍由前缀保留。
             for (_, address, value) in &mut plan.slots {

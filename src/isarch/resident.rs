@@ -360,6 +360,10 @@ pub fn run<B: BV>(
                         let outcome = checker.judge_only(index, &path.path, solver, shared, path.signature, &path.records, |sample, model| {
                             sample.isa_state = super::samples::isa_state(target, sample, model, shared)?;
                             Ok(())
+                        }, |input, judged| {
+                            if let Some(isa) = target.sample_isa() {
+                                isa.restore_replay_inputs(input, judged);
+                            }
                         }).map(|judged| drop(judged));
                         by_path.push((path.signature, profile::take()));
                         outcome

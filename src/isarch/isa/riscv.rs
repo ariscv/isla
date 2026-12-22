@@ -58,6 +58,7 @@ pub struct RiscvSystemState {
     pub(crate) scalar_access: Option<sample::ScalarAccess>,
     /// 整条指令链（含 `chained_suffix`）中是否存在任意标量访存指令。
     pub any_scalar_access: bool,
+    pub(crate) step_writes: Vec<BTreeMap<u64, u8>>,
     pub vector: Option<RiscvVectorState>,
     pub pte_addresses: Vec<u64>,
     pub pte_levels: Vec<usize>,
@@ -192,7 +193,19 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
                 {
                     return Err("PMP 有效条目数、槽位数、位宽或粒度超出范围".into());
                 }
-                Some(Pmp { entries, usable_entries, address_bits, grain, strict: harness.strict_pmp })
+                let mailbox =
+                    match architecture.get("platform").and_then(|p| p.get("runner")).and_then(toml::Value::as_str) {
+                        Some("cva6") => Some(replay::Mailbox::Htif),
+                        Some("chipyard") => Some(replay::Mailbox::Tsi {
+                            putchar: architecture["platform"]
+                                .get("runner_config")
+                                .and_then(|r| r.get("tsi_putchar_evidence"))
+                                .and_then(toml::Value::as_bool)
+                                .unwrap_or(false),
+                        }),
+                        _ => None,
+                    };
+                Some(Pmp { entries, usable_entries, address_bits, grain, strict: harness.strict_pmp, mailbox })
             }
             None if entries == 0 => None,
             None => return Err("启用 PMP 的平台必须声明 pmp_address_bits".into()),

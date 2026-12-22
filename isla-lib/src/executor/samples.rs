@@ -173,6 +173,9 @@ pub struct ShadowSpec {
     pub topology: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chained_suffix: Vec<Vec<u8>>,
+    /// 当前进程内逐步认证的提交字节。外部输入必须重新认证，不能自报中间状态。
+    #[serde(skip)]
+    pub step_writes: Vec<BTreeMap<u64, u8>>,
     #[serde(default, deserialize_with = "discard_certificate", skip_serializing_if = "std::ops::Not::not")]
     pub main_certified: bool,
     #[serde(default, deserialize_with = "discard_certificate", skip_serializing_if = "std::ops::Not::not")]
@@ -247,6 +250,16 @@ pub struct MemoryCell {
     pub address: u64,
     pub value: Option<u8>,
     pub bytes: u32,
+}
+
+impl Sample {
+    pub fn committed_bytes(&self) -> BTreeMap<u64, u8> {
+        self.post_memory
+            .iter()
+            .filter(|c| self.checks.written_memory.contains(&c.address))
+            .map(|c| (c.address, c.value.expect("已提交写必须有后态字节")))
+            .collect()
+    }
 }
 
 /// 每条访问拆成小端字节；前后内存与 isarch 既有重放规则一致。
@@ -1676,13 +1689,14 @@ impl SampleChecker {
         signature: u64,
         records: &[super::RegionMergeRecord<B>],
         consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+        restore: impl Fn(&Sample, &mut Sample),
     ) -> Result<Option<JudgedSample>, ExecError> {
-        let judged = self.record_execution_error(
+        let mut judged = self.record_execution_error(
             index,
             signature,
             path.judge(solver, shared, &self.samples[index], records, signature, consume),
         )?;
-        self.record_judged(index, judged.as_ref(), false)?;
+        self.record_judged(index, judged.as_mut(), false, restore)?;
         Ok(judged)
     }
 
@@ -1696,13 +1710,14 @@ impl SampleChecker {
         records: &[super::RegionMergeRecord<B>],
         facts: &fast::FastFacts,
         consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+        restore: impl Fn(&Sample, &mut Sample),
     ) -> Result<Option<JudgedSample>, ExecError> {
-        let judged = self.record_execution_error(
+        let mut judged = self.record_execution_error(
             index,
             signature,
             path.classify(solver, shared, &self.samples[index], records, signature, facts, consume),
         )?;
-        self.record_judged(index, judged.as_ref(), true)?;
+        self.record_judged(index, judged.as_mut(), true, restore)?;
         Ok(judged)
     }
 
@@ -1722,8 +1737,15 @@ impl SampleChecker {
         }
     }
 
-    fn record_judged(&self, index: usize, judged: Option<&JudgedSample>, buffered: bool) -> Result<(), ExecError> {
+    fn record_judged(
+        &self,
+        index: usize,
+        judged: Option<&mut JudgedSample>,
+        buffered: bool,
+        restore: impl Fn(&Sample, &mut Sample),
+    ) -> Result<(), ExecError> {
         if let Some(judged) = judged {
+            restore(&self.samples[index], &mut judged.sample);
             let timing = profile::Span::new("json_write");
             let line = (buffered && self.judge_output.is_some()).then(|| {
                 let mut line = serde_json::to_vec(judged).expect("judge 输出序列化失败");
@@ -1743,7 +1765,7 @@ impl SampleChecker {
                 if let Some(line) = &line {
                     output.write_all(line).expect("写入 judge 输出失败");
                 } else {
-                    serde_json::to_writer(&mut *output, judged).expect("judge 输出序列化失败");
+                    serde_json::to_writer(&mut *output, &*judged).expect("judge 输出序列化失败");
                     output.write_all(b"\n").expect("写入 judge 输出失败");
                 }
             }
@@ -1908,7 +1930,7 @@ mod tests {
             Terminal::ExecutionError { message: "臂内类型错误".into(), location: "test.sail:4".into() };
         solver.assert(Exp::Var(input));
         assert!(checker
-            .judge_only(0, &path, &mut solver, &shared, 1, &[], |_, _| panic!("失败叶子不得具体化"))
+            .judge_only(0, &path, &mut solver, &shared, 1, &[], |_, _| panic!("失败叶子不得具体化"), |_, _| {})
             .unwrap()
             .is_none());
         assert!(path.check(&mut solver, &shared, &checker.samples[0]).unwrap().is_none());
@@ -1923,7 +1945,7 @@ mod tests {
         reachable.sample_id = 7;
         let both = SampleChecker::new(vec![checker.samples[0].clone(), reachable.clone()]);
         assert!(both
-            .judge_only(1, &path, &mut solver, &shared, 17, &[], |_, _| panic!("失败叶子不得具体化"))
+            .judge_only(1, &path, &mut solver, &shared, 17, &[], |_, _| panic!("失败叶子不得具体化"), |_, _| {})
             .unwrap()
             .is_none());
         assert_eq!(both.report()["samples"][1]["accepted_paths"], 0);
@@ -2425,16 +2447,22 @@ mod tests {
         let restored_context = Context::new(Config::new());
         let mut restored = Solver::from_checkpoint(&restored_context, checkpoint);
         for (index, vector) in ["0", "1"].iter().enumerate() {
-            let judged =
-                checker.judge_only(index, &path, &mut restored, &shared, 9, &records, |_, _| Ok(())).unwrap().unwrap();
+            let judged = checker
+                .judge_only(index, &path, &mut restored, &shared, 9, &records, |_, _| Ok(()), |_, _| {})
+                .unwrap()
+                .unwrap();
             assert_eq!(&judged.guard_vector, vector);
             assert_eq!(judged.sample.result, json!({"bool":index == 1}));
         }
-        let error = checker.judge_only(0, &path, &mut restored, &shared, 10, &records, |_, _| Ok(())).err().unwrap();
+        let error =
+            checker.judge_only(0, &path, &mut restored, &shared, 10, &records, |_, _| Ok(()), |_, _| {}).err().unwrap();
         assert!(error.to_string().contains("多条路径接纳"));
         let rejected = SampleChecker::new(vec![checker.samples[0].clone()]);
         restored.assert(Exp::Var(input));
-        assert!(rejected.judge_only(0, &path, &mut restored, &shared, 9, &records, |_, _| Ok(())).unwrap().is_none());
+        assert!(rejected
+            .judge_only(0, &path, &mut restored, &shared, 9, &records, |_, _| Ok(()), |_, _| {})
+            .unwrap()
+            .is_none());
         assert_eq!(rejected.report()["samples"][0]["accepted_paths"], 0);
     }
 

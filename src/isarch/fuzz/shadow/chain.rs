@@ -393,6 +393,7 @@ struct ChainState {
     initial_tags: BTreeMap<u64, bool>,
     current_tags: BTreeMap<u64, bool>,
     written_addrs: BTreeSet<u64>,
+    step_writes: Vec<BTreeMap<u64, u8>>,
     written_registers: BTreeSet<String>,
     nondeterministic_registers: BTreeSet<String>,
     start_pc: u64,
@@ -472,6 +473,11 @@ impl ChainState {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             current_mem,
+            step_writes: if existing_suffix.is_empty() {
+                vec![parent.committed_bytes()]
+            } else {
+                parent.shadow.as_ref().unwrap().step_writes.clone()
+            },
             written_addrs,
             written_registers: parent.checks.written_registers.clone(),
             nondeterministic_registers: parent.checks.nondeterministic_registers.clone(),
@@ -625,6 +631,9 @@ impl ChainState {
             self.last_written_regs = step_written_arch;
         }
 
+        if !self.step_writes.is_empty() {
+            self.step_writes.push(step_sample.committed_bytes());
+        }
         self.suffix.push(step_bytes);
         self.terminal = step_sample.terminal.clone();
         self.result = step_sample.result.clone();
@@ -818,7 +827,11 @@ fn solve_next_step<B: BV>(
             }
 
             let mut prefix = state.clone().finalize(base_sample, pc_name, next_name);
-            prefix.shadow = Some(ShadowSpec { chained_suffix: state.suffix.clone(), ..Default::default() });
+            prefix.shadow = Some(ShadowSpec {
+                chained_suffix: state.suffix.clone(),
+                step_writes: state.step_writes.clone(),
+                ..Default::default()
+            });
             let replay = match target.bind_replay(
                 &[&resident.path],
                 crate::isarch::samples::ReplayContext { prefix: Some(&prefix), suffix: None },
@@ -1164,6 +1177,7 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
     }
 
     let spec_mut = final_sample.shadow.as_mut().unwrap();
+    spec_mut.step_writes = steps.iter().map(Sample::committed_bytes).collect();
     spec_mut.main_certified = true;
     spec_mut.chain_certified = true;
     spec_mut.actual_certified = false;

@@ -48,6 +48,8 @@ fn solve(
         })
         .collect::<Vec<_>>();
     let state = State {
+        hardware_only: Exp::Bool(false),
+        misa_reads: [Exp::Bool(false), Exp::Bool(false)],
         privilege: bits64(privilege, 2),
         status: word(status),
         satp: root.clone(),
@@ -103,11 +105,21 @@ fn solve(
         .map(|(address, value)| MemoryWrite { address, value, expected_value: value })
         .collect::<Vec<_>>();
     validate_state(&cfg, satp_value, status, &actual).unwrap();
-    validate_fetch(&cfg, &actual, satp_value, 0, if proxy { Privilege::Machine } else { p }, PC, 4, &memory, false)
-        .unwrap();
+    validate_fetch(
+        &cfg,
+        &actual,
+        satp_value,
+        0,
+        if proxy { Privilege::Machine } else { p },
+        PC,
+        4,
+        &memory,
+        FetchStage::Payload,
+    )
+    .unwrap();
     if pte.is_some() {
         memory.clear();
-        assert!(validate_fetch(&cfg, &actual, satp_value, 0, p, PC, 4, &memory, false).is_err());
+        assert!(validate_fetch(&cfg, &actual, satp_value, 0, p, PC, 4, &memory, FetchStage::Payload).is_err());
     }
     true
 }
@@ -146,9 +158,7 @@ fn 分段权限只覆盖载荷页和根页即可() {
     assert!(!solve(0, 0, Some(SATP), Some([entries[0], (0, 0)]), Some(0x200000db), false));
 }
 
-#[test]
-fn 目标导出和复认证保留联合模型中的安装输入() {
-    use crate::isarch::{isa::FuzzIsa, samples::bind_export, target::RV64};
+fn user_path() -> (SharedState<'static, B64>, SamplePath<B64>) {
     use isla_lib::{
         ir::Symtab,
         smt::{EnumId, EnumMember},
@@ -166,8 +176,6 @@ fn 目标导出和复认证保留联合模型中的安装输入() {
     shared.type_info.enums.insert(id, members);
     let user = Val::Enum(EnumMember { enum_id: EnumId::from_name(id), member: 0 });
     let bv = |n| Val::Bits(B64::new(n, 64));
-    let context = Context::new(Config::for_model());
-    let mut solver = Solver::new(&context);
     let mut cfg = vec![0; 64];
     cfg[0] = 0x1d;
     cfg[1] = 0x19;
@@ -191,6 +199,15 @@ fn 目标导出和复认证保留联合模型中的安装输入() {
         memory_guards: Default::default(),
         register_write_guards: Default::default(),
     };
+    (shared, path)
+}
+
+#[test]
+fn 目标导出和复认证保留联合模型中的安装输入() {
+    use crate::isarch::{isa::FuzzIsa, samples::bind_export, target::RV64};
+    let (shared, path) = user_path();
+    let context = Context::new(Config::for_model());
+    let mut solver = Solver::new(&context);
     let mut target = RV64::default();
     target.isa = Riscv64Isa::with_replay(config());
     let plan = bind_export(&path, &target, &shared, &mut solver).unwrap().unwrap();
@@ -219,7 +236,7 @@ fn 目标导出和复认证保留联合模型中的安装输入() {
         PC,
         4,
         &case.memory_writes,
-        false,
+        FetchStage::Payload,
     )
     .unwrap();
 }
@@ -247,7 +264,15 @@ fn 额外槽必须关闭且退出取指使用提交后的页表() {
         let mut solver = Solver::<B64>::new(&ctx);
         let mut pmp = PMP.map(|(c, a)| (bits64(c.into(), 8), word(a))).to_vec();
         pmp.push((bits64(extra, 8), word(0)));
-        let state = State { privilege: bits64(0, 2), status: word(0), satp: word(SATP), menvcfg: word(0), pmp };
+        let state = State {
+            hardware_only: Exp::Bool(false),
+            misa_reads: [Exp::Bool(false), Exp::Bool(false)],
+            privilege: bits64(0, 2),
+            status: word(0),
+            satp: word(SATP),
+            menvcfg: word(0),
+            pmp,
+        };
         let a = word(0x80100010);
         let accesses =
             [(a.clone(), bits64(0xdb, 8), Exp::Bool(true), true), (a, bits64(0, 8), Exp::Bool(commit), false)];
@@ -276,7 +301,15 @@ fn 实际访问仅允许安装到对应权限的内存槽() {
     readonly.size = 4096;
     readonly.attributes.writable = false;
     cfg.regions.insert(0, readonly);
-    let state = State { privilege: bits64(3, 2), status: word(0), satp: word(0), menvcfg: word(0), pmp: vec![] };
+    let state = State {
+        hardware_only: Exp::Bool(false),
+        misa_reads: [Exp::Bool(false), Exp::Bool(false)],
+        privilege: bits64(3, 2),
+        status: word(0),
+        satp: word(0),
+        menvcfg: word(0),
+        pmp: vec![],
+    };
     for (address, read, active, expected) in [
         (0x4000_0000, true, true, true),
         (0x4000_0000, false, true, false),
@@ -297,4 +330,288 @@ fn 实际访问仅允许安装到对应权限的内存槽() {
         );
         assert_eq!(solver.check_sat_for_witness(None).unwrap(), expected);
     }
+}
+
+#[test]
+fn 入口必须原值安装双重陷入位() {
+    for (status, expected) in [(1 << 42, false), (1 << 24, false), (0, true)] {
+        assert_eq!(solve(3, status, Some(0), Some(PMP), None, false), expected);
+        assert_eq!(validate_state(&config(), 0, status, &[]).is_ok(), expected);
+    }
+}
+
+const ROOT: u64 = 0x8010_0010;
+
+fn cells(address: u64, value: u64) -> Vec<isla_lib::executor::samples::MemoryCell> {
+    value
+        .to_le_bytes()
+        .into_iter()
+        .enumerate()
+        .map(|(i, b)| isla_lib::executor::samples::MemoryCell { address: address + i as u64, bytes: 1, value: Some(b) })
+        .collect()
+}
+
+fn recertify(next: u64, store: Option<(u8, bool)>, resident: Option<bool>) -> Sample {
+    use crate::isarch::{
+        isa::FuzzIsa,
+        resident::{self, ResidentPath},
+        target::RV64,
+    };
+    use isla_lib::{
+        executor::samples::SampleChecker,
+        smt::{checkpoint, Event},
+    };
+    let (shared, mut path) = user_path();
+    let mut target = RV64::default();
+    target.isa = Riscv64Isa::with_replay(config());
+    let ctx = Context::new(Config::for_model());
+    let mut solver = Solver::new(&ctx);
+    let mut addresses = vec![Val::Bits(B64::new(0, 64)); 64];
+    for (i, (_, addr)) in PMP.into_iter().enumerate() {
+        addresses[i] = Val::Bits(B64::new(addr, 64));
+    }
+    path.pre.insert("pmpaddr_n".into(), Val::Vector(addresses));
+    path.post.insert("nextPC".into(), Val::Bits(B64::new(next, 64)));
+    if next != PC + 4 {
+        path.pre.insert("$encoding".into(), Val::Bits(B64::new(0x8067, 32)));
+    }
+    if let Some((byte, active)) = store {
+        path.pre.insert("$encoding".into(), Val::Bits(B64::new(0x208023, 32)));
+        path.memory.push(Event::WriteMem {
+            value: Sym::from_u32(0),
+            write_kind: Val::Unit,
+            address: Val::Bits(B64::new(ROOT, 64)),
+            data: Val::Bits(B64::new(byte.into(), 8)),
+            bytes: 1,
+            tag_value: None,
+            opts: Default::default(),
+            region: "ram",
+        });
+        path.memory_guards.insert(0, Exp::Bool(active));
+    }
+    assert!(solver.check_sat_for_witness(None).unwrap());
+    let mut input = path.materialize(&mut Model::new(&solver), &shared, "fork", 1, None).unwrap();
+    input.pre_memory = cells(ROOT, 0x200000db);
+    if next != PC + 4 {
+        input.pre_memory.extend(cells(ROOT + 8, 0x300000db));
+    }
+    input.post_memory = input.pre_memory.clone();
+    if let Some((byte, true)) = store {
+        input.post_memory[0].value = Some(byte);
+    }
+    let name = format!("复认证-{}-{:?}.jsonl", std::process::id(), std::thread::current().id());
+    let output = std::env::temp_dir().join(name);
+    let checker = SampleChecker::new(vec![input]).with_judge_output(&output).unwrap();
+    if let Some(fast) = resident {
+        let saved = ResidentPath {
+            coverage: Default::default(),
+            clause_id: String::new(),
+            checkpoint: checkpoint(&mut solver),
+            path,
+            records: Default::default(),
+            signature: 1,
+            pure_definitions: vec![],
+        };
+        resident::run(vec![saved], &checker, &shared, &target, 1, 0., fast, None);
+    } else {
+        checker
+            .check_path_with_installation(
+                &path,
+                &mut solver,
+                &shared,
+                1,
+                &[],
+                |_, _| Ok(()),
+                |input, judged| target.isa.restore_replay_inputs(input, judged),
+            )
+            .unwrap();
+        assert_eq!(checker.report()["samples"][0]["consistent_paths"], 1);
+    }
+    let row: Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+    std::fs::remove_file(output).unwrap();
+    serde_json::from_value(row["sample"].clone()).unwrap()
+}
+
+#[test]
+fn 复认证保留首次写入的取指页表初值和提交记录() {
+    for (byte, active, expected) in [(0xdb, true, 0x200000db), (0xdf, true, 0x200000df), (0, false, 0x200000db)] {
+        let row = recertify(PC + 4, Some((byte, active)), None);
+        assert_eq!(sample::memory(&row.pre_memory).unwrap(), sample::memory(&cells(ROOT, 0x200000db)).unwrap());
+        assert_eq!(sample::memory(&row.post_memory).unwrap(), sample::memory(&cells(ROOT, expected)).unwrap());
+        assert_eq!(row.checks.written_memory, if active { [ROOT].into() } else { Default::default() });
+    }
+}
+
+#[test]
+fn 复认证保留预期访问异常落点的独立根槽() {
+    let entries = PMP.map(|(cfg, address)| PmpEntry { cfg, address });
+    let writes = [MemoryWrite { address: ROOT + 8, value: 0x300000db, expected_value: 0x300000db }];
+    assert_eq!(
+        validate_fetch(&config(), &entries, SATP, 0, Privilege::User, 0xc0000000, 4, &writes, FetchStage::Landing)
+            .unwrap(),
+        (FetchOutcome::Fault(1), vec![ROOT + 8])
+    );
+    let row = recertify(0xc0000000, None, None);
+    let mut expected = cells(ROOT, 0x200000db);
+    expected.extend(cells(ROOT + 8, 0x300000db));
+    for memory in [row.pre_memory, row.post_memory] {
+        assert_eq!(sample::memory(&memory).unwrap(), sample::memory(&expected).unwrap());
+    }
+}
+
+#[test]
+fn 常驻普通及快速判定均保留辅助页表() {
+    for mode in [None, Some(false), Some(true)] {
+        let row = recertify(PC + 4, None, mode);
+        for memory in [row.pre_memory, row.post_memory] {
+            assert_eq!(sample::memory(&memory).unwrap(), sample::memory(&cells(ROOT, 0x200000db)).unwrap(), "{mode:?}");
+        }
+    }
+}
+
+#[test]
+fn 未来单字节写不能豁免目录页避让() {
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::for_model());
+    let mut cfg = config();
+    cfg.pmp = None;
+    cfg.paging.as_mut().unwrap().sv48 = false;
+    let mut short = cfg.regions.iter().find(|r| r.is_ram()).unwrap().clone();
+    short.base = 0x40000000;
+    short.size = 8;
+    cfg.regions.insert(0, short);
+    let state = State {
+        hardware_only: Exp::Bool(false),
+        misa_reads: [Exp::Bool(false), Exp::Bool(false)],
+        privilege: bits64(0, 2),
+        status: word(0),
+        satp: word(SATP),
+        menvcfg: word(0),
+        pmp: vec![],
+    };
+    for (page, expected) in [(0x40000000, false), (0x80100000, false), (0x80200000, false), (0x80300000, true)] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let accesses = [
+            (word(ROOT), bits64(1, 8), Exp::Bool(true), false),
+            (word(0x80200080), bits64(0, 8), Exp::Bool(true), true),
+        ];
+        let plan = state.constrain(
+            &cfg,
+            &mut solver,
+            &accesses,
+            Exp::Bool(false),
+            &[(word(PC), 4, 0)],
+            bits64(0, 2),
+            Exp::Bool(true),
+            word(PC + 4),
+        );
+        solver.assert_eq(plan.slots[0].2.clone(), word((page >> 2) | 1));
+        assert_eq!(solver.check_sat_for_witness(None).unwrap(), expected, "{page:#x}");
+    }
+}
+
+#[test]
+fn 锁定检查页禁止执行时联合求解无解() {
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::for_model());
+    let arch =
+        isla_lib::config::read_merged_config(&Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_boom.toml"))
+            .unwrap();
+    let cfg = Riscv64Isa::replay_config(&arch, &arch["platform"]["harness"]).unwrap();
+    for (addr, perm, hardware, expected) in [
+        (0x200009ff, 0x99, false, false),
+        (0x200009ff, 0x9c, false, true),
+        (0x2003f400, 0x98, false, true),
+        (0x2003f000, 0x98, false, true),
+        (0x2003f000, 0x98, true, false),
+        (0x2003f000, 0x99, true, true),
+        (0x2003e020, 0x99, true, false),
+    ] {
+        let state = State {
+            hardware_only: Exp::Bool(hardware),
+            misa_reads: [Exp::Bool(false), Exp::Bool(false)],
+            privilege: bits64(3, 2),
+            status: word(0xa00000000),
+            satp: word(0),
+            menvcfg: word(0),
+            pmp: vec![(bits64(perm, 8), word(addr))],
+        };
+        let mut solver = Solver::<B64>::new(&ctx);
+        state.constrain(
+            &cfg,
+            &mut solver,
+            &[],
+            Exp::Bool(false),
+            &[(word(PC), 4, 0)],
+            bits64(3, 2),
+            Exp::Bool(true),
+            word(PC + 4),
+        );
+        assert_eq!(solver.check_sat_for_witness(None).unwrap(), expected);
+    }
+}
+
+#[cfg(feature = "fuzz-shadow")]
+#[test]
+fn 具体子链先破坏后恢复取指页表或缺少时序时拒绝() {
+    use crate::isarch::isa::SampleCodec;
+    for (first, expected) in [(None, false), (Some(0), false), (Some(0xff), true)] {
+        let mut prefix = recertify(PC + 4, None, None);
+        prefix.shadow = Some(isla_lib::executor::samples::ShadowSpec {
+            chained_suffix: vec![0x308023u32.to_le_bytes().to_vec()],
+            ..Default::default()
+        });
+        prefix.pre_registers.insert("$encoding".into(), serde_json::json!({"bits":format!("{:032b}",0x208023)}));
+        prefix.pre_registers.insert(
+            "mstatus".into(),
+            serde_json::json!({"struct":{"bits":{"bits":format!("{:064b}",0xa00000000u64)}}}),
+        );
+        prefix.pre_registers.insert("x1".into(), serde_json::json!({"bits":format!("{ROOT:064b}")}));
+        prefix.pre_registers.get_mut("pmpcfg_n").unwrap()["vector"][1]["struct"]["bits"]["bits"] =
+            serde_json::json!("00011011");
+        prefix.pre_memory = cells(ROOT, 0x200000df);
+        prefix.post_memory = prefix.pre_memory.clone();
+        prefix.pre_registers.insert("x2".into(), serde_json::json!({"bits":format!("{:064b}",first.unwrap_or(0))}));
+        prefix.pre_registers.insert("x3".into(), serde_json::json!({"bits":format!("{:064b}",0xdf)}));
+        prefix.checks.written_memory.insert(ROOT);
+        if let Some(byte) = first {
+            prefix.shadow.as_mut().unwrap().step_writes =
+                vec![BTreeMap::from([(ROOT, byte)]), BTreeMap::from([(ROOT, 0xdf)])];
+        }
+        prefix.post_registers.insert("nextPC".into(), serde_json::json!({"bits":format!("{:064b}",PC+8)}));
+        let (shared, mut path) = user_path();
+        path.pre.remove("pmpcfg_n");
+        path.pre.insert("$encoding".into(), Val::Bits(B64::new(0x63, 32)));
+        path.post.insert("nextPC".into(), Val::Bits(B64::new(PC + 12, 64)));
+        let ctx = Context::new(Config::for_model());
+        let mut solver = Solver::new(&ctx);
+        let isa = Riscv64Isa::with_replay(config());
+        isa.bind_replay(
+            &[&path],
+            ReplayContext { prefix: Some(&prefix), suffix: None },
+            EntryMode::Mprv,
+            &shared,
+            &mut solver,
+        )
+        .unwrap();
+        assert_eq!(solver.check_sat_for_witness(None).unwrap(), expected);
+        let shadow = prefix.shadow.as_mut().unwrap();
+        shadow.main_certified = true;
+        shadow.chain_certified = true;
+        shadow.actual_certified = true;
+        shadow.installed = true;
+        // 末尾条件分支使整链按原特权级取指，不能使用访存代理。
+        shadow.chained_suffix.push(0x63u32.to_le_bytes().to_vec());
+        if first.is_some() {
+            shadow.step_writes.push(BTreeMap::new());
+        }
+        prefix.post_registers.insert("nextPC".into(), serde_json::json!({"bits":format!("{:064b}",PC+12)}));
+        let generated = isa.generate_case(&prefix);
+        assert_eq!(generated.is_ok(), expected, "{:?}", generated.err());
+    }
+}
+
+#[test]
+fn 香山短载荷的检查代码不占用下一页() {
+    assert!(solve(3, 0, Some(0), Some([(0x98, 0x200009ff), (0, 0)]), None, false));
 }

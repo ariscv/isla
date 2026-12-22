@@ -164,8 +164,12 @@ impl PlatformRunner for XiangShanRunner {
         let [base, end] = case.riscv().replay.harness.reserved;
         let address = case.riscv().pc;
         let prep_addr = address.saturating_sub(case.prelude_bytes().len() as u64);
-        let snapshot_addr =
-            case.riscv().replay.snapshot_addr().map_or_else(|| "ALIGN(16)".to_string(), |a| format!("{a:#x}"));
+        let layout = case.harness_layout();
+        let snapshot_addr = layout.as_ref().map_or_else(|| "ALIGN(16)".to_string(), |l| format!("{:#x}", l.snapshot));
+        let enter = layout.as_ref().map_or_else(String::new, |l| l.entry_section());
+        let check = layout
+            .as_ref()
+            .map_or_else(|| "  .text.check ALIGN(4) : { *(.text.check) } :text".to_string(), |l| l.check_sections());
         let linker = format!(
             "OUTPUT_ARCH(\"riscv\")
 ENTRY(_start)
@@ -175,12 +179,14 @@ PHDRS {{
 }}
 SECTIONS {{
   .text.init {base:#x} : {{ KEEP(*(.text.init)) }} :text
+{enter}
   .text.payload_prep {prep_addr:#x} : {{ KEEP(*(.text.payload_prep)) }} :text
   ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= {address:#x} - SIZEOF(.text.payload_prep), \"香山前导超出被测指令地址\")
   .text.payload {address:#x} : {{ KEEP(*(.text.payload)) }} :text
-  .text.check ALIGN(4) : {{ *(.text.check) }} :text
+{check}
   .rodata ALIGN(8) : {{ *(.rodata) }} :text
-  .data.snapshot {snapshot_addr} : {{ *(.data.snapshot) }} :data
+  .data.snapshot {snapshot_addr} : {{ *(.data.snapshot) *(.rodata.vectors) }} :data
+  ASSERT(SIZEOF(.data.snapshot) <= 4096, \"向量检查数据超出快照页\")
   ASSERT(. <= {end:#x}, \"香山测试程序超出装载窗口\")
   /DISCARD/ : {{ *(.comment) *(.note*) *(.riscv.attributes) }}
 }}

@@ -198,7 +198,7 @@ fn preserved_sie_requires_both_loaded_machine_csrs() {
 }
 
 #[test]
-fn preserved_sstatus_clears_xiangshan_sdt_only_on_initialization() {
+fn 香山拒绝入口清除已确定的双重陷入位并保留载荷写入() {
     let platform = Platform::from_config(config("xiangshan"), &Default::default()).unwrap();
     let mut sample = addi();
     sample
@@ -206,6 +206,11 @@ fn preserved_sstatus_clears_xiangshan_sdt_only_on_initialization() {
         .insert("mstatus".into(), json!({"struct":{"bits":{"bits":format!("{:064b}",0xa01000020u64)}}}));
     sample.pre_registers.insert("sstatus".into(), json!({"bits":format!("{:064b}",0x201000020u64)}));
     sample.checks.preserved_registers.insert("sstatus".into());
+    assert!(platform.isa().generate_case(&sample).unwrap_err().to_string().contains("mstatus"));
+    sample
+        .pre_registers
+        .insert("mstatus".into(), json!({"struct":{"bits":{"bits":format!("{:064b}",0xa00000020u64)}}}));
+    sample.pre_registers.insert("sstatus".into(), json!({"bits":format!("{:064b}",0x200000020u64)}));
     let case = platform.isa().generate_case(&sample).unwrap();
     let asm = platform.runner.emit_case(&case).unwrap().assembly;
     assert!(asm.contains("li t0, 0xa00000020\n    csrw sscratch, t0"));
@@ -1065,4 +1070,69 @@ fn 链式序列安装校验认证标志长度范围与载荷内存冲突() {
     sample.shadow.as_mut().unwrap().chained_suffix = vec![add_x6; 2];
     sample.shadow.as_mut().unwrap().prelude = vec![0x100fu32.to_le_bytes().to_vec()];
     assert!(isa.generate_case(&sample).is_err());
+}
+
+#[test]
+fn 检查页必须可执行且空栈不要求权限() {
+    use crate::isarch::isa::riscv::PmpEntry;
+    let platform = Platform::from_config(config("boom"), &Default::default()).unwrap();
+    let mut case = platform.isa().generate_case(&addi()).unwrap();
+    let directory = std::env::temp_dir().join(format!(
+        "chipyard-pmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let program = platform.runner.emit_case(&case).unwrap();
+    let artifact = build_elf(&program, &platform.tools, &directory, None).unwrap();
+    assert_eq!(artifact.symbols["capture_retired"], 0x80002000);
+    assert!(artifact.symbols["_stack_bottom"] <= 0x800fd000 && artifact.symbols["_stack_top"] > 0x800fd000);
+    for (address, cfg, expected) in [(0x200009ff, 0x99, false), (0x200009ff, 0x9c, true), (0x2003f400, 0x98, true)] {
+        case.riscv_mut().pmp_entries = vec![PmpEntry { address, cfg }];
+        assert_eq!(platform.runner.verify_elf(&artifact, &case).is_ok(), expected, "{address:#x}/{cfg:#x}");
+        assert_eq!(platform.runner.emit_case(&case).is_ok(), expected);
+    }
+    // 已链接的短程序在检查页尾部没有指令，核验时无需为节间空隙求权。
+    case.riscv_mut().pmp_entries = vec![PmpEntry { address: 0x20000bfe, cfg: 0x98 }];
+    assert_eq!(platform.runner.verify_elf(&artifact, &case), Ok(()));
+    // 第一条清除指令仍在原权限下取指，后一条才暴露较低优先级的锁定项。
+    for (address, expected) in [(0x20000c00, true), (0x20000c01, false)] {
+        case.riscv_mut().pmp_entries = vec![PmpEntry { address, cfg: 0x10 }, PmpEntry { address, cfg: 0x90 }];
+        assert_eq!(platform.runner.emit_case(&case).is_ok(), expected);
+        assert_eq!(platform.runner.verify_elf(&artifact, &case).is_ok(), expected);
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn 恢复扩展时才须读取备份字() {
+    use crate::isarch::isa::riscv::PmpEntry;
+    let platform = Platform::from_config(config("rocket"), &Default::default()).unwrap();
+    for (misa, expected) in [(0x8000000000941125u64, false), (0x800000000094112d, true)] {
+        let mut sample = addi();
+        sample.pre_registers.insert("misa".into(), json!({"bits":format!("{misa:064b}")}));
+        let mut case = platform.isa().generate_case(&sample).unwrap();
+        case.riscv_mut().pmp_entries = vec![PmpEntry { address: 0x2003f060, cfg: 0x98 }];
+        assert_eq!(platform.runner.emit_case(&case).is_ok(), expected);
+    }
+}
+
+#[test]
+fn 仅硬件取证时读回零号寄存器并检查扩展记录() {
+    use crate::isarch::isa::riscv::PmpEntry;
+    let platform = Platform::from_config(config("boom"), &Default::default()).unwrap();
+    let mut sample = addi();
+    sample.terminal = isla_lib::executor::samples::Terminal::SailException { throw_location: "fixture:7".into() };
+    let mut case = platform.isa().generate_case(&sample).unwrap();
+    let dir = std::env::temp_dir().join(format!("chipyard-evidence-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let program = platform.runner.emit_case(&case).unwrap();
+    let artifact = build_elf(&program, &platform.tools, &dir, None).unwrap();
+    assert_eq!(platform.runner.verify_elf(&artifact, &case), Ok(()));
+    for (address, cfg, expected) in [(0x2003f000, 0x98, false), (0x2003f000, 0x99, true), (0x2003e020, 0x99, false)] {
+        case.riscv_mut().pmp_entries = vec![PmpEntry { address, cfg }];
+        assert_eq!(platform.runner.emit_case(&case).is_ok(), expected, "{address:#x}");
+        assert_eq!(platform.runner.verify_elf(&artifact, &case).is_ok(), expected);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

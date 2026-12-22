@@ -6,7 +6,7 @@ use crate::isarch::isa::{
         replay,
         sample::{
             bits, check_harness_controls, csr_value, integer, is_canonical, leaf_physical_address,
-            pmp_allows_m_harness_read, pmp_allows_m_instruction_fetch, pmp_allows_machine, pmp_allows_s_access,
+            pmp_allows_m_harness_read, pmp_allows_m_instruction_fetch, pmp_allows_s_access,
             pmp_allows_s_instruction_fetch, pte_address, pte_ppn, register_index, CSR_REGISTERS,
         },
         vector::{poststate_elements, uses_vector, vector_bytes, VectorCheck},
@@ -202,22 +202,24 @@ fn prepare_memory(
     let source = payload_privilege(case, mode);
     replay::validate_state(&sys.replay, sys.satp, sys.status, &sys.pmp_entries)?;
     replay::entry_status(sys, source)?;
-    let check = |privilege, pc, len, post| {
-        replay::validate_fetch(&sys.replay, &sys.pmp_entries, sys.satp, sys.menvcfg, privilege, pc, len, writes, post)
-    };
-    let mut pc = sys.pc.checked_sub(case.prelude_bytes().len() as u64).ok_or("测试桩前导地址回绕")?;
-    for bytes in case.prelude.iter().map(Vec::as_slice).chain(case.all_instructions()) {
-        let len = bytes.len() as u64;
-        check(source, pc, len, false)?;
-        pc += len;
-    }
+    let pc = replay::validate_payload(case, source)?;
     if let ExpectedOutcome::Retired { post_privilege, next_pc, .. } = case.expected {
         let exit = if source != sys.privilege { source } else { post_privilege };
         if next_pc == pc {
-            check(exit, pc, 4, true)?;
+            replay::validate_fetch(
+                &sys.replay,
+                &sys.pmp_entries,
+                sys.satp,
+                sys.menvcfg,
+                exit,
+                pc,
+                4,
+                writes,
+                replay::FetchStage::Exit,
+            )?;
         }
     }
-    let landing = branch_landing(case, writes, pmp)?;
+    let landing = branch_landing(case, writes)?;
     let untaken_shadow = if landing.is_none() { untaken_shadow_landing(case, writes, pmp) } else { None };
     Ok((writes, landing, untaken_shadow))
 }
@@ -325,11 +327,7 @@ fn untaken_shadow_landing(case: &GeneratedCase, writes: &[MemoryWrite], pmp: Opt
     Some((physical_address, bytes))
 }
 
-fn branch_landing(
-    case: &GeneratedCase,
-    writes: &[MemoryWrite],
-    pmp: Option<&Pmp>,
-) -> Result<Option<Landing>, CaseGenerationError> {
+fn branch_landing(case: &GeneratedCase, writes: &[MemoryWrite]) -> Result<Option<Landing>, CaseGenerationError> {
     let Some(target) = branch_target(case) else { return Ok(None) };
     let sys = case.riscv();
     let post_privilege = match case.expected {
@@ -342,76 +340,26 @@ fn branch_landing(
     if target & 1 != 0 || (sys.pc..sys.pc + case.payload_len()).contains(&target) {
         return Err(error());
     }
-    let mut physical_address = target;
-    if post_privilege != Privilege::Machine && sys.satp >> 60 != 0 {
-        let levels = match sys.satp >> 60 {
-            8 => 3,
-            9 => 4,
-            _ => return Err(error()),
-        };
-        let paging = sys.replay.paging.as_ref().ok_or_else(error)?;
-        let mut table = (sys.satp & ((1 << 44) - 1)) << 12;
-        if !is_canonical(target, 12 + 9 * levels) {
-            return Ok(Some(Landing::FetchFault(12)));
-        }
-        if target & 0xfff > 0xffc {
-            return Err(error());
-        }
-        for level in (0..levels).rev() {
-            let pte_pa = pte_address(table, target, level);
-            if !sys.replay.region(pte_pa, 8).is_some_and(|region| region.is_ram())
-                || pmp.is_some_and(|pmp| {
-                    !pmp_allows_s_access(&sys.pmp_entries, pmp.address_bits, pmp.grain, pte_pa, 8, 1)
-                })
-            {
-                return Err(error());
-            }
-            let pte =
-                RiscvPte { bits: writes.iter().find(|word| word.address == pte_pa).ok_or_else(error)?.expected_value };
-            let (invalid, nonleaf) = paging.pte_kind(&pte, level, sys.menvcfg);
-            let ppn = pte_ppn(&pte);
-            if invalid || (nonleaf && level == 0) {
-                return Ok(Some(Landing::FetchFault(12)));
-            }
-            if nonleaf {
-                table = ppn << 12;
-                continue;
-            }
-            let user = pte.bits & (1 << 4) != 0;
-            if !pte.has_execute() || user != (post_privilege == Privilege::User) {
-                return Ok(Some(Landing::FetchFault(12)));
-            }
-            if pte.bits & (1 << 6) == 0 {
-                if paging.svadu && sys.menvcfg & (1 << 61) != 0 {
-                    return Err(error());
-                }
-                return Ok(Some(Landing::FetchFault(12)));
-            }
-            let Some(translated) = leaf_physical_address(&pte, target, level) else {
-                return Ok(Some(Landing::FetchFault(12)));
-            };
-            physical_address = translated;
-            break;
-        }
-    }
+    let (outcome, _) = replay::validate_fetch(
+        &sys.replay,
+        &sys.pmp_entries,
+        sys.satp,
+        sys.menvcfg,
+        post_privilege,
+        target,
+        4,
+        writes,
+        replay::FetchStage::Landing,
+    )
+    .map_err(|_| error())?;
+    let physical_address = match outcome {
+        replay::FetchOutcome::Executable(address) => address,
+        replay::FetchOutcome::Fault(cause) => return Ok(Some(Landing::FetchFault(cause))),
+    };
     let end = physical_address.checked_add(4).ok_or_else(error)?;
     let region = sys.replay.region(physical_address, 4).ok_or_else(error)?;
-    let pmp_allows_fetch = |end| {
-        sys.pmp_entries.is_empty()
-            || pmp.is_none_or(|pmp| {
-                if post_privilege == Privilege::Machine {
-                    pmp_allows_m_instruction_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, physical_address, end)
-                } else {
-                    pmp_allows_s_instruction_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, physical_address, end)
-                }
-            })
-    };
-    if !region.attributes.executable || !pmp_allows_fetch(physical_address + 2) {
-        return Ok(Some(Landing::FetchFault(1)));
-    }
     let shadow_len = case.fallthrough_shadow.iter().map(|i| i.len() as u64).sum::<u64>();
     if !region.is_ram()
-        || !pmp_allows_fetch(end)
         || (physical_address < sys.pc + case.payload_len() + shadow_len + 4 && end > sys.pc)
         // 双侧回放的近跳转可落在 ELF 节间空隙，链接后由 elf::verify 排除与任何节重叠。
         || (physical_address < reserved[1]
@@ -536,22 +484,6 @@ pub(in crate::isarch::fuzz) fn prepare(
         return Err(unobservable("测试桩入口跳转距离"));
     }
     if let Some(pmp) = &sys.replay.pmp {
-        if let Some(snapshot) = sys.replay.snapshot_addr() {
-            if !pmp_allows_m_instruction_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, start, start + 4)
-                || (snapshot..snapshot + 304)
-                    .step_by(8)
-                    .any(|addr| !pmp_allows_machine(&sys.pmp_entries, pmp.address_bits, pmp.grain, addr, addr + 8, 3))
-                || !pmp_allows_m_harness_read(
-                    &sys.pmp_entries,
-                    pmp.address_bits,
-                    pmp.grain,
-                    snapshot + 264,
-                    snapshot + 272,
-                )
-            {
-                return Err(unobservable("PMP 阻止测试桩取指或写入快照"));
-            }
-        }
         for word in &case.memory_writes {
             if !sys.pmp_entries.is_empty()
                 && !pmp_allows_m_harness_read(
@@ -746,13 +678,6 @@ pub(in crate::isarch::fuzz) fn prepare(
     for (index, entry) in sys.pmp_entries.iter().enumerate() {
         writeln!(init, "    li t0, {:#x}\n    csrw pmpaddr{index}, t0", entry.address).unwrap();
     }
-    for (group, entries) in sys.pmp_entries.chunks(slot as usize).enumerate() {
-        let value = entries
-            .iter()
-            .enumerate()
-            .fold(0u64, |value, (index, entry)| value | (u64::from(entry.cfg) << (index * 8)));
-        writeln!(init, "    li t0, {value:#x}\n    csrw pmpcfg{}, t0", group * slot as usize / 4).unwrap();
-    }
     let has_sdtrig_slots = (0..4).any(|slot| {
         sys.csrs.contains_key(&format!("tdata1_{slot}")) || sys.csrs.contains_key(&format!("tdata2_{slot}"))
     });
@@ -834,7 +759,12 @@ pub(in crate::isarch::fuzz) fn prepare(
             writeln!(data, "    {directive} {:#x}, {:#x}", address + offset, (value >> (offset * 8)) & mask).unwrap();
         }
     };
-    let mut data = String::from("initial_memory:\n");
+    let mut data = String::new();
+    let evidence_table = hardware_only && case.harness_layout().is_some_and(|l| l.observe.is_some());
+    if evidence_table {
+        data.push_str(".pushsection .rodata.expected, \"a\", @progbits\n");
+    }
+    data.push_str("initial_memory:\n");
     for word in writes {
         write_memory(&mut data, word.address, word.value);
     }
@@ -847,6 +777,9 @@ pub(in crate::isarch::fuzz) fn prepare(
         return Err(unobservable("浮点后态"));
     }
     writeln!(data, "initial_memory_end:\n.balign {slot}").unwrap();
+    if evidence_table {
+        data.push_str(".popsection\n");
+    }
     if let Some(Landing::Ecall(target)) = landing {
         writeln!(data, "landing_ecall:\n    {directive} {target:#x}\n    .4byte 0x00000073\n    .balign {slot}")
             .unwrap();
@@ -905,6 +838,11 @@ pub(in crate::isarch::fuzz) fn prepare(
     init.push_str(&csr_setup);
     // 两侧的 misa 固定位可能不同。比较每侧实际装载的整字，避免屏蔽固定位被篡改。
     let save_misa = misa_fixed_difference && preserved("misa");
+    if let Some(layout) = case.harness_layout() {
+        layout
+            .validate(case, misa_switch.is_some(), save_misa)
+            .map_err(|_| unobservable("PMP 阻止测试桩取指或写入快照"))?;
+    }
     if save_misa {
         writeln!(init, "    csrr t1, misa\n    la t2, initial_misa\n    {store} t1, 0(t2)").unwrap();
     }
@@ -930,6 +868,20 @@ pub(in crate::isarch::fuzz) fn prepare(
             let value = sys.registers.get(&format!("x{index}")).copied().unwrap_or(0) & mask;
             writeln!(init, "    li x{index}, {value:#x}").unwrap();
         }
+    }
+    // 初始数据与寄存器装载完成后才启用权限，生效后的入口尾部单独定位。
+    if case.harness_layout().is_some() {
+        init.push_str("    j install_permissions\n.section .text.enter, \"ax\", @progbits\ninstall_permissions:\n");
+    }
+    for (group, entries) in sys.pmp_entries.chunks(slot as usize).enumerate() {
+        let value = entries
+            .iter()
+            .enumerate()
+            .fold(0u64, |value, (index, entry)| value | (u64::from(entry.cfg) << (index * 8)));
+        writeln!(init, "    li t0, {value:#x}\n    csrw pmpcfg{}, t0", group * slot as usize / 4).unwrap();
+    }
+    if !sys.pmp_entries.is_empty() && sys.replay.paging.is_some() {
+        init.push_str("    sfence.vma x0, x0\n");
     }
     let t0_value = sys.registers.get("x5").copied().unwrap_or(0) & mask;
     writeln!(init, "    li t0, {t0_value:#x}").unwrap();
@@ -1022,7 +974,12 @@ pub(in crate::isarch::fuzz) fn prepare(
         writeln!(capture, "    li a0, {RETIRED}\n    li t1, {cause}\n    bne s0, t1, fail_observation\nexit_verified:\n    mv a1, a0\n{}    li a2, 0\nexit_trap_witness_jump:\n    j witnessed", check_mpp(code)).unwrap();
     }
     capture.push_str("payload_trap:\n    bltz s0, payload_interrupt\n    li t1, 64\n    bgeu s0, t1, fail_unknown\n");
-    writeln!(capture, "    addi a0, s0, {TRAP_BASE}\n    mv a1, a0\n    li a2, 0").unwrap();
+    let separate_observation = case.harness_layout().is_some_and(|layout| layout.observe.is_some());
+    writeln!(capture, "    addi a0, s0, {TRAP_BASE}").unwrap();
+    if !separate_observation {
+        capture.push_str("    mv a1, a0\n");
+    }
+    capture.push_str("    li a2, 0\n");
     // MPRV 只改变数据访问权限，载荷仍在 M 态执行。
     capture.push_str(&check_mpp(trap_source(source_priv)));
     if let ExpectedOutcome::SyncTrap { cause, tval, .. } = &case.expected {
@@ -1032,6 +989,10 @@ pub(in crate::isarch::fuzz) fn prepare(
             // mtval 的含义取决于已观测的异常原因。
             writeln!(capture, "    li t1, {tval:#x}\n    xor t1, t1, s1\n    seqz t2, a2\n    neg t2, t2\n    and t1, t1, t2\n    bnez t1, fail_tval").unwrap();
         }
+    }
+    if separate_observation {
+        // 跨节条件分支可展开成反向分支和长跳转。成功分支先保存检查码，不能直接落到见证跳转。
+        capture.push_str("    mv a1, a0\n");
     }
     capture.push_str(
         if matches!(case.expected, ExpectedOutcome::SyncTrap { .. } | ExpectedOutcome::UnmodeledSailException { .. }) {
@@ -1075,6 +1036,9 @@ pub(in crate::isarch::fuzz) fn prepare(
                 writeln!(checks, "    csrr t1, {name}\n    sd t1, {}(t0)", 272 + index * 8).unwrap();
             }
         }
+        if sys.vector.is_some() && case.harness_layout().is_some() {
+            data.push_str(".section .rodata.vectors, \"a\", @progbits\n");
+        }
         let mut float_checks = String::new();
         let mut vector_checks = String::new();
         let mut vector_dump = false;
@@ -1104,8 +1068,6 @@ pub(in crate::isarch::fuzz) fn prepare(
                     csr_value(sys.post_values.get(name).ok_or_else(|| unobservable(name))?)?
                 } else if name == "sie" {
                     sys.csrs["mie"] & sys.csrs["mideleg"]
-                } else if name == "sstatus" {
-                    sys.csrs[name] & !sys.replay.mstatus_clear_mask
                 } else {
                     sys.csrs[name]
                 } & mask;
@@ -1279,13 +1241,22 @@ pub(in crate::isarch::fuzz) fn prepare(
             .unwrap();
             checks.push_str(&vector_checks);
         }
-        for group in 0..sys.pmp_entries.len().div_ceil(slot as usize) {
-            writeln!(checks, "    csrw pmpcfg{}, zero", group * slot as usize / 4).unwrap();
-        }
+    }
+    if separate_observation {
+        assert!(sys.pmp_entries.len() <= 8);
+        checks.push_str("    j observe_memory\n.section .text.observe, \"ax\", @progbits\nobserve_memory:\n");
+    }
+    for group in 0..sys.pmp_entries.len().div_ceil(slot as usize) {
+        writeln!(checks, "    csrw pmpcfg{}, zero", group * slot as usize / 4).unwrap();
+    }
+    if case.expected.checks().is_some() {
         if has_sdtrig_slots {
             for idx in 0..4 {
                 writeln!(checks, "    li t1, {idx}\n    csrw 0x7a0, t1\n    csrw 0x7a1, zero").unwrap();
             }
+        }
+        if case.harness_layout().is_some() {
+            data.push_str(".section .rodata.expected, \"a\", @progbits\n");
         }
         writeln!(data, ".balign {slot}\nexpected_memory:").unwrap();
         for word in &case.memory_writes {
@@ -1319,9 +1290,15 @@ pub(in crate::isarch::fuzz) fn prepare(
         )
     };
     if misa_switch.is_some() {
+        if case.harness_layout().is_some() {
+            writeln!(snapshot, ".org {}", replay::HarnessLayout::RESET_MISA).unwrap();
+        }
         writeln!(snapshot, ".balign {slot}\nreset_misa: .zero {slot}").unwrap();
     }
     if save_misa {
+        if case.harness_layout().is_some() {
+            writeln!(snapshot, ".org {}", replay::HarnessLayout::INITIAL_MISA).unwrap();
+        }
         writeln!(snapshot, ".balign {slot}\ninitial_misa: .zero {slot}").unwrap();
     }
     Ok(Harness { init, payload: payload(case), fallthrough, capture, checks, data, snapshot })

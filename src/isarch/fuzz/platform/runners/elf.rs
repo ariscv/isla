@@ -76,8 +76,65 @@ pub(super) fn verify(
         return Err("陷入入口必须按 4 字节对齐".into());
     }
     let snapshot = symbol("snapshot")?;
-    if case.riscv().replay.snapshot_addr().is_some_and(|expected| snapshot != expected) {
-        return Err("快照地址与回放约束不一致".into());
+    if let Some(mut layout) = case.harness_layout() {
+        let code_len = |name: &str, address: u64, limit: u64| {
+            elf.section_headers
+                .iter()
+                .find(|s| {
+                    elf.shdr_strtab.get_at(s.sh_name) == Some(name)
+                        && s.sh_addr == address
+                        && s.sh_flags & u64::from(sh::SHF_EXECINSTR) != 0
+                        && s.sh_size >= 4
+                        && s.sh_size % 4 == 0
+                        && s.sh_size <= limit
+                })
+                .map(|s| s.sh_size)
+                .ok_or_else(|| format!("ELF 的 {name} 与测试桩取指范围不一致"))
+        };
+        layout.enter_bytes = code_len(".text.enter", layout.enter, layout.enter_bytes)?;
+        layout.check_bytes = code_len(".text.check", layout.check, layout.check_bytes)?;
+        if snapshot != layout.snapshot
+            || symbol("capture_retired")? != layout.check
+            || symbol("install_permissions")? != layout.enter
+        {
+            return Err("ELF 入口、检查代码或快照与回放约束不一致".into());
+        }
+        if let Some(observe) = layout.observe {
+            layout.observe_bytes = code_len(".text.observe", observe, layout.observe_bytes)?;
+            if symbol("_stack_top")? != layout.stack() + 4096 || symbol("observe_memory")? != observe {
+                return Err("ELF 取证代码或邮箱与回放约束不一致".into());
+            }
+        }
+        if artifact.symbols.contains_key("hardware_evidence") && symbol("hardware_evidence")? != layout.evidence() {
+            return Err("ELF 取证数据与回放约束不一致".into());
+        }
+        if !case.memory_writes.is_empty()
+            && case.expected.checks().is_some()
+            && (symbol("expected_memory")? != layout.expected
+                || symbol("expected_memory_end")? != layout.expected + case.memory_writes.len() as u64 * 16)
+        {
+            return Err("ELF 后态检查表与回放约束不一致".into());
+        }
+        if layout.observe.is_some()
+            && case.expected.checks().is_none()
+            && !case.memory_writes.is_empty()
+            && (symbol("initial_memory")? != layout.expected
+                || symbol("initial_memory_end")? != layout.expected + case.memory_writes.len() as u64 * 16)
+        {
+            return Err("ELF 硬件取证地址表与回放约束不一致".into());
+        }
+        use crate::isarch::isa::riscv::replay::HarnessLayout;
+        for (name, offset) in [("reset_misa", HarnessLayout::RESET_MISA), ("initial_misa", HarnessLayout::INITIAL_MISA)]
+        {
+            if artifact.symbols.get(name).is_some_and(|address| *address != snapshot + offset) {
+                return Err(format!("ELF 的 {name} 备份地址与回放约束不一致"));
+            }
+        }
+        layout.validate(
+            case,
+            artifact.symbols.contains_key("reset_misa"),
+            artifact.symbols.contains_key("initial_misa"),
+        )?;
     }
     let snapshot_bytes = if rv32 { super::riscv::RV32_SNAPSHOT_BYTES } else { 304 };
     if rv32 && snapshot % 4 != 0 {
@@ -111,34 +168,6 @@ pub(super) fn verify(
     {
         let start = section.sh_addr;
         let end = start.checked_add(section.sh_size).ok_or("ELF 节地址溢出")?;
-        if let Some(pmp) = &case.riscv().replay.pmp {
-            let perm = if section.sh_flags & u64::from(sh::SHF_EXECINSTR) != 0 {
-                4
-            } else if section.sh_flags & u64::from(sh::SHF_WRITE) != 0 {
-                3
-            } else {
-                1
-            };
-            let step = if perm == 4 {
-                2
-            } else if rv32 {
-                4
-            } else {
-                8
-            };
-            for address in (start..end).step_by(step) {
-                if !crate::isarch::isa::riscv::sample::pmp_allows_m_harness_access(
-                    &case.riscv().pmp_entries,
-                    pmp.address_bits,
-                    pmp.grain,
-                    address,
-                    end.min(address + step as u64),
-                    perm,
-                ) {
-                    return Err(format!("锁定 PMP 阻止 ELF 测试桩访问 {address:#x}"));
-                }
-            }
-        }
         if target.is_some_and(|target| start < target.saturating_add(4) && end > target) {
             return Err(format!("跳转目标取证指令与 ELF 节重叠：{:#x}", target.unwrap()));
         }

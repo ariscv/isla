@@ -39,6 +39,7 @@ pub(crate) fn case(runner: &str, bytes: &[u8]) -> GeneratedCase {
             post_values: BTreeMap::new(),
             scalar_access: None,
             any_scalar_access: false,
+            step_writes: Vec::new(),
             pmp_entries: Vec::new(),
             vector: None,
             pte_addresses: Vec::new(),
