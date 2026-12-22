@@ -2275,10 +2275,7 @@ pub fn with_offline_replay_cache<B: BV, R>(
         let loaded = load_inner::<B>(dir, encoding, crosscheck, None, stages, true, raw);
         let dir_label = dir.display().to_string();
         for p in &loaded.paths {
-            if let Some(w) = p.path.pre.get("PC").or_else(|| p.path.pre.get("pc")).and_then(|v| match v {
-                isla_lib::ir::Val::Bits(bv) if bv.len() == 32 || bv.len() == 64 => Some(bv.len()),
-                _ => None,
-            }) {
+            let mut record_pc_width = |w: u32| -> Result<(), String> {
                 if let Some((prev_w, prev_src)) = &detected_xlen {
                     if *prev_w != w {
                         return Err(format!(
@@ -2287,6 +2284,44 @@ pub fn with_offline_replay_cache<B: BV, R>(
                     }
                 } else {
                     detected_xlen = Some((w, dir_label.clone()));
+                }
+                Ok(())
+            };
+            let mut sym_bitvec_widths: Option<std::collections::HashMap<isla_lib::smt::Sym, u32>> = None;
+            for key in ["PC", "pc"] {
+                let Some(val) = p.path.pre.get(key) else {
+                    continue;
+                };
+                match val {
+                    isla_lib::ir::Val::Bits(bv) if bv.len() == 32 || bv.len() == 64 => {
+                        record_pc_width(bv.len())?;
+                    }
+                    isla_lib::ir::Val::Symbolic(sym) => {
+                        let widths = sym_bitvec_widths.get_or_insert_with(|| {
+                            let mut map = std::collections::HashMap::new();
+                            if let Some(trace) = p.checkpoint.trace() {
+                                for event in trace.to_vec().into_iter().rev() {
+                                    if let isla_lib::smt::Event::Smt(
+                                        isla_lib::smt::smtlib::Def::DeclareConst(
+                                            s,
+                                            isla_lib::smt::smtlib::Ty::BitVec(w),
+                                        ),
+                                        ..,
+                                    ) = event
+                                    {
+                                        map.insert(*s, *w);
+                                    }
+                                }
+                            }
+                            map
+                        });
+                        if let Some(&w) = widths.get(sym) {
+                            if w == 32 || w == 64 {
+                                record_pc_width(w)?;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

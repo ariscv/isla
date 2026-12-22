@@ -145,6 +145,16 @@ enum SpikeLineParse {
     Parsed(SpikeCommitLine),
 }
 
+fn is_riscv_store_encoding(encoding: u32, width: u32) -> bool {
+    if width == 16 {
+        let quad = encoding & 0x3;
+        let funct3 = (encoding >> 13) & 0x7;
+        matches!((quad, funct3), (0 | 2, 5..=7))
+    } else {
+        matches!(encoding & 0x7f, 0x23 | 0x27)
+    }
+}
+
 fn classify_spike_commit_line(line: &str) -> SpikeLineParse {
     let trimmed = line.trim();
     let Some(after_core) = trimmed.strip_prefix("core") else {
@@ -158,7 +168,16 @@ fn classify_spike_commit_line(line: &str) -> SpikeLineParse {
         return SpikeLineParse::NotCommitLine;
     }
     let after_colon = after_colon.trim();
-    if after_colon.starts_with(">>>>") {
+    let Some(first_tok) = after_colon.split_whitespace().next() else {
+        return SpikeLineParse::NotCommitLine;
+    };
+    // 明确识别 Spike `-l` 反汇编行（`core 0: 0x80000000 (0x...) ...`）、符号横幅（`>>>>`）
+    // 与异常附加信息行（`tval`/`epc`/`exception`/`interrupt`），不将其误判为损坏提交行。
+    if first_tok.starts_with("0x")
+        || first_tok.starts_with("0X")
+        || first_tok.starts_with(">>>>")
+        || matches!(first_tok, "tval" | "epc" | "exception" | "interrupt")
+    {
         return SpikeLineParse::NotCommitLine;
     }
     match parse_spike_commit_after_colon(after_colon) {
@@ -180,6 +199,9 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
     let mut tokens = after_colon.split_whitespace();
     let priv_tok = tokens.next()?;
     let privilege: u8 = priv_tok.parse().ok()?;
+    if !matches!(privilege, 0 | 1 | 3) {
+        return None;
+    }
     let pc = parse_hex_u64(tokens.next()?)?;
     let enc_tok = tokens.next()?;
     let enc_inner = enc_tok.strip_prefix('(')?.strip_suffix(')')?;
@@ -274,6 +296,12 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
                         i += 3;
                         continue;
                     }
+                }
+                if is_riscv_store_encoding(encoding, width) {
+                    // 明确属于存储指令却缺失写值：记入 unparsed_commits 并阻断后续重放，绝不误判为 MemRead。
+                    unparsed_commits += 1;
+                    i += 2;
+                    continue;
                 }
                 commits.push(SpikeCommit::MemRead(addr));
                 i += 2;
@@ -393,13 +421,13 @@ impl SpikeRollingState {
         registers.insert("PC".into(), ConcreteInputVal::Bits { value: line.pc, width: self.xlen });
         registers.insert("pc".into(), ConcreteInputVal::Bits { value: line.pc, width: self.xlen });
         registers.insert("nextPC".into(), ConcreteInputVal::Bits { value: next_pc, width: self.xlen });
-        let priv_name = match line.privilege {
-            0 => "User",
-            1 => "Supervisor",
-            3 => "Machine",
-            _ => "Machine",
+        let priv_val = match line.privilege {
+            0 => ConcreteInputVal::EnumName("User".into()),
+            1 => ConcreteInputVal::EnumName("Supervisor".into()),
+            3 => ConcreteInputVal::EnumName("Machine".into()),
+            _ => ConcreteInputVal::Unknown,
         };
-        registers.insert("cur_privilege".into(), ConcreteInputVal::EnumName(priv_name.into()));
+        registers.insert("cur_privilege".into(), priv_val);
         for i in 0..32 {
             registers.insert(format!("x{i}"), ConcreteInputVal::Bits { value: self.xregs[i], width: self.xlen });
             registers.insert(format!("f{i}"), ConcreteInputVal::Bits { value: self.fregs[i], width: 64 });
@@ -1519,10 +1547,17 @@ impl<'a> ConcreteEvaluator<'a> {
                                 stack.push(EvalFrame::ExtractSlice { exp: def, hi, lo });
                             }
                         } else {
-                            if let Some(&decl_w) = self.sym_lengths.and_then(|m| m.get(sym)) {
-                                if hi >= decl_w {
-                                    results.push(ConcreteEvalResult::Unsupported("oob_extract"));
-                                    continue;
+                            if let Some(sym_lengths) = self.sym_lengths {
+                                match sym_lengths.get(sym).copied() {
+                                    Some(decl_w) if hi >= decl_w => {
+                                        results.push(ConcreteEvalResult::Unsupported("oob_extract"));
+                                        continue;
+                                    }
+                                    None => {
+                                        results.push(ConcreteEvalResult::Unsupported("unknown_extract_sym_width"));
+                                        continue;
+                                    }
+                                    Some(_) => {}
                                 }
                             }
                             if hi < 64 && lo <= hi {
@@ -2392,6 +2427,12 @@ fn bind_exp_from_bits(
                             if ok_chain && eff_hi < 64 {
                                 if let Exp::Var(sym) = cur {
                                     if !defs.contains_key(sym) {
+                                        let Some(&decl_w) = sym_lengths.get(sym) else {
+                                            return Err(false);
+                                        };
+                                        if eff_hi >= decl_w {
+                                            return Err(false);
+                                        }
                                         let seg_mask = mask_u64(width) << eff_lo;
                                         let seg_val = (value & mask_u64(width)) << eff_lo;
                                         let entry = partial_enc.entry(*sym).or_insert((0, 0));
@@ -2401,17 +2442,15 @@ fn bind_exp_from_bits(
                                         }
                                         entry.0 |= seg_mask;
                                         entry.1 = (entry.1 & !seg_mask) | seg_val;
-                                        if let Some(&decl_w) = sym_lengths.get(sym) {
-                                            let full_mask = mask_u64(decl_w);
-                                            if decl_w > 0 && decl_w <= 64 && (entry.0 & full_mask) == full_mask {
-                                                let bound = bits64(entry.1 & full_mask, decl_w);
-                                                if let Some(existing) = env.get(sym) {
-                                                    if concrete_eq(existing, &bound) != Some(true) {
-                                                        return Err(false);
-                                                    }
-                                                } else {
-                                                    env.insert(*sym, bound);
+                                        let full_mask = mask_u64(decl_w);
+                                        if decl_w > 0 && decl_w <= 64 && (entry.0 & full_mask) == full_mask {
+                                            let bound = bits64(entry.1 & full_mask, decl_w);
+                                            if let Some(existing) = env.get(sym) {
+                                                if concrete_eq(existing, &bound) != Some(true) {
+                                                    return Err(false);
                                                 }
+                                            } else {
+                                                env.insert(*sym, bound);
                                             }
                                         }
                                     }
@@ -3302,14 +3341,16 @@ impl<B: BV> CompiledResidentPath<B> {
             }
         }
 
-        if unknown_direct_syms
-            .iter()
-            .any(|s| env.contains_key(s) || partial_sym_known.get(s).is_some_and(|&(m, _)| m != 0))
-            || partial_unknown_masks.iter().any(|(s, &unk_mask)| {
-                unk_mask != 0
-                    && (env.contains_key(s) || partial_sym_known.get(s).is_some_and(|&(m, _)| (m & unk_mask) != 0))
-            })
-        {
+        if unknown_direct_syms.iter().any(|s| {
+            env.contains_key(s)
+                || partial_sym_known.get(s).is_some_and(|&(m, _)| m != 0)
+                || self.sym_array_val_bits.contains_key(s)
+        }) || partial_unknown_masks.iter().any(|(s, &unk_mask)| {
+            unk_mask != 0
+                && (env.contains_key(s)
+                    || partial_sym_known.get(s).is_some_and(|&(m, _)| (m & unk_mask) != 0)
+                    || self.sym_array_val_bits.contains_key(s))
+        }) {
             return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
         }
 
@@ -3525,15 +3566,16 @@ impl<B: BV> CompiledResidentPath<B> {
         }
         // 在全部前态/守卫/访存绑定收敛后再次核验：任何异常失效 CSR 直接引用的自由符号
         // 若被其他寄存器/守卫/ReadMem 完整或部分绑定，均视为不可证实约束并拒绝。
-        if unknown_direct_syms
-            .iter()
-            .any(|s| evaluator.env.contains_key(s) || partial_sym_known.get(s).is_some_and(|&(m, _)| m != 0))
-            || partial_unknown_masks.iter().any(|(s, &unk_mask)| {
-                unk_mask != 0
-                    && (evaluator.env.contains_key(s)
-                        || partial_sym_known.get(s).is_some_and(|&(m, _)| (m & unk_mask) != 0))
-            })
-        {
+        if unknown_direct_syms.iter().any(|s| {
+            evaluator.env.contains_key(s)
+                || partial_sym_known.get(s).is_some_and(|&(m, _)| m != 0)
+                || self.sym_array_val_bits.contains_key(s)
+        }) || partial_unknown_masks.iter().any(|(s, &unk_mask)| {
+            unk_mask != 0
+                && (evaluator.env.contains_key(s)
+                    || partial_sym_known.get(s).is_some_and(|&(m, _)| (m & unk_mask) != 0)
+                    || self.sym_array_val_bits.contains_key(s))
+        }) {
             return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
         }
         for (sym, expected) in derived_pre_checks.drain(..) {
@@ -4498,10 +4540,29 @@ fn stream_spike_and_evaluate<B: BV>(
             match stderr.read(&mut chunk) {
                 Ok(0) => {
                     if !pending.is_empty() && step_count < config.max_steps_per_elf {
+                        if started.elapsed() >= config.spike_timeout {
+                            kill_process_group(&mut child);
+                            drop(stderr);
+                            let _ = child.wait();
+                            return Err(format!(
+                                "Spike 执行 {} 超时（{:?}）",
+                                elf_path.display(),
+                                config.spike_timeout
+                            ));
+                        }
                         let line = String::from_utf8_lossy(&pending);
                         if !process_line(line.trim_end_matches('\r'), &mut step_count) {
                             aborted_untrusted = true;
                             kill_process_group(&mut child);
+                        } else if started.elapsed() >= config.spike_timeout {
+                            kill_process_group(&mut child);
+                            drop(stderr);
+                            let _ = child.wait();
+                            return Err(format!(
+                                "Spike 执行 {} 超时（{:?}）",
+                                elf_path.display(),
+                                config.spike_timeout
+                            ));
                         } else if step_count >= config.max_steps_per_elf {
                             stopped_by_limit = true;
                             kill_process_group(&mut child);
@@ -4512,12 +4573,32 @@ fn stream_spike_and_evaluate<B: BV>(
                 Ok(n) => {
                     pending.extend_from_slice(&chunk[..n]);
                     while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                        if started.elapsed() >= config.spike_timeout {
+                            kill_process_group(&mut child);
+                            drop(stderr);
+                            let _ = child.wait();
+                            return Err(format!(
+                                "Spike 执行 {} 超时（{:?}）",
+                                elf_path.display(),
+                                config.spike_timeout
+                            ));
+                        }
                         let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
                         let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
                         if !process_line(line.trim_end_matches('\r'), &mut step_count) {
                             aborted_untrusted = true;
                             kill_process_group(&mut child);
                             break;
+                        }
+                        if started.elapsed() >= config.spike_timeout {
+                            kill_process_group(&mut child);
+                            drop(stderr);
+                            let _ = child.wait();
+                            return Err(format!(
+                                "Spike 执行 {} 超时（{:?}）",
+                                elf_path.display(),
+                                config.spike_timeout
+                            ));
                         }
                         if step_count >= config.max_steps_per_elf {
                             stopped_by_limit = true;
@@ -4542,31 +4623,47 @@ fn stream_spike_and_evaluate<B: BV>(
 
     #[cfg(not(unix))]
     {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines() {
+        let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<String>>();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines() {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        loop {
             if step_count >= config.max_steps_per_elf {
                 stopped_by_limit = true;
                 kill_process_group(&mut child);
                 break;
             }
-            if started.elapsed() >= config.spike_timeout {
+            let remaining = config.spike_timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
                 kill_process_group(&mut child);
                 let _ = child.wait();
                 return Err(format!("Spike 执行 {} 超时（{:?}）", elf_path.display(), config.spike_timeout));
             }
-            match line {
-                Ok(l) => {
+            match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+                Ok(Ok(l)) => {
                     if !process_line(&l, &mut step_count) {
                         aborted_untrusted = true;
                         kill_process_group(&mut child);
                         break;
                     }
+                    if started.elapsed() >= config.spike_timeout {
+                        kill_process_group(&mut child);
+                        let _ = child.wait();
+                        return Err(format!("Spike 执行 {} 超时（{:?}）", elf_path.display(), config.spike_timeout));
+                    }
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     read_error = Some(format!("读取 Spike stderr 失败：{e}"));
                     kill_process_group(&mut child);
                     break;
                 }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
     }
@@ -6109,6 +6206,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
 
     #[test]
     fn r18_fixes_trap_csr_invalidation_guarded_free_sym_mstatush_and_narrow_select() {
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         // 1. P1 #1: Spike 异常入口行识别与受影响 CSR 失效。
         assert!(is_spike_exception_line("core   0: exception trap_machine_ecall, epc 0x0000000080000004"));
         assert!(!is_spike_exception_line("core   0: 3 0x0000000080000004 (0x00000073)"));
@@ -6924,5 +7022,110 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             .unwrap();
         assert_eq!(diag_malformed.unparsed_spike_commits, 1);
         assert!(obs_malformed.is_empty(), "损坏 commit 行必须记录诊断并终止后续重放");
+
+        // 18. r33 回归：
+        // (a) 正常 Spike `-l` 反汇编行与 commit 行交错：不得误判为损坏行而提前中止；
+        let log_disasm_interleaved = concat!(
+            "core   0: 0x0000000080000000 (0x00000013) nop\n",
+            "core   0: 3 0x0000000080000000 (0x00000013)\n",
+        );
+        let mut r_disasm = SpikeRollingState::new(64, BTreeMap::new());
+        let mut diag_disasm = ReplayEvalDiagnostics::default();
+        let obs_disasm = eval_nop
+            .evaluate_commitlog_stream(
+                std::io::Cursor::new(log_disasm_interleaved),
+                &mut r_disasm,
+                16,
+                &mut diag_disasm,
+            )
+            .unwrap();
+        assert_eq!(diag_disasm.unparsed_spike_commits, 0);
+        assert_eq!(obs_disasm.len(), 1, "反汇编行后的合法提交行必须被正常求值");
+
+        // (b) 缺失写值的存储提交（sw `0x0020a023 mem 0x1000`）不得被当成 MemRead，必须记录诊断并停止后续重放；
+        let log_missing_store_val = concat!(
+            "core   0: 3 0x0000000080000000 (0x0020a023) mem 0x1000\n",
+            "core   0: 3 0x0000000080000004 (0x00000013)\n",
+        );
+        let mut r_store = SpikeRollingState::new(64, BTreeMap::from([(0x1000u64, 0x55u8)]));
+        let mut diag_store = ReplayEvalDiagnostics::default();
+        let obs_store = eval_nop
+            .evaluate_commitlog_stream(std::io::Cursor::new(log_missing_store_val), &mut r_store, 16, &mut diag_store)
+            .unwrap();
+        assert_eq!(diag_store.unparsed_spike_commits, 1);
+        assert!(obs_store.is_empty(), "缺失写值的存储提交后不得继续重放后续步骤");
+
+        // (c) 非法特权级 `9` 必须判为损坏提交，不得静默映射为 Machine；
+        assert_eq!(
+            classify_spike_commit_line("core   0: 9 0x0000000080000000 (0x00000013)"),
+            SpikeLineParse::MalformedCommitLine
+        );
+
+        // (d) `PartialBits` 寄存器的派生符号依赖数组读取（Select(M, 0x200)）必须拒绝，防止经滚动内存补全未知位；
+        let mut s_arr_part = Solver::<B64>::new(&context);
+        let m_arr = s_arr_part.declare_const(Ty::Array(Box::new(Ty::BitVec(64)), Box::new(Ty::BitVec(64))), loc);
+        let d_sel = s_arr_part.define_const(Exp::Select(Box::new(Exp::Var(m_arr)), Box::new(bits64(0x200, 64))), loc);
+        let res_arr_part = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "PARTIAL_ARRAY_DERIVED".into(),
+            signature: 117,
+            checkpoint: checkpoint(&mut s_arr_part),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0000_0013, 32))),
+                    ("mstatus".into(), Val::Symbolic(d_sel)),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_arr_part = CompiledResidentPath::from_resident(&res_arr_part, None, true);
+        let mem_with_hi = BTreeMap::from([(0x1005u64, 0x02u8)]);
+        let step_arr_part = ConcreteStepInput {
+            encoding: 0x0000_0013,
+            width: 32,
+            registers: BTreeMap::from([(
+                "mstatus".into(),
+                ConcreteInputVal::PartialBits { known_mask: 0x0000_0000_ffff_ffff, value: 0, width: 64 },
+            )]),
+            relocatable_regs: BTreeSet::new(),
+            memory: &mem_with_hi,
+        };
+        assert_eq!(
+            c_arr_part.evaluate_step(&step_arr_part),
+            Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"))
+        );
+
+        // (e) `DeclareConst(b, Bool)` 经 `DefineConst(enc, Extract(31, 0, Var(b)))` 包装为 `$encoding` 必须拒绝。
+        let mut s_ext_bool = Solver::<B64>::new(&context);
+        let b_sym = s_ext_bool.declare_const(Ty::Bool, loc);
+        let enc_ext = Sym::from_u32(999_999);
+        let res_ext_bool = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "ENC_EXTRACT_BOOL".into(),
+            signature: 118,
+            checkpoint: checkpoint(&mut s_ext_bool),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Symbolic(enc_ext))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let mut c_ext_bool = CompiledResidentPath::from_resident(&res_ext_bool, None, true);
+        c_ext_bool.defs.insert(enc_ext, Exp::Extract(31, 0, Box::new(Exp::Var(b_sym))));
+        assert_eq!(c_ext_bool.evaluate_step(&step_x1_only), Ok(None));
     }
 }
