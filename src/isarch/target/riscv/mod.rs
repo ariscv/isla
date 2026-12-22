@@ -369,6 +369,7 @@ fn replay_platform<const XLEN: usize>(
     let harness = platform.get("harness").ok_or("平台缺少测试桩配置")?;
     let mode = match platform.get("runner_config").and_then(|c| c.get("entry_mode")).and_then(toml::Value::as_str) {
         Some("s") => EntryMode::S,
+        Some("mret") => EntryMode::Mret,
         Some("mprv") | None => EntryMode::Mprv,
         Some(value) => return Err(format!("未知入口模式 {value}")),
     };

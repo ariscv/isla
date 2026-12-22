@@ -927,6 +927,10 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             menvcfg: get("menvcfg")?,
             pmp,
         };
+        if mode == EntryMode::Mret {
+            // 真实 mret 进入 S/U 态时硬件会清除 MPRV，联合求解直接排除 S/U 载荷携带 MPRV=1。
+            solver.assert(or(eq(privilege.clone(), bits64(3, 2)), field(&state.status, MPRV, 0)));
+        }
         let mut accesses = Vec::new();
         let mut instructions = Vec::new();
         let fixed = |sample: &Sample,

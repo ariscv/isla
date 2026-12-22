@@ -201,6 +201,9 @@ fn prepare_memory(
     let pmp = sys.replay.pmp.as_ref();
     let source = payload_privilege(case, mode);
     replay::validate_state(&sys.replay, sys.satp, sys.status, &sys.pmp_entries)?;
+    if mode == EntryMode::Mret && sys.privilege != Privilege::Machine && sys.status & MPRV != 0 {
+        return Err(CaseGenerationError::UnobservableState("入口改变 mstatus.MPRV/MPP 有效数据特权级".into()));
+    }
     replay::entry_status(sys, source)?;
     let pc = replay::validate_payload(case, source)?;
     if let ExpectedOutcome::Retired { post_privilege, next_pc, .. } = case.expected {
