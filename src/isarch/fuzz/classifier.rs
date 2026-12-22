@@ -2139,7 +2139,7 @@ fn 竞争认证只跳过前态已证伪的断言() {
         .with_extra_assertions(vec![Exp::Eq(Box::new(Exp::Var(high)), Box::new(isla_lib::smt::smtlib::bits64(1, 1)))]);
     let paths = [path];
     let shared = SharedState::empty(isla_lib::ir::Symtab::new());
-    let target = crate::isarch::target::RV64::default();
+    let target = crate::isarch::input_plan_tests::TestTarget::default();
     let clauses = live_clauses(&paths, &shared, &target);
     let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
     let mut input = super::tests::example_sample();
@@ -2165,7 +2165,7 @@ fn 竞争认证只跳过前态已证伪的断言() {
 fn 竞争认证缺失输入后重建并继续复用() {
     let (paths, facts) = super::tests::two_bit_input_path();
     let shared = SharedState::empty(isla_lib::ir::Symtab::new());
-    let target = crate::isarch::target::RV64::default();
+    let target = crate::isarch::input_plan_tests::TestTarget::default();
     let clauses = live_clauses(&paths, &shared, &target);
     let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
     let ctx = Context::new(Config::for_model());
@@ -2198,7 +2198,6 @@ fn 竞争认证缺失输入后重建并继续复用() {
 #[cfg(test)]
 #[test]
 fn classify_input_prunes_incompatible_sibling_paths_without_opening_solver() {
-    use crate::isarch::target::RV64;
     use isla_lib::{
         bitvector::b64::B64,
         executor::samples::SamplePath,
@@ -2217,7 +2216,7 @@ fn classify_input_prunes_incompatible_sibling_paths_without_opening_solver() {
     shared.type_info.enums.insert(enum_ty, vec![mode_a, mode_b]);
     shared.type_info.enum_members.insert(mode_a, (0, 2, enum_ty));
     shared.type_info.enum_members.insert(mode_b, (1, 2, enum_ty));
-    let target = RV64::default();
+    let target = crate::isarch::input_plan_tests::TestTarget::default();
 
     let ctx = Context::new(Config::for_model());
     let mut s_match = Solver::<B64>::new(&ctx);
