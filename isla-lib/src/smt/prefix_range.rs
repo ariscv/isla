@@ -202,15 +202,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let mut small = Vec::new();
                 for &term in terms {
                     if stopping() {
-                        return None;
+                        return Err(SmtError::ProgramStopped);
                     }
                     if unsafe { !self.bounded_ast_nodes(vec![term], 65).1 } {
                         small.push(term);
                     }
                 }
-                Some(self.query_from_assertions(&small))
+                self.query_from_assertions(&small)
             });
-            let Some(query) = query else { return Some(Error(SmtError::ProgramStopped)) };
             ("prefix_divisibility_refutation", query, vec![exception.z3_ast])
         } else if has_bound && has_exclusion {
             (
@@ -220,6 +219,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             )
         } else {
             return None;
+        };
+        let query = match query {
+            Ok(query) => query,
+            Err(error) => return Some(Error(error)),
         };
         query.set_timeout_ms(300);
         let _scope = crate::executor::stats::region_progress::QueryScope::enter(name);

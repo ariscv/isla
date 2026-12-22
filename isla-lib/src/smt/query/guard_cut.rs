@@ -398,7 +398,9 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
         abstract_predicates(ctx, fragment, &nodes, &mut bindings)?;
         let Some(relaxed) = probe_rewrite(formula.substitute_bindings(&bindings))? else { return Ok(false) };
         // 只有提取假设核需要 Z3 的原生接口。核内各守卫的反证仍由所选后端执行。
-        let probe = solver.query_from_assertions(&[relaxed.z3_ast]);
+        let Some(probe) = probe_rewrite(solver.query_from_assertions_in(ctx, &[relaxed.z3_ast]))? else {
+            return Ok(false);
+        };
         let mut cost = 0usize;
         // 撤回只改变假设核。局部反证只用原式前提，图中同一守卫的结论仍成立。
         // 形状编号依赖本轮的公共输入划分，不能带到下一个核。
@@ -653,7 +655,9 @@ unsafe fn paired_guards<'ctx, B: BV>(
     let Some(relaxed) = probe_rewrite(owned(nodes.last().unwrap().term).substitute_bindings(&bindings))? else {
         return Ok(false);
     };
-    let probe = solver.query_from_assertions(&[relaxed.z3_ast]);
+    let Some(probe) = probe_rewrite(solver.query_from_assertions_in(ctx, &[relaxed.z3_ast]))? else {
+        return Ok(false);
+    };
     match probe.check_probe(SmtOperation::CheckSat, info, &[])? {
         Z3_L_FALSE => return Ok(true),
         Z3_L_TRUE => (),
@@ -949,7 +953,7 @@ fn guard_cut_compares_hidden_predicates_with_visible_ones() {
             })
             .unwrap()
             .unwrap();
-            let original = solver.query_from_assertions(&[root.z3_ast]);
+            let original = solver.query_from_assertions(&[root.z3_ast]).unwrap();
             assert_eq!(Z3_solver_check(ctx.z3_ctx, original.z3_solver), expected);
             let q = QuerySolver::lowered(&ctx, 0, SMT_CONFIG.get().unwrap().backend, None);
             Z3_solver_assert(ctx.z3_ctx, q.z3_solver, mixed.z3_ast);

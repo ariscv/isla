@@ -41,7 +41,7 @@ impl<'ctx, B: BV> ArmErrorReplay<'ctx, B> {
             return false;
         };
         roots.push(goal.z3_ast);
-        let query = verifier.query_from_assertions(&roots);
+        let Ok(query) = verifier.query_from_assertions(&roots) else { return false };
         let _scope = crate::executor::stats::region_progress::QueryScope::enter("arm_error_dependency_slice");
         matches!(verifier.check_feasibility_query(&query, &target, info), Unsat)
     }

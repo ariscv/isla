@@ -1514,7 +1514,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             pending.push(reach);
         }
         let assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
-        let query = self.independent_query(&assumptions);
+        let Ok(query) = self.independent_query(&assumptions) else { return false };
         // 见证只适用于放宽后的公式，不能进入原执行求解器的模型缓存。
         matches!(timeout_Z3_solver_check(self.ctx.z3_ctx, query.z3_solver, &[], info), Ok(Z3_L_TRUE))
     }

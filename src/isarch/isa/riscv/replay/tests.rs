@@ -66,16 +66,18 @@ fn solve(
                 .map(|(i, b)| (word(0x80100010 + i as u64), bits64(b as u64, 8), Exp::Bool(true), true))
         })
         .collect::<Vec<_>>();
-    let plan = state.constrain(
-        &cfg,
-        &mut solver,
-        &accesses,
-        Exp::Bool(proxy),
-        &[(word(PC), 4, 0)],
-        bits64(privilege, 2),
-        Exp::Bool(true),
-        word(PC + 4),
-    );
+    let plan = state
+        .constrain(
+            &cfg,
+            &mut solver,
+            &accesses,
+            Exp::Bool(proxy),
+            &[(word(PC), 4, 0)],
+            bits64(privilege, 2),
+            Exp::Bool(true),
+            word(PC + 4),
+        )
+        .unwrap();
     if !solver.check_sat_for_witness(None).unwrap() {
         return false;
     }
@@ -276,16 +278,18 @@ fn 额外槽必须关闭且退出取指使用提交后的页表() {
         let a = word(0x80100010);
         let accesses =
             [(a.clone(), bits64(0xdb, 8), Exp::Bool(true), true), (a, bits64(0, 8), Exp::Bool(commit), false)];
-        state.constrain(
-            &cfg,
-            &mut solver,
-            &accesses,
-            Exp::Bool(false),
-            &[(word(PC), 4, 0)],
-            bits64(0, 2),
-            Exp::Bool(true),
-            word(PC + 4),
-        );
+        state
+            .constrain(
+                &cfg,
+                &mut solver,
+                &accesses,
+                Exp::Bool(false),
+                &[(word(PC), 4, 0)],
+                bits64(0, 2),
+                Exp::Bool(true),
+                word(PC + 4),
+            )
+            .unwrap();
         assert_eq!(solver.check_sat_for_witness(None).unwrap(), expected);
     }
 }
@@ -318,16 +322,18 @@ fn 实际访问仅允许安装到对应权限的内存槽() {
         (u64::MAX, true, false, true),
     ] {
         let mut solver = Solver::<B64>::new(&ctx);
-        state.constrain(
-            &cfg,
-            &mut solver,
-            &[(word(address), bits64(0, 8), Exp::Bool(active), read)],
-            Exp::Bool(false),
-            &[(word(PC), 4, 0)],
-            bits64(3, 2),
-            Exp::Bool(true),
-            word(PC + 4),
-        );
+        state
+            .constrain(
+                &cfg,
+                &mut solver,
+                &[(word(address), bits64(0, 8), Exp::Bool(active), read)],
+                Exp::Bool(false),
+                &[(word(PC), 4, 0)],
+                bits64(3, 2),
+                Exp::Bool(true),
+                word(PC + 4),
+            )
+            .unwrap();
         assert_eq!(solver.check_sat_for_witness(None).unwrap(), expected);
     }
 }
@@ -495,16 +501,18 @@ fn 未来单字节写不能豁免目录页避让() {
             (word(ROOT), bits64(1, 8), Exp::Bool(true), false),
             (word(0x80200080), bits64(0, 8), Exp::Bool(true), true),
         ];
-        let plan = state.constrain(
-            &cfg,
-            &mut solver,
-            &accesses,
-            Exp::Bool(false),
-            &[(word(PC), 4, 0)],
-            bits64(0, 2),
-            Exp::Bool(true),
-            word(PC + 4),
-        );
+        let plan = state
+            .constrain(
+                &cfg,
+                &mut solver,
+                &accesses,
+                Exp::Bool(false),
+                &[(word(PC), 4, 0)],
+                bits64(0, 2),
+                Exp::Bool(true),
+                word(PC + 4),
+            )
+            .unwrap();
         solver.assert_eq(plan.slots[0].2.clone(), word((page >> 2) | 1));
         assert_eq!(solver.check_sat_for_witness(None).unwrap(), expected, "{page:#x}");
     }
@@ -537,16 +545,18 @@ fn 锁定检查页禁止执行时联合求解无解() {
             pmp: vec![(bits64(perm, 8), word(addr))],
         };
         let mut solver = Solver::<B64>::new(&ctx);
-        state.constrain(
-            &cfg,
-            &mut solver,
-            &[],
-            Exp::Bool(false),
-            &[(word(PC), 4, 0)],
-            bits64(3, 2),
-            Exp::Bool(true),
-            word(PC + 4),
-        );
+        state
+            .constrain(
+                &cfg,
+                &mut solver,
+                &[],
+                Exp::Bool(false),
+                &[(word(PC), 4, 0)],
+                bits64(3, 2),
+                Exp::Bool(true),
+                word(PC + 4),
+            )
+            .unwrap();
         assert_eq!(solver.check_sat_for_witness(None).unwrap(), expected);
     }
 }
@@ -670,4 +680,58 @@ fn 纯mret模式拒绝空白pmp零根页表和mprv置位并允许合法分页() 
     // 合法 U/S Sv39 分页 + 非零 PMP + MPRV=0：均必须 SAT。
     assert_eq!(check(0, 0xa00000000, SATP, (0x1d, 0x19)), true);
     assert_eq!(check(1, 0xa00000800, SATP, (0x1d, 0x19)), true);
+}
+
+#[test]
+fn 回放按同一守卫绑定页表字节与取指权限() {
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::for_model());
+    let cfg = config();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let guard = Exp::Var(solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, SourceLoc::unknown()));
+    let permit = Exp::Var(solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, SourceLoc::unknown()));
+    let state = State {
+        hardware_only: Exp::Bool(false),
+        misa_reads: [Exp::Bool(false), Exp::Bool(false)],
+        privilege: bits64(0, 2),
+        status: word(0),
+        satp: word(SATP),
+        menvcfg: word(0),
+        pmp: vec![
+            (ite(permit.clone(), bits64(0x1d, 8), bits64(0x19, 8)), word(PMP[0].1)),
+            (bits64(0x19, 8), word(PMP[1].1)),
+        ],
+    };
+    // 根页表首字节缺少 X。只有未提交这次读时，才可另选可执行页表项。
+    let accesses = [(word(ROOT), bits64(0xd3, 8), guard.clone(), true)];
+    state
+        .constrain(
+            &cfg,
+            &mut solver,
+            &accesses,
+            Exp::Bool(false),
+            &[(word(PC), 4, 0)],
+            bits64(0, 2),
+            Exp::Bool(true),
+            word(PC + 4),
+        )
+        .unwrap();
+    for (read, execute, sat) in [(false, true, true), (true, true, false), (false, false, false), (true, false, false)]
+    {
+        let inputs = and(eq(guard.clone(), Exp::Bool(read)), eq(permit.clone(), Exp::Bool(execute)));
+        assert_eq!(solver.check_sat_with(&inputs, SourceLoc::unknown()).is_sat().unwrap(), sat, "{read} {execute}");
+    }
+}
+
+#[test]
+fn 回放构建到期返回未决() {
+    let (shared, path) = user_path();
+    let ctx = Context::new(Config::for_model());
+    let mut solver = Solver::new(&ctx);
+    let isa = Riscv64Isa::with_replay(config());
+    let result = isla_lib::smt::with_interruptible_query(std::time::Duration::ZERO, || {
+        isa.bind_replay(&[&path], ReplayContext::default(), EntryMode::Mret, &shared, &mut solver).map(Some)
+    })
+    .unwrap();
+    assert!(result.is_none(), "超时不能返回可用的回放计划");
 }

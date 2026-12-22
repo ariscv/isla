@@ -127,20 +127,20 @@ impl HarnessLayout {
         }
     }
 
-    pub(super) fn constrain<B: BV>(
+    pub(super) fn constrain(
         &self,
-        solver: &mut Solver<B>,
+        assertions: &mut Vec<Expr>,
         ranges: &[Range],
         state: &State,
         end_of_table: Expr,
         max_words: usize,
-    ) {
+    ) -> Result<(), ExecError> {
         let limit = if matches!(self.mailbox, Some(Mailbox::Tsi { .. })) { self.evidence() } else { self.snapshot };
-        solver.assert(not(lt(word(limit), end_of_table.clone())));
+        assertions.push(not(lt(word(limit), end_of_table.clone())));
         let misa_reads = &state.misa_reads;
         for (offset, guard) in [Self::RESET_MISA, Self::INITIAL_MISA].into_iter().zip(misa_reads) {
             if *guard != Exp::Bool(false) {
-                solver.assert(or(
+                assertions.push(or(
                     not(guard.clone()),
                     allows(ranges, &word(self.snapshot + offset), 8, 1, Exp::Bool(true), false),
                 ));
@@ -156,16 +156,16 @@ impl HarnessLayout {
             let grain = 1u64 << (self.grain + 2);
             // 权限只在 PMP 边界处变化。不能把多次对齐访问合并成一次跨条目访问。
             if width <= grain && len / grain > 2 * ranges.len() as u64 {
-                solver.assert(permitted(&word(start)));
+                assertions.push(permitted(&word(start)));
                 for edge in ranges.iter().flat_map(|r| [&r.start, &r.end]) {
                     let inside = and(lt(word(start), edge.clone()), lt(edge.clone(), word(end)));
-                    solver.assert(or(not(inside), permitted(edge)));
+                    assertions.push(or(not(inside), permitted(edge)));
                 }
             } else {
                 let step = grain.max(width);
                 let mut a = start;
                 while a < end {
-                    solver.assert(permitted(&word(a)));
+                    assertions.push(permitted(&word(a)));
                     a = (a & !(step - 1)) + step;
                 }
             }
@@ -177,6 +177,7 @@ impl HarnessLayout {
             if state.hardware_only != Exp::Bool(false) {
                 let no_float = field(&state.status, 0x6000, 0);
                 for count in 0..=max_words {
+                    check_interruptible_query()?;
                     let count_matches = eq(end_of_table.clone(), word(self.expected + 16 * count as u64));
                     for (float, enabled) in [(false, no_float.clone()), (true, not(no_float.clone()))] {
                         let guard = and(state.hardware_only.clone(), and(count_matches.clone(), enabled));
@@ -185,6 +186,7 @@ impl HarnessLayout {
                 }
             }
         }
+        Ok(())
     }
 
     pub(crate) fn validate(&self, case: &GeneratedCase, reset_misa: bool, initial_misa: bool) -> Result<(), String> {

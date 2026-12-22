@@ -109,7 +109,7 @@ impl<B: BV> Solver<'_, B> {
             })
             .collect();
         let roots: Vec<_> = roots.iter().map(|ast| ast.z3_ast).collect();
-        let query = self.query_from_assertions(&roots);
+        let query = self.query_from_assertions(&roots).ok()?;
         let text = unsafe { CStr::from_ptr(Z3_solver_to_string(ctx, query.z3_solver)).to_string_lossy() };
         let declarations = text.split_once("(assert ").map_or(text.as_ref(), |(decls, _)| decls);
         Some(serde_json::json!({"atoms":atoms,"declarations":declarations,"inputs":inputs,"dag_nodes":nodes.max(1)}))

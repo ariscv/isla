@@ -630,7 +630,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 用原查询的完整逻辑前提装配同一 Context 中的求解器。
     pub(super) fn diagnostic_fresh_query(&self, assertions: &[Z3_ast], timeout_ms: u32) -> serde_json::Value {
         let setup = std::time::Instant::now();
-        let query = self.query_from_assertions(assertions);
+        let query = match self.query_from_assertions(assertions) {
+            Ok(query) => query,
+            Err(error) => return serde_json::json!({"result":"unknown","reason_unknown":error.to_string()}),
+        };
         query.set_timeout_ms(timeout_ms);
         let fresh = query.z3_solver;
         unsafe {

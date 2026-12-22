@@ -34,7 +34,8 @@ pub(super) fn lazy_prestate<'ctx, B: BV>(
         cache.with(
             (&resident.clause_id, resident.signature),
             || {
-                let mut solver = Solver::from_randomized_witness_checkpoint(ctx, resident.checkpoint.clone(), seed);
+                let mut solver =
+                    Solver::try_from_randomized_witness_checkpoint(ctx, resident.checkpoint.clone(), seed)?;
                 samples::bind_payload(path, target, &mut solver);
                 let replay = target.bind_replay(&[path], Default::default(), shared, &mut solver)?;
                 let idle = samples::idle_preference(path, target, shared, &solver);

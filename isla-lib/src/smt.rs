@@ -369,7 +369,7 @@ pub(crate) use timeout_report::set_smt_timeout_trace_path;
 pub(crate) use timeout_report::silent_smt_timeout_enabled;
 pub use timeout_report::{SmtTimeoutAction, SmtTimeoutDumpConfig, SMT_TIMEOUT_PANIC_PREFIX};
 mod z3_timeout;
-pub use z3_timeout::{with_interruptible_query, with_interruptible_timeout};
+pub use z3_timeout::{check_interruptible_query, with_interruptible_query, with_interruptible_timeout};
 mod z3_version;
 use dump::{timeout_dump_from_checkpoint, SmtDumpRequest, Z3SymbolNamer};
 use smtlib::*;
@@ -2621,6 +2621,8 @@ impl PerformanceInfo {
 thread_local! {
     pub(crate) static REPLAY_SOLVERS: Cell<usize> = const { Cell::new(0) };
     pub(crate) static REPLAY_SMT_EVENTS: Cell<usize> = const { Cell::new(0) };
+    static ASSERTION_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
+    static TEST_AFTER_NATIVE_ASSERT: Cell<Option<fn()>> = const { Cell::new(None) };
     static ARM_ENTRY_ASSERT_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
     static ARM_ENTRY_CONST_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
     static ARM_ENTRY_EXP_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
@@ -2730,7 +2732,7 @@ pub struct Solver<'ctx, B> {
     loop_exit_witness: Option<loop_exit::LoopExitWitness<'ctx>>,
     savepoints: Vec<SolverSavepoint<'ctx, B>>,
     declaration_undo: DeclarationUndoLog<'ctx>,
-    // 批量错误叶认证独占的翻译器。每条断言在当时的符号绑定下冻结。
+    // 错误叶认证和批量提交共用翻译缓冲。每条断言在当时的符号绑定下冻结。
     replay_assertions: Option<Vec<Ast<'ctx>>>,
     arm_entry_z3: arm_replay::ArmEntryZ3Sync<'ctx>,
     /// 臂入口重放的符号范围为 0..arm_entry_end。该范围之外的绑定保留片内的消费次序。
@@ -4111,6 +4113,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn assertion_ast(&self, exp: &Exp<Sym>, buffered: bool) -> Ast<'ctx> {
+        #[cfg(test)]
+        ASSERTION_TRANSLATIONS.set(ASSERTION_TRANSLATIONS.get() + 1);
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::ReplayAssert,
         );
@@ -4119,7 +4123,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // 只有直接交给原生求解器的断言只消费真值。缓冲断言还要供事务、
         // 结构查询和重放读取；有界上下文也保留原来的化简及失败行为。
         let arm_entry = self.replay_mode == ReplayMode::ArmEntry;
-        let native = self.replay_assertions.is_none() && !arm_entry && self.ctx.has_unbounded_rewriting();
+        let native = !arm_entry && self.ctx.has_unbounded_rewriting();
         let mut ast = match dedup::literal(exp).filter(|_| native) {
             Some((sym, positive)) => {
                 let value = self.constant_binding(sym).unwrap().current_ast();
@@ -4155,8 +4159,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn assert_native(&mut self, ast: Ast<'ctx>) {
-        self.install_native_assertions(&[ast.z3_ast], self.native_assertion_asts());
+        let lowered =
+            unsafe { rewrite::narrow::lower_with_prefix(self.ctx, &[ast.z3_ast], self.native_assertion_asts()) };
+        self.install_native(ast, lowered.as_ref().map(|terms| &terms[0]));
+    }
+
+    fn install_native(&mut self, ast: Ast<'ctx>, lowered: Option<&Ast<'ctx>>) {
+        let assertion = lowered.unwrap_or(&ast).z3_ast;
+        unsafe { Z3_solver_assert(self.ctx.z3_ctx, self.z3_solver, assertion) };
         self.native_assertions.push(ast);
+        #[cfg(test)]
+        if let Some(run) = TEST_AFTER_NATIVE_ASSERT.take() {
+            run();
+        }
     }
 
     // 主求解器即使停止改写也必须装入全部原式，不能留下只安装了一部分的检查点。
@@ -4179,6 +4194,38 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         EnumId { id }
     }
 
+    fn record_assertion(&mut self, exp: &Exp<Sym>, entry: Option<&arm_replay::EntryExpression>) {
+        if self.def_attrs.is_guard_abbreviation() {
+            let (symbol, guard) = abbreviation_parts(exp);
+            // 只沿原守卫选 RAM 和汇合值，原生绑定仍为独立常量。
+            let mut metadata = self.decls[&symbol].join.clone();
+            if let Some(entry) = entry {
+                let frozen = entry.self_references.then(|| self.frozen_choice_operand(symbol));
+                metadata.defer_guard_relation(self.ctx, entry.exp.guard(), frozen);
+            } else {
+                metadata.set_guard_relation(self.choice_guard(guard));
+            }
+            self.bind_join_metadata(symbol, metadata);
+        } else if self.def_attrs.is_value_abbreviation() {
+            let (symbol, old) = abbreviation_parts(exp);
+            let Exp::Var(old) = old else { unreachable!("值缩写必须保留原定义符号") };
+            self.bind_join_metadata(symbol, self.decls[old].join.clone());
+        }
+        self.knowledge.constrain();
+        self.asserts_since_check += 1;
+        self.clear_stashed_model();
+        if cfg!(feature = "smtperf") {
+            let vars = exp.variables();
+            for v1 in vars.iter() {
+                for v2 in vars.iter() {
+                    if v1 != v2 {
+                        self.performance_info.add_var_edge(v1, v2)
+                    }
+                }
+            }
+        }
+    }
+
     /// 重放时调用方须保证 def 借自 replay 的封存事件。
     unsafe fn add_internal(
         &mut self,
@@ -4199,35 +4246,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         unsafe { replay.expression(exp, value_abbreviation, &self.floating_point_seen) };
                     (Some(entry), inputs)
                 });
-                if self.def_attrs.is_guard_abbreviation() {
-                    let (symbol, guard) = abbreviation_parts(exp);
-                    // 只沿原守卫选 RAM 和汇合值，原生绑定仍为独立常量。
-                    let mut metadata = self.decls[&symbol].join.clone();
-                    if let Some(entry) = &entry {
-                        let frozen = entry.self_references.then(|| self.frozen_choice_operand(symbol));
-                        metadata.defer_guard_relation(self.ctx, entry.exp.guard(), frozen);
-                    } else {
-                        metadata.set_guard_relation(self.choice_guard(guard));
-                    }
-                    self.bind_join_metadata(symbol, metadata);
-                } else if value_abbreviation {
-                    let (symbol, old) = abbreviation_parts(exp);
-                    let Exp::Var(old) = old else { unreachable!("值缩写必须保留原定义符号") };
-                    self.bind_join_metadata(symbol, self.decls[old].join.clone());
-                }
-                self.knowledge.constrain();
-                self.asserts_since_check += 1;
-                self.clear_stashed_model();
-                if cfg!(feature = "smtperf") {
-                    let vars = exp.variables();
-                    for v1 in vars.iter() {
-                        for v2 in vars.iter() {
-                            if v1 != v2 {
-                                self.performance_info.add_var_edge(v1, v2)
-                            }
-                        }
-                    }
-                }
+                self.record_assertion(exp, entry.as_ref());
                 // 活动保存点只缓冲断言，查询通过 assumptions 看到它们；
                 // Z3 push/pop 只承载臂条件，回滚不会留下臂内约束。
                 if let Some(entry) = entry {
@@ -4596,6 +4615,42 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.add(Def::Assert(exp))
     }
 
+    /// 翻译和改写不发布事件。中断时丢弃未提交的后缀，已提交的每条断言与执行迹同步。
+    pub fn assert_batch(&mut self, assertions: Vec<Exp<Sym>>) -> Result<(), ExecError> {
+        // 事务由最外层提交，错误叶翻译器由调用方消费。两者已有各自的缓冲。
+        if !self.savepoints.is_empty() || self.replay_assertions.is_some() {
+            for exp in assertions {
+                check_interruptible_query()?;
+                self.assert(exp);
+            }
+            return check_interruptible_query();
+        }
+
+        let mut batch = Vec::with_capacity(assertions.len());
+        let mut roots = Vec::with_capacity(assertions.len());
+        for exp in &assertions {
+            check_interruptible_query()?;
+            let ast = self.assertion_ast(exp, false);
+            roots.push(ast.z3_ast);
+            batch.push(ast);
+        }
+        check_interruptible_query()?;
+        if roots.is_empty() {
+            return Ok(());
+        }
+        if !self.sync_arm_entry_z3() {
+            return Err(ExecError::ProgramStopped);
+        }
+        let lowered = unsafe { rewrite::narrow::lower_native_batch(self.ctx, &roots, self.native_assertion_asts()) };
+        for (index, (exp, ast)) in assertions.into_iter().zip(batch).enumerate() {
+            check_interruptible_query()?;
+            self.install_native(ast, lowered.as_ref().map(|terms| &terms[index]));
+            self.record_assertion(&exp, None);
+            self.push_trace_event(Event::Smt(Def::Assert(exp), self.def_attrs, SourceLoc::unknown()), None);
+        }
+        check_interruptible_query()
+    }
+
     pub(crate) fn assert_sail_condition(&mut self, exp: Exp<Sym>) {
         let mut attrs = self.def_attrs;
         if self.region_queries_deferred() {
@@ -4696,6 +4751,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         );
         let _ = &cost_scope;
         self.add_event_internal(EventInput::Recorded(&event));
+        self.push_trace_event(event, guard);
+    }
+
+    fn push_trace_event(&mut self, event: Event<B>, guard: Option<Exp<Sym>>) {
         if let Some(prefix) = &mut self.finite_prefix {
             let trace = finite_domain::TraceEvents::new(&self.trace);
             prefix.push(self.trace.checkpoints, self.trace.head.len(), &event, &trace, &[], None);
@@ -4847,8 +4906,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let trace_events = trace.as_ref().as_ref().map(finite_domain::TraceEvents::new);
         for (segment, trace) in checkpoints.into_iter().rev().enumerate() {
             for (offset, event) in trace.head_events().enumerate() {
-                if interruptible && crate::executor::program_control::stopping() {
-                    return Err(SmtError::ProgramStopped);
+                if interruptible {
+                    z3_timeout::check_build_budget()?;
                 }
                 self.add_event_internal(EventInput::Recorded(event));
                 if let Some(prefix) = &mut self.finite_prefix {
@@ -4877,6 +4936,20 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 从检查点恢复并启用随机相位求解器，使同一条 SAT 路径在不同种子下可抽样出不同的具体模型。
     pub fn from_randomized_witness_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>, seed: u64) -> Self {
         Self::new_for_randomized_witness(ctx, seed).restore_checkpoint(point, ReplayMode::History, false).unwrap()
+    }
+
+    /// 可中断的随机见证恢复。中断时丢弃未完成的求解器。
+    pub fn try_from_randomized_witness_checkpoint(
+        ctx: &'ctx Context,
+        point: Checkpoint<B>,
+        seed: u64,
+    ) -> Result<Self, ExecError> {
+        z3_timeout::check_build_budget().map_err(ExecError::Smt)?;
+        let solver = Self::new_for_randomized_witness(ctx, seed)
+            .restore_checkpoint(point, ReplayMode::History, true)
+            .map_err(ExecError::Smt)?;
+        z3_timeout::check_build_budget().map_err(ExecError::Smt)?;
+        Ok(solver)
     }
 
     /// 场景观测核对定义形状，按执行时的消费次序构造未求解的断言集。
@@ -5408,14 +5481,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let lowered = flat || sat_query.is_some();
         let query = if let Some(query) = flat_query.or(sat_query) {
             query
-        } else if fresh_prefix_solver {
-            if crate::executor::stats::region_progress::needs_footprint() {
-                self.profile_query_footprint(&assumptions, pending.len());
-            }
-            // 大型前缀认证的原生搜索状态随本次查询释放，Sat 模型照常缓存。
-            self.independent_query(&assumptions)
         } else {
-            match self.query_solver(&assumptions, pending.len(), snapshot_requested) {
+            let built = if fresh_prefix_solver {
+                if crate::executor::stats::region_progress::needs_footprint() {
+                    self.profile_query_footprint(&assumptions, pending.len());
+                }
+                // 大型前缀认证的原生搜索状态随本次查询释放，Sat 模型照常缓存。
+                self.independent_query(&assumptions)
+            } else {
+                self.query_solver(&assumptions, pending.len(), snapshot_requested)
+            };
+            match built {
                 Ok(query) => query,
                 Err(error) => return Error(error),
             }
@@ -5750,16 +5826,20 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let query = if let Some(query) = flat_query.or(sat_query) {
             query
         } else {
-            if partitioned_errors && !self.incremental_checks && SMT_CONFIG.get().unwrap().tactic == Tactic::Default {
+            let built = if partitioned_errors
+                && !self.incremental_checks
+                && SMT_CONFIG.get().unwrap().tactic == Tactic::Default
+            {
                 if crate::executor::stats::region_progress::needs_footprint() {
                     self.profile_query_footprint(&assumptions, pending.len());
                 }
                 self.independent_query(&assumptions)
             } else {
-                match self.query_solver(&assumptions, pending.len(), false) {
-                    Ok(query) => query,
-                    Err(error) => return Error(error),
-                }
+                self.query_solver(&assumptions, pending.len(), false)
+            };
+            match built {
+                Ok(query) => query,
+                Err(error) => return Error(error),
             }
         };
         let shadow = if lowered { None } else { self.shadow_probe(&assumptions) };
@@ -5989,12 +6069,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 输出当前求解器的声明与断言，供外部工具重放。
     pub fn write_smtlib(&self, mut output: impl Write) -> std::io::Result<()> {
-        if !self.sync_arm_entry_z3() || crate::executor::program_control::stopping() {
+        if z3_timeout::rewrite_stopped() || !self.sync_arm_entry_z3() {
             return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
         }
         let assertions: Vec<_> = self.native_assertion_asts().collect();
-        let snapshot = self.query_from_assertions(&assertions);
-        if crate::executor::program_control::stopping() {
+        let snapshot = self.query_from_assertions_in(self.ctx, &assertions).ok_or(std::io::ErrorKind::Interrupted)?;
+        if z3_timeout::rewrite_stopped() {
             return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
         }
         unsafe {
