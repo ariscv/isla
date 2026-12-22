@@ -1,5 +1,6 @@
 //! isarch 缓存适配：来源、文件发布、Target 数据和常驻路径。
 mod dag_export;
+pub mod tiers;
 pub use dag_export::export_cache;
 #[cfg(test)]
 use isla_lib::smt::{Context, Solver};
@@ -9,6 +10,8 @@ mod memory_write_tests;
 #[cfg(test)]
 #[path = "path_cache/publish_tests.rs"]
 mod publish_tests;
+#[cfg(test)]
+mod tier_force_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,19 +757,19 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    struct TempDiscoveryDir(PathBuf);
+    pub(super) struct TempDiscoveryDir(PathBuf);
     impl TempDiscoveryDir {
-        fn new(label: &str) -> Self {
+        pub(super) fn new(label: &str) -> Self {
             let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
             let root =
                 std::env::temp_dir().join(format!("isla-path-cache-discover-{label}-{}-{nanos}", std::process::id()));
             fs::create_dir_all(&root).unwrap();
             Self(root)
         }
-        fn to_path_buf(&self) -> PathBuf {
+        pub(super) fn to_path_buf(&self) -> PathBuf {
             self.0.clone()
         }
-        fn join(&self, path: impl AsRef<Path>) -> PathBuf {
+        pub(super) fn join(&self, path: impl AsRef<Path>) -> PathBuf {
             self.0.join(path)
         }
     }
@@ -1565,26 +1568,34 @@ mod tests {
             .unwrap());
     }
 
+    pub(super) fn region(
+        name: &str,
+        base: u64,
+        size: u64,
+        kind: &str,
+        writable: bool,
+        forbidden: bool,
+    ) -> ManifestMemoryRegion {
+        ManifestMemoryRegion {
+            source: "pma".into(),
+            name: name.into(),
+            base,
+            size,
+            symbolic_size_bounds: None,
+            kind: kind.into(),
+            readable: !forbidden,
+            writable,
+            executable: !forbidden,
+            cacheable: !forbidden,
+            forbidden,
+        }
+    }
+
     #[test]
     fn manifest_memory_layout_validation_accepts_matching_and_rejects_mismatch() {
-        let region =
-            |name: &str, base: u64, size: u64, kind: &str, writable: bool, forbidden: bool| ManifestMemoryRegion {
-                source: "pma".into(),
-                name: name.into(),
-                base,
-                size,
-                symbolic_size_bounds: None,
-                kind: kind.into(),
-                readable: !forbidden,
-                writable,
-                executable: !forbidden,
-                cacheable: !forbidden,
-                forbidden,
-            };
-
         // 1. 双方均无布局（最小无 PMA 配置）通过。
-        assert_eq!(validate_manifest_memory_layout("zADDI", None, None), Ok(()));
-        assert_eq!(validate_multi_cache_memory_layouts("zADDI", None, "zLD", None), Ok(()));
+        assert_eq!(validate_manifest_memory_layout("zADDI", None, None, true), Ok(()));
+        assert_eq!(validate_multi_cache_memory_layouts("zADDI", None, true, "zLD", None, true), Ok(()));
 
         // 2. 相同区域集合（声明顺序不同经归一化后完全相等）合并加载通过。
         let layout_a = ManifestMemoryLayout::normalized(vec![
@@ -1599,8 +1610,11 @@ mod tests {
             region("code", 0x4000_0000, 0x0010_0000, "read_only", false, false),
         ])
         .unwrap();
-        assert_eq!(validate_multi_cache_memory_layouts("zADDI", Some(&layout_a), "zLD", Some(&layout_b)), Ok(()));
-        assert_eq!(validate_manifest_memory_layout("zADDI", Some(&layout_a), Some(&layout_b)), Ok(()));
+        assert_eq!(
+            validate_multi_cache_memory_layouts("zADDI", Some(&layout_a), true, "zLD", Some(&layout_b), true),
+            Ok(())
+        );
+        assert_eq!(validate_manifest_memory_layout("zADDI", Some(&layout_a), Some(&layout_b), true), Ok(()));
 
         // 3. 区域范围不同：多缓存与单缓存校验均报错且指明具体子句与区域。
         let layout_diff_size = ManifestMemoryLayout::normalized(vec![
@@ -1610,7 +1624,8 @@ mod tests {
         ])
         .unwrap();
         let err =
-            validate_multi_cache_memory_layouts("zADDI", Some(&layout_a), "zLD", Some(&layout_diff_size)).unwrap_err();
+            validate_multi_cache_memory_layouts("zADDI", Some(&layout_a), true, "zLD", Some(&layout_diff_size), true)
+                .unwrap_err();
         assert!(err.contains("zADDI") && err.contains("zLD") && err.contains("pma:ram@0x80000000"), "{err}");
 
         // 4. forbidden 属性不同（一份禁探、一份未禁探）：直接报错。
@@ -1620,11 +1635,12 @@ mod tests {
             region("mmio", 0x1000_0000, 0x0010_0000, "pma", true, false),
         ])
         .unwrap();
-        let err = validate_manifest_memory_layout("zSD", Some(&layout_diff_forbidden), Some(&layout_a)).unwrap_err();
+        let err =
+            validate_manifest_memory_layout("zSD", Some(&layout_diff_forbidden), Some(&layout_a), true).unwrap_err();
         assert!(err.contains("zSD") && err.contains("pma:mmio@0x10000000") && err.contains("重新生成"), "{err}");
 
         // 5. 当前配置声明了 forbidden/code 区域，但旧缓存缺失 memory_layout：直接报错。
-        let err = validate_manifest_memory_layout("zLD", None, Some(&layout_a)).unwrap_err();
+        let err = validate_manifest_memory_layout("zLD", None, Some(&layout_a), true).unwrap_err();
         assert!(err.contains("zLD") && err.contains("缺少 memory_layout") && err.contains("重新生成"), "{err}");
 
         // 6. cacheable 与 symbolic_size_bounds 不同时，describe_diff 必须精确打印差异字段。
@@ -1637,7 +1653,8 @@ mod tests {
             region("mmio", 0x1000_0000, 0x0010_0000, "excluded", false, true),
         ])
         .unwrap();
-        let err = validate_multi_cache_memory_layouts("zLD", Some(&layout_a), "zSD", Some(&layout_sym)).unwrap_err();
+        let err = validate_multi_cache_memory_layouts("zLD", Some(&layout_a), true, "zSD", Some(&layout_sym), true)
+            .unwrap_err();
         assert!(err.contains("symbolic_size_bounds") && err.contains("r/w/x/c="), "{err}");
     }
 }
@@ -1714,6 +1731,9 @@ pub enum Encoding {
 pub struct Options {
     pub read: Option<PathBuf>,
     pub extra_reads: Vec<PathBuf>,
+    pub force_cache: Vec<PathBuf>,
+    pub cache_tiers: Option<PathBuf>,
+    pub cache_tier_filter: Option<tiers::CacheTier>,
     pub write: Option<PathBuf>,
     pub format: Vec<Encoding>,
     pub encoding: Option<Encoding>,
@@ -1739,6 +1759,7 @@ impl Options {
             "读回缓存并跳过探索（支持递归发现子目录缓存；fuzz 模式下可多次指定）",
             "<dir>",
         );
+        opts.optmulti("", "force-cache", "指定允许按旧语义加载的缓存目录（可重复）", "<path>");
         opts.optopt("", "path-cache-format", "写出格式 json、bin、both，默认 both", "<format>");
         opts.optopt("", "path-cache-encoding", "读入格式 json、bin，默认 json", "<encoding>");
         opts.optflag("", "path-cache-crosscheck", "同时解码 JSON 和 bin，逐字段核对");
@@ -1779,6 +1800,9 @@ impl Options {
             dag_only: matches.opt_present("path-cache-only"),
             read,
             extra_reads,
+            force_cache: matches.opt_strs("force-cache").into_iter().map(PathBuf::from).collect(),
+            cache_tiers: None,
+            cache_tier_filter: None,
             write,
             format,
             encoding: Some(encoding),
@@ -2016,12 +2040,20 @@ pub fn build_manifest_memory_layout<B: BV>(
     ManifestMemoryLayout::normalized(regions)
 }
 
+/// 红灯阶段沿用所有缓存都需要严格校验的假设，待接入样例和检查点的访存事件。
+pub fn paths_have_memory_events<B: BV>(paths: &[ResidentPath<B>]) -> bool {
+    let _ = paths;
+    true
+}
+
 /// 校验单个缓存的 `memory_layout` 与当前配置是否一致。
 pub fn validate_manifest_memory_layout(
     clause: &str,
     cached: Option<&ManifestMemoryLayout>,
     current: Option<&ManifestMemoryLayout>,
+    has_memory_events: bool,
 ) -> Result<(), String> {
+    let _ = has_memory_events;
     match (cached, current) {
         (None, None) => Ok(()),
         (Some(c), Some(cur)) if c == cur => Ok(()),
@@ -2044,9 +2076,12 @@ pub fn validate_manifest_memory_layout(
 pub fn validate_multi_cache_memory_layouts(
     first_clause: &str,
     first: Option<&ManifestMemoryLayout>,
+    first_has_memory_events: bool,
     other_clause: &str,
     other: Option<&ManifestMemoryLayout>,
+    other_has_memory_events: bool,
 ) -> Result<(), String> {
+    let _ = (first_has_memory_events, other_has_memory_events);
     if let Some(detail) = ManifestMemoryLayout::describe_diff(first_clause, first, other_clause, other) {
         return Err(format!(
             "多子句缓存 {first_clause} 与 {other_clause} 的 PMA/内存布局不一致，请重新生成对应 DAG 缓存：{detail}"
@@ -2161,6 +2196,9 @@ impl<B: BV> ResidentCache<B> {
 }
 
 pub struct Loaded<B: BV> {
+    pub forced_legacy: bool,
+    /// 原始缓存的访存依赖。多子句加载会先移走第一份缓存的路径。
+    pub(super) has_memory_events: bool,
     pub clauses: BTreeMap<String, ClausePositionCoverage<B>>,
     /// 当前策略下保留的路径清单；manifest 继续保留缓存原始来源记录。
     pub path_signatures: Vec<u64>,
@@ -2474,12 +2512,28 @@ pub fn load<B: BV>(
 /// 按缓存清单自身的 `clause` 字段加载已认证缓存（用于多子句合并 fuzz）。
 pub fn load_with_manifest_clause<B: BV>(
     dir: &Path,
-    encoding: Encoding,
-    crosscheck: bool,
+    options: &Options,
     shared: &SharedState<B>,
+    current_layout: Option<&ManifestMemoryLayout>,
     stages: &Stages,
 ) -> Loaded<B> {
-    load_inner(dir, encoding, crosscheck, Some((shared, None)), stages, false, read_manifest(dir))
+    let loaded = load_inner(
+        dir,
+        options.encoding.unwrap(),
+        options.crosscheck,
+        Some((shared, None)),
+        stages,
+        false,
+        read_manifest(dir),
+    );
+    validate_manifest_memory_layout(
+        &loaded.manifest.clause,
+        loaded.manifest.memory_layout.as_ref(),
+        current_layout,
+        loaded.has_memory_events,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    loaded
 }
 
 /// 候选缓存只能送入真正重新求解的 judge；导样本和 fuzz 继续使用 load。
@@ -2764,7 +2818,16 @@ fn load_inner<B: BV>(
         restored_paths,
         facts,
     );
-    Loaded { path_signatures: manifest.path_signatures.clone(), paths, facts, clauses, manifest, timing }
+    Loaded {
+        forced_legacy: false,
+        has_memory_events: paths_have_memory_events(&paths),
+        path_signatures: manifest.path_signatures.clone(),
+        paths,
+        facts,
+        clauses,
+        manifest,
+        timing,
+    }
 }
 
 pub fn restore_target<B: BV>(manifest: &Manifest<B>, target: &mut dyn Target<B>) {

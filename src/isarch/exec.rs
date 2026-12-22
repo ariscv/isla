@@ -1475,7 +1475,6 @@ pub fn solve_state_main<'ir, B: BV>(
         target.validate_cached_idle_masks(shared_state, lets).expect("多目录缓存的空闲偏好配置无效");
         let session = samples.fuzz.as_ref().unwrap();
         let mut cache = super::path_cache::Run::new(&samples.path_cache, "multi", session.output());
-        let encoding = samples.path_cache.encoding.unwrap();
         let mut seen_clauses = std::collections::BTreeSet::new();
         let mut caches = Vec::new();
         let mut first_loaded: Option<super::path_cache::Loaded<B>> = None;
@@ -1486,9 +1485,9 @@ pub fn solve_state_main<'ir, B: BV>(
         for dir in &resolved_cache_dirs {
             let mut loaded = super::path_cache::load_with_manifest_clause(
                 dir,
-                encoding,
-                samples.path_cache.crosscheck,
+                &samples.path_cache,
                 shared_state,
+                current_memory_layout.as_ref(),
                 &cache.stages,
             );
             assert!(
@@ -1496,18 +1495,14 @@ pub fn solve_state_main<'ir, B: BV>(
                 "多子句缓存重复加载子句 {}",
                 loaded.manifest.clause
             );
-            super::path_cache::validate_manifest_memory_layout(
-                &loaded.manifest.clause,
-                loaded.manifest.memory_layout.as_ref(),
-                current_memory_layout.as_ref(),
-            )
-            .unwrap_or_else(|e| panic!("{e}"));
             if let Some(first) = &first_loaded {
                 super::path_cache::validate_multi_cache_memory_layouts(
                     &first.manifest.clause,
                     first.manifest.memory_layout.as_ref(),
+                    first.has_memory_events,
                     &loaded.manifest.clause,
                     loaded.manifest.memory_layout.as_ref(),
+                    loaded.has_memory_events,
                 )
                 .unwrap_or_else(|e| panic!("{e}"));
                 if !loaded.manifest.path_signatures.is_empty() {
@@ -1931,6 +1926,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             &loaded.manifest.clause,
             loaded.manifest.memory_layout.as_ref(),
             current_memory_layout.as_ref(),
+            loaded.has_memory_events,
         )
         .unwrap_or_else(|e| panic!("{e}"));
         super::path_cache::restore_target(&loaded.manifest, target);
