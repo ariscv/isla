@@ -1492,7 +1492,7 @@ pub enum JudgeReject {
     PostStateMismatch,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum UnknownReason {
     Relocation,
     IncompleteCoverage,

@@ -23,7 +23,7 @@ use isla_lib::{
     error::{ExecError, SmtError},
     executor::{
         program_control,
-        samples::{fast::FastFacts, mutation::ExhaustionReason, CertifyFatal, CertifyOutcome, Sample},
+        samples::{fast::FastFacts, mutation::ExhaustionReason, CertifyFatal, CertifyOutcome, Sample, UnknownReason},
     },
     ir::SharedState,
     log,
@@ -1653,6 +1653,8 @@ struct Preparation {
     duplicates: usize,
     exhausted: usize,
     deferred_smt: usize,
+    // 仅统计竞争认证返回的原因。变异阶段的 Attempt::Deferred 只计入总数。
+    deferred_smt_reasons: BTreeMap<UnknownReason, usize>,
     shadow_unknown: usize,
     shadow_uninstallable: usize,
     chain_certify_rejected: usize,
@@ -2080,6 +2082,7 @@ pub(super) fn finish_empty<B: BV>(
             "auto_balance":options.fuzz_core_budget.map(|budget| AutoBalancer::new_auto(budget, min_cpu_percent, options.fuzz_producers, options.fuzz_init_workers, None).summary_json()),
             "generate_seconds":0.0,"fast_seconds":0.0,"hardware_seconds":0.0,"certify_seconds":0.0,
             "solver_attempts":0,"duplicate_candidates":0,"exhausted_requests":0,"certified":0,"corpus_added":0,
+            "deferred_smt":0,"deferred_smt_reasons":{},
             "completed_samples":0,"stalled":0,"consecutive_invalid":0,"attempts":0,"rounds":0,"mutants":0,
             "dag_coverage":dag_coverage,
             "outcome_execution":output::OutcomeExecutionStats::default().summary_json(),
@@ -4519,8 +4522,9 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             let (row, typed_sample) = match proof {
                                 CertifyOutcome::Accepted(proof) => proof,
                                 CertifyOutcome::Rejected(_) => continue,
-                                CertifyOutcome::Unknown(_) => {
+                                CertifyOutcome::Unknown(reason) => {
                                     preparation.deferred_smt += 1;
+                                    *preparation.deferred_smt_reasons.entry(reason).or_default() += 1;
                                     continue;
                                 }
                             };
@@ -4728,6 +4732,9 @@ pub(super) fn run_with_chain_classes<B: BV>(
                     preparation.duplicates += local.duplicates;
                     preparation.exhausted += local.exhausted;
                     preparation.deferred_smt += local.deferred_smt;
+                    for (reason, count) in local.deferred_smt_reasons {
+                        *preparation.deferred_smt_reasons.entry(reason).or_default() += count;
+                    }
                     preparation.shadow_unknown += local.shadow_unknown;
                     preparation.shadow_uninstallable += local.shadow_uninstallable;
                     preparation.chain_certify_rejected += local.chain_certify_rejected;
@@ -4821,7 +4828,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
         "fast_seconds":preparation.fast_seconds,"hardware_seconds":hardware_seconds,
         "certify_seconds":preparation.certify.total.as_secs_f64(),"solver_attempts":preparation.mutate.count,
         "duplicate_candidates":preparation.duplicates,"exhausted_requests":preparation.exhausted,
-        "deferred_smt":preparation.deferred_smt,"shadow_unknown":preparation.shadow_unknown,
+        "deferred_smt":preparation.deferred_smt,"deferred_smt_reasons":preparation.deferred_smt_reasons,
+        "shadow_unknown":preparation.shadow_unknown,
         "shadow_uninstallable":preparation.shadow_uninstallable,"chain_certify_rejected":preparation.chain_certify_rejected,
         "chained_sequence":preparation.chain_metrics,
         "certified":writer.certified,"corpus_added":state.admitted,"hardware_only_corpus_added":state.hw_only_admitted,
