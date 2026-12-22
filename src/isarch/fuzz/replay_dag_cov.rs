@@ -2744,14 +2744,15 @@ pub fn is_spike_exception_line(line: &str) -> bool {
     })
 }
 
-/// 统一加载 ELF 的初始 RAM 镜像、HTIF 邮箱地址集合，以及 `tohost` 初始是否非零（非零时 Spike 在首步前即可触发代理系统调用改写任意 RAM）。
-pub fn load_elf_image_for_replay(elf_path: &Path) -> Result<(BTreeMap<u64, u8>, BTreeSet<u64>, bool), String> {
+/// 统一加载 ELF 的初始 RAM 镜像、HTIF 邮箱地址集合、`tohost` 初值非零标志及入口地址 `e_entry`。
+fn load_elf_image_with_entry(elf_path: &Path) -> Result<(BTreeMap<u64, u8>, BTreeSet<u64>, bool, u64), String> {
     const MAX_ELF_LOAD_BYTES: usize = 64 * 1024 * 1024;
     let bytes = fs::read(elf_path).map_err(|e| format!("读取 ELF {} 失败：{e}", elf_path.display()))?;
     let elf = Elf::parse(&bytes).map_err(|e| format!("解析 ELF {} 失败：{e}", elf_path.display()))?;
     // 与 Spike `fesvr/elfloader.cc` 一致：ET_DYN 镜像按默认 DRAM_BASE (0x8000_0000) 偏置装载。
     const SPIKE_DRAM_BASE: u64 = 0x8000_0000;
     let load_bias = if elf.header.e_type == goblin::elf::header::ET_DYN { SPIKE_DRAM_BASE } else { 0 };
+    let entry_pc = elf.entry.wrapping_add(load_bias);
     let mut mem = BTreeMap::new();
     let mut total_loaded = 0usize;
     for phdr in &elf.program_headers {
@@ -2826,7 +2827,12 @@ pub fn load_elf_image_for_replay(elf_path: &Path) -> Result<(BTreeMap<u64, u8>, 
             mem.remove(&a);
         }
     }
-    Ok((mem, htif_addrs, initial_tohost_nonzero))
+    Ok((mem, htif_addrs, initial_tohost_nonzero, entry_pc))
+}
+
+/// 统一加载 ELF 的初始 RAM 镜像、HTIF 邮箱地址集合，以及 `tohost` 初始是否非零（非零时 Spike 在首步前即可触发代理系统调用改写任意 RAM）。
+pub fn load_elf_image_for_replay(elf_path: &Path) -> Result<(BTreeMap<u64, u8>, BTreeSet<u64>, bool), String> {
+    load_elf_image_with_entry(elf_path).map(|(mem, htif, nz, _)| (mem, htif, nz))
 }
 
 /// 从 ELF 的 `PT_LOAD` 段加载初始内存镜像（校验 `p_filesz <= p_memsz`、地址不溢出、容量上限及初始非零 `tohost`）。
@@ -3317,9 +3323,21 @@ pub struct SpikeRollingState {
     pub sstc_enabled: bool,
     pub ssdbltrp_enabled: bool,
     pub zbs_enabled: bool,
-    pub zk_enabled: bool,
-    /// 跨指令 `LR`/`SC` 保留状态（Spike `mmu.h`：复位为 `false`，`LR` 置 `true`，`SC` 与陷阱清 `false`）。
-    pub lr_reservation_active: bool,
+    pub zbkb_enabled: bool,
+    pub zbc_enabled: bool,
+    pub zbkx_enabled: bool,
+    pub zknd_enabled: bool,
+    pub zkne_enabled: bool,
+    pub zknh_enabled: bool,
+    pub zksed_enabled: bool,
+    pub zksh_enabled: bool,
+    /// `ZaNrs` 保留集掩码（对齐 Spike `mmu.cc:15-31`：默认 `!0`，若启用多个 `ZaNrs` 取最小粒度）。
+    pub reservation_set_mask: u64,
+    /// 跨指令 `LR`/`SC` 保留地址（已按 `reservation_set_mask` 对齐；`LR` 设置，`SC` 与陷阱清除）。
+    pub lr_reservation_addr: Option<u64>,
+    /// 目标 ELF 入口 PC 与是否已离开 Spike 启动 ROM 进入 ELF（用于排除 0x1000..0x1010 启动 ROM 指令）。
+    pub elf_entry_pc: Option<u64>,
+    pub entered_elf: bool,
     /// 当前 Spike `--isa` 是否启用了 `Zvtbase`（启用时向量配置指令会合法清零并记录 `mtype(0xc23)`，且支持 `sstatus.MS`）。
     pub zvtbase_enabled: bool,
     /// Zvt 矩阵子扩展与 TE（对齐 Spike `vector_unit.cc:55-64`、`isa_parser.cc:525-531`）。
@@ -3431,8 +3449,18 @@ impl SpikeRollingState {
             sstc_enabled: true,
             ssdbltrp_enabled: true,
             zbs_enabled: true,
-            zk_enabled: true,
-            lr_reservation_active: false,
+            zbkb_enabled: true,
+            zbc_enabled: true,
+            zbkx_enabled: true,
+            zknd_enabled: true,
+            zkne_enabled: true,
+            zknh_enabled: true,
+            zksed_enabled: true,
+            zksh_enabled: true,
+            reservation_set_mask: !0u64,
+            lr_reservation_addr: None,
+            elf_entry_pc: None,
+            entered_elf: true,
             zvtbase_enabled: false,
             zvt8e_enabled: false,
             zvt16e_enabled: false,
@@ -3536,12 +3564,39 @@ impl SpikeRollingState {
         state.sstc_enabled = multis.contains("sstc");
         state.ssdbltrp_enabled = multis.contains("ssdbltrp");
         state.zbs_enabled = singles.contains(&'b') || multis.contains("zbs");
-        state.zk_enabled = multis.iter().any(|m| {
-            matches!(
-                m.as_str(),
-                "zbc" | "zbkb" | "zbkc" | "zbkx" | "zk" | "zkn" | "zknd" | "zkne" | "zknh" | "zks" | "zksed" | "zksh"
-            )
-        });
+        state.zbkb_enabled =
+            multis.contains("zbkb") || multis.contains("zk") || multis.contains("zkn") || multis.contains("zks");
+        state.zbc_enabled = multis.contains("zbc")
+            || multis.contains("zbkc")
+            || multis.contains("zk")
+            || multis.contains("zkn")
+            || multis.contains("zks");
+        state.zbkx_enabled =
+            multis.contains("zbkx") || multis.contains("zk") || multis.contains("zkn") || multis.contains("zks");
+        state.zknd_enabled = multis.contains("zknd") || multis.contains("zk") || multis.contains("zkn");
+        state.zkne_enabled = multis.contains("zkne") || multis.contains("zk") || multis.contains("zkn");
+        state.zknh_enabled = multis.contains("zknh") || multis.contains("zk") || multis.contains("zkn");
+        state.zksed_enabled = multis.contains("zksed") || multis.contains("zks");
+        state.zksh_enabled = multis.contains("zksh") || multis.contains("zks");
+        state.reservation_set_mask = {
+            let mut res_size = 1u64;
+            for (ext, sz) in [
+                ("za4rs", 4u64),
+                ("za8rs", 8),
+                ("za16rs", 16),
+                ("za32rs", 32),
+                ("za64rs", 64),
+                ("za128rs", 128),
+                ("za256rs", 256),
+                ("za512rs", 512),
+            ] {
+                if multis.contains(ext) {
+                    res_size = sz;
+                    break;
+                }
+            }
+            !(res_size - 1)
+        };
         state.zvtbase_enabled = multis.contains("zvtbase");
         state.zvt8e_enabled = multis.contains("zvt8e");
         state.zvt16e_enabled = multis.contains("zvt16e");
@@ -3691,6 +3746,11 @@ impl SpikeRollingState {
     fn effective_zbb_enabled(&self) -> bool {
         let b_orig = (self.isa_misa_known_val & (1 << 1)) != 0;
         self.zbb_enabled && !(b_orig && self.csrs.get("misa").is_some_and(|&m| (m & (1 << 1)) == 0))
+    }
+
+    fn effective_zbs_enabled(&self) -> bool {
+        let b_orig = (self.isa_misa_known_val & (1 << 1)) != 0;
+        self.zbs_enabled && !(b_orig && self.csrs.get("misa").is_some_and(|&m| (m & (1 << 1)) == 0))
     }
 
     fn effective_zcd_enabled(&self) -> bool {
@@ -6120,9 +6180,23 @@ impl SpikeRollingState {
                 {
                     return false;
                 }
-                // Spike `insns/sret.h:24-46`: HS/M 态返回 VU 时会附带清除 vsstatus.SDT，
-                // 仅在真正执行特权恢复的视图 CSR（VS 态为 vsstatus，非 VS 态为 mstatus/sstatus）校验 SPP=0 && SPIE=1；
-                // 非虚拟化 SRET 必须清除 mstatus.MPRV(bit 17)。
+                // Spike `insns/sret.h:13-46`: HS/M 态返回 VU 时会附带清除 vsstatus.SDT，
+                // 仅在真正执行特权恢复的视图 CSR（VS 态为 vsstatus，非 VS 态为 mstatus/sstatus）校验 SPP=0 && SPIE=1 && SIE=旧SPIE；
+                // 非虚拟化 SRET 必须清除 mstatus.MPRV(bit 17) 及 hstatus.SPV(bit 7)。
+                let old_spie = if eff_virtualized == Some(true) {
+                    self.csrs.get("vsstatus").map(|&v| (v >> 5) & 1).or_else(|| {
+                        self.partial_csrs
+                            .get("vsstatus")
+                            .and_then(|&(pm, pv)| ((pm & (1 << 5)) != 0).then_some((pv >> 5) & 1))
+                    })
+                } else {
+                    self.csrs.get("mstatus").or_else(|| self.csrs.get("sstatus")).map(|&v| (v >> 5) & 1).or_else(|| {
+                        self.partial_csrs
+                            .get("mstatus")
+                            .or_else(|| self.partial_csrs.get("sstatus"))
+                            .and_then(|&(pm, pv)| ((pm & (1 << 5)) != 0).then_some((pv >> 5) & 1))
+                    })
+                };
                 if line.commits.iter().any(|c| match c {
                     SpikeCommit::Csr(n, v) => {
                         let is_primary = if eff_virtualized == Some(true) {
@@ -6131,7 +6205,9 @@ impl SpikeRollingState {
                             matches!(n.as_str(), "mstatus" | "sstatus")
                         };
                         let mprv_bad = eff_virtualized == Some(false) && n == "mstatus" && ((*v >> 17) & 1) != 0;
-                        (is_primary && (((*v >> 8) & 1) != 0 || ((*v >> 5) & 1) == 0)) || mprv_bad
+                        let spv_bad = eff_virtualized == Some(false) && n == "hstatus" && ((*v >> 7) & 1) != 0;
+                        let sie_bad = is_primary && old_spie.is_some_and(|spie| ((*v >> 1) & 1) != spie);
+                        (is_primary && (((*v >> 8) & 1) != 0 || ((*v >> 5) & 1) == 0)) || sie_bad || mprv_bad || spv_bad
                     }
                     _ => false,
                 }) {
@@ -6340,30 +6416,32 @@ impl SpikeRollingState {
             {
                 return false;
             }
-            // Spike `csr_init.cc:430-443`: Sstc stimecmp/vstimecmp 扩展及 menvcfg/henvcfg.STCE(bit 63) + mcounteren/hcounteren.TM(bit 1) 校验。
+            // Spike `csr_init.cc:430-443` & `csrs.cc:1978-1999`: Sstc stimecmp/vstimecmp 扩展及 STCE + TM 权限校验。
             if matches!(target_csr, 0x14d | 0x15d | 0x24d | 0x25d) {
                 if !self.sstc_enabled || (self.xlen == 64 && matches!(target_csr, 0x15d | 0x25d)) {
                     return false;
                 }
-                if matches!(target_csr, 0x14d | 0x15d) {
-                    if line.privilege < 3
-                        && (self.csr_bits_known_zero_or_reset("menvcfg", 1u64 << 63)
-                            || self.csr_bits_known_zero_or_reset("mcounteren", 1u64 << 1))
-                    {
-                        return false;
-                    }
-                    if eff_virtualized == Some(true)
-                        && (self.csr_bits_known_zero_or_reset("henvcfg", 1u64 << 63)
-                            || self.csr_bits_known_zero_or_reset("hcounteren", 1u64 << 1))
-                    {
-                        return false;
-                    }
+                if line.privilege < 3
+                    && (self.csr_bits_known_zero_or_reset("menvcfg", 1u64 << 63)
+                        || self.csr_bits_known_zero_or_reset("mcounteren", 1u64 << 1))
+                {
+                    return false;
+                }
+                if matches!(target_csr, 0x14d | 0x15d)
+                    && eff_virtualized == Some(true)
+                    && (self.csr_bits_known_zero_or_reset("henvcfg", 1u64 << 63)
+                        || self.csr_bits_known_zero_or_reset("hcounteren", 1u64 << 1))
+                {
+                    return false;
                 }
             }
-            // Spike `csr_init.cc:71-81, 111, 224-227`: 标准 CSR 扩展存在性校验。
+            // Spike `csr_init.cc:71-81, 105, 111, 224-227`: 标准 CSR 扩展存在性校验。
             if matches!(target_csr, 0x321 | 0x322 | 0x721 | 0x722)
                 && (!self.smcntrpmf_enabled || (self.xlen == 64 && matches!(target_csr, 0x721 | 0x722)))
             {
+                return false;
+            }
+            if matches!(target_csr, 0x723..=0x73f) && (!self.sscofpmf_enabled || self.xlen == 64) {
                 return false;
             }
             if target_csr == 0xda0 && !self.sscofpmf_enabled {
@@ -9123,13 +9201,14 @@ impl SpikeRollingState {
                                 }
                             }
                         } else if funct5 == 0x03 {
-                            // SC: 无活跃 LR 保留时不得成功写入；成功写入时必须与 rs2 源值一致。
+                            // SC: 保留地址须与上次 LR（按 ZaNrs 掩码对齐）一致才允许成功写入；成功写入时必须与 rs2 源值一致。
+                            let res_match = self.lr_reservation_addr == Some(exp_addr & self.reservation_set_mask);
                             let has_write = line
                                 .commits
                                 .iter()
                                 .any(|c| matches!(c, SpikeCommit::MemWrite(..) | SpikeCommit::MemWriteWide(..)));
                             if has_write {
-                                if !self.lr_reservation_active {
+                                if !res_match {
                                     return false;
                                 }
                                 let exp_val = (if rs2_idx == 0 { 0 } else { self.xregs[rs2_idx] }) & vmask;
@@ -9141,7 +9220,7 @@ impl SpikeRollingState {
                                 }) {
                                     return false;
                                 }
-                            } else if !self.lr_reservation_active
+                            } else if !res_match
                                 && rd != 0
                                 && line
                                     .commits
@@ -9472,36 +9551,44 @@ impl SpikeRollingState {
                     }
                 }
             } else if self.isa_configured && matches!(opcode, 0x13 | 0x17 | 0x1b | 0x33 | 0x37 | 0x3b) {
-                // 基础整数 ALU 合法子编码校验 + 确定性写回核验（拒绝保留子编码如 0x40001093 / 0x400010b3）。
+                // 基础与扩展整数 ALU 合法子编码校验 + 确定性写回核验（按单扩展粒度区分 Zba/Zbb/Zbs/Zbkb/Zbc/Zbkx/Zk*/Zicond/P）。
                 let funct7 = (line.encoding >> 25) & 0x7f;
                 let shamt_hi = if self.xlen == 64 { (line.encoding >> 26) & 0x3f } else { funct7 };
                 let imm12 = (line.encoding >> 20) & 0xfff;
+                let rs2_u32 = (line.encoding >> 20) & 0x1f;
                 let zba_on = self.effective_zba_enabled();
                 let zbb_on = self.effective_zbb_enabled();
+                let zbs_on = self.effective_zbs_enabled();
                 let srai_hi = if self.xlen == 64 { 0x10 } else { 0x20 };
+                let rev8_imm = if self.xlen == 64 { 0x6b8 } else { 0x698 };
                 let enc_valid = match opcode {
                     0x37 | 0x17 => true,
                     0x13 => match funct3 {
                         0 | 2 | 3 | 4 | 6 | 7 => true,
                         1 => {
                             shamt_hi == 0
-                                || (self.zbs_enabled
-                                    && matches!(
-                                        shamt_hi,
-                                        x if (self.xlen == 64 && matches!(x, 0x0a | 0x12 | 0x1a))
-                                            || (self.xlen == 32 && matches!(x, 0x14 | 0x24 | 0x34))
-                                    ))
+                                || (zbs_on
+                                    && ((self.xlen == 64 && matches!(shamt_hi, 0x0a | 0x12 | 0x1a))
+                                        || (self.xlen == 32 && matches!(shamt_hi, 0x14 | 0x24 | 0x34))))
                                 || (zbb_on && matches!(imm12, 0x600 | 0x601 | 0x602 | 0x604 | 0x605))
-                                || self.zk_enabled
+                                || (self.zbkb_enabled && self.xlen == 32 && imm12 == 0x08f)
+                                || (self.zknh_enabled
+                                    && (matches!(imm12, 0x100..=0x103)
+                                        || (self.xlen == 64 && matches!(imm12, 0x104..=0x107))))
+                                || (self.zksh_enabled && matches!(imm12, 0x108 | 0x109))
+                                || (self.zknd_enabled && self.xlen == 64 && imm12 == 0x300)
+                                || ((self.zknd_enabled || self.zkne_enabled)
+                                    && self.xlen == 64
+                                    && matches!(imm12, 0x310..=0x31a))
                         }
                         5 => {
                             shamt_hi == 0
                                 || shamt_hi == srai_hi
-                                || (self.zbs_enabled && shamt_hi == if self.xlen == 64 { 0x12 } else { 0x24 })
-                                || (zbb_on
-                                    && (shamt_hi == if self.xlen == 64 { 0x18 } else { 0x30 }
-                                        || matches!(imm12, 0x287 | 0x698 | 0x6b8)))
-                                || self.zk_enabled
+                                || (zbs_on && shamt_hi == if self.xlen == 64 { 0x12 } else { 0x24 })
+                                || ((zbb_on || self.zbkb_enabled)
+                                    && (shamt_hi == if self.xlen == 64 { 0x18 } else { 0x30 } || imm12 == rev8_imm))
+                                || (zbb_on && imm12 == 0x287)
+                                || (self.zbkb_enabled && (imm12 == 0x687 || (self.xlen == 32 && imm12 == 0x08f)))
                         }
                         _ => false,
                     },
@@ -9512,27 +9599,47 @@ impl SpikeRollingState {
                                 || (zba_on && ((line.encoding >> 26) & 0x3f) == 0x02)
                                 || (zbb_on && matches!(imm12, 0x600 | 0x601 | 0x602))
                         }
-                        5 => funct7 == 0 || funct7 == 0x20 || (zbb_on && funct7 == 0x30),
+                        5 => funct7 == 0 || funct7 == 0x20 || ((zbb_on || self.zbkb_enabled) && funct7 == 0x30),
                         _ => false,
                     },
                     0x33 => match funct7 {
                         0x00 => true,
-                        0x20 => matches!(funct3, 0 | 5) || ((zbb_on || self.zk_enabled) && matches!(funct3, 4 | 6 | 7)),
+                        0x20 => {
+                            matches!(funct3, 0 | 5) || ((zbb_on || self.zbkb_enabled) && matches!(funct3, 4 | 6 | 7))
+                        }
                         0x07 => self.zicond_enabled && matches!(funct3, 5 | 7),
                         0x10 => zba_on && matches!(funct3, 2 | 4 | 6),
-                        0x04 => (zbb_on && funct3 == 4) || self.zk_enabled,
-                        0x05 => (zbb_on && matches!(funct3, 4 | 5 | 6 | 7)) || self.zk_enabled,
-                        0x30 => (zbb_on || self.zk_enabled) && matches!(funct3, 1 | 5),
-                        0x14 | 0x24 | 0x34 => self.zbs_enabled || self.zk_enabled,
-                        _ => self.zk_enabled || self.p_ext_enabled,
+                        0x04 => match funct3 {
+                            4 => (zbb_on && self.xlen == 32 && rs2_u32 == 0) || self.zbkb_enabled || self.p_ext_enabled,
+                            7 => self.zbkb_enabled,
+                            _ => false,
+                        },
+                        0x05 => {
+                            (self.zbc_enabled && matches!(funct3, 1 | 2 | 3)) || (zbb_on && matches!(funct3, 4..=7))
+                        }
+                        0x30 => (zbb_on || self.zbkb_enabled) && matches!(funct3, 1 | 5),
+                        0x14 => (zbs_on && funct3 == 1) || (self.zbkx_enabled && matches!(funct3, 2 | 4)),
+                        0x24 => zbs_on && matches!(funct3, 1 | 5),
+                        0x34 => zbs_on && funct3 == 1,
+                        _ => {
+                            self.zknd_enabled
+                                || self.zkne_enabled
+                                || self.zknh_enabled
+                                || self.zksed_enabled
+                                || self.p_ext_enabled
+                        }
                     },
                     0x3b if self.xlen == 64 => match funct7 {
                         0x00 => matches!(funct3, 0 | 1 | 5),
                         0x20 => matches!(funct3, 0 | 5),
-                        0x04 => (zba_on && funct3 == 0) || ((zbb_on || self.zk_enabled) && funct3 == 4),
+                        0x04 => {
+                            (zba_on && funct3 == 0)
+                                || (zbb_on && funct3 == 4 && rs2_u32 == 0)
+                                || ((self.zbkb_enabled || self.p_ext_enabled) && funct3 == 4)
+                        }
                         0x10 => zba_on && matches!(funct3, 2 | 4 | 6),
-                        0x30 => (zbb_on || self.zk_enabled) && matches!(funct3, 1 | 5),
-                        _ => self.zk_enabled || self.p_ext_enabled,
+                        0x30 => (zbb_on || self.zbkb_enabled) && matches!(funct3, 1 | 5),
+                        _ => self.p_ext_enabled,
                     },
                     _ => false,
                 };
@@ -9543,7 +9650,7 @@ impl SpikeRollingState {
                 if rd != 0 {
                     let full_mask = if self.xlen == 64 { u64::MAX } else { 0xffff_ffffu64 };
                     let rs1 = ((line.encoding >> 15) & 0x1f) as usize;
-                    let rs2 = ((line.encoding >> 20) & 0x1f) as usize;
+                    let rs2 = rs2_u32 as usize;
                     let v1 = (if rs1 == 0 { 0 } else { self.xregs[rs1] }) & full_mask;
                     let v2 = (if rs2 == 0 { 0 } else { self.xregs[rs2] }) & full_mask;
                     let s1 = if self.xlen == 32 { i64::from(v1 as u32 as i32) } else { v1 as i64 };
@@ -9552,6 +9659,7 @@ impl SpikeRollingState {
                     let i_imm_s = ((line.encoding as i32) >> 20) as i64;
                     let u_imm = ((line.encoding & 0xffff_f000) as i32 as i64 as u64) & full_mask;
                     let shamt_mask = if self.xlen == 64 { 0x3f } else { 0x1f };
+                    let sh_imm = (line.encoding >> 20) & shamt_mask;
                     let exp_opt: Option<u64> = match opcode {
                         0x37 => Some(u_imm),
                         0x17 => Some(line.pc.wrapping_add(u_imm) & full_mask),
@@ -9562,17 +9670,60 @@ impl SpikeRollingState {
                             4 => Some((v1 ^ i_imm) & full_mask),
                             6 => Some((v1 | i_imm) & full_mask),
                             7 => Some((v1 & i_imm) & full_mask),
-                            1 if shamt_hi == 0 => {
-                                let sh = (line.encoding >> 20) & shamt_mask;
-                                Some(v1.wrapping_shl(sh) & full_mask)
+                            1 if shamt_hi == 0 => Some(v1.wrapping_shl(sh_imm) & full_mask),
+                            1 if (self.xlen == 64 && shamt_hi == 0x0a) || (self.xlen == 32 && shamt_hi == 0x14) => {
+                                Some((v1 | (1u64 << sh_imm)) & full_mask)
                             }
-                            5 if shamt_hi == 0 => {
-                                let sh = (line.encoding >> 20) & shamt_mask;
-                                Some((v1 >> sh) & full_mask)
+                            1 if (self.xlen == 64 && shamt_hi == 0x12) || (self.xlen == 32 && shamt_hi == 0x24) => {
+                                Some((v1 & !(1u64 << sh_imm)) & full_mask)
                             }
-                            5 if shamt_hi == srai_hi => {
-                                let sh = (line.encoding >> 20) & shamt_mask;
-                                Some(((s1 >> sh) as u64) & full_mask)
+                            1 if (self.xlen == 64 && shamt_hi == 0x1a) || (self.xlen == 32 && shamt_hi == 0x34) => {
+                                Some((v1 ^ (1u64 << sh_imm)) & full_mask)
+                            }
+                            1 if imm12 == 0x600 => Some(u64::from(if self.xlen == 64 {
+                                v1.leading_zeros()
+                            } else {
+                                (v1 as u32).leading_zeros()
+                            })),
+                            1 if imm12 == 0x601 => Some(u64::from(if self.xlen == 64 {
+                                v1.trailing_zeros()
+                            } else {
+                                (v1 as u32).trailing_zeros()
+                            })),
+                            1 if imm12 == 0x602 => Some(u64::from(v1.count_ones())),
+                            1 if imm12 == 0x604 => Some(i64::from(v1 as u8 as i8) as u64 & full_mask),
+                            1 if imm12 == 0x605 => Some(i64::from(v1 as u16 as i16) as u64 & full_mask),
+                            5 if shamt_hi == 0 => Some((v1 >> sh_imm) & full_mask),
+                            5 if shamt_hi == srai_hi => Some(((s1 >> sh_imm) as u64) & full_mask),
+                            5 if shamt_hi == (if self.xlen == 64 { 0x12 } else { 0x24 }) => Some((v1 >> sh_imm) & 1),
+                            5 if shamt_hi == (if self.xlen == 64 { 0x18 } else { 0x30 }) => Some(if self.xlen == 64 {
+                                v1.rotate_right(sh_imm)
+                            } else {
+                                u64::from((v1 as u32).rotate_right(sh_imm))
+                            }),
+                            5 if imm12 == 0x287 => {
+                                let nbytes = (self.xlen / 8) as usize;
+                                let mut out = 0u64;
+                                for bi in 0..nbytes {
+                                    if ((v1 >> (bi * 8)) & 0xff) != 0 {
+                                        out |= 0xffu64 << (bi * 8);
+                                    }
+                                }
+                                Some(out & full_mask)
+                            }
+                            5 if imm12 == rev8_imm => Some(if self.xlen == 64 {
+                                v1.swap_bytes()
+                            } else {
+                                u64::from((v1 as u32).swap_bytes())
+                            }),
+                            5 if imm12 == 0x687 => {
+                                let nbytes = (self.xlen / 8) as usize;
+                                let mut out = 0u64;
+                                for bi in 0..nbytes {
+                                    let b = ((v1 >> (bi * 8)) & 0xff) as u8;
+                                    out |= u64::from(b.reverse_bits()) << (bi * 8);
+                                }
+                                Some(out & full_mask)
                             }
                             _ => None,
                         },
@@ -9582,6 +9733,12 @@ impl SpikeRollingState {
                                 let sh = (line.encoding >> 20) & 0x1f;
                                 Some(i64::from((v1 as u32).wrapping_shl(sh) as i32) as u64)
                             }
+                            1 if ((line.encoding >> 26) & 0x3f) == 0x02 => {
+                                Some((v1 & 0xffff_ffff).wrapping_shl(sh_imm))
+                            }
+                            1 if imm12 == 0x600 => Some(u64::from((v1 as u32).leading_zeros())),
+                            1 if imm12 == 0x601 => Some(u64::from((v1 as u32).trailing_zeros())),
+                            1 if imm12 == 0x602 => Some(u64::from((v1 as u32).count_ones())),
                             5 if funct7 == 0 => {
                                 let sh = (line.encoding >> 20) & 0x1f;
                                 Some(i64::from(((v1 as u32) >> sh) as i32) as u64)
@@ -9589,6 +9746,10 @@ impl SpikeRollingState {
                             5 if funct7 == 0x20 => {
                                 let sh = (line.encoding >> 20) & 0x1f;
                                 Some(i64::from((v1 as u32 as i32) >> sh) as u64)
+                            }
+                            5 if funct7 == 0x30 => {
+                                let sh = (line.encoding >> 20) & 0x1f;
+                                Some(i64::from((v1 as u32).rotate_right(sh) as i32) as u64)
                             }
                             _ => None,
                         },
@@ -9605,9 +9766,66 @@ impl SpikeRollingState {
                         },
                         0x33 if funct7 == 0x20 => match funct3 {
                             0 => Some(v1.wrapping_sub(v2) & full_mask),
+                            4 => Some((!(v1 ^ v2)) & full_mask),
                             5 => Some(((s1 >> ((v2 as u32) & shamt_mask)) as u64) & full_mask),
+                            6 => Some((v1 | !v2) & full_mask),
+                            7 => Some((v1 & !v2) & full_mask),
                             _ => None,
                         },
+                        0x33 if funct7 == 0x07 => match funct3 {
+                            5 => Some(if v2 == 0 { 0 } else { v1 }),
+                            7 => Some(if v2 != 0 { 0 } else { v1 }),
+                            _ => None,
+                        },
+                        0x33 if funct7 == 0x10 => match funct3 {
+                            2 => Some((v1.wrapping_shl(1)).wrapping_add(v2) & full_mask),
+                            4 => Some((v1.wrapping_shl(2)).wrapping_add(v2) & full_mask),
+                            6 => Some((v1.wrapping_shl(3)).wrapping_add(v2) & full_mask),
+                            _ => None,
+                        },
+                        0x33 if funct7 == 0x04 => match funct3 {
+                            4 => Some(if self.xlen == 64 {
+                                (v1 & 0xffff_ffff) | ((v2 & 0xffff_ffff) << 32)
+                            } else {
+                                (v1 & 0xffff) | ((v2 & 0xffff) << 16)
+                            }),
+                            7 => Some((v1 & 0xff) | ((v2 & 0xff) << 8)),
+                            _ => None,
+                        },
+                        0x33 if funct7 == 0x05 => match funct3 {
+                            4 => Some((s1.min(s2) as u64) & full_mask),
+                            5 => Some(v1.min(v2) & full_mask),
+                            6 => Some((s1.max(s2) as u64) & full_mask),
+                            7 => Some(v1.max(v2) & full_mask),
+                            _ => None,
+                        },
+                        0x33 if funct7 == 0x30 => {
+                            let sh = (v2 as u32) & shamt_mask;
+                            match funct3 {
+                                1 => Some(if self.xlen == 64 {
+                                    v1.rotate_left(sh)
+                                } else {
+                                    u64::from((v1 as u32).rotate_left(sh))
+                                }),
+                                5 => Some(if self.xlen == 64 {
+                                    v1.rotate_right(sh)
+                                } else {
+                                    u64::from((v1 as u32).rotate_right(sh))
+                                }),
+                                _ => None,
+                            }
+                        }
+                        0x33 if funct7 == 0x14 && funct3 == 1 => {
+                            Some((v1 | (1u64 << ((v2 as u32) & shamt_mask))) & full_mask)
+                        }
+                        0x33 if funct7 == 0x24 => match funct3 {
+                            1 => Some((v1 & !(1u64 << ((v2 as u32) & shamt_mask))) & full_mask),
+                            5 => Some((v1 >> ((v2 as u32) & shamt_mask)) & 1),
+                            _ => None,
+                        },
+                        0x33 if funct7 == 0x34 && funct3 == 1 => {
+                            Some((v1 ^ (1u64 << ((v2 as u32) & shamt_mask))) & full_mask)
+                        }
                         0x3b if self.xlen == 64 && funct7 == 0 => match funct3 {
                             0 => Some(i64::from((v1 as u32).wrapping_add(v2 as u32) as i32) as u64),
                             1 => Some(i64::from((v1 as u32).wrapping_shl((v2 as u32) & 0x1f) as i32) as u64),
@@ -9619,6 +9837,25 @@ impl SpikeRollingState {
                             5 => Some(i64::from((v1 as u32 as i32) >> ((v2 as u32) & 0x1f)) as u64),
                             _ => None,
                         },
+                        0x3b if self.xlen == 64 && funct7 == 0x04 => match funct3 {
+                            0 => Some((v1 & 0xffff_ffff).wrapping_add(v2)),
+                            4 => Some(i64::from(((v1 as u32 & 0xffff) | ((v2 as u32 & 0xffff) << 16)) as i32) as u64),
+                            _ => None,
+                        },
+                        0x3b if self.xlen == 64 && funct7 == 0x10 => match funct3 {
+                            2 => Some(((v1 & 0xffff_ffff) << 1).wrapping_add(v2)),
+                            4 => Some(((v1 & 0xffff_ffff) << 2).wrapping_add(v2)),
+                            6 => Some(((v1 & 0xffff_ffff) << 3).wrapping_add(v2)),
+                            _ => None,
+                        },
+                        0x3b if self.xlen == 64 && funct7 == 0x30 => {
+                            let sh = (v2 as u32) & 0x1f;
+                            match funct3 {
+                                1 => Some(i64::from((v1 as u32).rotate_left(sh) as i32) as u64),
+                                5 => Some(i64::from((v1 as u32).rotate_right(sh) as i32) as u64),
+                                _ => None,
+                            }
+                        }
                         _ => None,
                     };
                     if let Some(exp_val) = exp_opt {
@@ -10654,9 +10891,12 @@ impl SpikeRollingState {
         if line.width == 32 && (line.encoding & 0x7f) == 0x2f {
             let f5 = (line.encoding >> 27) & 0x1f;
             if f5 == 0x02 {
-                self.lr_reservation_active = true;
+                let full_mask = if self.xlen == 64 { u64::MAX } else { 0xffff_ffffu64 };
+                let rs1 = ((line.encoding >> 15) & 0x1f) as usize;
+                let lr_addr = (if rs1 == 0 { 0 } else { self.xregs[rs1] }) & full_mask;
+                self.lr_reservation_addr = Some(lr_addr & self.reservation_set_mask);
             } else if f5 == 0x03 {
-                self.lr_reservation_active = false;
+                self.lr_reservation_addr = None;
             }
         }
         let base_eff_v = self.effective_virtualized(line.privilege);
@@ -11330,7 +11570,7 @@ impl SpikeRollingState {
     /// 发生异常/陷阱入口时，Spike 的 `take_trap` 会修改 `mstatus`/`sstatus`/`mepc`/`mcause` 等 CSR 而不产生对应 commitlog；
     /// 立即失效所有受异常入口影响的 CSR 与虚拟化标志，防止后续指令沿用过期状态错误点亮守卫臂。
     pub fn invalidate_trap_affected_csrs(&mut self) {
-        self.lr_reservation_active = false;
+        self.lr_reservation_addr = None;
         self.virtualized = if self.h_ext_disabled() { Some(false) } else { None };
         // 启用 H 时陷阱入口可能改变 V（即使跟踪状态此前已为 None），须保守失效 senvcfg.SSE(bit 3)（保留 PMM）与已写入的 sstateen0。
         if !self.h_ext_disabled() {
@@ -15993,18 +16233,33 @@ impl<B: BV> OfflineReplayEvaluator<B> {
                 if parsed.unparsed_commits > 0 {
                     return false;
                 }
+                if let Some((dis_pc, dis_enc)) = rolling.last_disasm_insn {
+                    if dis_pc != parsed.pc || dis_enc != parsed.encoding {
+                        diag.unparsed_spike_commits += 1;
+                        return false;
+                    }
+                }
                 rolling.invalidate_memory_if_svadu_active(&parsed);
                 if !rolling.validate_commit_line(&parsed) {
                     diag.unparsed_spike_commits += 1;
                     return false;
                 }
-                let prestate = rolling.prestate_for_line(&parsed);
-                if let Some(obs) = self.evaluate_single_step(&prestate, diag) {
-                    observations.push(obs);
+                if !rolling.entered_elf {
+                    let entered =
+                        rolling.elf_entry_pc.is_some_and(|e| parsed.pc == e) || !(0x1000..0x2000).contains(&parsed.pc);
+                    if entered {
+                        rolling.entered_elf = true;
+                    }
+                }
+                if rolling.entered_elf {
+                    let prestate = rolling.prestate_for_line(&parsed);
+                    if let Some(obs) = self.evaluate_single_step(&prestate, diag) {
+                        observations.push(obs);
+                    }
+                    *step_count += 1;
                 }
                 rolling.apply_line_commits(&parsed);
                 rolling.last_disasm_insn = None;
-                *step_count += 1;
                 true
             }
         }
@@ -16685,11 +16940,13 @@ pub fn run_replay_dag_cov<B: BV>(
         .map_err(|e| format!("创建输出文件 {} 失败：{e}", config.output_path.display()))?;
 
     for entry in &entries {
-        let observations = match load_elf_image_for_replay(&entry.elf) {
-            Ok((initial_mem, htif_addrs, initial_tohost_nonzero)) => {
+        let observations = match load_elf_image_with_entry(&entry.elf) {
+            Ok((initial_mem, htif_addrs, initial_tohost_nonzero, entry_pc)) => {
                 let mut rolling = SpikeRollingState::new_with_isa(xlen, initial_mem, &config.spike_isa);
                 rolling.htif_mailbox_addrs = htif_addrs;
                 rolling.htif_memory_untrusted = initial_tohost_nonzero;
+                rolling.elf_entry_pc = Some(entry_pc);
+                rolling.entered_elf = entry_pc == 0x1000;
                 match stream_spike_and_evaluate(config, &entry.elf, &evaluator, &mut rolling, &mut diag) {
                     Ok(obs) => obs,
                     Err(err) => {
@@ -24587,5 +24844,116 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         assert!(r_sc.validate_commit_line(&sc_w_ok), "LR 后第一次 SC.W 成功必须放行");
         r_sc.apply_line_commits(&sc_w_ok);
         assert!(!r_sc.validate_commit_line(&sc_w_ok), "保留已消耗后第二次 SC.W 伪造成功必须拒绝");
+    }
+
+    #[test]
+    fn r82_fixes_ext_alu_whitelist_zbs_misa_lr_addr_vstimecmp_mhpmeventh_sret_sie_spv_disasm_and_boot_rom() {
+        // P1-1: rv64i_zbkb RORIW 与 rv64ip/rv32ip PACK 必须放行。
+        let r_zbkb = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64i_zbkb");
+        let roriw = parse_spike_commit_line("core   0: 3 0x80000000 (0x6010509b) x1 0x0").unwrap();
+        assert!(r_zbkb.validate_commit_line(&roriw), "rv64i_zbkb 必须放行 RORIW");
+        let r_ip64 = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64ip");
+        let r_ip32 = SpikeRollingState::new_with_isa(32, BTreeMap::new(), "rv32ip");
+        let pack = parse_spike_commit_line("core   0: 3 0x80000000 (0x080040b3) x1 0x0").unwrap();
+        assert!(r_ip64.validate_commit_line(&pack), "rv64ip 必须放行 PACK");
+        assert!(r_ip32.validate_commit_line(&pack), "rv32ip 必须放行 PACK");
+
+        // P2-1: 按单扩展粒度拒绝非法子编码。
+        let r_zbc = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64i_zbc");
+        let r_zbs = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64i_zbs");
+        let r_zbb = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64i_zbb");
+        assert!(!r_zbc
+            .validate_commit_line(&parse_spike_commit_line("core   0: 3 0x80000000 (0x40001093) x1 0x4").unwrap()));
+        assert!(!r_zbs
+            .validate_commit_line(&parse_spike_commit_line("core   0: 3 0x80000000 (0x280000b3) x1 0x0").unwrap()));
+        assert!(!r_zbb
+            .validate_commit_line(&parse_spike_commit_line("core   0: 3 0x80000000 (0x080040b3) x1 0x0").unwrap()));
+        assert!(!r_zbb
+            .validate_commit_line(&parse_spike_commit_line("core   0: 3 0x80000000 (0x69805093) x1 0x0").unwrap()));
+
+        // P2-2: 动态清除 misa.B 后拒绝 Zbs BSETI。
+        let mut r_b = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64ib");
+        r_b.apply_commits(&[SpikeCommit::Csr("misa".into(), 0x8000_0000_0014_0100)]);
+        assert!(
+            !r_b.validate_commit_line(&parse_spike_commit_line("core   0: 3 0x80000000 (0x28001093) x1 0x1").unwrap())
+        );
+
+        // P2-3: LR/SC 保留地址与 Za16rs 粒度区分。
+        let mem = BTreeMap::from([
+            (0x8000_1000, 0),
+            (0x8000_1001, 0),
+            (0x8000_1002, 0),
+            (0x8000_1003, 0),
+            (0x8000_1008, 0),
+            (0x8000_1009, 0),
+            (0x8000_100a, 0),
+            (0x8000_100b, 0),
+        ]);
+        let lr_1000 = parse_spike_commit_line("core   0: 3 0x80000000 (0x100422af) x5 0x0 mem 0x80001000").unwrap();
+        let sc_1008 =
+            parse_spike_commit_line("core   0: 3 0x80000004 (0x180422af) x5 0x0 mem 0x80001008 0x00000000").unwrap();
+        let mut r_gc_sc = SpikeRollingState::new_with_isa(64, mem.clone(), "rv64gc");
+        r_gc_sc.apply_commits(&[SpikeCommit::XReg(8, 0x8000_1000)]);
+        r_gc_sc.apply_line_commits(&lr_1000);
+        r_gc_sc.apply_commits(&[SpikeCommit::XReg(8, 0x8000_1008)]);
+        assert!(!r_gc_sc.validate_commit_line(&sc_1008), "rv64gc 跨地址 SC.W 伪造成功必须拒绝");
+        let mut r_za16 = SpikeRollingState::new_with_isa(64, mem, "rv64gc_za16rs");
+        r_za16.apply_commits(&[SpikeCommit::XReg(8, 0x8000_1000)]);
+        r_za16.apply_line_commits(&lr_1000);
+        r_za16.apply_commits(&[SpikeCommit::XReg(8, 0x8000_1008)]);
+        assert!(r_za16.validate_commit_line(&sc_1008), "rv64gc_za16rs 同 16B 保留集 SC.W 成功必须放行");
+
+        // P2-4 & P2-5: vstimecmp 需 mcounteren.TM=1；RV32 mhpmevent3h 需 Sscofpmf。
+        let mut r_vst = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gch_sstc");
+        r_vst.apply_commits(&[SpikeCommit::Csr("menvcfg".into(), 1u64 << 63)]);
+        let hs_vst = parse_spike_commit_line("core   0: 1 0x80000000 (0x24d022f3) x5 0x0").unwrap();
+        assert!(!r_vst.validate_commit_line(&hs_vst), "mcounteren.TM=0 时 HS 态 vstimecmp 必须拒绝");
+        let r_imac32 = SpikeRollingState::new_with_isa(32, BTreeMap::new(), "rv32imac");
+        let mhpmevent3h = parse_spike_commit_line("core   0: 3 0x80000000 (0x723022f3) x5 0x0").unwrap();
+        assert!(!r_imac32.validate_commit_line(&mhpmevent3h), "无 Sscofpmf 时 RV32 mhpmevent3h 必须拒绝");
+
+        // P2-6: SRET SIE 必须来自旧 SPIE，且非虚拟化 SRET 必须清零 hstatus.SPV。
+        let mut r_sret = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gch");
+        r_sret.apply_commits(&[SpikeCommit::Csr("mstatus".into(), 0x0000_000a_0000_0020)]);
+        let bad_sie =
+            parse_spike_commit_line("core   0: 1 0x80000000 (0x10200073) c768_mstatus 0x0000000a00000020").unwrap();
+        let bad_spv = parse_spike_commit_line(
+            "core   0: 1 0x80000000 (0x10200073) c768_mstatus 0x0000000a00000022 c1536_hstatus 0x0000000200000080",
+        )
+        .unwrap();
+        assert!(!r_sret.validate_commit_line(&bad_sie), "SRET 未将旧 SPIE=1 恢复至 SIE 必须拒绝");
+        assert!(!r_sret.validate_commit_line(&bad_spv), "非虚拟化 SRET 保留 hstatus.SPV=1 必须拒绝");
+
+        // P2-7: Zbb CLZ 与 Zicond CZERO.EQZ 确定性写回核验。
+        let bad_clz = parse_spike_commit_line("core   0: 3 0x80000000 (0x60001093) x1 0x0").unwrap();
+        let ok_clz = parse_spike_commit_line("core   0: 3 0x80000000 (0x60001093) x1 0x40").unwrap();
+        assert!(!r_zbb.validate_commit_line(&bad_clz), "CLZ x1,x0 写回 0 必须拒绝");
+        assert!(r_zbb.validate_commit_line(&ok_clz), "CLZ x1,x0 写回 64 必须放行");
+        let r_zic = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64i_zicond");
+        let bad_cz = parse_spike_commit_line("core   0: 3 0x80000000 (0x0e0050b3) x1 0x1").unwrap();
+        assert!(!r_zic.validate_commit_line(&bad_cz), "CZERO.EQZ x1,x0,x0 写回 1 必须拒绝");
+
+        // P2-8 & P2-9: 反汇编前导行矛盾必须拒绝；启动 ROM (0x1000..0x1010) 推进滚动状态但不计入有效步数。
+        let empty_eval = OfflineReplayEvaluator::<B64>::new(&[], None);
+        let mut r_dis = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64g");
+        let mut diag_dis = ReplayEvalDiagnostics::default();
+        let bad_stream = "core   0: 0x0000000080000000 (0x00100093) li ra, 1\ncore   0: 3 0x0000000080000000 (0x00200093) x1 0x0000000000000002\n";
+        let _ = empty_eval.evaluate_commitlog_stream(bad_stream.as_bytes(), &mut r_dis, 10, &mut diag_dis);
+        assert_eq!(diag_dis.unparsed_spike_commits, 1, "反汇编前导行与提交行编码矛盾必须拒绝");
+
+        let mut r_rom = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64g");
+        r_rom.elf_entry_pc = Some(0x8000_0000);
+        r_rom.entered_elf = false;
+        let mut diag_rom = ReplayEvalDiagnostics::default();
+        let rom_stream = "\
+core   0: 3 0x0000000000001000 (0x00000297) x5 0x0000000000001000
+core   0: 3 0x0000000000001004 (0x02828613) x12 0x0000000000001028
+core   0: 3 0x0000000080000000 (0x00500093) x1 0x0000000000000005
+";
+        let _ = empty_eval.evaluate_commitlog_stream(rom_stream.as_bytes(), &mut r_rom, 1, &mut diag_rom);
+        assert_eq!(diag_rom.unparsed_spike_commits, 0);
+        assert!(r_rom.entered_elf, "到达 ELF 入口 0x8000_0000 后应进入 ELF");
+        assert_eq!(r_rom.xregs[5], 0x1000, "启动 ROM 仍应推进滚动寄存器前态");
+        assert_eq!(r_rom.xregs[1], 5, "max_steps=1 应完整执行首条 ELF 指令而不被启动 ROM 消耗");
     }
 }
