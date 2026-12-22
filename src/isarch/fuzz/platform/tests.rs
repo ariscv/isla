@@ -498,6 +498,7 @@ fn rv32_preserved_architectural_csrs_and_synthetic_state() {
 fn rv32_pmp_uses_four_slots_per_consecutive_csr() {
     let mut config = rv32_config("ibex");
     config.architecture["const_primops"]["sys_pmp_count"] = "16 : %i64".into();
+    config.architecture["const_primops"]["sys_pmp_usable_count"] = "16 : %i64".into();
     config.harness.as_table_mut().unwrap().insert("pmp_address_bits".into(), 32.into());
     let platform = Platform::from_config(config, &Default::default()).unwrap();
     let mut input = rv32_sample(0x101000);
@@ -618,6 +619,7 @@ fn platform_dut_min_cpu_percent_parses_and_rejects_invalid_values() {
 fn 链式序列遍历校验全部_csr_与_atomic_指令() {
     let mut config = rv32_config("ibex");
     config.architecture["const_primops"]["sys_pmp_count"] = "16 : %i64".into();
+    config.architecture["const_primops"]["sys_pmp_usable_count"] = "16 : %i64".into();
     config.harness.as_table_mut().unwrap().insert("pmp_address_bits".into(), 32.into());
     let platform = Platform::from_config(config, &Default::default()).unwrap();
 
@@ -682,9 +684,13 @@ fn multichain_addi_then_paged_load_walks_ptes_and_prepares_context() {
     let pte_l1 = RiscvPte::new(l0_pa >> 12, 0x1).bits;
     let pte_l0 = RiscvPte::new(data_pa >> 12, 0xc7).bits;
     let mut mem_cells = Vec::new();
-    for (addr, word) in
-        [(root_pa, pte_l2), (l1_pa, pte_l1), (l0_pa + 2 * 8, pte_l0), (data_pa + 8, 0x1122_3344_5566_7788u64)]
-    {
+    for (addr, word) in [
+        (root_pa + 16, 0x200000cb),
+        (root_pa, pte_l2),
+        (l1_pa, pte_l1),
+        (l0_pa + 2 * 8, pte_l0),
+        (data_pa + 8, 0x1122_3344_5566_7788u64),
+    ] {
         for (i, &byte) in word.to_le_bytes().iter().enumerate() {
             mem_cells.push(MemoryCell { address: addr + i as u64, value: Some(byte), bytes: 1 });
         }
@@ -705,8 +711,8 @@ fn multichain_addi_then_paged_load_walks_ptes_and_prepares_context() {
     let sys = case.riscv();
     assert!(sys.scalar_access.is_none(), "第 1 条是 ADDI，主指令标量访存应为 None");
     assert!(sys.any_scalar_access, "整条链包含第 2 条 LD，any_scalar_access 必须为 true");
-    assert_eq!(sys.pte_addresses, vec![root_pa, l1_pa, l0_pa + 16]);
-    assert_eq!(sys.pte_levels, vec![2, 1, 0]);
+    assert_eq!(sys.pte_addresses, vec![root_pa, root_pa + 16, l1_pa, l0_pa + 16]);
+    assert_eq!(sys.pte_levels, vec![2, 2, 1, 0]);
 
     // EntryMode::Mprv 下 ADDI+LD 走 MPRV 代理；EntryMode::S 下走 S 态 mret 并下钻映射测试桩取指页。
     assert_eq!(runners::riscv::payload_privilege(&case, EntryMode::Mprv), crate::isarch::isa::Privilege::Machine);
@@ -719,8 +725,7 @@ fn multichain_addi_then_paged_load_walks_ptes_and_prepares_context() {
     assert!(prepared.data.contains(&format!("{:#x}", l0_pa + 16)));
     assert!(prepared.data.contains(&format!("{:#x}", root_pa + 2 * 8)));
 
-    // 若 PMP 条目全零，can_install_permissive_pmp 必须因 any_scalar_access == true 而拒绝安装放行 PMP，
-    // 从而触发 S 态取指/数据 PMP 拒绝错误，而非静默覆写。
+    // 固定全零 PMP 时禁止替换，必须拒绝 S 态取指。
     let mut zero_pmp = sample;
     for entry in zero_pmp.pre_registers.get_mut("pmpcfg_n").unwrap()["vector"].as_array_mut().unwrap() {
         entry["struct"]["bits"]["bits"] = json!("00000000");
@@ -777,6 +782,7 @@ fn multichain_two_paged_accesses_collects_all_ptes_and_maps_fetch_window() {
     let mut pre_cells = Vec::new();
     let mut post_cells = Vec::new();
     for (addr, pre_word, post_word) in [
+        (root_pa + 16, 0x200000cb, 0x200000cb),
         (root_pa, pte_l2, pte_l2),
         (l1_pa, pte_l1_a, pte_l1_a),
         (l1_pa + 8, pte_l1_b, pte_l1_b),
@@ -806,8 +812,8 @@ fn multichain_two_paged_accesses_collects_all_ptes_and_maps_fetch_window() {
     let sys = case.riscv();
     assert!(sys.scalar_access.is_some());
     assert!(sys.any_scalar_access);
-    assert_eq!(sys.pte_addresses, vec![root_pa, l1_pa, l0_a_pa, l1_pa + 8, l0_b_pa + 16]);
-    assert_eq!(sys.pte_levels, vec![2, 1, 0, 1, 0]);
+    assert_eq!(sys.pte_addresses, vec![root_pa, l1_pa, l0_a_pa, root_pa + 16, l1_pa + 8, l0_b_pa + 16]);
+    assert_eq!(sys.pte_levels, vec![2, 1, 0, 2, 1, 0]);
 
     let prepared = runners::riscv::prepare(&case, EntryMode::S, None, true).unwrap();
     for pte_addr in [root_pa, l1_pa, l0_a_pa, l1_pa + 8, l0_b_pa + 16, root_pa + 16] {

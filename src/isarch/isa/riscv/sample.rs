@@ -61,7 +61,9 @@ pub struct RiscvReplayConfig {
 
 #[derive(Clone, Debug)]
 pub struct Pmp {
+    /// Sail 数组槽数，由 sys_pmp_count 决定。
     pub entries: usize,
+    /// 参与模型权限判断的前缀，其余可写硬件槽只能安装关闭状态。
     pub usable_entries: usize,
     pub strict: bool,
     pub address_bits: u8,
@@ -116,6 +118,10 @@ impl Harness {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct PagingIsa {
+    #[serde(default)]
+    pub asid_bits: u8,
+    #[serde(default)]
+    pub sv48: bool,
     pub svrsw60t59b: bool,
     pub standard_paging: bool,
     pub nonleaf_reserved: Option<bool>,
@@ -239,15 +245,18 @@ impl RiscvReplayConfig {
     }
 }
 
-fn pmp_entries(pre: &BTreeMap<String, Value>, pmp: Option<&Pmp>, xlen: usize) -> Result<Vec<PmpEntry>, String> {
+pub(super) fn pmp_entries(
+    pre: &BTreeMap<String, Value>,
+    pmp: Option<&Pmp>,
+    xlen: usize,
+) -> Result<Vec<PmpEntry>, String> {
     let Some(pmp) = pmp.filter(|pmp| pmp.entries != 0) else { return Ok(Vec::new()) };
     if pmp.entries > 64 || !(1..=54).contains(&pmp.address_bits) || pmp.grain > 53 {
         return Err("PMP 项数、地址位宽或粒度超出架构范围".into());
     }
     match (pre.get("pmpcfg_n"), pre.get("pmpaddr_n")) {
         (None, None) => Ok(Vec::new()),
-        (None, _) | (_, None) if pmp.strict => Err("样本必须同时提供 PMP 地址与配置".into()),
-        (None, _) | (_, None) => Ok(Vec::new()),
+        (None, _) | (_, None) => Err("样本必须同时提供 PMP 地址与配置".into()),
         (Some(cfg), Some(address)) => {
             let cfg = cfg["vector"].as_array().map(Vec::as_slice).ok_or("样本 PMP 配置必须为向量")?;
             let address = address["vector"].as_array().map(Vec::as_slice).ok_or("样本 PMP 地址必须为向量")?;
@@ -256,25 +265,13 @@ fn pmp_entries(pre: &BTreeMap<String, Value>, pmp: Option<&Pmp>, xlen: usize) ->
             }
             let mut entries = Vec::with_capacity(pmp.usable_entries);
             for (index, (addr, config)) in address.iter().zip(cfg).enumerate() {
-                if !pmp.strict && index == pmp.entries {
-                    break;
-                }
                 let address = bits(addr, xlen)?;
                 let cfg = bits(&config["struct"]["bits"], 8)? as u8;
-                if index >= pmp.usable_entries {
+                if index >= pmp.entries || pmp.strict && index >= pmp.usable_entries {
                     if address != 0 || cfg != 0 {
                         return Err(format!("未实现的 PMP 条目 {index} 必须为零"));
                     }
                     continue;
-                }
-                if pmp.grain != 0 && cfg & 0x18 == 0x10 {
-                    return Err(format!("PMP 条目 {index} 在当前粒度下不支持 NA4"));
-                }
-                if pmp.strict && address >> pmp.address_bits != 0 {
-                    return Err(format!("pmpaddr{index} 超出 {} 位", pmp.address_bits));
-                }
-                if pmp.strict && (cfg & 0x60 != 0 || cfg & 3 == 2) {
-                    return Err(format!("PMP 条目 {index} 含保留配置 {cfg:#x}"));
                 }
                 entries.push(PmpEntry { address, cfg });
             }
@@ -328,7 +325,10 @@ pub(crate) fn pmp_allows_s_access(
         for index in 0..entries.len() {
             if let Some((begin, end)) = pmp_range(entries, index, address_bits, grain) {
                 if address < end && address + u128::from(bytes) > begin {
-                    if address < begin || address + u128::from(bytes) > end || entries[index].cfg & permission == 0 {
+                    if address < begin
+                        || address + u128::from(bytes) > end
+                        || entries[index].cfg & permission != permission
+                    {
                         return false;
                     }
                     break;
@@ -359,19 +359,31 @@ pub(crate) fn pmp_allows_m_instruction_fetch(
     start: u64,
     end: u64,
 ) -> bool {
+    pmp_allows_machine(entries, address_bits, grain, start, end, 4)
+}
+
+pub(crate) fn pmp_allows_machine(
+    entries: &[PmpEntry],
+    address_bits: u8,
+    grain: u8,
+    start: u64,
+    end: u64,
+    permission: u8,
+) -> bool {
     let (start, end) = (u128::from(start), u128::from(end));
     entries
         .iter()
         .enumerate()
         .find_map(|(index, entry)| {
             let (begin, limit) = pmp_range(entries, index, address_bits, grain)?;
-            (start < limit && end > begin)
-                .then(|| start >= begin && end <= limit && (entry.cfg & 0x80 == 0 || entry.cfg & 4 != 0))
+            (start < limit && end > begin).then(|| {
+                start >= begin && end <= limit && (entry.cfg & 0x80 == 0 || entry.cfg & permission == permission)
+            })
         })
         .unwrap_or(true)
 }
 
-fn pmp_allows_m_harness_access(
+pub(crate) fn pmp_allows_m_harness_access(
     entries: &[PmpEntry],
     address_bits: u8,
     grain: u8,
@@ -397,16 +409,6 @@ fn pmp_allows_m_harness_access(
         }
     }
     true
-}
-
-pub(crate) fn pmp_allows_m_harness_fetch(
-    entries: &[PmpEntry],
-    address_bits: u8,
-    grain: u8,
-    start: u64,
-    end: u64,
-) -> bool {
-    pmp_allows_m_harness_access(entries, address_bits, grain, start, end, 7)
 }
 
 /// 检查 M 态测试桩后态取证读是否被已锁定(L=1) PMP 条目阻止：
@@ -711,7 +713,7 @@ impl ScalarAccess {
 }
 
 pub(crate) fn effective_data_privilege(privilege: Privilege, status: u64) -> Privilege {
-    if privilege != Privilege::Machine || status & (1 << 17) == 0 {
+    if status & (1 << 17) == 0 {
         return privilege;
     }
     match (status >> 11) & 3 {
@@ -807,6 +809,11 @@ pub(super) fn expected_outcome(sample: &Sample, xlen: usize) -> Result<ExpectedO
             return Err(CaseGenerationError::UnobservableState(name.into()));
         }
     }
+    // TLB 是 Sail 的内部翻译状态，保留在路径与链式连接中，不属于硬件寄存器观测集合。
+    let mut checks = sample.checks.clone();
+    checks.written_registers.remove("tlb");
+    checks.preserved_registers.remove("tlb");
+    checks.nondeterministic_registers.remove("tlb");
     match &sample.terminal {
         Terminal::SailException { throw_location } => {
             return Ok(ExpectedOutcome::UnmodeledSailException { location: throw_location.clone() });
@@ -815,7 +822,7 @@ pub(super) fn expected_outcome(sample: &Sample, xlen: usize) -> Result<ExpectedO
         Terminal::ExecutionError { .. } => return Err("执行错误的路径不可回放".into()),
     }
     if let Some((cause, tval)) = decode_trap(&sample.result, xlen)? {
-        let mut partial_checks = sample.checks.clone();
+        let mut partial_checks = checks;
         // execute 返回的是陷入请求。陷入后的状态栈及入口寄存器由硬件更新。
         for name in ["mstatus", "mepc", "mcause", "mtval", "sepc", "scause", "stval", "cur_privilege", "nextPC"] {
             partial_checks.written_registers.remove(name);
@@ -832,7 +839,7 @@ pub(super) fn expected_outcome(sample: &Sample, xlen: usize) -> Result<ExpectedO
             Ok(ExpectedOutcome::Retired {
                 next_pc: bits(sample.post_registers.get("nextPC").ok_or("缺少退休落点")?, xlen)?,
                 post_privilege: privilege(sample.post_registers.get("cur_privilege").ok_or("缺少退休特权级")?)?,
-                checks: sample.checks.clone(),
+                checks,
             })
         }
         "Enter_Wait" if sample.result["value"]["enum"].is_string() => Ok(ExpectedOutcome::WaitForEvent),
@@ -952,6 +959,7 @@ pub(super) fn generate_case(
     let status = csr_value(required("mstatus")?)?;
     let menvcfg = pre.get("menvcfg").map(csr_value).transpose()?.unwrap_or(0);
     let pmp_entries = pmp_entries(pre, platform.pmp.as_ref(), xlen)?;
+    replay::validate_state(platform, satp, status, &pmp_entries)?;
     for (name, actual) in [("mstatus", status), ("menvcfg", menvcfg)] {
         if let Some(mask) = platform.csr_init.get(format!("{name}_mask")) {
             if actual & integer(mask)? != integer(&platform.csr_init[format!("{name}_value")])? {
@@ -1124,6 +1132,19 @@ pub(super) fn generate_case(
                 };
                 if !range_ok {
                     return Err(CaseGenerationError::OutsideCommonRam(pa));
+                }
+                // 固定输入若预期成功，真实 PMP 必须允许数据访问。异常见证保留原来的拒绝结果。
+                if let Some(p) = platform.pmp.as_ref().filter(|p| p.entries != 0) {
+                    let perm = if access.store { 2 } else { 1 };
+                    let allowed = if effective_data_privilege(privilege, status) == Privilege::Machine {
+                        pmp_allows_machine(&pmp_entries, p.address_bits, p.grain, pa, pa + width, perm)
+                    } else {
+                        !pmp_entries.is_empty()
+                            && pmp_allows_s_access(&pmp_entries, p.address_bits, p.grain, pa, width, perm)
+                    };
+                    if !allowed {
+                        return Err("PMP 阻止应当成功的数据访问".into());
+                    }
                 }
                 let attributes = &region.expect("共同 RAM/只读代码区必须具备 PMA 区域").attributes;
                 if misaligned

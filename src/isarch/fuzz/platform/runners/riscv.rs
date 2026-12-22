@@ -3,11 +3,11 @@ pub(super) use crate::isarch::isa::riscv::sample::instruction_csr;
 use crate::isarch::isa::{
     riscv::{
         fuzz_support::{misa_extension, uses_float},
+        replay,
         sample::{
-            bits, check_harness_controls, csr_value, effective_data_privilege, integer, is_canonical,
-            leaf_physical_address, pmp_allows_m_harness_fetch, pmp_allows_m_harness_read,
-            pmp_allows_m_instruction_fetch, pmp_allows_s_access, pmp_allows_s_instruction_fetch, pte_address, pte_ppn,
-            register_index, CSR_REGISTERS,
+            bits, check_harness_controls, csr_value, integer, is_canonical, leaf_physical_address,
+            pmp_allows_m_harness_read, pmp_allows_m_instruction_fetch, pmp_allows_machine, pmp_allows_s_access,
+            pmp_allows_s_instruction_fetch, pte_address, pte_ppn, register_index, CSR_REGISTERS,
         },
         vector::{poststate_elements, uses_vector, vector_bytes, VectorCheck},
         EntryMode, Pmp, RiscvPte,
@@ -165,175 +165,10 @@ fn mstatus_after_ecall(status: u64, source: Privilege, set_mask: u64) -> u64 {
     (status & !((3 << 11) | (1 << 7) | (1 << 3))) | (trap_source(source) << 11) | (mie << 4) | set_mask
 }
 
-// 初态约束会为未访问 PMP 的指令补齐全零条目。显式访存前态、PMP CSR 和
-// 取指、加载、存储访问异常都可能依赖原权限，不能用测试桩的 RWX 配置替换。
-// 仅当已证明模型本身零 PMP 槽（sys_pmp_count == 0）且需要复现数据访问异常
-// （cause 5/7）时，允许为具备 PMP 的回放硬件安装放行 PMP，以暴露 PMA/总线异常。
-fn can_install_permissive_pmp(case: &GeneratedCase) -> bool {
-    let sys = case.riscv();
-    let model_has_zero_pmp = sys.replay.pmp.as_ref().is_some_and(|pmp| pmp.entries == 0);
-    let blank_pmp =
-        sys.pmp_entries.is_empty() || sys.pmp_entries.iter().all(|entry| entry.cfg == 0 && entry.address == 0);
-    let allows_access_fault = match case.expected.trap_cause() {
-        Some(1) => false,
-        Some(5 | 7) => model_has_zero_pmp,
-        _ => true,
-    };
-    blank_pmp
-        && (!sys.any_scalar_access || sys.pmp_entries.is_empty())
-        && case.all_instructions().all(|bytes| !matches!(instruction_csr(bytes), Some((0x3a0..=0x3ef, _))))
-        && allows_access_fault
-}
-
-/// 当启用分页（`satp.MODE != 0`）时，确定测试桩取指窗口需要服务于哪一非 M 特权级。
-/// RISC-V 规范禁止 S 态取指 `U=1` 页、禁止 U 态取指 `U=0` 页，若同一条样本同时需要 S 态和 U 态
-/// 从测试桩窗口取指则清晰拒绝。
-fn paged_fetch_privilege(case: &GeneratedCase, mode: EntryMode) -> Result<Option<Privilege>, CaseGenerationError> {
-    let sys = case.riscv();
-    if sys.satp >> 60 == 0 {
-        return Ok(None);
-    }
-    let source_priv = payload_privilege(case, mode);
-    let uses_mret = source_priv != Privilege::Machine;
-    let mprv_proxy = sys.privilege != Privilege::Machine && !uses_mret;
-    let entry_priv = (source_priv != Privilege::Machine).then_some(source_priv);
-    let exit_priv = match case.expected {
-        ExpectedOutcome::Retired { post_privilege, .. } if !mprv_proxy && post_privilege != Privilege::Machine => {
-            Some(post_privilege)
-        }
-        _ => None,
-    };
-    match (entry_priv, exit_priv) {
-        (None, None) => Ok(None),
-        (Some(p), None) | (None, Some(p)) => Ok(Some(p)),
-        (Some(a), Some(b)) if a == b => Ok(Some(a)),
-        (Some(_), Some(_)) => Err(CaseGenerationError::UnobservableState("分页下跨 S/U 态测试桩取指映射".into())),
-    }
-}
-
-// S/U 态的取指窗口使用恒等映射：沿样本已有的非叶 PTE 逐级下钻（Sv48: L3->L2->L1->L0；
-// Sv39: L2->L1->L0），在空闲槽位按 1GiB / 2MiB / 4KiB 粒度填入叶 PTE（S 态 U=0 即 0xcb，
-// U 态 U=1 即 0xdb），精准避让求解器求出的页表项与样本内存。
-fn map_instruction_window(
-    case: &GeneratedCase,
-    writes: &mut Vec<MemoryWrite>,
-    pmp: Option<&Pmp>,
-    fetch_privilege: Privilege,
-) -> Result<(), CaseGenerationError> {
-    let sys = case.riscv();
-    let [start, end] = sys.replay.harness.reserved;
-    let levels = if sys.satp >> 60 == 8 { 3 } else { 4 };
-    let paging = sys.replay.paging.as_ref().expect("分页能力已检查");
-    let leaf_flags = match fetch_privilege {
-        Privilege::Supervisor => 0xcb,
-        Privilege::User => 0xdb,
-        Privilege::Machine => unreachable!("M 态取指无需分页映射"),
-    };
-    let error = || {
-        let label = match fetch_privilege {
-            Privilege::Supervisor => "S 态测试桩取指映射",
-            Privilege::User => "U 态测试桩取指映射",
-            Privilege::Machine => unreachable!(),
-        };
-        CaseGenerationError::UnobservableState(label.into())
-    };
-    if start >= end || !is_canonical(start, 12 + 9 * levels) || !is_canonical(end - 1, 12 + 9 * levels) {
-        return Err(error());
-    }
-    let root_table = (sys.satp & ((1 << 44) - 1)) << 12;
-    let mut used_tables = vec![root_table];
-    let first_page = start & !0xfff;
-    for va in (first_page..end).step_by(4096) {
-        let mut table = root_table;
-        for level in (0..levels).rev() {
-            let address = pte_address(table, va, level);
-            if !sys.replay.ram(address)
-                || pmp.is_some_and(|pmp| {
-                    !pmp_allows_s_access(&sys.pmp_entries, pmp.address_bits, pmp.grain, address, 8, 1)
-                })
-            {
-                return Err(error());
-            }
-            if let Some(word) = writes.iter().find(|word| word.address == address) {
-                let pte = RiscvPte { bits: word.value };
-                let (invalid, nonleaf) = paging.pte_kind(&pte, level, sys.menvcfg);
-                if invalid {
-                    return Err(error());
-                }
-                if nonleaf {
-                    if level == 0 {
-                        return Err(error());
-                    }
-                    table = pte_ppn(&pte) << 12;
-                    if !used_tables.contains(&table) {
-                        used_tables.push(table);
-                    }
-                    continue;
-                }
-                let user = pte.bits & (1 << 4) != 0;
-                let accessed = pte.bits & (1 << 6) != 0;
-                if pte.has_execute()
-                    && user == (fetch_privilege == Privilege::User)
-                    && accessed
-                    && leaf_physical_address(&pte, va, level) == Some(va)
-                {
-                    break;
-                }
-                return Err(error());
-            }
-            if level <= 2 {
-                let shift = 12 + 9 * level;
-                let page_base = va & !((1u64 << shift) - 1);
-                let value = RiscvPte::new(page_base >> 12, leaf_flags).bits;
-                writes.push(MemoryWrite { address, value, expected_value: value });
-                break;
-            }
-            let next = sys
-                .replay
-                .regions
-                .iter()
-                .filter(|region| region.is_ram())
-                .flat_map(|region| {
-                    let first = region.base.saturating_add(4095) & !0xfff;
-                    (first..region.base.saturating_add(region.size)).step_by(4096)
-                })
-                .find(|&page| {
-                    !used_tables.contains(&page)
-                        && sys.replay.ram_range(page, 4096)
-                        && pmp.is_none_or(|pmp| {
-                            pmp_allows_s_access(&sys.pmp_entries, pmp.address_bits, pmp.grain, page, 4096, 1)
-                        })
-                        && !writes.iter().any(|word| word.address & !0xfff == page)
-                })
-                .ok_or_else(error)?;
-            used_tables.push(next);
-            let value = RiscvPte::new(next >> 12, 1).bits;
-            writes.push(MemoryWrite { address, value, expected_value: value });
-            table = next;
-        }
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy)]
 enum Landing {
     Ecall(u64),
     FetchFault(u64),
-}
-
-fn is_branch_or_jump(bytes: &[u8], xlen: usize) -> bool {
-    match bytes {
-        [lo, hi] => {
-            let word = u16::from_le_bytes([*lo, *hi]);
-            let quad = word & 3;
-            let f = word >> 13;
-            // RV32 C.JAL (quad==1, f==1)、C.J / C.BEQZ / C.BNEZ (quad==1, f=5/6/7) 与 C.JR / C.JALR (quad==2, f==4)
-            (quad == 1 && (matches!(f, 5 | 6 | 7) || (xlen == 32 && f == 1)))
-                || (quad == 2 && f == 4 && (word & 0x007c == 0) && ((word >> 7) & 31 != 0))
-        }
-        [a, _, _, _] => matches!(a & 127, 0x63 | 0x67 | 0x6f),
-        _ => false,
-    }
 }
 
 // MPRV 只改变数据访问权限，代理执行载荷的仍是 M 态。
@@ -342,23 +177,13 @@ pub(in crate::isarch::fuzz::platform) fn payload_privilege(case: &GeneratedCase,
     if sys.privilege == Privilege::Machine {
         return Privilege::Machine;
     }
-    let system = case.all_instructions().any(|b| matches!(b, [a, _, _, _] if a & 127 == 0x73) || b == [0x02, 0x90]);
-    let atomic = case.all_instructions().any(|b| matches!(b, [a, _, _, _] if a & 127 == 0x2f));
-    let has_branch_or_jump =
-        branch_target(case).is_some() || case.chained_suffix.iter().any(|b| is_branch_or_jump(b, sys.replay.xlen));
     let post_privilege = match case.expected {
         ExpectedOutcome::Retired { post_privilege, .. } => post_privilege,
         _ => sys.privilege,
     };
-    let any_float = case.all_instructions().any(|b| uses_float(b, instruction_csr(b), sys.replay.xlen));
     let mprv_proxy = sys.replay.xlen == 64
         && mode == EntryMode::Mprv
-        && sys.any_scalar_access
-        && !atomic
-        && !system
-        && !has_branch_or_jump
-        && sys.vector.is_none()
-        && !any_float
+        && replay::proxy_allowed(case)
         && post_privilege == sys.privilege;
     if mprv_proxy {
         Privilege::Machine
@@ -370,16 +195,30 @@ pub(in crate::isarch::fuzz::platform) fn payload_privilege(case: &GeneratedCase,
 fn prepare_memory(
     case: &GeneratedCase,
     mode: EntryMode,
-) -> Result<(Vec<MemoryWrite>, Option<Landing>, Option<(u64, Vec<u8>)>), CaseGenerationError> {
+) -> Result<(&[MemoryWrite], Option<Landing>, Option<(u64, Vec<u8>)>), CaseGenerationError> {
     let sys = case.riscv();
-    let mut writes = case.memory_writes.clone();
-    // 页表遍历和跳转落点必须按测试桩实际安装的权限检查，ELF 校验也走此路径。
-    let pmp = sys.replay.pmp.as_ref().filter(|_| !can_install_permissive_pmp(case));
-    if let Some(fetch_privilege) = paged_fetch_privilege(case, mode)? {
-        map_instruction_window(case, &mut writes, pmp, fetch_privilege)?;
+    let writes = &case.memory_writes;
+    let pmp = sys.replay.pmp.as_ref();
+    let source = payload_privilege(case, mode);
+    replay::validate_state(&sys.replay, sys.satp, sys.status, &sys.pmp_entries)?;
+    replay::entry_status(sys, source)?;
+    let check = |privilege, pc, len, post| {
+        replay::validate_fetch(&sys.replay, &sys.pmp_entries, sys.satp, sys.menvcfg, privilege, pc, len, writes, post)
+    };
+    let mut pc = sys.pc.checked_sub(case.prelude_bytes().len() as u64).ok_or("测试桩前导地址回绕")?;
+    for bytes in case.prelude.iter().map(Vec::as_slice).chain(case.all_instructions()) {
+        let len = bytes.len() as u64;
+        check(source, pc, len, false)?;
+        pc += len;
     }
-    let landing = branch_landing(case, &writes, pmp)?;
-    let untaken_shadow = if landing.is_none() { untaken_shadow_landing(case, &writes, pmp) } else { None };
+    if let ExpectedOutcome::Retired { post_privilege, next_pc, .. } = case.expected {
+        let exit = if source != sys.privilege { source } else { post_privilege };
+        if next_pc == pc {
+            check(exit, pc, 4, true)?;
+        }
+    }
+    let landing = branch_landing(case, writes, pmp)?;
+    let untaken_shadow = if landing.is_none() { untaken_shadow_landing(case, writes, pmp) } else { None };
     Ok((writes, landing, untaken_shadow))
 }
 
@@ -692,29 +531,26 @@ pub(in crate::isarch::fuzz) fn prepare(
     if mode == EntryMode::S && sys.privilege != Privilege::Supervisor {
         return Err(unobservable("S 态入口的特权级"));
     }
-    if uses_mret && sys.status & MPRV != 0 {
-        return Err(unobservable("S/U 入口的 MPRV"));
-    }
-    if sys.satp >> 60 != 0 && (sys.replay.paging.is_none() || !matches!(sys.satp >> 60, 8 | 9)) {
-        return Err(unobservable("分页模式"));
-    }
     let [start, end] = sys.replay.harness.reserved;
     if sys.pc < start || sys.pc >= end || sys.pc - start > 0xffffe {
         return Err(unobservable("测试桩入口跳转距离"));
     }
-    let pmp = sys.replay.pmp.as_ref();
-    let needs_non_m_fetch = uses_mret || (!mprv_proxy && post_privilege != Privilege::Machine);
-    let needs_non_m_data = (sys.any_scalar_access || sys.vector.is_some())
-        && effective_data_privilege(sys.privilege, sys.status) != Privilege::Machine;
-    let install_permissive_pmp =
-        pmp.is_some() && (needs_non_m_fetch || needs_non_m_data) && can_install_permissive_pmp(case);
-    if let Some(pmp) = pmp.filter(|_| !install_permissive_pmp) {
-        if !pmp_allows_m_harness_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, start, end)
-            || (needs_non_m_fetch
-                && (sys.pmp_entries.is_empty()
-                    || !pmp_allows_s_instruction_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, start, end)))
-        {
-            return Err(unobservable("PMP 阻止测试桩取指或写入快照"));
+    if let Some(pmp) = &sys.replay.pmp {
+        if let Some(snapshot) = sys.replay.snapshot_addr() {
+            if !pmp_allows_m_instruction_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, start, start + 4)
+                || (snapshot..snapshot + 304)
+                    .step_by(8)
+                    .any(|addr| !pmp_allows_machine(&sys.pmp_entries, pmp.address_bits, pmp.grain, addr, addr + 8, 3))
+                || !pmp_allows_m_harness_read(
+                    &sys.pmp_entries,
+                    pmp.address_bits,
+                    pmp.grain,
+                    snapshot + 264,
+                    snapshot + 272,
+                )
+            {
+                return Err(unobservable("PMP 阻止测试桩取指或写入快照"));
+            }
         }
         for word in &case.memory_writes {
             if !sys.pmp_entries.is_empty()
@@ -907,23 +743,15 @@ pub(in crate::isarch::fuzz) fn prepare(
     }
     init.push_str("    fence rw, rw\n    fence.i\n");
 
-    if install_permissive_pmp {
-        let pmp = pmp.expect("permissive PMP 仅在平台支持 PMP 时安装");
-        // address_bits 已是 pmpaddr 的位宽，不含物理地址最低两位。
-        let all_napot = (1u64 << pmp.address_bits) - 1;
-        writeln!(init, "    li t0, {all_napot:#x}\n    csrw pmpaddr0, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0")
-            .unwrap();
-    } else {
-        for (index, entry) in sys.pmp_entries.iter().enumerate() {
-            writeln!(init, "    li t0, {:#x}\n    csrw pmpaddr{index}, t0", entry.address).unwrap();
-        }
-        for (group, entries) in sys.pmp_entries.chunks(slot as usize).enumerate() {
-            let value = entries
-                .iter()
-                .enumerate()
-                .fold(0u64, |value, (index, entry)| value | (u64::from(entry.cfg) << (index * 8)));
-            writeln!(init, "    li t0, {value:#x}\n    csrw pmpcfg{}, t0", group * slot as usize / 4).unwrap();
-        }
+    for (index, entry) in sys.pmp_entries.iter().enumerate() {
+        writeln!(init, "    li t0, {:#x}\n    csrw pmpaddr{index}, t0", entry.address).unwrap();
+    }
+    for (group, entries) in sys.pmp_entries.chunks(slot as usize).enumerate() {
+        let value = entries
+            .iter()
+            .enumerate()
+            .fold(0u64, |value, (index, entry)| value | (u64::from(entry.cfg) << (index * 8)));
+        writeln!(init, "    li t0, {value:#x}\n    csrw pmpcfg{}, t0", group * slot as usize / 4).unwrap();
     }
     let has_sdtrig_slots = (0..4).any(|slot| {
         sys.csrs.contains_key(&format!("tdata1_{slot}")) || sys.csrs.contains_key(&format!("tdata2_{slot}"))
@@ -1007,7 +835,7 @@ pub(in crate::isarch::fuzz) fn prepare(
         }
     };
     let mut data = String::from("initial_memory:\n");
-    for word in &writes {
+    for word in writes {
         write_memory(&mut data, word.address, word.value);
     }
     let float = hardware_float(case)
@@ -1055,14 +883,7 @@ pub(in crate::isarch::fuzz) fn prepare(
         writeln!(init, "    li t0, {:#x}\n    li t1, {:#x}\n    .4byte 0x8062f057\n    csrr t2, vl\n    bne t2, t0, fail_init\n    csrr t2, vtype\n    bne t2, t1, fail_init\n    li t0, {:#x}\n    csrw vcsr, t0\n    li t0, {:#x}\n    csrw vstart, t0",
             vector.vl, vector.vtype, vector.vcsr, vector.vstart).unwrap();
     }
-    // MPRV 仅用于复现 S/U 的标量数据访问；非访存 S/U 态指令由 mret 进入真实特权级。
-    let status = if mprv_proxy {
-        (sys.status & !(3 << 11)) | (trap_source(sys.privilege) << 11) | MPRV
-    } else if uses_mret {
-        (sys.status & !((3 << 11) | (1 << 7))) | (trap_source(sys.privilege) << 11) | ((sys.status & (1 << 3)) << 4)
-    } else {
-        sys.status
-    };
+    let status = replay::entry_status(sys, source_priv)?;
     if let Some(extensions) = misa_switch {
         // fld 和向量装载用复位扩展。两个后端各自保存复位值，保留 X 等固定位。
         writeln!(
@@ -1087,7 +908,6 @@ pub(in crate::isarch::fuzz) fn prepare(
     if save_misa {
         writeln!(init, "    csrr t1, misa\n    la t2, initial_misa\n    {store} t1, 0(t2)").unwrap();
     }
-    let status = status & !sys.replay.mstatus_clear_mask;
     init.push_str("    la t0, snapshot\n    csrw mscratch, t0\n    la t0, trap_handler\n    csrw mtvec, t0\n");
     let has_prelude = !case.prelude.is_empty();
     let entry_label = if has_prelude { "payload_prelude" } else { "payload_ins" };
@@ -1572,7 +1392,7 @@ mod tests {
     }
 
     #[test]
-    fn non_memory_user_mode_uses_mret_permissive_pmp_and_skips_synthetic_preserved_regs() {
+    fn 用户态算术只按样本授权取指并保留合成寄存器检查() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml");
         let config = PlatformConfig::load(&path, None).unwrap().unwrap();
         let platform = Platform::from_config(config, &Default::default()).unwrap();
@@ -1587,6 +1407,7 @@ mod tests {
         );
         pre.insert("misa".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0x8000_0000_0034_112fu64)}}}));
         pre.insert("satp".into(), json!({"bits": format!("{:064b}", 0u64)}));
+        pre.insert("pmpaddr_n".into(), json!({"vector":vec![json!({"bits":"0".repeat(64)});64]}));
         pre.insert("pmpcfg_n".into(), json!({"vector": vec![json!({"struct": {"bits": {"bits": "00000000"}}}); 64]}));
         pre.insert("x1".into(), json!({"bits": format!("{:064b}", 41u64)}));
         pre.insert("__isla_use_extra_ops".into(), json!({"bool": false}));
@@ -1619,11 +1440,16 @@ mod tests {
             sample.checks.preserved_registers.insert(preserved.into());
         }
         let case = platform.isa().generate_case(&sample).unwrap();
-        assert_eq!(case.riscv().pmp_entries.len(), 0);
+        assert_eq!(
+            prepare(&case, EntryMode::Mprv, None, true).err(),
+            Some(CaseGenerationError::UnobservableState("PMP 阻止测试桩取指或写入快照".into()))
+        );
+        sample.pre_registers.get_mut("pmpaddr_n").unwrap()["vector"][0]["bits"] = json!(format!("{:064b}", 0x200005ff));
+        sample.pre_registers.get_mut("pmpcfg_n").unwrap()["vector"][0]["struct"]["bits"]["bits"] = json!("00011100");
+        let case = platform.isa().generate_case(&sample).unwrap();
         let harness = prepare(&case, EntryMode::Mprv, None, true).unwrap();
-        assert!(harness
-            .init
-            .contains("    li t0, 0x3fffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0"));
+        assert!(harness.init.contains("li t0, 0x200005ff\n    csrw pmpaddr0, t0"));
+        assert!(harness.init.contains("li t0, 0x1c\n    csrw pmpcfg0, t0"));
         assert!(harness.init.contains("    li x1, 0x29\n"));
         assert!(!harness.init.contains("initial_registers"));
         assert!(!harness.data.contains("initial_registers"));
@@ -1651,6 +1477,7 @@ mod tests {
         pre.insert("satp".into(), json!({"bits": format!("{:064b}", 0u64)}));
         pre.insert("medeleg".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0u64)}}}));
         pre.insert("stvec".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0u64)}}}));
+        pre.insert("pmpaddr_n".into(), json!({"vector":vec![json!({"bits":"0".repeat(64)});64]}));
         pre.insert("pmpcfg_n".into(), json!({"vector": vec![json!({"struct": {"bits": {"bits": "00000000"}}}); 64]}));
         pre.insert("x1".into(), json!({"bits": format!("{:064b}", 0x8000_100cu64)}));
         pre.insert("__isla_use_extra_ops".into(), json!({"bool": false}));
@@ -1724,7 +1551,7 @@ mod tests {
         let root_table = 0x8020_0000u64;
         let l1_table = 0x8020_1000u64;
         let l0_table = 0x8020_2000u64;
-        let [start, end] = case.riscv().replay.harness.reserved;
+        let [start, _] = case.riscv().replay.harness.reserved;
 
         // 构造 Sv39 页表：L2[2] -> l1_table，L1[0] -> l0_table，L0[256]（0x8010_0000 数据页，位于 reserved 之外但在同一 2MiB 块内）由求解器占用。
         let l2_slot = pte_address(root_table, start, 2);
@@ -1747,17 +1574,18 @@ mod tests {
             MemoryWrite { address: solver_data_l0_slot, value: solver_data_pte, expected_value: solver_data_pte },
         ];
 
+        case.riscv_mut().pmp_entries = vec![crate::isarch::isa::riscv::PmpEntry { address: 0x2fffffff, cfg: 0x1d }];
+        assert!(prepare_memory(&case, EntryMode::Mprv).is_err());
+        let address = pte_address(l0_table, case.riscv().pc, 0);
+        let value = RiscvPte::new(case.riscv().pc >> 12, 0xcb).bits;
+        case.memory_writes.push(MemoryWrite { address, value, expected_value: value });
         let (writes, _, _) = prepare_memory(&case, EntryMode::Mprv).unwrap();
         // 求解器原有 3 条 PTE 必须原封不动保留。
         assert_eq!(writes.iter().find(|w| w.address == l2_slot).unwrap().value, l2_pte);
         assert_eq!(writes.iter().find(|w| w.address == l1_slot).unwrap().value, l1_pte);
         assert_eq!(writes.iter().find(|w| w.address == solver_data_l0_slot).unwrap().value, solver_data_pte);
-        // reserved 的每个 4KiB 页都在 l0_table 中填入 S 态叶 PTE（U=0 -> 0xcb）。
-        for va in ((start & !0xfff)..end).step_by(4096) {
-            let slot = pte_address(l0_table, va, 0);
-            let expected = RiscvPte::new(va >> 12, 0xcb).bits;
-            assert_eq!(writes.iter().find(|w| w.address == slot).unwrap().value, expected);
-        }
+        assert_eq!(writes.len(), 4);
+        assert_eq!(writes[3].value, 0x200004cb);
         assert!(prepare(&case, EntryMode::Mprv, None, true).is_ok());
     }
 
@@ -1786,6 +1614,9 @@ mod tests {
             MemoryWrite { address: solver_l1_slot, value: solver_l1_pte, expected_value: solver_l1_pte },
         ];
 
+        case.riscv_mut().pmp_entries = vec![crate::isarch::isa::riscv::PmpEntry { address: 0x2fffffff, cfg: 0x1d }];
+        assert!(prepare_memory(&case, EntryMode::Mprv).is_err());
+        case.memory_writes.push(MemoryWrite { address: l1_table, value: 0x200000db, expected_value: 0x200000db });
         let (writes, _, _) = prepare_memory(&case, EntryMode::Mprv).unwrap();
         let harness_l1_slot = pte_address(l1_table, start, 1);
         let expected_u_leaf = RiscvPte::new((start & !((1 << 21) - 1)) >> 12, 0xdb).bits;
@@ -1797,7 +1628,7 @@ mod tests {
         case.riscv_mut().privilege = Privilege::Supervisor;
         assert_eq!(
             prepare(&case, EntryMode::Mprv, None, true).err(),
-            Some(CaseGenerationError::UnobservableState("分页下跨 S/U 态测试桩取指映射".into()))
+            Some(CaseGenerationError::UnobservableState("S 态测试桩取指映射".into()))
         );
     }
 }

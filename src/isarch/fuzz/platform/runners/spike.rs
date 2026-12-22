@@ -207,6 +207,8 @@ pub(super) fn prepare_case(case: &GeneratedCase, mut harness: riscv::Harness, ex
         format!("  .boot {base:#x} : {{ BYTE(0); . = {entry_offset:#x}; }} :text\n")
     };
     let prep_addr = address.saturating_sub(case.prelude_bytes().len() as u64);
+    let snapshot_addr =
+        case.riscv().replay.snapshot_addr().map_or_else(|| "ALIGN(16)".to_string(), |a| format!("{a:#x}"));
     let linker = format!(
         "{format}OUTPUT_ARCH(\"riscv\")
 ENTRY(_start)
@@ -222,7 +224,7 @@ SECTIONS {{
   .text.payload {address:#x} : {{ KEEP(*(.text.payload)) }} :text
   .text.check ALIGN(4096) : {{ *(.text.check) }} :text
   .rodata ALIGN(8) : {{ *(.rodata) }} :text
-  .data.snapshot ALIGN(16) : {{ *(.data.snapshot) }} :data
+  .data.snapshot {snapshot_addr} : {{ *(.data.snapshot) }} :data
   .stack ALIGN(16) (NOLOAD) : {{ *(.stack) }} :data
   .tohost ALIGN(16) : {{ *(.tohost) }} :htif
   ASSERT(. <= {end:#x}, \"测试程序超出装载窗口\")

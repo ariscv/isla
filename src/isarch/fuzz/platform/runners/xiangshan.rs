@@ -164,6 +164,8 @@ impl PlatformRunner for XiangShanRunner {
         let [base, end] = case.riscv().replay.harness.reserved;
         let address = case.riscv().pc;
         let prep_addr = address.saturating_sub(case.prelude_bytes().len() as u64);
+        let snapshot_addr =
+            case.riscv().replay.snapshot_addr().map_or_else(|| "ALIGN(16)".to_string(), |a| format!("{a:#x}"));
         let linker = format!(
             "OUTPUT_ARCH(\"riscv\")
 ENTRY(_start)
@@ -178,7 +180,7 @@ SECTIONS {{
   .text.payload {address:#x} : {{ KEEP(*(.text.payload)) }} :text
   .text.check ALIGN(4) : {{ *(.text.check) }} :text
   .rodata ALIGN(8) : {{ *(.rodata) }} :text
-  .data.snapshot ALIGN(16) : {{ *(.data.snapshot) }} :data
+  .data.snapshot {snapshot_addr} : {{ *(.data.snapshot) }} :data
   ASSERT(. <= {end:#x}, \"香山测试程序超出装载窗口\")
   /DISCARD/ : {{ *(.comment) *(.note*) *(.riscv.attributes) }}
 }}

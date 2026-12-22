@@ -76,6 +76,9 @@ pub(super) fn verify(
         return Err("陷入入口必须按 4 字节对齐".into());
     }
     let snapshot = symbol("snapshot")?;
+    if case.riscv().replay.snapshot_addr().is_some_and(|expected| snapshot != expected) {
+        return Err("快照地址与回放约束不一致".into());
+    }
     let snapshot_bytes = if rv32 { super::riscv::RV32_SNAPSHOT_BYTES } else { 304 };
     if rv32 && snapshot % 4 != 0 {
         return Err("RV32 快照区必须按 4 字节对齐".into());
@@ -108,6 +111,34 @@ pub(super) fn verify(
     {
         let start = section.sh_addr;
         let end = start.checked_add(section.sh_size).ok_or("ELF 节地址溢出")?;
+        if let Some(pmp) = &case.riscv().replay.pmp {
+            let perm = if section.sh_flags & u64::from(sh::SHF_EXECINSTR) != 0 {
+                4
+            } else if section.sh_flags & u64::from(sh::SHF_WRITE) != 0 {
+                3
+            } else {
+                1
+            };
+            let step = if perm == 4 {
+                2
+            } else if rv32 {
+                4
+            } else {
+                8
+            };
+            for address in (start..end).step_by(step) {
+                if !crate::isarch::isa::riscv::sample::pmp_allows_m_harness_access(
+                    &case.riscv().pmp_entries,
+                    pmp.address_bits,
+                    pmp.grain,
+                    address,
+                    end.min(address + step as u64),
+                    perm,
+                ) {
+                    return Err(format!("锁定 PMP 阻止 ELF 测试桩访问 {address:#x}"));
+                }
+            }
+        }
         if target.is_some_and(|target| start < target.saturating_add(4) && end > target) {
             return Err(format!("跳转目标取证指令与 ELF 节重叠：{:#x}", target.unwrap()));
         }
