@@ -326,6 +326,7 @@ impl Classification {
 thread_local! {
     // 分类的当前求解器数、峰值和恢复检查点次数。
     pub(super) static TEST_SCAN: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+    static TEST_ON_BIND: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) struct ScanSolver<'ctx, B: BV>(Solver<'ctx, B>);
@@ -939,27 +940,34 @@ pub(super) fn classify_step<B: BV>(
             }
         }
         // 非确定写的具体见证不能筛掉读取另一取值的路径。未读的常量占位也不约束该见证。
-        if let Some(names) = forbidden {
+        if let Some(names) = forbidden.filter(|set| !set.is_empty()) {
             for name in names {
                 if path.path.pre.get(name).is_some_and(Val::is_concrete) {
                     local.to_mut().pre_registers.remove(name);
                 }
             }
-        }
-        let mut leaves = ahash::AHashMap::new();
-        if !pre_state_may_match(path, &local, shared, forbidden, None, |sym, value| {
-            leaves.insert(sym, value);
-        }) {
-            continue;
-        }
-        // 先完成位置平移。链式禁读可能要求按不同字段集重验，仍交给完整判定。
-        if forbidden.is_none_or(BTreeSet::is_empty)
-            && !leaves.is_empty()
-            && path
-                .checkpoint
-                .refutes_input(|sym, ty| isla_lib::executor::samples::leaf_json_to_exp(ty, leaves.get(&sym)?, shared))
-        {
-            continue;
+            // 链式禁读可能要求按不同字段集重验，只检查平移后的兼容性。
+            if !pre_state_may_match(path, &local, shared, forbidden, None, |_, _| {}) {
+                continue;
+            }
+        } else {
+            let mut leaves = ahash::AHashMap::new();
+            if !pre_state_may_match(path, &local, shared, None, None, |sym, value| {
+                #[cfg(test)]
+                if let Some(on_bind) = TEST_ON_BIND.take() {
+                    on_bind();
+                }
+                leaves.insert(sym, value);
+            }) {
+                continue;
+            }
+            if !leaves.is_empty()
+                && path.checkpoint.refutes_input(|sym, ty| {
+                    isla_lib::executor::samples::leaf_json_to_exp(ty, leaves.get(&sym)?, shared)
+                })
+            {
+                continue;
+            }
         }
         let mut preserved = PreservedFields::new();
         let mut visit = |solver: &mut Solver<B>| {
@@ -2145,19 +2153,35 @@ fn 竞争认证只跳过前态已证伪的断言() {
     let mut input = super::tests::example_sample();
     input.pre_memory.clear();
     let mut ctx = ManagedContext::new(Config::for_model());
-    let mut classify = |sample: &Sample| {
-        classify_step(sample, Classification::Certified, view, Solvers::Scan(&mut ctx), &shared, &target, None, None)
-            .unwrap()
+    let mut classify = |sample: &Sample, forbidden: Option<&BTreeSet<String>>| {
+        classify_step(
+            sample,
+            Classification::Certified,
+            view,
+            Solvers::Scan(&mut ctx),
+            &shared,
+            &target,
+            None,
+            forbidden,
+        )
+        .unwrap()
     };
     TEST_SCAN.set((0, 0, 0));
     input.pre_registers.insert("x".into(), json!({"bits":"01"}));
-    assert!(matches!(classify(&input), CertifyOutcome::Rejected(JudgeReject::NoMatch)));
-    assert_eq!(TEST_SCAN.get(), (0, 0, 0));
+    for forbidden in [None, Some(&BTreeSet::new())] {
+        assert!(matches!(classify(&input, forbidden), CertifyOutcome::Rejected(JudgeReject::NoMatch)));
+        assert_eq!(TEST_SCAN.get(), (0, 0, 0));
+    }
+    TEST_ON_BIND.set(Some(|| panic!("禁读集合非空时不应收集 x")));
+    let forbidden = BTreeSet::from(["other".to_owned()]);
+    assert!(matches!(classify(&input, Some(&forbidden)), CertifyOutcome::Rejected(JudgeReject::NoMatch)));
+    TEST_ON_BIND.take();
+    assert_eq!(TEST_SCAN.get(), (0, 1, 1));
     input.pre_registers.insert("x".into(), json!({"bits":"10"}));
-    assert!(matches!(classify(&input), CertifyOutcome::Accepted(_)));
+    assert!(matches!(classify(&input, None), CertifyOutcome::Accepted(_)));
     input.pre_registers.remove("x");
-    assert!(matches!(classify(&input), CertifyOutcome::Unknown(UnknownReason::MissingInput)));
-    assert_eq!(TEST_SCAN.get(), (0, 1, 2));
+    assert!(matches!(classify(&input, None), CertifyOutcome::Unknown(UnknownReason::MissingInput)));
+    assert_eq!(TEST_SCAN.get(), (0, 1, 3));
 }
 
 #[cfg(test)]
