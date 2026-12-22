@@ -513,11 +513,46 @@ fn checkpoint_lowers_shared_remainder_dag_once() {
         let before = hits();
         let mut random = Solver::from_randomized_witness_checkpoint(&random_ctx, point, 7);
         assert_eq!(hits() - before, 4, "固定种子的见证必须保持逐条改写顺序");
+        assert_eq!(random.check_sat(info), Sat);
+        assert_eq!(Model::new(&random).get_var(x).unwrap().unwrap_exp(), smtlib::bits64(16, 8));
         for (value, expected) in [(40, Sat), (41, Unsat), (48, Unsat)] {
             let condition = Eq(Box::new(Var(x)), bv(value));
             assert_eq!(restored.check_sat_with(&condition, info), expected);
             assert_eq!(random.check_sat_with(&condition, info), expected);
         }
+    });
+}
+
+#[test]
+fn checkpoint_scan_keeps_assertion_order_across_rebindings() {
+    in_default_process("checkpoint_scan_keeps_assertion_order_across_rebindings", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_const(Ty::Bool, info);
+        let y = solver.declare_const(Ty::Bool, info);
+        let alias = solver.define_const(Var(x), info);
+        solver.assert(Var(alias));
+        checkpoint(&mut solver);
+        solver.add(Def::DefineConst(alias, Var(y)));
+        solver.assert(Not(Box::new(Var(alias))));
+        let other = Context::new(Config::new());
+        let mut restored = Solver::from_checkpoint_for_scan(&other, checkpoint(&mut solver));
+        // 旧断言仍指向 x，新断言才使用 y。检查保留的原式和实际提交给 Z3 的顺序。
+        let first = restored.translate_exp(&Var(x));
+        let second = restored.translate_exp(&Not(Box::new(Var(y))));
+        let expected = [first.z3_ast, second.z3_ast];
+        assert_eq!(restored.native_assertion_asts().collect::<Vec<_>>(), expected);
+        unsafe {
+            let z3 = other.z3_ctx;
+            let installed = sat::AstVector::retain(z3, Z3_solver_get_assertions(z3, restored.z3_solver));
+            assert_eq!(Z3_ast_vector_size(z3, installed.1), 2);
+            assert_eq!([0, 1].map(|i| Z3_ast_vector_get(z3, installed.1, i)), expected);
+        }
+        assert_eq!(restored.check_sat(info), Sat);
+        let mut model = Model::new(&restored);
+        assert_eq!(model.get_var(x).unwrap().unwrap_exp(), Bool(true));
+        assert_eq!(model.get_var(y).unwrap().unwrap_exp(), Bool(false));
     });
 }
 
