@@ -193,8 +193,13 @@ fn is_riscv_store_encoding(encoding: u32, width: u32) -> bool {
 }
 
 /// RISC-V `AMO*` 指令按 `funct3` 规定的内存写入宽度（Zabha `.B`=1B, `.H`=2B, `.W`=4B, `.D`=8B）。
+/// 注：Zacas `AMOCAS`（`funct5 == 0x05`）在比较失败时不写内存且双倍宽写寄存器对，保守返回 `None` 拒绝。
 fn expected_riscv_amo_write_bytes(encoding: u32, width: u32) -> Option<usize> {
     if width != 32 || (encoding & 0x7f) != 0x2f {
+        return None;
+    }
+    let funct5 = (encoding >> 27) & 0x1f;
+    if funct5 == 0x05 {
         return None;
     }
     match (encoding >> 12) & 0x7 {
@@ -229,19 +234,46 @@ fn is_riscv_guaranteed_csr_write(encoding: u32, width: u32) -> bool {
     matches!(funct3, 1 | 5) || (matches!(funct3, 2 | 3 | 6 | 7) && rs1_uimm != 0)
 }
 
-/// 确定必然写回非零 `rd` 的 32 位标准整数/访存/原子/CSR 及 16 位压缩整数指令：返回期望的非零目标寄存器编号。
-fn expected_riscv_guaranteed_rd(encoding: u32, width: u32) -> Option<usize> {
+/// 校验实际提交的 CSR 编号集合是否命中目标 CSR 或其 RISC-V 规范别名视图。
+fn csr_commit_matches_target(written_csr_nums: &[u16], target_csr: u16) -> bool {
+    written_csr_nums.iter().copied().any(|written| {
+        written == target_csr
+            || matches!(
+                (target_csr, written),
+                // fflags(0x001) / frm(0x002) <-> fcsr(0x003)
+                (0x001 | 0x002, 0x003) | (0x003, 0x001 | 0x002)
+                // vxsat(0x009) / vxrm(0x00a) <-> vcsr(0x00f)
+                | (0x009 | 0x00a, 0x00f) | (0x00f, 0x009 | 0x00a)
+                // sstatus(0x100) / vsstatus(0x200) <-> mstatus(0x300)
+                | (0x100 | 0x200, 0x300) | (0x300, 0x100 | 0x200)
+                // sie(0x104) / vsie(0x204) <-> mie(0x304)
+                | (0x104 | 0x204, 0x304) | (0x304, 0x104 | 0x204)
+                // sip(0x144) / vsip(0x244) <-> mip(0x344)
+                | (0x144 | 0x244, 0x344) | (0x344, 0x144 | 0x244)
+            )
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpectedRegWrite {
+    XReg(usize),
+    FReg(usize),
+}
+
+/// 确定必然写回目标寄存器的 32 位标准整数/浮点/访存/原子/CSR 及 16 位压缩指令。
+fn expected_riscv_guaranteed_dest(encoding: u32, width: u32) -> Option<ExpectedRegWrite> {
     if width == 16 {
         let quad = encoding & 0x3;
         let funct3 = (encoding >> 13) & 0x7;
         match (quad, funct3) {
-            // Quadrant 0: C.ADDI4SPN (非全 0 非法编码), C.LW, Zcb C.LBU/C.LHU/C.LH (funct3==4, top6 in 0b100000..=0b100001)
-            (0, 0) if encoding != 0 => Some((((encoding >> 2) & 7) + 8) as usize),
-            (0, 2) => Some((((encoding >> 2) & 7) + 8) as usize),
+            // Quadrant 0: C.ADDI4SPN (非全 0 非法编码), C.FLD, C.LW, Zcb C.LBU/C.LHU/C.LH (funct3==4, top6 in 0b100000..=0b100001)
+            (0, 0) if encoding != 0 => Some(ExpectedRegWrite::XReg((((encoding >> 2) & 7) + 8) as usize)),
+            (0, 1) => Some(ExpectedRegWrite::FReg((((encoding >> 2) & 7) + 8) as usize)),
+            (0, 2) => Some(ExpectedRegWrite::XReg((((encoding >> 2) & 7) + 8) as usize)),
             (0, 4) => {
                 let top6 = (encoding >> 10) & 0x3f;
                 if matches!(top6, 0b100000 | 0b100001) {
-                    Some((((encoding >> 2) & 7) + 8) as usize)
+                    Some(ExpectedRegWrite::XReg((((encoding >> 2) & 7) + 8) as usize))
                 } else {
                     None
                 }
@@ -249,22 +281,23 @@ fn expected_riscv_guaranteed_rd(encoding: u32, width: u32) -> Option<usize> {
             // Quadrant 1: C.ADDI (rd!=0), C.LI (rd!=0), C.ADDI16SP/C.LUI (rd!=0), C.ALU (rd')
             (1, 0 | 2 | 3) => {
                 let rd = ((encoding >> 7) & 0x1f) as usize;
-                (rd != 0).then_some(rd)
+                (rd != 0).then_some(ExpectedRegWrite::XReg(rd))
             }
-            (1, 4) => Some((((encoding >> 7) & 7) + 8) as usize),
-            // Quadrant 2: C.SLLI (rd!=0), C.LWSP (rd!=0), C.MV/C.ADD (rs2!=0 && rd!=0), C.JALR (bit12==1 && rs2==0 && rs1!=0 -> x1)
+            (1, 4) => Some(ExpectedRegWrite::XReg((((encoding >> 7) & 7) + 8) as usize)),
+            // Quadrant 2: C.SLLI (rd!=0), C.FLDSP (任意 f0..f31), C.LWSP (rd!=0), C.MV/C.ADD (rs2!=0 && rd!=0), C.JALR (-> x1)
             (2, 0 | 2) => {
                 let rd = ((encoding >> 7) & 0x1f) as usize;
-                (rd != 0).then_some(rd)
+                (rd != 0).then_some(ExpectedRegWrite::XReg(rd))
             }
+            (2, 1) => Some(ExpectedRegWrite::FReg(((encoding >> 7) & 0x1f) as usize)),
             (2, 4) => {
                 let bit12 = (encoding >> 12) & 1;
                 let rd = ((encoding >> 7) & 0x1f) as usize;
                 let rs2 = ((encoding >> 2) & 0x1f) as usize;
                 if rs2 != 0 && rd != 0 {
-                    Some(rd)
+                    Some(ExpectedRegWrite::XReg(rd))
                 } else if bit12 == 1 && rs2 == 0 && rd != 0 {
-                    Some(1)
+                    Some(ExpectedRegWrite::XReg(1))
                 } else {
                     None
                 }
@@ -274,22 +307,37 @@ fn expected_riscv_guaranteed_rd(encoding: u32, width: u32) -> Option<usize> {
     } else {
         let opcode = encoding & 0x7f;
         let funct3 = (encoding >> 12) & 0x7;
-        let guaranteed = matches!(opcode, 0x37 | 0x17 | 0x6f | 0x67 | 0x03 | 0x13 | 0x33 | 0x1b | 0x3b | 0x2f)
+        let rd = ((encoding >> 7) & 0x1f) as usize;
+        // 标量整数 / 访存 / 原子 / CSR（写非零 x<rd>）
+        let guaranteed_xreg = matches!(opcode, 0x37 | 0x17 | 0x6f | 0x67 | 0x03 | 0x13 | 0x33 | 0x1b | 0x3b | 0x2f)
             || (opcode == 0x73 && funct3 != 0);
-        if guaranteed {
-            let rd = ((encoding >> 7) & 0x1f) as usize;
-            if rd != 0 {
-                return Some(rd);
+        if guaranteed_xreg {
+            return (rd != 0).then_some(ExpectedRegWrite::XReg(rd));
+        }
+        // 标量浮点加载 LOAD-FP (FLH/FLW/FLD/FLQ: funct3 in 1..=4) 及乘加 FMADD/FMSUB/FNMSUB/FNMADD
+        if (opcode == 0x07 && matches!(funct3, 1..=4)) || matches!(opcode, 0x43 | 0x47 | 0x4b | 0x4f) {
+            return Some(ExpectedRegWrite::FReg(rd));
+        }
+        // OP-FP (0x53): 浮点比较/转整数/移至整数/分类写 x<rd>（rd!=0），其余写 f<rd>（含 f0）。
+        if opcode == 0x53 {
+            let funct7 = (encoding >> 25) & 0x7f;
+            if matches!(funct7, 0x50..=0x53 | 0x60..=0x63 | 0x70..=0x73) {
+                return (rd != 0).then_some(ExpectedRegWrite::XReg(rd));
             }
+            return Some(ExpectedRegWrite::FReg(rd));
         }
         None
     }
 }
 
 /// XLEN 相关提交完整性校验（在已知当前架构 XLEN 后、单步求值前执行）：
-/// 1. 压缩存储 `C.SD`/`C.SDSP`（RV64: 8B）与 `C.FSW`/`C.FSWSP`（RV32: 4B）精确单次写入宽度；
-/// 2. 依赖 XLEN 的压缩指令目标寄存器写回：RV64 `C.LD`/`C.LDSP`/`C.ADDIW` 与 RV32 `C.JAL`。
+/// 1. RV32 拒绝非法 64 位原子指令（LR.D / SC.D / AMO*.D，funct3 == 3）；
+/// 2. 压缩存储 `C.SD`/`C.SDSP`（RV64: 8B）与 `C.FSW`/`C.FSWSP`（RV32: 4B）精确单次写入宽度；
+/// 3. 依赖 XLEN 的压缩指令目标寄存器写回：RV64 `C.LD`/`C.LDSP`/`C.ADDIW` 与 RV32 `C.JAL`/`C.FLW`/`C.FLWSP`。
 fn validate_commit_line_for_xlen(line: &SpikeCommitLine, xlen: u32) -> bool {
+    if xlen == 32 && line.width == 32 && (line.encoding & 0x7f) == 0x2f && ((line.encoding >> 12) & 0x7) == 3 {
+        return false;
+    }
     if line.width == 16 {
         let quad = line.encoding & 0x3;
         let funct3 = (line.encoding >> 13) & 0x7;
@@ -308,22 +356,35 @@ fn validate_commit_line_for_xlen(line: &SpikeCommitLine, xlen: u32) -> bool {
                 return false;
             }
         }
-        let expected_rd: Option<usize> = if xlen == 64 {
+        let expected_dest: Option<ExpectedRegWrite> = if xlen == 64 {
             match (quad, funct3) {
-                (0, 3) => Some((((line.encoding >> 2) & 7) + 8) as usize), // C.LD
+                (0, 3) => Some(ExpectedRegWrite::XReg((((line.encoding >> 2) & 7) + 8) as usize)), // C.LD
                 (1, 1) | (2, 3) => {
                     let rd = ((line.encoding >> 7) & 0x1f) as usize;
-                    (rd != 0).then_some(rd) // C.ADDIW / C.LDSP
+                    (rd != 0).then_some(ExpectedRegWrite::XReg(rd)) // C.ADDIW / C.LDSP
                 }
                 _ => None,
             }
-        } else if xlen == 32 && quad == 1 && funct3 == 1 {
-            Some(1) // C.JAL -> x1
+        } else if xlen == 32 {
+            match (quad, funct3) {
+                (1, 1) => Some(ExpectedRegWrite::XReg(1)), // C.JAL -> x1
+                (0, 3) => Some(ExpectedRegWrite::FReg((((line.encoding >> 2) & 7) + 8) as usize)), // C.FLW
+                (2, 3) => Some(ExpectedRegWrite::FReg(((line.encoding >> 7) & 0x1f) as usize)), // C.FLWSP
+                _ => None,
+            }
         } else {
             None
         };
-        if let Some(rd) = expected_rd {
-            if !line.commits.iter().any(|c| matches!(c, SpikeCommit::XReg(r, _) if *r == rd)) {
+        if let Some(dest) = expected_dest {
+            let matched = match dest {
+                ExpectedRegWrite::XReg(rd) => {
+                    line.commits.iter().any(|c| matches!(c, SpikeCommit::XReg(r, _) if *r == rd))
+                }
+                ExpectedRegWrite::FReg(rd) => {
+                    line.commits.iter().any(|c| matches!(c, SpikeCommit::FReg(r, _) if *r == rd))
+                }
+            };
+            if !matched {
                 return false;
             }
         }
@@ -451,19 +512,19 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
         return None;
     }
     let encoding = u32::from_str_radix(enc_hex, 16).ok()?;
-    // 交叉校验十六进制编码长度与 RISC-V 低位长度标记：
-    // - 低 2 位 != 0b11 为 16 位压缩指令（必须 <= 4 位十六进制且值 <= 0xffff）；
-    // - 低 2 位 == 0b11 且低 5 位 != 0b11111 为 32 位指令（必须 5..=8 位十六进制，拒绝截短的如 `0x0093`）；
+    // 交叉校验十六进制编码长度与 RISC-V 低位长度标记（Spike 固定零填充 16 位为 4 位十六进制、32 位为 8 位十六进制）：
+    // - 低 2 位 != 0b11 为 16 位压缩指令（必须恰好 4 位十六进制且值 <= 0xffff）；
+    // - 低 2 位 == 0b11 且低 5 位 != 0b11111 为 32 位指令（必须恰好 8 位十六进制，拒绝截短的如 `0x0500093`）；
     // - 低 5 位 == 0b11111 为 >32 位指令（暂不支持，按损坏提交拒绝）。
     let width = if (encoding & 0x3) != 0x3 {
-        if enc_hex.len() > 4 || encoding > 0xffff {
+        if enc_hex.len() != 4 || encoding > 0xffff {
             return None;
         }
         16
     } else if (encoding & 0x1f) == 0x1f {
         return None;
     } else {
-        if enc_hex.len() <= 4 {
+        if enc_hex.len() != 8 {
             return None;
         }
         32
@@ -471,6 +532,7 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
 
     let rest: Vec<&str> = tokens.collect();
     let mut commits = Vec::new();
+    let mut written_csr_nums: Vec<u16> = Vec::new();
     let mut unparsed_commits = 0usize;
     let mut i = 0usize;
     while i < rest.len() {
@@ -571,10 +633,15 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
         if let Some(rest_csr) = tok.strip_prefix('c') {
             if let Some((num_part, csr_name)) = rest_csr.split_once('_') {
                 if !num_part.is_empty() && num_part.bytes().all(|b| b.is_ascii_digit()) && !csr_name.is_empty() {
-                    if let Some(val) = rest.get(i + 1).and_then(|v| parse_hex_u64(v)) {
-                        commits.push(SpikeCommit::Csr(csr_name.to_owned(), val));
-                        i += 2;
-                        continue;
+                    if let Ok(csr_num) = num_part.parse::<u16>() {
+                        if csr_num <= 0xfff {
+                            if let Some(val) = rest.get(i + 1).and_then(|v| parse_hex_u64(v)) {
+                                written_csr_nums.push(csr_num);
+                                commits.push(SpikeCommit::Csr(csr_name.to_owned(), val));
+                                i += 2;
+                                continue;
+                            }
+                        }
                     }
                 }
             }
@@ -621,8 +688,12 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
         }
         if dup_reg {
             unparsed_commits += 1;
-        } else if let Some(rd) = expected_riscv_guaranteed_rd(encoding, width) {
-            if !seen_xregs[rd] {
+        } else if let Some(expected) = expected_riscv_guaranteed_dest(encoding, width) {
+            let ok = match expected {
+                ExpectedRegWrite::XReg(rd) => seen_xregs[rd],
+                ExpectedRegWrite::FReg(rd) => seen_fregs[rd],
+            };
+            if !ok {
                 unparsed_commits += 1;
             }
         }
@@ -642,16 +713,17 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
         } else if is_riscv_amo_encoding(encoding, width) {
             match expected_riscv_amo_write_bytes(encoding, width) {
                 Some(expected_amo_bytes) if write_byte_lens.as_slice() == [expected_amo_bytes] => {}
-                // 未知/尚未支持的原子宽度（如 AMOCAS.Q funct3=4）或写入次数/长度不符一律拒绝。
+                // 未知/尚未支持的原子宽度（如 AMOCAS）或写入次数/长度不符一律拒绝。
                 _ => unparsed_commits += 1,
             }
         } else if extract_sc_commit_outcome(encoding, width, &commits).is_err() {
             unparsed_commits += 1;
-        } else if is_riscv_guaranteed_csr_write(encoding, width)
-            && !commits.iter().any(|c| matches!(c, SpikeCommit::Csr(..)))
-        {
-            // 必然写 CSR 的指令（如 CSRRW/CSRRWI 或 rs1/uimm!=0 的 CSRRS/CSRRC）缺失 CSR 提交时阻断重放。
-            unparsed_commits += 1;
+        } else if is_riscv_guaranteed_csr_write(encoding, width) {
+            let target_csr = ((encoding >> 20) & 0xfff) as u16;
+            if !csr_commit_matches_target(&written_csr_nums, target_csr) {
+                // 必然写 CSR 的指令缺失目标 CSR（或其合法别名）提交时阻断重放。
+                unparsed_commits += 1;
+            }
         }
     }
 
@@ -885,10 +957,12 @@ impl SpikeRollingState {
                         }
                         continue;
                     }
-                    // 中断挂起位（mip/sip/hip/hvip/vsip）可由硬件异步更新而不产生 CSR 写提交：
+                    // 中断挂起位（含 RV32 高半部 miph/siph/hiph/hviph/vsiph）可由硬件异步更新而不产生 CSR 写提交：
                     // 始终标记为未观测（Unknown），杜绝中断到达后沿用过期挂起位。
-                    if matches!(name.as_str(), "mip" | "sip" | "hip" | "hvip" | "vsip") {
-                        for alias in ["mip", "sip", "hip", "hvip", "vsip"] {
+                    const VOLATILE_INT_PENDING_CSRS: &[&str] =
+                        &["mip", "miph", "sip", "siph", "hip", "hiph", "hvip", "hviph", "vsip", "vsiph"];
+                    if VOLATILE_INT_PENDING_CSRS.contains(&name.as_str()) {
+                        for &alias in VOLATILE_INT_PENDING_CSRS {
                             self.csrs.remove(alias);
                             self.partial_csrs.remove(alias);
                             self.invalidated_csrs.insert(alias.into());
@@ -936,16 +1010,18 @@ impl SpikeRollingState {
                         "mie" | "mieh" => &["sie", "sieh", "hie", "hieh", "vsie", "vsieh"],
                         "hie" | "hieh" => &["mie", "mieh", "sie", "sieh", "vsie", "vsieh"],
                         "vsie" | "vsieh" => &["mie", "mieh", "sie", "sieh", "hie", "hieh"],
-                        "sip" | "siph" => &["mip", "miph", "hip", "hvip", "vsip"],
-                        "mip" | "miph" => &["sip", "siph", "hip", "hvip", "vsip"],
-                        "mideleg" | "midelegh" => {
-                            &["sie", "sieh", "sip", "hie", "hieh", "hip", "vsie", "vsieh", "vsip"]
-                        }
-                        "hideleg" | "hidelegh" => {
-                            &["vsie", "vsieh", "vsip", "hie", "hieh", "hip", "mie", "mieh", "mip"]
-                        }
-                        "mvien" | "mvienh" => &["sie", "sieh", "sip", "vsie", "vsieh", "vsip"],
-                        "hvien" | "hvienh" => &["vsie", "vsieh", "vsip"],
+                        "sip" | "siph" => &["mip", "miph", "hip", "hiph", "hvip", "hviph", "vsip", "vsiph"],
+                        "mip" | "miph" => &["sip", "siph", "hip", "hiph", "hvip", "hviph", "vsip", "vsiph"],
+                        "mideleg" | "midelegh" => &[
+                            "sie", "sieh", "sip", "siph", "hie", "hieh", "hip", "hiph", "vsie", "vsieh", "vsip",
+                            "vsiph",
+                        ],
+                        "hideleg" | "hidelegh" => &[
+                            "vsie", "vsieh", "vsip", "vsiph", "hie", "hieh", "hip", "hiph", "mie", "mieh", "mip",
+                            "miph",
+                        ],
+                        "mvien" | "mvienh" => &["sie", "sieh", "sip", "siph", "vsie", "vsieh", "vsip", "vsiph"],
+                        "hvien" | "hvienh" => &["vsie", "vsieh", "vsip", "vsiph"],
                         "tselect" => &[
                             "tdata1", "tdata2", "tdata3", "tinfo", "tdata1_0", "tdata1_1", "tdata1_2", "tdata1_3",
                             "tdata2_0", "tdata2_1", "tdata2_2", "tdata2_3", "tdata3_0", "tdata3_1", "tdata3_2",
@@ -1108,8 +1184,8 @@ impl SpikeRollingState {
     pub fn invalidate_trap_affected_csrs(&mut self) {
         const TRAP_AFFECTED_CSRS: &[&str] = &[
             "mstatus", "mstatush", "sstatus", "vsstatus", "hstatus", "mepc", "mcause", "mtval", "mtval2", "mtinst",
-            "sepc", "scause", "stval", "htval", "htinst", "vsepc", "vscause", "vstval", "tcontrol", "mip", "sip",
-            "hip", "hvip", "vsip",
+            "sepc", "scause", "stval", "htval", "htinst", "vsepc", "vscause", "vstval", "tcontrol", "mip", "miph",
+            "sip", "siph", "hip", "hiph", "hvip", "hviph", "vsip", "vsiph",
         ];
         for csr in TRAP_AFFECTED_CSRS {
             self.csrs.remove(*csr);
@@ -1957,20 +2033,19 @@ impl<'a> ConcreteEvaluator<'a> {
                     }
                     Exp::Bvand(a, b) => {
                         let is_const_operand = |e: &Exp<Sym>| -> bool {
-                            let mut cur = e;
-                            let mut seen = HashSet::new();
-                            loop {
-                                match cur {
-                                    Exp::Bits64(_) | Exp::Bits(_) => return true,
-                                    Exp::Var(s) if seen.insert(*s) => match self.defs.get(s) {
-                                        Some(def) => cur = def,
-                                        None => return false,
-                                    },
-                                    _ => return false,
-                                }
+                            if matches!(e, Exp::Bits64(_) | Exp::Bits(_)) {
+                                return true;
                             }
+                            let mut const_eval = ConcreteEvaluator::new(self.defs, HashMap::new());
+                            if let Some(lens) = self.sym_lengths {
+                                const_eval.set_sym_lengths(lens);
+                            }
+                            matches!(const_eval.eval_exp(e), ConcreteEvalResult::Value(_))
                         };
-                        if is_const_operand(a) && !is_const_operand(b) {
+                        if !matches!(b.as_ref(), Exp::Bits64(_) | Exp::Bits(_))
+                            && is_const_operand(a)
+                            && !is_const_operand(b)
+                        {
                             stack.push(EvalFrame::ExtractAndMask { lhs: b, hi, lo });
                             stack.push(EvalFrame::ExtractSlice { exp: a, hi, lo });
                         } else {
@@ -3623,8 +3698,11 @@ impl<B: BV> CompiledResidentPath<B> {
                         return Ok(None);
                     }
                 }
-                (Val::Bits(expected_bv), ConcreteInputVal::PartialBits { known_mask, value, .. }) => {
+                (Val::Bits(expected_bv), ConcreteInputVal::PartialBits { known_mask, value, width }) => {
                     let w = expected_bv.len();
+                    if w != *width {
+                        return Ok(None);
+                    }
                     let full_mask = mask_u64(w);
                     let mask = *known_mask & full_mask;
                     if (expected_bv.lower_u64() & mask) != (*value & mask) {
@@ -3637,11 +3715,21 @@ impl<B: BV> CompiledResidentPath<B> {
                 }
                 (Val::Symbolic(sym), ConcreteInputVal::PartialBits { known_mask, value, width }) => {
                     let w = if self.defs.contains_key(sym) {
-                        self.sym_lengths.get(sym).copied().unwrap_or(*width)
+                        if let Some(def_w) = exp_width(&Exp::Var(*sym), &self.defs, &self.sym_lengths, 0) {
+                            if def_w != *width {
+                                return Ok(None);
+                            }
+                            def_w
+                        } else {
+                            *width
+                        }
                     } else {
                         let Some(&decl_w) = self.sym_lengths.get(sym) else {
                             return Err(ConcreteEvalResult::Unsupported("non_bv_reg_sym_decl"));
                         };
+                        if decl_w != *width {
+                            return Ok(None);
+                        }
                         decl_w
                     };
                     let full_mask = mask_u64(w);
@@ -3690,7 +3778,7 @@ impl<B: BV> CompiledResidentPath<B> {
                         seg_widths.push(seg_w);
                         total_w = total_w.saturating_add(seg_w);
                     }
-                    if total_w == 0 || total_w > *width {
+                    if total_w == 0 || total_w != *width {
                         return Ok(None);
                     }
                     let mut shift = total_w;
@@ -3813,7 +3901,7 @@ impl<B: BV> CompiledResidentPath<B> {
                         seg_widths.push(seg_w);
                         total_w = total_w.saturating_add(seg_w);
                     }
-                    if total_w == 0 || total_w > *width {
+                    if total_w == 0 || total_w != *width {
                         return Ok(None);
                     }
                     let mut shift = total_w;
@@ -4047,10 +4135,10 @@ impl<B: BV> CompiledResidentPath<B> {
                     let Ok(base) = u64::try_from(addr_u128) else {
                         return Err(ConcreteEvalResult::Unsupported("mem_write_addr_out_of_u64_range"));
                     };
+                    if data_w < *bytes * 8 {
+                        return Err(ConcreteEvalResult::Unsupported("narrow_mem_write_data"));
+                    }
                     if exclusive_sym.is_some() {
-                        if data_w < *bytes * 8 {
-                            return Err(ConcreteEvalResult::Unsupported("narrow_exclusive_write_data"));
-                        }
                         // 参考模型报告 SC 成功时，核验实际提交的写入宽度、数据与地址与路径激活独占写一致。
                         if let Some((obs_addr, obs_data, obs_bytes)) = step.exclusive_write_commit {
                             let mask = if *bytes >= 16 { u128::MAX } else { (1u128 << (*bytes * 8)) - 1 };
@@ -4502,13 +4590,59 @@ impl<B: BV> CompiledResidentPath<B> {
         cur
     }
 
-    /// 收集寄存器前态（复用 `Val::collect_symbolic_variables` 完整覆盖全部 `Val<B>` 变体，含 `Guarded` 选择符与各分支、
-    /// `Ctor`/`SymbolicCtor`/`OverlayVector`/`MixedBits` 等，并沿 `DefineConst` 定义链迭代展开）引用的全部自由符号，
-    /// 用于禁止 `propagate_free_equalities` 通过路径断言反向猜测未知/部分已知 CSR。
+    /// 收集寄存器前态有效候选分支引用的全部自由符号：
+    /// 迭代遍历 `Val<B>`，遇到任意层级 `Val::Guarded` 时先尝试零自由输入常量求值剪除恒假死分支，
+    /// 再沿 `DefineConst` 定义链展开，禁止 `propagate_free_equalities` 通过路径断言反向猜测未知/部分已知 CSR。
     fn collect_free_deps_from_val(&self, root: &Val<B>, out: &mut HashSet<Sym>) {
-        let mut direct = Default::default();
-        root.collect_symbolic_variables(&mut direct);
-        let mut sym_worklist: Vec<Sym> = direct.into_iter().collect();
+        let mut const_eval = ConcreteEvaluator::new(&self.defs, HashMap::new());
+        const_eval.set_sym_lengths(&self.sym_lengths);
+        let mut sym_worklist: Vec<Sym> = Vec::new();
+        let mut val_stack: Vec<&Val<B>> = vec![root];
+        while let Some(v) = val_stack.pop() {
+            match v {
+                Val::Guarded(guard_sym, branches) => match const_eval.eval_bool(&Exp::Var(*guard_sym)) {
+                    Ok(true) => val_stack.push(&branches.0),
+                    Ok(false) => val_stack.push(&branches.1),
+                    Err(_) => {
+                        sym_worklist.push(*guard_sym);
+                        val_stack.push(&branches.0);
+                        val_stack.push(&branches.1);
+                    }
+                },
+                Val::Struct(fields) => {
+                    for f in fields.values() {
+                        val_stack.push(f);
+                    }
+                }
+                Val::Vector(items) | Val::List(items) => {
+                    for item in items {
+                        val_stack.push(item);
+                    }
+                }
+                Val::Ctor(_, inner) => val_stack.push(inner),
+                Val::SymbolicCtor(sym, fields) => {
+                    sym_worklist.push(*sym);
+                    for f in fields.values() {
+                        val_stack.push(f);
+                    }
+                }
+                Val::VectorPrefix { len, slots } => {
+                    sym_worklist.push(*len);
+                    for item in slots {
+                        val_stack.push(item);
+                    }
+                }
+                Val::StringConcat(pair) => {
+                    val_stack.push(&pair.0);
+                    val_stack.push(&pair.1);
+                }
+                other => {
+                    let mut direct = Default::default();
+                    other.collect_symbolic_variables(&mut direct);
+                    sym_worklist.extend(direct);
+                }
+            }
+        }
         let mut visited_syms: HashSet<Sym> = HashSet::new();
         let mut exp_stack: Vec<&Exp<Sym>> = Vec::new();
         while let Some(sym) = sym_worklist.pop() {
@@ -4718,8 +4852,11 @@ impl<B: BV> CompiledResidentPath<B> {
                             return Ok(false);
                         }
                     }
-                    (Val::Bits(expected_bv), ConcreteInputVal::PartialBits { known_mask, value, .. }) => {
+                    (Val::Bits(expected_bv), ConcreteInputVal::PartialBits { known_mask, value, width }) => {
                         let w = expected_bv.len();
+                        if w != *width {
+                            return Ok(false);
+                        }
                         let full_mask = mask_u64(w);
                         let mask = *known_mask & full_mask;
                         if (expected_bv.lower_u64() & mask) != (*value & mask) {
@@ -4753,11 +4890,21 @@ impl<B: BV> CompiledResidentPath<B> {
                     }
                     (Val::Symbolic(sym), ConcreteInputVal::PartialBits { known_mask, value, width }) => {
                         let w = if self.defs.contains_key(sym) {
-                            self.sym_lengths.get(sym).copied().unwrap_or(*width)
+                            if let Some(def_w) = exp_width(&Exp::Var(*sym), &self.defs, &self.sym_lengths, 0) {
+                                if def_w != *width {
+                                    return Ok(false);
+                                }
+                                def_w
+                            } else {
+                                *width
+                            }
                         } else {
                             let Some(&decl_w) = self.sym_lengths.get(sym) else {
                                 return Err(ConcreteEvalResult::Unsupported("non_bv_reg_sym_decl"));
                             };
+                            if decl_w != *width {
+                                return Ok(false);
+                            }
                             decl_w
                         };
                         let full_mask = mask_u64(w);
@@ -4869,7 +5016,7 @@ impl<B: BV> CompiledResidentPath<B> {
                             total_w = next_total;
                             seg_widths.push(w);
                         }
-                        if total_w > *width {
+                        if total_w == 0 || total_w != *width {
                             return Ok(false);
                         }
                         let mut shift = total_w;
@@ -4923,7 +5070,7 @@ impl<B: BV> CompiledResidentPath<B> {
                             total_w = next_total;
                             seg_widths.push(seg_w);
                         }
-                        if total_w > *width {
+                        if total_w == 0 || total_w != *width {
                             return Ok(false);
                         }
                         let mut shift = total_w;
@@ -8657,5 +8804,308 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             exclusive_write_commit: None,
         };
         assert_eq!(c_w8.evaluate_step(&step_x1_0x100), Ok(None));
+    }
+
+    #[test]
+    fn r40_fixes_cover_encoding_len_csr_target_fp_dest_xlen_sc_amo_and_eval_guards() {
+        use isla_lib::executor::samples::SamplePath;
+        use isla_lib::smt::smtlib::Ty;
+        use isla_lib::smt::{checkpoint, Solver, Sym};
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let config = isla_lib::smt::Config::new();
+        let context = isla_lib::smt::Context::new(config);
+        let loc = isla_lib::source_loc::SourceLoc::unknown();
+
+        // P1-1: 32 位编码必须恰好 8 位十六进制，16 位编码必须恰好 4 位十六进制。
+        assert!(parse_spike_commit_line("core   0: 3 0x0000000080000000 (0x0500093) x1 0x5").is_none());
+        assert!(parse_spike_commit_line("core   0: 3 0x0000000080000000 (0x01)").is_none());
+        assert!(parse_spike_commit_line("core   0: 3 0x0000000080000000 (0x00500093) x1 0x5").is_some());
+        assert!(parse_spike_commit_line("core   0: 3 0x0000000080000000 (0x0001)").is_some());
+
+        // P1-2: 必然写 CSR 指令须命中目标 CSR 编号（或其合法别名），无关 CSR 提交须阻断。
+        let csr_mismatch =
+            parse_spike_commit_line("core   0: 3 0x0000000080000000 (0x3400d073) c833_mepc 0x1").unwrap();
+        assert!(csr_mismatch.unparsed_commits > 0);
+        let csr_match =
+            parse_spike_commit_line("core   0: 3 0x0000000080000000 (0x3400d073) c832_mscratch 0x1").unwrap();
+        assert_eq!(csr_match.unparsed_commits, 0);
+        let csr_alias = parse_spike_commit_line("core   0: 3 0x0000000080000000 (0x0010d073) c3_fcsr 0x1").unwrap();
+        assert_eq!(csr_alias.unparsed_commits, 0);
+
+        // P1-3: RV32 高半部中断挂起 CSR（siph/miph/hiph/hviph/vsiph）易失、受 mvienh 与异常入口失效。
+        let mut r_rv32 = SpikeRollingState::new(32, BTreeMap::new());
+        r_rv32.apply_commits(&[SpikeCommit::Csr("siph".into(), 0x1), SpikeCommit::Csr("miph".into(), 0x2)]);
+        let dummy_line = parse_spike_commit_line("core   0: 3 0x80000000 (0x00000013)").unwrap();
+        let pre32 = r_rv32.prestate_for_line(&dummy_line);
+        assert_eq!(pre32.registers.get("siph"), Some(&ConcreteInputVal::Unknown));
+        assert_eq!(pre32.registers.get("miph"), Some(&ConcreteInputVal::Unknown));
+        let mut r_mvienh = SpikeRollingState::new(32, BTreeMap::new());
+        r_mvienh.apply_commits(&[SpikeCommit::Csr("mvienh".into(), 0x4)]);
+        assert_eq!(r_mvienh.prestate_for_line(&dummy_line).registers.get("siph"), Some(&ConcreteInputVal::Unknown));
+        let mut r_trap32 = SpikeRollingState::new(32, BTreeMap::new());
+        r_trap32.invalidate_trap_affected_csrs();
+        assert_eq!(r_trap32.prestate_for_line(&dummy_line).registers.get("vsiph"), Some(&ConcreteInputVal::Unknown));
+
+        // P1-4: 浮点指令缺失 f<rd>/x<rd> 提交被拒绝，补齐后通过。
+        // FLD f0, 0(x1) = 0x0000b007
+        let fld_missing = parse_spike_commit_line("core   0: 3 0x80000000 (0x0000b007) mem 0x1000").unwrap();
+        assert!(fld_missing.unparsed_commits > 0);
+        let fld_ok =
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x0000b007) f0 0x3ff0000000000000 mem 0x1000").unwrap();
+        assert_eq!(fld_ok.unparsed_commits, 0);
+        // FMV.X.W x5, f1 = 0xe00082d3
+        let fmv_missing = parse_spike_commit_line("core   0: 3 0x80000000 (0xe00082d3)").unwrap();
+        assert!(fmv_missing.unparsed_commits > 0);
+        let fmv_ok = parse_spike_commit_line("core   0: 3 0x80000000 (0xe00082d3) x5 0x1234").unwrap();
+        assert_eq!(fmv_ok.unparsed_commits, 0);
+        // C.FLD f8, 0(x8) = 0x2000
+        let cfld_missing = parse_spike_commit_line("core   0: 3 0x80000000 (0x2000) mem 0x1000").unwrap();
+        assert!(cfld_missing.unparsed_commits > 0);
+        // RV32 C.FLW f8, 0(x8) = 0x6000
+        let cflw_missing = parse_spike_commit_line("core   0: 3 0x80000000 (0x6000) mem 0x1000").unwrap();
+        assert_eq!(cflw_missing.unparsed_commits, 0);
+        assert!(!validate_commit_line_for_xlen(&cflw_missing, 32));
+        let cflw_ok = parse_spike_commit_line("core   0: 3 0x80000000 (0x6000) f8 0x3f800000 mem 0x1000").unwrap();
+        assert!(validate_commit_line_for_xlen(&cflw_ok, 32));
+
+        // P1-5: AMOCAS 保守拒绝；RV32 拒绝 SC.D。
+        let amocas_line =
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x2820a0af) x1 0x0 mem 0x1000 0x00000001").unwrap();
+        assert!(amocas_line.unparsed_commits > 0);
+        let scd_line =
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x1820b0af) x1 0x0 mem 0x1000 0x0000000000000001")
+                .unwrap();
+        assert_eq!(scd_line.unparsed_commits, 0);
+        assert!(validate_commit_line_for_xlen(&scd_line, 64));
+        assert!(!validate_commit_line_for_xlen(&scd_line, 32));
+
+        // P1-6: 普通 WriteMem 窄数据（bytes=4, data=8bit）必须返回 narrow_mem_write_data；双激活独占写返回 Ok(None)。
+        let mut s_narrow_w = Solver::<B64>::new(&context);
+        let res_narrow_w = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "NARROW_WRITE".into(),
+            signature: 140,
+            checkpoint: checkpoint(&mut s_narrow_w),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Bits(B64::new(0x0000_0013, 32)))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: vec![isla_lib::smt::Event::WriteMem {
+                    value: s_narrow_w.define_const(Exp::Bool(true), loc),
+                    write_kind: Val::Unit,
+                    address: Val::Bits(B64::new(0x1000, 64)),
+                    data: Val::Bits(B64::new(0xaa, 8)),
+                    bytes: 4,
+                    tag_value: None,
+                    opts: isla_lib::smt::WriteOpts::default(),
+                    region: "ram",
+                }],
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_narrow_w = CompiledResidentPath::from_resident(&res_narrow_w, None, true);
+        let empty_mem = BTreeMap::new();
+        let step_nop = ConcreteStepInput {
+            encoding: 0x0000_0013,
+            width: 32,
+            registers: BTreeMap::new(),
+            relocatable_regs: BTreeSet::new(),
+            memory: &empty_mem,
+            exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
+        };
+        assert_eq!(c_narrow_w.evaluate_step(&step_nop), Err(ConcreteEvalResult::Unsupported("narrow_mem_write_data")));
+
+        let mut s_dual_sc = Solver::<B64>::new(&context);
+        let sc_v1 = s_dual_sc.declare_const(Ty::Bool, loc);
+        let sc_v2 = s_dual_sc.declare_const(Ty::Bool, loc);
+        let res_dual_sc = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "DUAL_SC".into(),
+            signature: 141,
+            checkpoint: checkpoint(&mut s_dual_sc),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Bits(B64::new(0x1820_a0af, 32)))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: vec![
+                    isla_lib::smt::Event::WriteMem {
+                        value: sc_v1,
+                        write_kind: Val::Unit,
+                        address: Val::Bits(B64::new(0x1000, 64)),
+                        data: Val::Bits(B64::new(1, 32)),
+                        bytes: 4,
+                        tag_value: None,
+                        opts: isla_lib::smt::WriteOpts::exclusive(),
+                        region: "ram",
+                    },
+                    isla_lib::smt::Event::WriteMem {
+                        value: sc_v2,
+                        write_kind: Val::Unit,
+                        address: Val::Bits(B64::new(0x1000, 64)),
+                        data: Val::Bits(B64::new(1, 32)),
+                        bytes: 4,
+                        tag_value: None,
+                        opts: isla_lib::smt::WriteOpts::exclusive(),
+                        region: "ram",
+                    },
+                ],
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_dual_sc = CompiledResidentPath::from_resident(&res_dual_sc, None, true);
+        let step_dual_sc = ConcreteStepInput {
+            encoding: 0x1820_a0af,
+            width: 32,
+            registers: BTreeMap::new(),
+            relocatable_regs: BTreeSet::new(),
+            memory: &empty_mem,
+            exclusive_write_succeeded: Some(true),
+            exclusive_write_commit: Some((0x1000, 1, 4)),
+        };
+        assert_eq!(c_dual_sc.evaluate_step(&step_dual_sc), Ok(None));
+
+        // P2-1: MixedBits 与 PartialBits 必须要求位宽精确相等。
+        let mut s_mb_w = Solver::<B64>::new(&context);
+        let low4 = s_mb_w.declare_const(Ty::BitVec(4), loc);
+        let res_mb_w = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "MB_WIDTH".into(),
+            signature: 142,
+            checkpoint: checkpoint(&mut s_mb_w),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0000_0013, 32))),
+                    (
+                        "x1".into(),
+                        Val::MixedBits(vec![BitsSegment::Concrete(B64::new(0xa, 4)), BitsSegment::Symbolic(low4)]),
+                    ),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_mb_w = CompiledResidentPath::from_resident(&res_mb_w, None, true);
+        let step_mb_64 = ConcreteStepInput {
+            encoding: 0x0000_0013,
+            width: 32,
+            registers: BTreeMap::from([("x1".into(), ConcreteInputVal::Bits { value: 0x10a5, width: 64 })]),
+            relocatable_regs: BTreeSet::new(),
+            memory: &empty_mem,
+            exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
+        };
+        assert_eq!(c_mb_w.evaluate_step(&step_mb_64), Ok(None));
+        let step_mb_part64 = ConcreteStepInput {
+            encoding: 0x0000_0013,
+            width: 32,
+            registers: BTreeMap::from([(
+                "x1".into(),
+                ConcreteInputVal::PartialBits { known_mask: 0xff, value: 0xa5, width: 64 },
+            )]),
+            relocatable_regs: BTreeSet::new(),
+            memory: &empty_mem,
+            exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
+        };
+        assert_eq!(c_mb_w.evaluate_step(&step_mb_part64), Ok(None));
+
+        // P2-2: 外层动态 Guarded 嵌套内层常量 Guarded(Not(false), (s, d(g))) 时，死分支 d(g) 不污染 forbidden_free_syms。
+        let mut s_nested = Solver::<B64>::new(&context);
+        let x1_n = s_nested.declare_const(Ty::BitVec(64), loc);
+        let x2_n = s_nested.declare_const(Ty::BitVec(64), loc);
+        let g_n = s_nested.declare_const(Ty::Bool, loc);
+        let s_n = s_nested.declare_const(Ty::BitVec(64), loc);
+        let u_n = s_nested.declare_const(Ty::BitVec(64), loc);
+        let p_n = s_nested.define_const(Exp::Eq(Box::new(Exp::Var(x2_n)), Box::new(bits64(1, 64))), loc);
+        let not_false = s_nested.define_const(Exp::Not(Box::new(Exp::Bool(false))), loc);
+        let d_n = s_nested
+            .define_const(Exp::Ite(Box::new(Exp::Var(g_n)), Box::new(bits64(1, 64)), Box::new(bits64(0, 64))), loc);
+        s_nested.assert(Exp::Eq(
+            Box::new(Exp::Var(g_n)),
+            Box::new(Exp::Eq(Box::new(Exp::Var(x1_n)), Box::new(bits64(1, 64)))),
+        ));
+        s_nested.assert(Exp::Var(g_n));
+        let res_nested = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "NESTED_GUARDED_CONST".into(),
+            signature: 143,
+            checkpoint: checkpoint(&mut s_nested),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0000_0013, 32))),
+                    ("x1".into(), Val::Symbolic(x1_n)),
+                    ("x2".into(), Val::Symbolic(x2_n)),
+                    (
+                        "mstatus".into(),
+                        Val::Guarded(
+                            p_n,
+                            Box::new((
+                                Val::Guarded(not_false, Box::new((Val::Symbolic(s_n), Val::Symbolic(d_n)))),
+                                Val::Symbolic(u_n),
+                            )),
+                        ),
+                    ),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_nested = CompiledResidentPath::from_resident(&res_nested, None, true);
+        let step_nested = ConcreteStepInput {
+            encoding: 0x0000_0013,
+            width: 32,
+            registers: BTreeMap::from([
+                ("x1".into(), ConcreteInputVal::Bits { value: 1, width: 64 }),
+                ("x2".into(), ConcreteInputVal::Bits { value: 1, width: 64 }),
+                ("mstatus".into(), ConcreteInputVal::Unknown),
+            ]),
+            relocatable_regs: BTreeSet::new(),
+            memory: &empty_mem,
+            exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
+        };
+        assert_eq!(c_nested.evaluate_step(&step_nested), Ok(Some(DagClassKey::new("NESTED_GUARDED_CONST", 143, ""))));
+
+        // P2-3: Bvand 左侧为复合常量掩码 Bvnot(0xff:64) 时仍可短路按字节切片求值。
+        let arr_sym = Sym::from_u32(992);
+        let mem_sw = BTreeMap::from([(0x1001u64, 0x12u8)]);
+        let arr_bits = HashMap::from([(arr_sym, 64u32)]);
+        let defs_empty: HashMap<Sym, Exp<Sym>> = HashMap::new();
+        let mut eval_cmp = ConcreteEvaluator::with_memory(&defs_empty, HashMap::new(), &mem_sw, &arr_bits);
+        let cmp_mask_bvand = Exp::Extract(
+            15,
+            0,
+            Box::new(Exp::Bvor(
+                Box::new(Exp::Bvand(
+                    Box::new(Exp::Bvnot(Box::new(bits64(0xff, 64)))),
+                    Box::new(Exp::Select(Box::new(Exp::Var(arr_sym)), Box::new(bits64(0x200, 64)))),
+                )),
+                Box::new(bits64(0x34, 64)),
+            )),
+        );
+        assert_eq!(eval_cmp.eval_exp(&cmp_mask_bvand), ConcreteEvalResult::Value(bits64(0x1234, 16)));
     }
 }

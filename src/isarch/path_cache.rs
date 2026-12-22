@@ -2274,6 +2274,7 @@ pub fn with_offline_replay_cache<B: BV, R>(
     fn infer_pc_sym_width(
         root: isla_lib::smt::Sym,
         decl_widths: &std::collections::HashMap<isla_lib::smt::Sym, u32>,
+        array_val_widths: &std::collections::HashMap<isla_lib::smt::Sym, u32>,
         defs: &std::collections::HashMap<isla_lib::smt::Sym, isla_lib::smt::smtlib::Exp<isla_lib::smt::Sym>>,
     ) -> Option<u32> {
         use isla_lib::smt::smtlib::Exp;
@@ -2325,6 +2326,29 @@ pub fn with_offline_replay_cache<B: BV, R>(
                     | Exp::Ite(_, a, b) => {
                         stack.push(Frame::FallbackSecond(b));
                         stack.push(Frame::Enter(a));
+                    }
+                    Exp::Select(arr, _) => {
+                        let mut cur = arr.as_ref();
+                        let mut seen_arr = std::collections::HashSet::new();
+                        let mut found = None;
+                        loop {
+                            match cur {
+                                Exp::Store(prev, _, _) => cur = prev,
+                                Exp::Var(s) => {
+                                    if !seen_arr.insert(*s) {
+                                        break;
+                                    }
+                                    if let Some(def) = defs.get(s) {
+                                        cur = def;
+                                    } else {
+                                        found = array_val_widths.get(s).copied();
+                                        break;
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        results.push(found);
                     }
                     Exp::Var(s) => {
                         if let Some(&w) = decl_widths.get(s) {
@@ -2392,6 +2416,7 @@ pub fn with_offline_replay_cache<B: BV, R>(
         fn collect_pc_val_widths<B: BV>(
             root_val: &isla_lib::ir::Val<B>,
             decl_widths: &std::collections::HashMap<isla_lib::smt::Sym, u32>,
+            array_val_widths: &std::collections::HashMap<isla_lib::smt::Sym, u32>,
             defs: &std::collections::HashMap<isla_lib::smt::Sym, isla_lib::smt::smtlib::Exp<isla_lib::smt::Sym>>,
         ) -> Result<Vec<u32>, ()> {
             let mut out = Vec::new();
@@ -2405,17 +2430,19 @@ pub fn with_offline_replay_cache<B: BV, R>(
                         }
                     }
                     isla_lib::ir::Val::Bits(bv) => out.push(bv.len()),
-                    isla_lib::ir::Val::Symbolic(sym) => match infer_pc_sym_width(*sym, decl_widths, defs) {
-                        Some(w) => out.push(w),
-                        None => return Err(()),
-                    },
+                    isla_lib::ir::Val::Symbolic(sym) => {
+                        match infer_pc_sym_width(*sym, decl_widths, array_val_widths, defs) {
+                            Some(w) => out.push(w),
+                            None => return Err(()),
+                        }
+                    }
                     isla_lib::ir::Val::MixedBits(segments) => {
                         let mut total = 0u32;
                         for seg in segments {
                             let seg_w = match seg {
                                 isla_lib::ir::BitsSegment::Concrete(bv) => bv.len(),
                                 isla_lib::ir::BitsSegment::Symbolic(sym) => {
-                                    infer_pc_sym_width(*sym, decl_widths, defs).ok_or(())?
+                                    infer_pc_sym_width(*sym, decl_widths, array_val_widths, defs).ok_or(())?
                                 }
                             };
                             total = total.checked_add(seg_w).ok_or(())?;
@@ -2459,11 +2486,13 @@ pub fn with_offline_replay_cache<B: BV, R>(
             };
             let mut sym_env: Option<(
                 std::collections::HashMap<isla_lib::smt::Sym, u32>,
+                std::collections::HashMap<isla_lib::smt::Sym, u32>,
                 std::collections::HashMap<isla_lib::smt::Sym, isla_lib::smt::smtlib::Exp<isla_lib::smt::Sym>>,
             )> = None;
             for val in ["PC", "pc"].into_iter().filter_map(|k| p.path.pre.get(k)).chain(manifest_pc_vals.iter()) {
-                let (widths, defs) = sym_env.get_or_insert_with(|| {
+                let (widths, array_val_widths, defs) = sym_env.get_or_insert_with(|| {
                     let mut widths = std::collections::HashMap::new();
+                    let mut array_val_widths = std::collections::HashMap::new();
                     let mut defs = std::collections::HashMap::new();
                     if let Some(trace) = p.checkpoint.trace() {
                         for event in trace.to_vec().into_iter().rev() {
@@ -2475,6 +2504,14 @@ pub fn with_offline_replay_cache<B: BV, R>(
                                     ) => {
                                         widths.insert(*s, *w);
                                     }
+                                    isla_lib::smt::smtlib::Def::DeclareConst(
+                                        s,
+                                        isla_lib::smt::smtlib::Ty::Array(_, val_ty),
+                                    ) => {
+                                        if let isla_lib::smt::smtlib::Ty::BitVec(w) = val_ty.as_ref() {
+                                            array_val_widths.insert(*s, *w);
+                                        }
+                                    }
                                     isla_lib::smt::smtlib::Def::DefineConst(s, exp) => {
                                         defs.insert(*s, exp.clone());
                                     }
@@ -2483,9 +2520,9 @@ pub fn with_offline_replay_cache<B: BV, R>(
                             }
                         }
                     }
-                    (widths, defs)
+                    (widths, array_val_widths, defs)
                 });
-                match collect_pc_val_widths(val, widths, defs) {
+                match collect_pc_val_widths(val, widths, array_val_widths, defs) {
                     Ok(ws) => {
                         for w in ws {
                             if w == 32 || w == 64 {
@@ -2505,9 +2542,10 @@ pub fn with_offline_replay_cache<B: BV, R>(
         // 先独立核验 manifest.pre_state 中不依赖符号声明的复合具体 PC（含单字段结构体、MixedBits、Guarded），
         // 确保零路径缓存与非空路径缓存对清单 PC 位宽证据的处理完全一致。
         let empty_widths = std::collections::HashMap::new();
+        let empty_array_widths = std::collections::HashMap::new();
         let empty_defs = std::collections::HashMap::new();
         for val in &manifest_pc_vals {
-            if let Ok(ws) = collect_pc_val_widths(val, &empty_widths, &empty_defs) {
+            if let Ok(ws) = collect_pc_val_widths(val, &empty_widths, &empty_array_widths, &empty_defs) {
                 for w in ws {
                     if w == 32 || w == 64 {
                         if let Some(prev_cache_w) = cache_xlen {

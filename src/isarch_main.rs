@@ -112,6 +112,12 @@ fn parse_subcommand(matches: &getopts::Matches) -> Result<Subcommand, String> {
                         .into(),
                 );
             }
+            if matches.opt_defined("filter-model-exception") && matches.opt_present("filter-model-exception") {
+                return Err(
+                    "replay-dag-cov 不支持 --filter-model-exception（路径缓存已在探索阶段固化，离线重放不做二次异常过滤）"
+                        .into(),
+                );
+            }
             Ok(Subcommand::ReplayDagCov)
         }
         "solve-state" | "fuzz" => {
@@ -1775,6 +1781,7 @@ mod tests {
         opts.optopt("", "replay-manifest", "", "<path>");
         opts.optopt("", "replay-output", "", "<path>");
         opts.optopt("", "interval", "", "<secs>");
+        opts.optmulti("", "filter-model-exception", "", "<constructor>");
 
         // Missing required flags -> error.
         let m_missing = opts.parse(["replay-dag-cov"]).unwrap();
@@ -1793,6 +1800,22 @@ mod tests {
             ])
             .unwrap();
         assert_eq!(parse_subcommand(&m_ok).unwrap(), Subcommand::ReplayDagCov);
+
+        // --filter-model-exception is rejected for replay-dag-cov instead of silently ignored.
+        let m_filter = opts
+            .parse([
+                "--path-cache-read",
+                "/tmp/cache",
+                "--replay-manifest",
+                "/tmp/elves.txt",
+                "--replay-output",
+                "/tmp/out.jsonl",
+                "--filter-model-exception",
+                "E_Illegal_Instruction",
+                "replay-dag-cov",
+            ])
+            .unwrap();
+        assert!(parse_subcommand(&m_filter).is_err());
     }
 
     #[test]
