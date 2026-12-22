@@ -91,7 +91,7 @@ fn address_expression(
         }
     };
     match width {
-        1..=63 => Ok(Exp::Call(Op::ZeroExtend(64 - width), vec![address])),
+        1..=63 => Ok(Exp::Call(Op::ZeroExtend(64), vec![address])),
         64 => Ok(address),
         _ => Err(format!("RISC-V 函数 {function} 的物理地址位宽必须在 1..=64")),
     }
@@ -719,7 +719,7 @@ mod excluded_access_tests {
                 _ => None,
             })
             .unwrap();
-        assert!(bare_arch.iter().any(|definition| matches!(definition, Def::Fn(_, _, body) if body.iter().any(|instruction| matches!(instruction, Instr::PrimopBinary(_, _, left, right, _) if contains_zero_extend(left, 30, &Exp::Id(bare_address)) || contains_zero_extend(right, 30, &Exp::Id(bare_address)))))));
+        assert!(bare_arch.iter().any(|definition| matches!(definition, Def::Fn(_, _, body) if body.iter().any(|instruction| matches!(instruction, Instr::PrimopBinary(_, _, left, right, _) if contains_zero_extend(left, 64, &Exp::Id(bare_address)) || contains_zero_extend(right, 64, &Exp::Id(bare_address)))))));
 
         let mut struct_symtab = Symtab::new();
         let struct_name = struct_symtab.intern("zphysaddr34");
@@ -741,6 +741,6 @@ mod excluded_access_tests {
             })
             .unwrap();
         let field_expression = Exp::Field(Box::new(Exp::Id(struct_address)), field);
-        assert!(struct_arch.iter().any(|definition| matches!(definition, Def::Fn(_, _, body) if body.iter().any(|instruction| matches!(instruction, Instr::PrimopBinary(_, _, left, right, _) if contains_zero_extend(left, 30, &field_expression) || contains_zero_extend(right, 30, &field_expression))))));
+        assert!(struct_arch.iter().any(|definition| matches!(definition, Def::Fn(_, _, body) if body.iter().any(|instruction| matches!(instruction, Instr::PrimopBinary(_, _, left, right, _) if contains_zero_extend(left, 64, &field_expression) || contains_zero_extend(right, 64, &field_expression))))));
     }
 }
