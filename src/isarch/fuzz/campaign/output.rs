@@ -398,14 +398,11 @@ impl<'a> CampaignOutput<'a> {
                 );
             }
         }
-        let journal_model_context_ids: BTreeSet<u64> = source_dir
+        let journal_model_ids: BTreeSet<u64> = source_dir
             .map(|source| {
                 read_lines::<FeedbackRecord>(&source.join(JOURNAL))
                     .into_iter()
-                    .filter_map(|record| {
-                        let id = record.sample_id?;
-                        record.model.as_ref().is_some_and(|m| !m.context.is_empty()).then_some(id)
-                    })
+                    .filter_map(|record| record.model.as_ref().and(record.sample_id))
                     .collect()
             })
             .unwrap_or_default();
@@ -415,11 +412,11 @@ impl<'a> CampaignOutput<'a> {
         for sample in corpus {
             let identity = directory.entry_identity(sample.sample_id);
             let index = classes.binary_search(identity).unwrap();
-            let replayed_with_context = journal_model_context_ids.contains(&sample.sample_id);
+            let replayed_model = journal_model_ids.contains(&sample.sample_id);
             let mut extracted_feat = None;
             if feedback.model.is_some() {
                 let feat = feedback::extract(sample, identity, isa.expect("模型覆盖需要指令集实现"));
-                if !replayed_with_context {
+                if !replayed_model {
                     if let Some(model) = feedback.model.as_mut() {
                         use feedback::FeedbackSource;
                         model.record(&feat);
@@ -555,10 +552,12 @@ impl<'a> CampaignOutput<'a> {
                         }
                     }
                 }
-                if let (Some(id), Some(model)) = (record.sample_id, record.model.as_ref()) {
-                    if !model.context.is_empty() {
-                        if let Some(entry) = journal_entries.get_mut(&id) {
+                if let (Some(id), Some(model)) = (record.sample_id, record.model.as_mut()) {
+                    if let Some(entry) = journal_entries.get_mut(&id) {
+                        if !model.context.is_empty() {
                             entry.context = model.context.clone();
+                        } else if !entry.context.is_empty() {
+                            model.context = entry.context.clone();
                         }
                     }
                 }
