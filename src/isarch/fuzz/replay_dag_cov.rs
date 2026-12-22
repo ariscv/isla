@@ -879,11 +879,13 @@ fn is_riscv_matrix_config(encoding: u32, width: u32) -> bool {
     classify_riscv_matrix_config(encoding, width).is_some()
 }
 
-/// P 扩展指令元数据位标志：bit0=RV32, bit1=RV64, bit2=RV32双寄存器对(WRITE_P_RD_PAIR), bit3=可置位vxsat。
+/// P 扩展指令元数据位标志：bit0=RV32, bit1=RV64, bit2=RV32双寄存器对(WRITE_P_RD_PAIR), bit3=可置位vxsat, bit4=无rs1(PLI/PLUI), bit5=读取rs2。
 const P_FLAG_RV32: u8 = 1;
 const P_FLAG_RV64: u8 = 2;
 const P_FLAG_PAIR: u8 = 4;
 const P_FLAG_VXSAT: u8 = 8;
+const P_FLAG_NO_RS1: u8 = 16;
+const P_FLAG_USES_RS2: u8 = 32;
 
 /// 由 Spike `riscv/encoding.h` + `p_ext_macros.h` + `insns/*.h` 精确生成的全量 P 扩展指令表（含宏展开饱和与双寄存器对）。
 const P_EXT_OPS: &[(u32, u32, u8)] = &[
@@ -899,493 +901,493 @@ const P_EXT_OPS: &[(u32, u32, u8)] = &[
     (0xfc00f07f, 0x5400c01b, 1),
     (0xfc00f07f, 0x6400c01b, 9),
     (0xfc00f07f, 0x7400c01b, 9),
-    (0xfe00707f, 0x8000003b, 3),
-    (0xfe00707f, 0x8000203b, 10),
-    (0xfe00707f, 0x8000303b, 3),
-    (0xfe00707f, 0x8000403b, 3),
-    (0xfe00707f, 0x8000503b, 11),
-    (0xfe00707f, 0x8000603b, 3),
-    (0xfe00707f, 0x8000703b, 3),
-    (0xfe00707f, 0x8200003b, 2),
+    (0xfe00707f, 0x8000003b, 35),
+    (0xfe00707f, 0x8000203b, 42),
+    (0xfe00707f, 0x8000303b, 35),
+    (0xfe00707f, 0x8000403b, 35),
+    (0xfe00707f, 0x8000503b, 43),
+    (0xfe00707f, 0x8000603b, 35),
+    (0xfe00707f, 0x8000703b, 35),
+    (0xfe00707f, 0x8200003b, 34),
     (0xfe00707f, 0x8200201b, 2),
-    (0xfe00707f, 0x8200203b, 10),
-    (0xfe00707f, 0x8200303b, 3),
+    (0xfe00707f, 0x8200203b, 42),
+    (0xfe00707f, 0x8200303b, 35),
     (0xfe00707f, 0x8200401b, 2),
-    (0xfe00707f, 0x8200403b, 3),
-    (0xfe00707f, 0x8200503b, 10),
-    (0xfe00707f, 0x8200603b, 2),
-    (0xfe00707f, 0x8200703b, 2),
-    (0xfe00707f, 0x8400003b, 3),
-    (0xfe00707f, 0x8400503b, 11),
-    (0xfe00707f, 0x8400603b, 3),
-    (0xfe00707f, 0x8400703b, 3),
-    (0xfe00707f, 0x8600203b, 10),
-    (0xfe00707f, 0x8600303b, 2),
-    (0xfe00707f, 0x8600503b, 10),
-    (0xfe00707f, 0x8600603b, 2),
-    (0xfe00707f, 0x8600703b, 3),
-    (0xfe00707f, 0x8800201b, 3),
-    (0xfe00707f, 0x8800401b, 3),
-    (0xfe00707f, 0x8800503b, 11),
-    (0xfe00707f, 0x8800703b, 3),
-    (0xfe00707f, 0x8a00201b, 2),
-    (0xfe00707f, 0x8a00303b, 3),
-    (0xfe00707f, 0x8a00401b, 2),
-    (0xfe00707f, 0x8a00503b, 10),
-    (0xfe00707f, 0x8a00703b, 3),
-    (0xfe00707f, 0x8c00201b, 3),
-    (0xfe00707f, 0x8c00401b, 3),
-    (0xfe00707f, 0x8c00503b, 11),
-    (0xfe00707f, 0x8c00703b, 3),
-    (0xfe00707f, 0x8e00103b, 3),
-    (0xfe00707f, 0x8e00303b, 2),
-    (0xfe00707f, 0x8e00503b, 10),
-    (0xfe00707f, 0x8e00703b, 3),
-    (0xfe00707f, 0x9000003b, 11),
-    (0xfe00707f, 0x9000103b, 3),
-    (0xfe00707f, 0x9000303b, 3),
-    (0xfe00707f, 0x9000403b, 3),
-    (0xfe00707f, 0x9000503b, 11),
-    (0xfe00707f, 0x9000603b, 11),
-    (0xfe00707f, 0x9000703b, 3),
-    (0xfe00707f, 0x9200003b, 11),
-    (0xfe00707f, 0x9200103b, 3),
-    (0xfe00707f, 0x9200303b, 3),
-    (0xfe00707f, 0x9200403b, 3),
-    (0xfe00707f, 0x9200503b, 10),
-    (0xfe00707f, 0x9200603b, 10),
-    (0xfe00707f, 0x9200703b, 2),
-    (0xfe00707f, 0x9400003b, 11),
-    (0xfe00707f, 0x9400603b, 11),
-    (0xfe00707f, 0x9400703b, 3),
-    (0xfe00707f, 0x9600103b, 2),
-    (0xfe00707f, 0x9600303b, 2),
-    (0xfe00707f, 0x9600403b, 2),
-    (0xfe00707f, 0x9600603b, 10),
-    (0xfe00707f, 0x9600703b, 3),
-    (0xfe00707f, 0x9800003b, 3),
-    (0xfe00707f, 0x9800201b, 3),
-    (0xfe00707f, 0x9800401b, 3),
-    (0xfe00707f, 0x9800503b, 11),
-    (0xfe00707f, 0x9800603b, 3),
-    (0xfe00707f, 0x9800703b, 3),
-    (0xfe00707f, 0x9a00003b, 3),
-    (0xfe00707f, 0x9a00103b, 3),
-    (0xfe00707f, 0x9a00201b, 2),
-    (0xfe00707f, 0x9a00303b, 3),
-    (0xfe00707f, 0x9a00401b, 2),
-    (0xfe00707f, 0x9a00503b, 10),
-    (0xfe00707f, 0x9a00603b, 2),
-    (0xfe00707f, 0x9a00703b, 3),
-    (0xfe00707f, 0x9c00003b, 3),
-    (0xfe00707f, 0x9c00201b, 3),
-    (0xfe00707f, 0x9c00401b, 3),
-    (0xfe00707f, 0x9c00603b, 3),
-    (0xfe00707f, 0x9c00703b, 3),
-    (0xfe00707f, 0x9e00103b, 2),
-    (0xfe00707f, 0x9e00303b, 2),
-    (0xfe00707f, 0x9e00603b, 2),
-    (0xfe00707f, 0x9e00703b, 3),
-    (0xfe00707f, 0xa000203b, 3),
-    (0xfe00707f, 0xa000303b, 3),
-    (0xfe00707f, 0xa000403b, 3),
-    (0xfe00707f, 0xa000503b, 3),
-    (0xfe00707f, 0xa000703b, 3),
-    (0xfe00707f, 0xa200203b, 2),
-    (0xfe00707f, 0xa200303b, 3),
+    (0xfe00707f, 0x8200403b, 35),
+    (0xfe00707f, 0x8200503b, 42),
+    (0xfe00707f, 0x8200603b, 34),
+    (0xfe00707f, 0x8200703b, 34),
+    (0xfe00707f, 0x8400003b, 35),
+    (0xfe00707f, 0x8400503b, 43),
+    (0xfe00707f, 0x8400603b, 35),
+    (0xfe00707f, 0x8400703b, 35),
+    (0xfe00707f, 0x8600203b, 42),
+    (0xfe00707f, 0x8600303b, 34),
+    (0xfe00707f, 0x8600503b, 42),
+    (0xfe00707f, 0x8600603b, 34),
+    (0xfe00707f, 0x8600703b, 35),
+    (0xfe00707f, 0x8800201b, 35),
+    (0xfe00707f, 0x8800401b, 35),
+    (0xfe00707f, 0x8800503b, 43),
+    (0xfe00707f, 0x8800703b, 35),
+    (0xfe00707f, 0x8a00201b, 34),
+    (0xfe00707f, 0x8a00303b, 35),
+    (0xfe00707f, 0x8a00401b, 34),
+    (0xfe00707f, 0x8a00503b, 42),
+    (0xfe00707f, 0x8a00703b, 35),
+    (0xfe00707f, 0x8c00201b, 35),
+    (0xfe00707f, 0x8c00401b, 35),
+    (0xfe00707f, 0x8c00503b, 43),
+    (0xfe00707f, 0x8c00703b, 35),
+    (0xfe00707f, 0x8e00103b, 35),
+    (0xfe00707f, 0x8e00303b, 34),
+    (0xfe00707f, 0x8e00503b, 42),
+    (0xfe00707f, 0x8e00703b, 35),
+    (0xfe00707f, 0x9000003b, 43),
+    (0xfe00707f, 0x9000103b, 35),
+    (0xfe00707f, 0x9000303b, 35),
+    (0xfe00707f, 0x9000403b, 35),
+    (0xfe00707f, 0x9000503b, 43),
+    (0xfe00707f, 0x9000603b, 43),
+    (0xfe00707f, 0x9000703b, 35),
+    (0xfe00707f, 0x9200003b, 43),
+    (0xfe00707f, 0x9200103b, 35),
+    (0xfe00707f, 0x9200303b, 35),
+    (0xfe00707f, 0x9200403b, 35),
+    (0xfe00707f, 0x9200503b, 42),
+    (0xfe00707f, 0x9200603b, 42),
+    (0xfe00707f, 0x9200703b, 34),
+    (0xfe00707f, 0x9400003b, 43),
+    (0xfe00707f, 0x9400603b, 43),
+    (0xfe00707f, 0x9400703b, 35),
+    (0xfe00707f, 0x9600103b, 34),
+    (0xfe00707f, 0x9600303b, 34),
+    (0xfe00707f, 0x9600403b, 34),
+    (0xfe00707f, 0x9600603b, 42),
+    (0xfe00707f, 0x9600703b, 35),
+    (0xfe00707f, 0x9800003b, 35),
+    (0xfe00707f, 0x9800201b, 35),
+    (0xfe00707f, 0x9800401b, 35),
+    (0xfe00707f, 0x9800503b, 43),
+    (0xfe00707f, 0x9800603b, 35),
+    (0xfe00707f, 0x9800703b, 35),
+    (0xfe00707f, 0x9a00003b, 35),
+    (0xfe00707f, 0x9a00103b, 35),
+    (0xfe00707f, 0x9a00201b, 34),
+    (0xfe00707f, 0x9a00303b, 35),
+    (0xfe00707f, 0x9a00401b, 34),
+    (0xfe00707f, 0x9a00503b, 42),
+    (0xfe00707f, 0x9a00603b, 34),
+    (0xfe00707f, 0x9a00703b, 35),
+    (0xfe00707f, 0x9c00003b, 35),
+    (0xfe00707f, 0x9c00201b, 35),
+    (0xfe00707f, 0x9c00401b, 35),
+    (0xfe00707f, 0x9c00603b, 35),
+    (0xfe00707f, 0x9c00703b, 35),
+    (0xfe00707f, 0x9e00103b, 34),
+    (0xfe00707f, 0x9e00303b, 34),
+    (0xfe00707f, 0x9e00603b, 34),
+    (0xfe00707f, 0x9e00703b, 35),
+    (0xfe00707f, 0xa000203b, 35),
+    (0xfe00707f, 0xa000303b, 35),
+    (0xfe00707f, 0xa000403b, 35),
+    (0xfe00707f, 0xa000503b, 35),
+    (0xfe00707f, 0xa000703b, 35),
+    (0xfe00707f, 0xa200203b, 34),
+    (0xfe00707f, 0xa200303b, 35),
     (0xfe00707f, 0xa200401b, 11),
-    (0xfe00707f, 0xa200403b, 3),
-    (0xfe00707f, 0xa200503b, 2),
-    (0xfe00707f, 0xa200703b, 3),
-    (0xfe00707f, 0xa400503b, 3),
-    (0xfe00707f, 0xa400703b, 3),
-    (0xfe00707f, 0xa600303b, 2),
-    (0xfe00707f, 0xa600403b, 2),
-    (0xfe00707f, 0xa600503b, 2),
-    (0xfe00707f, 0xa600703b, 3),
-    (0xfe00707f, 0xa800103b, 3),
-    (0xfe00707f, 0xa800201b, 11),
-    (0xfe00707f, 0xa800503b, 3),
-    (0xfe00707f, 0xa800703b, 3),
-    (0xfe00707f, 0xaa00103b, 3),
-    (0xfe00707f, 0xaa00201b, 11),
-    (0xfe00707f, 0xaa00303b, 3),
-    (0xfe00707f, 0xaa00503b, 2),
-    (0xfe00707f, 0xaa00703b, 3),
-    (0xfe00707f, 0xac00103b, 3),
-    (0xfe00707f, 0xac00503b, 3),
-    (0xfe00707f, 0xac00703b, 3),
-    (0xfe00707f, 0xae00103b, 3),
-    (0xfe00707f, 0xae00201b, 2),
-    (0xfe00707f, 0xae00303b, 2),
-    (0xfe00707f, 0xae00503b, 2),
-    (0xfe00707f, 0xae00703b, 3),
-    (0xfe00707f, 0xb000003b, 11),
-    (0xfe00707f, 0xb000103b, 3),
-    (0xfe00707f, 0xb000201b, 3),
-    (0xfe00707f, 0xb000203b, 11),
-    (0xfe00707f, 0xb000303b, 3),
-    (0xfe00707f, 0xb000403b, 3),
-    (0xfe00707f, 0xb000503b, 11),
-    (0xfe00707f, 0xb000703b, 3),
-    (0xfe00707f, 0xb200003b, 11),
-    (0xfe00707f, 0xb200103b, 3),
-    (0xfe00707f, 0xb200201b, 2),
-    (0xfe00707f, 0xb200203b, 11),
-    (0xfe00707f, 0xb200303b, 3),
-    (0xfe00707f, 0xb200403b, 3),
-    (0xfe00707f, 0xb200503b, 10),
-    (0xfe00707f, 0xb200703b, 3),
-    (0xfe00707f, 0xb400003b, 11),
-    (0xfe00707f, 0xb400103b, 3),
-    (0xfe00707f, 0xb400503b, 11),
-    (0xfe00707f, 0xb400703b, 3),
-    (0xfe00707f, 0xb600103b, 2),
-    (0xfe00707f, 0xb600303b, 2),
-    (0xfe00707f, 0xb600403b, 2),
-    (0xfe00707f, 0xb600503b, 10),
-    (0xfe00707f, 0xb600703b, 3),
-    (0xfe00707f, 0xb800003b, 3),
-    (0xfe00707f, 0xb800201b, 11),
-    (0xfe00707f, 0xb800401b, 3),
-    (0xfe00707f, 0xb800503b, 11),
-    (0xfe00707f, 0xb800703b, 3),
-    (0xfe00707f, 0xba00003b, 3),
-    (0xfe00707f, 0xba00103b, 3),
-    (0xfe00707f, 0xba00201b, 11),
-    (0xfe00707f, 0xba00303b, 3),
-    (0xfe00707f, 0xba00401b, 2),
-    (0xfe00707f, 0xba00503b, 10),
-    (0xfe00707f, 0xba00703b, 3),
-    (0xfe00707f, 0xbc00003b, 3),
-    (0xfe00707f, 0xbc00103b, 3),
-    (0xfe00707f, 0xbc00401b, 3),
-    (0xfe00707f, 0xbc00503b, 11),
-    (0xfe00707f, 0xbc00703b, 3),
-    (0xfe00707f, 0xbe00103b, 2),
-    (0xfe00707f, 0xbe00201b, 2),
-    (0xfe00707f, 0xbe00303b, 2),
-    (0xfe00707f, 0xbe00503b, 10),
-    (0xfe00707f, 0xbe00703b, 3),
-    (0xfe00707f, 0xc000003b, 3),
-    (0xfe00707f, 0xc000203b, 10),
-    (0xfe00707f, 0xc000503b, 11),
-    (0xfe00707f, 0xc000603b, 3),
-    (0xfe00707f, 0xc000703b, 3),
-    (0xfe00707f, 0xc200003b, 2),
-    (0xfe00707f, 0xc200203b, 10),
+    (0xfe00707f, 0xa200403b, 35),
+    (0xfe00707f, 0xa200503b, 34),
+    (0xfe00707f, 0xa200703b, 35),
+    (0xfe00707f, 0xa400503b, 35),
+    (0xfe00707f, 0xa400703b, 35),
+    (0xfe00707f, 0xa600303b, 34),
+    (0xfe00707f, 0xa600403b, 34),
+    (0xfe00707f, 0xa600503b, 34),
+    (0xfe00707f, 0xa600703b, 35),
+    (0xfe00707f, 0xa800103b, 35),
+    (0xfe00707f, 0xa800201b, 43),
+    (0xfe00707f, 0xa800503b, 35),
+    (0xfe00707f, 0xa800703b, 35),
+    (0xfe00707f, 0xaa00103b, 35),
+    (0xfe00707f, 0xaa00201b, 43),
+    (0xfe00707f, 0xaa00303b, 35),
+    (0xfe00707f, 0xaa00503b, 34),
+    (0xfe00707f, 0xaa00703b, 35),
+    (0xfe00707f, 0xac00103b, 35),
+    (0xfe00707f, 0xac00503b, 35),
+    (0xfe00707f, 0xac00703b, 35),
+    (0xfe00707f, 0xae00103b, 35),
+    (0xfe00707f, 0xae00201b, 34),
+    (0xfe00707f, 0xae00303b, 34),
+    (0xfe00707f, 0xae00503b, 34),
+    (0xfe00707f, 0xae00703b, 35),
+    (0xfe00707f, 0xb000003b, 43),
+    (0xfe00707f, 0xb000103b, 35),
+    (0xfe00707f, 0xb000201b, 19),
+    (0xfe00707f, 0xb000203b, 43),
+    (0xfe00707f, 0xb000303b, 35),
+    (0xfe00707f, 0xb000403b, 35),
+    (0xfe00707f, 0xb000503b, 43),
+    (0xfe00707f, 0xb000703b, 35),
+    (0xfe00707f, 0xb200003b, 43),
+    (0xfe00707f, 0xb200103b, 35),
+    (0xfe00707f, 0xb200201b, 18),
+    (0xfe00707f, 0xb200203b, 43),
+    (0xfe00707f, 0xb200303b, 35),
+    (0xfe00707f, 0xb200403b, 35),
+    (0xfe00707f, 0xb200503b, 42),
+    (0xfe00707f, 0xb200703b, 35),
+    (0xfe00707f, 0xb400003b, 43),
+    (0xfe00707f, 0xb400103b, 35),
+    (0xfe00707f, 0xb400503b, 43),
+    (0xfe00707f, 0xb400703b, 35),
+    (0xfe00707f, 0xb600103b, 34),
+    (0xfe00707f, 0xb600303b, 34),
+    (0xfe00707f, 0xb600403b, 34),
+    (0xfe00707f, 0xb600503b, 42),
+    (0xfe00707f, 0xb600703b, 35),
+    (0xfe00707f, 0xb800003b, 35),
+    (0xfe00707f, 0xb800201b, 43),
+    (0xfe00707f, 0xb800401b, 35),
+    (0xfe00707f, 0xb800503b, 43),
+    (0xfe00707f, 0xb800703b, 35),
+    (0xfe00707f, 0xba00003b, 35),
+    (0xfe00707f, 0xba00103b, 35),
+    (0xfe00707f, 0xba00201b, 43),
+    (0xfe00707f, 0xba00303b, 35),
+    (0xfe00707f, 0xba00401b, 34),
+    (0xfe00707f, 0xba00503b, 42),
+    (0xfe00707f, 0xba00703b, 35),
+    (0xfe00707f, 0xbc00003b, 35),
+    (0xfe00707f, 0xbc00103b, 35),
+    (0xfe00707f, 0xbc00401b, 35),
+    (0xfe00707f, 0xbc00503b, 43),
+    (0xfe00707f, 0xbc00703b, 35),
+    (0xfe00707f, 0xbe00103b, 34),
+    (0xfe00707f, 0xbe00201b, 34),
+    (0xfe00707f, 0xbe00303b, 34),
+    (0xfe00707f, 0xbe00503b, 42),
+    (0xfe00707f, 0xbe00703b, 35),
+    (0xfe00707f, 0xc000003b, 35),
+    (0xfe00707f, 0xc000203b, 42),
+    (0xfe00707f, 0xc000503b, 43),
+    (0xfe00707f, 0xc000603b, 35),
+    (0xfe00707f, 0xc000703b, 35),
+    (0xfe00707f, 0xc200003b, 34),
+    (0xfe00707f, 0xc200203b, 42),
     (0xfe00707f, 0xc200401b, 2),
-    (0xfe00707f, 0xc200503b, 10),
-    (0xfe00707f, 0xc200603b, 3),
-    (0xfe00707f, 0xc200703b, 2),
-    (0xfe00707f, 0xc400003b, 3),
-    (0xfe00707f, 0xc400503b, 11),
-    (0xfe00707f, 0xc400603b, 3),
-    (0xfe00707f, 0xc400703b, 3),
-    (0xfe00707f, 0xc600203b, 10),
-    (0xfe00707f, 0xc600703b, 3),
-    (0xfe00707f, 0xc800003b, 3),
-    (0xfe00707f, 0xc800401b, 3),
-    (0xfe00707f, 0xc800503b, 11),
-    (0xfe00707f, 0xc800703b, 3),
-    (0xfe00707f, 0xca00401b, 2),
-    (0xfe00707f, 0xca00503b, 10),
-    (0xfe00707f, 0xca00703b, 3),
-    (0xfe00707f, 0xcc00003b, 3),
-    (0xfe00707f, 0xcc00401b, 3),
-    (0xfe00707f, 0xcc00703b, 3),
-    (0xfe00707f, 0xce00703b, 3),
-    (0xfe00707f, 0xd000003b, 11),
-    (0xfe00707f, 0xd000503b, 11),
-    (0xfe00707f, 0xd000603b, 3),
-    (0xfe00707f, 0xd000703b, 11),
-    (0xfe00707f, 0xd200003b, 11),
+    (0xfe00707f, 0xc200503b, 42),
+    (0xfe00707f, 0xc200603b, 35),
+    (0xfe00707f, 0xc200703b, 34),
+    (0xfe00707f, 0xc400003b, 35),
+    (0xfe00707f, 0xc400503b, 43),
+    (0xfe00707f, 0xc400603b, 35),
+    (0xfe00707f, 0xc400703b, 35),
+    (0xfe00707f, 0xc600203b, 42),
+    (0xfe00707f, 0xc600703b, 35),
+    (0xfe00707f, 0xc800003b, 35),
+    (0xfe00707f, 0xc800401b, 35),
+    (0xfe00707f, 0xc800503b, 43),
+    (0xfe00707f, 0xc800703b, 35),
+    (0xfe00707f, 0xca00401b, 34),
+    (0xfe00707f, 0xca00503b, 42),
+    (0xfe00707f, 0xca00703b, 35),
+    (0xfe00707f, 0xcc00003b, 35),
+    (0xfe00707f, 0xcc00401b, 35),
+    (0xfe00707f, 0xcc00703b, 35),
+    (0xfe00707f, 0xce00703b, 35),
+    (0xfe00707f, 0xd000003b, 43),
+    (0xfe00707f, 0xd000503b, 43),
+    (0xfe00707f, 0xd000603b, 35),
+    (0xfe00707f, 0xd000703b, 43),
+    (0xfe00707f, 0xd200003b, 43),
     (0xfe00707f, 0xd200201b, 11),
     (0xfe00707f, 0xd200401b, 3),
-    (0xfe00707f, 0xd200503b, 10),
-    (0xfe00707f, 0xd200603b, 3),
-    (0xfe00707f, 0xd200703b, 11),
-    (0xfe00707f, 0xd400003b, 11),
-    (0xfe00707f, 0xd400503b, 11),
-    (0xfe00707f, 0xd400603b, 3),
-    (0xfe00707f, 0xd400703b, 11),
-    (0xfe00707f, 0xd600703b, 11),
-    (0xfe00707f, 0xd800003b, 3),
-    (0xfe00707f, 0xd800503b, 11),
-    (0xfe00707f, 0xd800603b, 3),
-    (0xfe00707f, 0xda00003b, 3),
-    (0xfe00707f, 0xda00503b, 10),
-    (0xfe00707f, 0xda00603b, 3),
-    (0xfe00707f, 0xdc00003b, 3),
-    (0xfe00707f, 0xdc00603b, 3),
+    (0xfe00707f, 0xd200503b, 42),
+    (0xfe00707f, 0xd200603b, 35),
+    (0xfe00707f, 0xd200703b, 43),
+    (0xfe00707f, 0xd400003b, 43),
+    (0xfe00707f, 0xd400503b, 43),
+    (0xfe00707f, 0xd400603b, 35),
+    (0xfe00707f, 0xd400703b, 43),
+    (0xfe00707f, 0xd600703b, 43),
+    (0xfe00707f, 0xd800003b, 35),
+    (0xfe00707f, 0xd800503b, 43),
+    (0xfe00707f, 0xd800603b, 35),
+    (0xfe00707f, 0xda00003b, 35),
+    (0xfe00707f, 0xda00503b, 42),
+    (0xfe00707f, 0xda00603b, 35),
+    (0xfe00707f, 0xdc00003b, 35),
+    (0xfe00707f, 0xdc00603b, 35),
     (0xfe00707f, 0xe000203b, 2),
-    (0xfe00707f, 0xe000303b, 3),
-    (0xfe00707f, 0xe000503b, 11),
-    (0xfe00707f, 0xe000603b, 3),
+    (0xfe00707f, 0xe000303b, 35),
+    (0xfe00707f, 0xe000503b, 43),
+    (0xfe00707f, 0xe000603b, 35),
     (0xfe00707f, 0xe200203b, 2),
-    (0xfe00707f, 0xe200303b, 3),
+    (0xfe00707f, 0xe200303b, 35),
     (0xfe00707f, 0xe200401b, 11),
-    (0xfe00707f, 0xe200503b, 10),
-    (0xfe00707f, 0xe200603b, 2),
+    (0xfe00707f, 0xe200503b, 42),
+    (0xfe00707f, 0xe200603b, 34),
     (0xfe00707f, 0xe400203b, 2),
-    (0xfe00707f, 0xe400503b, 11),
-    (0xfe00707f, 0xe400603b, 3),
+    (0xfe00707f, 0xe400503b, 43),
+    (0xfe00707f, 0xe400603b, 35),
     (0xfe00707f, 0xe600203b, 2),
-    (0xfe00707f, 0xe600303b, 2),
-    (0xfe00707f, 0xe600503b, 10),
-    (0xfe00707f, 0xe800003b, 3),
-    (0xfe00707f, 0xe800201b, 11),
-    (0xfe00707f, 0xe800503b, 11),
-    (0xfe00707f, 0xe800603b, 3),
-    (0xfe00707f, 0xe800703b, 3),
-    (0xfe00707f, 0xea00201b, 11),
-    (0xfe00707f, 0xea00303b, 3),
-    (0xfe00707f, 0xea00503b, 10),
-    (0xfe00707f, 0xea00603b, 2),
-    (0xfe00707f, 0xea00703b, 2),
-    (0xfe00707f, 0xec00003b, 3),
-    (0xfe00707f, 0xec00503b, 11),
-    (0xfe00707f, 0xec00603b, 3),
-    (0xfe00707f, 0xec00703b, 3),
-    (0xfe00707f, 0xee00201b, 2),
-    (0xfe00707f, 0xee00303b, 2),
-    (0xfe00707f, 0xee00503b, 10),
-    (0xfe00707f, 0xee00703b, 2),
-    (0xfe00707f, 0xf000003b, 11),
-    (0xfe00707f, 0xf000201b, 3),
+    (0xfe00707f, 0xe600303b, 34),
+    (0xfe00707f, 0xe600503b, 42),
+    (0xfe00707f, 0xe800003b, 35),
+    (0xfe00707f, 0xe800201b, 43),
+    (0xfe00707f, 0xe800503b, 43),
+    (0xfe00707f, 0xe800603b, 35),
+    (0xfe00707f, 0xe800703b, 35),
+    (0xfe00707f, 0xea00201b, 43),
+    (0xfe00707f, 0xea00303b, 35),
+    (0xfe00707f, 0xea00503b, 42),
+    (0xfe00707f, 0xea00603b, 34),
+    (0xfe00707f, 0xea00703b, 34),
+    (0xfe00707f, 0xec00003b, 35),
+    (0xfe00707f, 0xec00503b, 43),
+    (0xfe00707f, 0xec00603b, 35),
+    (0xfe00707f, 0xec00703b, 35),
+    (0xfe00707f, 0xee00201b, 34),
+    (0xfe00707f, 0xee00303b, 34),
+    (0xfe00707f, 0xee00503b, 42),
+    (0xfe00707f, 0xee00703b, 34),
+    (0xfe00707f, 0xf000003b, 43),
+    (0xfe00707f, 0xf000201b, 19),
     (0xfe00707f, 0xf000203b, 2),
-    (0xfe00707f, 0xf000303b, 3),
-    (0xfe00707f, 0xf000603b, 3),
-    (0xfe00707f, 0xf200003b, 11),
-    (0xfe00707f, 0xf200201b, 2),
+    (0xfe00707f, 0xf000303b, 35),
+    (0xfe00707f, 0xf000603b, 35),
+    (0xfe00707f, 0xf200003b, 43),
+    (0xfe00707f, 0xf200201b, 18),
     (0xfe00707f, 0xf200203b, 2),
-    (0xfe00707f, 0xf200303b, 3),
-    (0xfe00707f, 0xf200603b, 2),
-    (0xfe00707f, 0xf400003b, 11),
+    (0xfe00707f, 0xf200303b, 35),
+    (0xfe00707f, 0xf200603b, 34),
+    (0xfe00707f, 0xf400003b, 43),
     (0xfe00707f, 0xf400203b, 2),
-    (0xfe00707f, 0xf400603b, 3),
+    (0xfe00707f, 0xf400603b, 35),
     (0xfe00707f, 0xf600203b, 2),
-    (0xfe00707f, 0xf600303b, 2),
-    (0xfe00707f, 0xf800003b, 3),
-    (0xfe00707f, 0xf800201b, 11),
-    (0xfe00707f, 0xf800503b, 3),
-    (0xfe00707f, 0xf800603b, 3),
-    (0xfe00707f, 0xf800703b, 3),
-    (0xfe00707f, 0xfa00003b, 3),
-    (0xfe00707f, 0xfa00201b, 11),
-    (0xfe00707f, 0xfa00303b, 3),
-    (0xfe00707f, 0xfa00503b, 2),
-    (0xfe00707f, 0xfa00603b, 2),
-    (0xfe00707f, 0xfa00703b, 2),
-    (0xfe00707f, 0xfc00003b, 3),
-    (0xfe00707f, 0xfc00503b, 3),
-    (0xfe00707f, 0xfc00603b, 3),
-    (0xfe00707f, 0xfc00703b, 3),
-    (0xfe00707f, 0xfe00201b, 2),
-    (0xfe00707f, 0xfe00303b, 2),
-    (0xfe00707f, 0xfe00503b, 2),
-    (0xfe00707f, 0xfe00703b, 2),
-    (0xfe0070ff, 0x0000209b, 5),
+    (0xfe00707f, 0xf600303b, 34),
+    (0xfe00707f, 0xf800003b, 35),
+    (0xfe00707f, 0xf800201b, 43),
+    (0xfe00707f, 0xf800503b, 35),
+    (0xfe00707f, 0xf800603b, 35),
+    (0xfe00707f, 0xf800703b, 35),
+    (0xfe00707f, 0xfa00003b, 35),
+    (0xfe00707f, 0xfa00201b, 43),
+    (0xfe00707f, 0xfa00303b, 35),
+    (0xfe00707f, 0xfa00503b, 34),
+    (0xfe00707f, 0xfa00603b, 34),
+    (0xfe00707f, 0xfa00703b, 34),
+    (0xfe00707f, 0xfc00003b, 35),
+    (0xfe00707f, 0xfc00503b, 35),
+    (0xfe00707f, 0xfc00603b, 35),
+    (0xfe00707f, 0xfc00703b, 35),
+    (0xfe00707f, 0xfe00201b, 34),
+    (0xfe00707f, 0xfe00303b, 34),
+    (0xfe00707f, 0xfe00503b, 34),
+    (0xfe00707f, 0xfe00703b, 34),
+    (0xfe0070ff, 0x0000209b, 37),
     (0xfe0070ff, 0x0200201b, 5),
-    (0xfe0070ff, 0x0200209b, 5),
-    (0xfe0070ff, 0x0400209b, 5),
-    (0xfe0070ff, 0x0600209b, 13),
-    (0xfe0070ff, 0x0800201b, 5),
-    (0xfe0070ff, 0x0800209b, 5),
-    (0xfe0070ff, 0x0a00201b, 5),
-    (0xfe0070ff, 0x0a00209b, 5),
-    (0xfe0070ff, 0x0c00209b, 5),
-    (0xfe0070ff, 0x0e00201b, 5),
-    (0xfe0070ff, 0x0e00209b, 13),
-    (0xfe0070ff, 0x1000209b, 5),
-    (0xfe0070ff, 0x1200209b, 5),
-    (0xfe0070ff, 0x1400209b, 5),
-    (0xfe0070ff, 0x1600209b, 13),
-    (0xfe0070ff, 0x1800209b, 5),
-    (0xfe0070ff, 0x1a00209b, 5),
-    (0xfe0070ff, 0x1c00209b, 5),
-    (0xfe0070ff, 0x1e00209b, 13),
-    (0xfe0070ff, 0x2000209b, 5),
-    (0xfe0070ff, 0x2200209b, 5),
-    (0xfe0070ff, 0x2400209b, 5),
-    (0xfe0070ff, 0x2600209b, 13),
-    (0xfe0070ff, 0x2800209b, 5),
-    (0xfe0070ff, 0x2a00209b, 5),
-    (0xfe0070ff, 0x2e00209b, 13),
-    (0xfe0070ff, 0x3000201b, 5),
-    (0xfe0070ff, 0x3000209b, 5),
-    (0xfe0070ff, 0x3200209b, 5),
-    (0xfe0070ff, 0x3400209b, 5),
-    (0xfe0070ff, 0x3800209b, 5),
-    (0xfe0070ff, 0x3a00209b, 5),
-    (0xfe0070ff, 0x4000209b, 5),
+    (0xfe0070ff, 0x0200209b, 37),
+    (0xfe0070ff, 0x0400209b, 37),
+    (0xfe0070ff, 0x0600209b, 45),
+    (0xfe0070ff, 0x0800201b, 37),
+    (0xfe0070ff, 0x0800209b, 37),
+    (0xfe0070ff, 0x0a00201b, 37),
+    (0xfe0070ff, 0x0a00209b, 37),
+    (0xfe0070ff, 0x0c00209b, 37),
+    (0xfe0070ff, 0x0e00201b, 37),
+    (0xfe0070ff, 0x0e00209b, 45),
+    (0xfe0070ff, 0x1000209b, 37),
+    (0xfe0070ff, 0x1200209b, 37),
+    (0xfe0070ff, 0x1400209b, 37),
+    (0xfe0070ff, 0x1600209b, 45),
+    (0xfe0070ff, 0x1800209b, 37),
+    (0xfe0070ff, 0x1a00209b, 37),
+    (0xfe0070ff, 0x1c00209b, 37),
+    (0xfe0070ff, 0x1e00209b, 45),
+    (0xfe0070ff, 0x2000209b, 37),
+    (0xfe0070ff, 0x2200209b, 37),
+    (0xfe0070ff, 0x2400209b, 37),
+    (0xfe0070ff, 0x2600209b, 45),
+    (0xfe0070ff, 0x2800209b, 37),
+    (0xfe0070ff, 0x2a00209b, 37),
+    (0xfe0070ff, 0x2e00209b, 45),
+    (0xfe0070ff, 0x3000201b, 21),
+    (0xfe0070ff, 0x3000209b, 37),
+    (0xfe0070ff, 0x3200209b, 37),
+    (0xfe0070ff, 0x3400209b, 37),
+    (0xfe0070ff, 0x3800209b, 37),
+    (0xfe0070ff, 0x3a00209b, 37),
+    (0xfe0070ff, 0x4000209b, 37),
     (0xfe0070ff, 0x4200201b, 5),
-    (0xfe0070ff, 0x4200209b, 5),
-    (0xfe0070ff, 0x4400209b, 5),
-    (0xfe0070ff, 0x4600209b, 13),
-    (0xfe0070ff, 0x4800201b, 5),
-    (0xfe0070ff, 0x4800209b, 5),
-    (0xfe0070ff, 0x4a00201b, 5),
-    (0xfe0070ff, 0x4a00209b, 5),
-    (0xfe0070ff, 0x4c00209b, 5),
-    (0xfe0070ff, 0x4e00201b, 5),
-    (0xfe0070ff, 0x4e00209b, 13),
-    (0xfe0070ff, 0x5000209b, 5),
-    (0xfe0070ff, 0x5200209b, 5),
-    (0xfe0070ff, 0x5400209b, 5),
-    (0xfe0070ff, 0x5600209b, 13),
-    (0xfe0070ff, 0x5800209b, 5),
-    (0xfe0070ff, 0x5a00209b, 5),
-    (0xfe0070ff, 0x5c00209b, 5),
-    (0xfe0070ff, 0x5e00209b, 13),
-    (0xfe0070ff, 0x6000209b, 5),
-    (0xfe0070ff, 0x6200209b, 5),
-    (0xfe0070ff, 0x6400209b, 5),
-    (0xfe0070ff, 0x6600209b, 13),
-    (0xfe0070ff, 0x6800209b, 5),
-    (0xfe0070ff, 0x6a00209b, 5),
-    (0xfe0070ff, 0x6e00209b, 13),
-    (0xfe0070ff, 0x7000201b, 5),
+    (0xfe0070ff, 0x4200209b, 37),
+    (0xfe0070ff, 0x4400209b, 37),
+    (0xfe0070ff, 0x4600209b, 45),
+    (0xfe0070ff, 0x4800201b, 37),
+    (0xfe0070ff, 0x4800209b, 37),
+    (0xfe0070ff, 0x4a00201b, 37),
+    (0xfe0070ff, 0x4a00209b, 37),
+    (0xfe0070ff, 0x4c00209b, 37),
+    (0xfe0070ff, 0x4e00201b, 37),
+    (0xfe0070ff, 0x4e00209b, 45),
+    (0xfe0070ff, 0x5000209b, 37),
+    (0xfe0070ff, 0x5200209b, 37),
+    (0xfe0070ff, 0x5400209b, 37),
+    (0xfe0070ff, 0x5600209b, 45),
+    (0xfe0070ff, 0x5800209b, 37),
+    (0xfe0070ff, 0x5a00209b, 37),
+    (0xfe0070ff, 0x5c00209b, 37),
+    (0xfe0070ff, 0x5e00209b, 45),
+    (0xfe0070ff, 0x6000209b, 37),
+    (0xfe0070ff, 0x6200209b, 37),
+    (0xfe0070ff, 0x6400209b, 37),
+    (0xfe0070ff, 0x6600209b, 45),
+    (0xfe0070ff, 0x6800209b, 37),
+    (0xfe0070ff, 0x6a00209b, 37),
+    (0xfe0070ff, 0x6e00209b, 45),
+    (0xfe0070ff, 0x7000201b, 21),
     (0xfe0070ff, 0x7800201b, 5),
-    (0xfe0070ff, 0x7800209b, 5),
+    (0xfe0070ff, 0x7800209b, 37),
     (0xfe0070ff, 0x7a00201b, 5),
-    (0xfe0070ff, 0x7a00209b, 5),
-    (0xfe0070ff, 0x7c00209b, 5),
-    (0xfe0070ff, 0x7e00209b, 5),
+    (0xfe0070ff, 0x7a00209b, 37),
+    (0xfe0070ff, 0x7c00209b, 37),
+    (0xfe0070ff, 0x7e00209b, 37),
     (0xfe00f07f, 0x0200c01b, 1),
-    (0xfe00f07f, 0x0800c01b, 1),
-    (0xfe00f07f, 0x0a00c01b, 1),
-    (0xfe00f07f, 0x0e00c01b, 1),
-    (0xfe00f07f, 0x1800401b, 1),
-    (0xfe00f07f, 0x1c00401b, 1),
+    (0xfe00f07f, 0x0800c01b, 33),
+    (0xfe00f07f, 0x0a00c01b, 33),
+    (0xfe00f07f, 0x0e00c01b, 33),
+    (0xfe00f07f, 0x1800401b, 33),
+    (0xfe00f07f, 0x1c00401b, 33),
     (0xfe00f07f, 0x2200c01b, 9),
-    (0xfe00f07f, 0x2800c01b, 9),
-    (0xfe00f07f, 0x2a00c01b, 9),
-    (0xfe00f07f, 0x2e00c01b, 9),
+    (0xfe00f07f, 0x2800c01b, 41),
+    (0xfe00f07f, 0x2a00c01b, 41),
+    (0xfe00f07f, 0x2e00c01b, 41),
     (0xfe00f07f, 0x3200c01b, 9),
-    (0xfe00f07f, 0x3800401b, 1),
-    (0xfe00f07f, 0x3800c01b, 9),
-    (0xfe00f07f, 0x3a00c01b, 9),
-    (0xfe00f07f, 0x3c00401b, 1),
-    (0xfe00f07f, 0x3e00c01b, 9),
+    (0xfe00f07f, 0x3800401b, 33),
+    (0xfe00f07f, 0x3800c01b, 41),
+    (0xfe00f07f, 0x3a00c01b, 41),
+    (0xfe00f07f, 0x3c00401b, 33),
+    (0xfe00f07f, 0x3e00c01b, 41),
     (0xfe00f07f, 0x4200c01b, 1),
-    (0xfe00f07f, 0x4800c01b, 1),
-    (0xfe00f07f, 0x4a00c01b, 1),
-    (0xfe00f07f, 0x4e00c01b, 1),
+    (0xfe00f07f, 0x4800c01b, 33),
+    (0xfe00f07f, 0x4a00c01b, 33),
+    (0xfe00f07f, 0x4e00c01b, 33),
     (0xfe00f07f, 0x5200c01b, 1),
-    (0xfe00f07f, 0x5800c01b, 1),
-    (0xfe00f07f, 0x5a00c01b, 1),
-    (0xfe00f07f, 0x5e00c01b, 1),
+    (0xfe00f07f, 0x5800c01b, 33),
+    (0xfe00f07f, 0x5a00c01b, 33),
+    (0xfe00f07f, 0x5e00c01b, 33),
     (0xfe00f07f, 0x6200c01b, 9),
-    (0xfe00f07f, 0x6800c01b, 9),
-    (0xfe00f07f, 0x6a00c01b, 9),
-    (0xfe00f07f, 0x6e00c01b, 9),
+    (0xfe00f07f, 0x6800c01b, 41),
+    (0xfe00f07f, 0x6a00c01b, 41),
+    (0xfe00f07f, 0x6e00c01b, 41),
     (0xfe00f07f, 0x7200c01b, 9),
-    (0xfe00f07f, 0x7800c01b, 9),
-    (0xfe00f07f, 0x7a00c01b, 9),
-    (0xfe00f07f, 0x7e00c01b, 9),
+    (0xfe00f07f, 0x7800c01b, 41),
+    (0xfe00f07f, 0x7a00c01b, 41),
+    (0xfe00f07f, 0x7e00c01b, 41),
     (0xfe00f0ff, 0x0200601b, 5),
     (0xfe00f0ff, 0x0200e01b, 5),
-    (0xfe00f0ff, 0x0800601b, 5),
-    (0xfe00f0ff, 0x0800e01b, 5),
-    (0xfe00f0ff, 0x0a00601b, 5),
-    (0xfe00f0ff, 0x0a00e01b, 5),
-    (0xfe00f0ff, 0x0c00601b, 5),
-    (0xfe00f0ff, 0x0c00e01b, 5),
-    (0xfe00f0ff, 0x1800601b, 5),
-    (0xfe00f0ff, 0x1a00601b, 5),
-    (0xfe00f0ff, 0x1c00601b, 5),
+    (0xfe00f0ff, 0x0800601b, 37),
+    (0xfe00f0ff, 0x0800e01b, 37),
+    (0xfe00f0ff, 0x0a00601b, 37),
+    (0xfe00f0ff, 0x0a00e01b, 37),
+    (0xfe00f0ff, 0x0c00601b, 37),
+    (0xfe00f0ff, 0x0c00e01b, 37),
+    (0xfe00f0ff, 0x1800601b, 37),
+    (0xfe00f0ff, 0x1a00601b, 37),
+    (0xfe00f0ff, 0x1c00601b, 37),
     (0xfe00f0ff, 0x2200e01b, 13),
-    (0xfe00f0ff, 0x2800601b, 13),
-    (0xfe00f0ff, 0x2a00601b, 13),
-    (0xfe00f0ff, 0x3800601b, 13),
-    (0xfe00f0ff, 0x3a00601b, 13),
+    (0xfe00f0ff, 0x2800601b, 45),
+    (0xfe00f0ff, 0x2a00601b, 45),
+    (0xfe00f0ff, 0x3800601b, 45),
+    (0xfe00f0ff, 0x3a00601b, 45),
     (0xfe00f0ff, 0x4200e01b, 5),
-    (0xfe00f0ff, 0x4800e01b, 5),
-    (0xfe00f0ff, 0x4a00e01b, 5),
-    (0xfe00f0ff, 0x4c00e01b, 5),
+    (0xfe00f0ff, 0x4800e01b, 37),
+    (0xfe00f0ff, 0x4a00e01b, 37),
+    (0xfe00f0ff, 0x4c00e01b, 37),
     (0xfe00f0ff, 0x5200601b, 13),
     (0xfe00f0ff, 0x5200e01b, 5),
     (0xfe00f0ff, 0x6200e01b, 13),
-    (0xfe00f0ff, 0x6800601b, 13),
-    (0xfe00f0ff, 0x6a00601b, 13),
-    (0xfe00f0ff, 0x7800601b, 13),
-    (0xfe00f0ff, 0x7a00601b, 13),
-    (0xfe10f0ff, 0x8000601b, 5),
-    (0xfe10f0ff, 0x8000e01b, 5),
-    (0xfe10f0ff, 0x8010e01b, 5),
-    (0xfe10f0ff, 0x8200601b, 5),
-    (0xfe10f0ff, 0x8200e01b, 5),
-    (0xfe10f0ff, 0x8400601b, 5),
-    (0xfe10f0ff, 0x8410e01b, 5),
-    (0xfe10f0ff, 0x8600601b, 5),
-    (0xfe10f0ff, 0x9000601b, 13),
-    (0xfe10f0ff, 0x9000e01b, 5),
-    (0xfe10f0ff, 0x9010e01b, 13),
-    (0xfe10f0ff, 0x9200601b, 13),
-    (0xfe10f0ff, 0x9200e01b, 5),
-    (0xfe10f0ff, 0x9400601b, 13),
-    (0xfe10f0ff, 0x9410e01b, 13),
-    (0xfe10f0ff, 0x9800601b, 5),
-    (0xfe10f0ff, 0x9810e01b, 5),
-    (0xfe10f0ff, 0x9a00601b, 5),
-    (0xfe10f0ff, 0x9c00601b, 5),
-    (0xfe10f0ff, 0x9c10e01b, 5),
-    (0xfe10f0ff, 0xa000e01b, 5),
-    (0xfe10f0ff, 0xa010601b, 5),
-    (0xfe10f0ff, 0xa200e01b, 5),
-    (0xfe10f0ff, 0xa210601b, 5),
-    (0xfe10f0ff, 0xb000601b, 13),
-    (0xfe10f0ff, 0xb000e01b, 5),
-    (0xfe10f0ff, 0xb010601b, 13),
-    (0xfe10f0ff, 0xb200601b, 13),
-    (0xfe10f0ff, 0xb200e01b, 5),
-    (0xfe10f0ff, 0xb210601b, 13),
-    (0xfe10f0ff, 0xb400601b, 13),
-    (0xfe10f0ff, 0xb800601b, 5),
-    (0xfe10f0ff, 0xba00601b, 5),
-    (0xfe10f0ff, 0xbc00601b, 5),
-    (0xfe10f0ff, 0xc000601b, 5),
-    (0xfe10f0ff, 0xc010e01b, 5),
-    (0xfe10f0ff, 0xc200601b, 5),
-    (0xfe10f0ff, 0xc210e01b, 5),
-    (0xfe10f0ff, 0xc400601b, 5),
-    (0xfe10f0ff, 0xc410e01b, 5),
-    (0xfe10f0ff, 0xc600601b, 5),
-    (0xfe10f0ff, 0xc800601b, 5),
-    (0xfe10f0ff, 0xcc00601b, 5),
-    (0xfe10f0ff, 0xd000601b, 13),
-    (0xfe10f0ff, 0xd010e01b, 5),
-    (0xfe10f0ff, 0xd200601b, 13),
-    (0xfe10f0ff, 0xd210e01b, 5),
-    (0xfe10f0ff, 0xd400601b, 13),
-    (0xfe10f0ff, 0xd410e01b, 5),
-    (0xfe10f0ff, 0xd800601b, 5),
-    (0xfe10f0ff, 0xd810e01b, 5),
-    (0xfe10f0ff, 0xda00601b, 5),
-    (0xfe10f0ff, 0xda10e01b, 5),
-    (0xfe10f0ff, 0xdc00601b, 5),
-    (0xfe10f0ff, 0xdc10e01b, 5),
-    (0xfe10f0ff, 0xe010e01b, 5),
-    (0xfe10f0ff, 0xe210e01b, 5),
-    (0xfe10f0ff, 0xe410e01b, 5),
-    (0xfe10f0ff, 0xe800601b, 5),
-    (0xfe10f0ff, 0xe810e01b, 5),
-    (0xfe10f0ff, 0xea10e01b, 5),
-    (0xfe10f0ff, 0xec00601b, 5),
-    (0xfe10f0ff, 0xec10e01b, 5),
-    (0xfe10f0ff, 0xf000601b, 13),
-    (0xfe10f0ff, 0xf010e01b, 5),
-    (0xfe10f0ff, 0xf200601b, 13),
-    (0xfe10f0ff, 0xf210e01b, 5),
-    (0xfe10f0ff, 0xf400601b, 13),
-    (0xfe10f0ff, 0xf410e01b, 5),
-    (0xfe10f0ff, 0xf800601b, 5),
-    (0xfe10f0ff, 0xf810e01b, 5),
-    (0xfe10f0ff, 0xfa00601b, 5),
-    (0xfe10f0ff, 0xfa10e01b, 5),
-    (0xfe10f0ff, 0xfc00601b, 5),
-    (0xfe10f0ff, 0xfc10e01b, 5),
+    (0xfe00f0ff, 0x6800601b, 45),
+    (0xfe00f0ff, 0x6a00601b, 45),
+    (0xfe00f0ff, 0x7800601b, 45),
+    (0xfe00f0ff, 0x7a00601b, 45),
+    (0xfe10f0ff, 0x8000601b, 37),
+    (0xfe10f0ff, 0x8000e01b, 37),
+    (0xfe10f0ff, 0x8010e01b, 37),
+    (0xfe10f0ff, 0x8200601b, 37),
+    (0xfe10f0ff, 0x8200e01b, 37),
+    (0xfe10f0ff, 0x8400601b, 37),
+    (0xfe10f0ff, 0x8410e01b, 37),
+    (0xfe10f0ff, 0x8600601b, 37),
+    (0xfe10f0ff, 0x9000601b, 45),
+    (0xfe10f0ff, 0x9000e01b, 37),
+    (0xfe10f0ff, 0x9010e01b, 45),
+    (0xfe10f0ff, 0x9200601b, 45),
+    (0xfe10f0ff, 0x9200e01b, 37),
+    (0xfe10f0ff, 0x9400601b, 45),
+    (0xfe10f0ff, 0x9410e01b, 45),
+    (0xfe10f0ff, 0x9800601b, 37),
+    (0xfe10f0ff, 0x9810e01b, 37),
+    (0xfe10f0ff, 0x9a00601b, 37),
+    (0xfe10f0ff, 0x9c00601b, 37),
+    (0xfe10f0ff, 0x9c10e01b, 37),
+    (0xfe10f0ff, 0xa000e01b, 37),
+    (0xfe10f0ff, 0xa010601b, 37),
+    (0xfe10f0ff, 0xa200e01b, 37),
+    (0xfe10f0ff, 0xa210601b, 37),
+    (0xfe10f0ff, 0xb000601b, 45),
+    (0xfe10f0ff, 0xb000e01b, 37),
+    (0xfe10f0ff, 0xb010601b, 45),
+    (0xfe10f0ff, 0xb200601b, 45),
+    (0xfe10f0ff, 0xb200e01b, 37),
+    (0xfe10f0ff, 0xb210601b, 45),
+    (0xfe10f0ff, 0xb400601b, 45),
+    (0xfe10f0ff, 0xb800601b, 37),
+    (0xfe10f0ff, 0xba00601b, 37),
+    (0xfe10f0ff, 0xbc00601b, 37),
+    (0xfe10f0ff, 0xc000601b, 37),
+    (0xfe10f0ff, 0xc010e01b, 37),
+    (0xfe10f0ff, 0xc200601b, 37),
+    (0xfe10f0ff, 0xc210e01b, 37),
+    (0xfe10f0ff, 0xc400601b, 37),
+    (0xfe10f0ff, 0xc410e01b, 37),
+    (0xfe10f0ff, 0xc600601b, 37),
+    (0xfe10f0ff, 0xc800601b, 37),
+    (0xfe10f0ff, 0xcc00601b, 37),
+    (0xfe10f0ff, 0xd000601b, 45),
+    (0xfe10f0ff, 0xd010e01b, 37),
+    (0xfe10f0ff, 0xd200601b, 45),
+    (0xfe10f0ff, 0xd210e01b, 37),
+    (0xfe10f0ff, 0xd400601b, 45),
+    (0xfe10f0ff, 0xd410e01b, 37),
+    (0xfe10f0ff, 0xd800601b, 37),
+    (0xfe10f0ff, 0xd810e01b, 37),
+    (0xfe10f0ff, 0xda00601b, 37),
+    (0xfe10f0ff, 0xda10e01b, 37),
+    (0xfe10f0ff, 0xdc00601b, 37),
+    (0xfe10f0ff, 0xdc10e01b, 37),
+    (0xfe10f0ff, 0xe010e01b, 37),
+    (0xfe10f0ff, 0xe210e01b, 37),
+    (0xfe10f0ff, 0xe410e01b, 37),
+    (0xfe10f0ff, 0xe800601b, 37),
+    (0xfe10f0ff, 0xe810e01b, 37),
+    (0xfe10f0ff, 0xea10e01b, 37),
+    (0xfe10f0ff, 0xec00601b, 37),
+    (0xfe10f0ff, 0xec10e01b, 37),
+    (0xfe10f0ff, 0xf000601b, 45),
+    (0xfe10f0ff, 0xf010e01b, 37),
+    (0xfe10f0ff, 0xf200601b, 45),
+    (0xfe10f0ff, 0xf210e01b, 37),
+    (0xfe10f0ff, 0xf400601b, 45),
+    (0xfe10f0ff, 0xf410e01b, 37),
+    (0xfe10f0ff, 0xf800601b, 37),
+    (0xfe10f0ff, 0xf810e01b, 37),
+    (0xfe10f0ff, 0xfa00601b, 37),
+    (0xfe10f0ff, 0xfa10e01b, 37),
+    (0xfe10f0ff, 0xfc00601b, 37),
+    (0xfe10f0ff, 0xfc10e01b, 37),
     (0xff00707f, 0x8100201b, 3),
     (0xff00707f, 0x8100401b, 3),
     (0xff00707f, 0xa100401b, 11),
@@ -1402,11 +1404,11 @@ const P_EXT_OPS: &[(u32, u32, u8)] = &[
     (0xff00f07f, 0x5100c01b, 1),
     (0xff00f07f, 0x6100c01b, 9),
     (0xff00f07f, 0x7100c01b, 9),
-    (0xff00f07f, 0xb400201b, 3),
+    (0xff00f07f, 0xb400201b, 19),
     (0xff00f0ff, 0x0100601b, 5),
     (0xff00f0ff, 0x0100e01b, 5),
     (0xff00f0ff, 0x2100e01b, 13),
-    (0xff00f0ff, 0x3400201b, 5),
+    (0xff00f0ff, 0x3400201b, 21),
     (0xff00f0ff, 0x4100e01b, 5),
     (0xff00f0ff, 0x5100601b, 13),
     (0xff00f0ff, 0x5100e01b, 5),
@@ -2725,8 +2727,8 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
     Some(SpikeCommitLine { privilege, pc, encoding, width, commits, unparsed_commits })
 }
 
-/// 提取 Spike 日志行前缀 `core <id>:` 中的 hart 编号。
-fn parse_spike_core_id(line: &str) -> Option<u32> {
+/// 提取 Spike 日志行前缀 `core <id>:` 中的 hart 编号；若数字溢出 `u32` 返回 `Some(Err(()))` 以便调用方立即拒绝。
+fn parse_spike_core_id(line: &str) -> Option<Result<u32, ()>> {
     let trimmed = line.trim();
     let after_core = trimmed.strip_prefix("core")?;
     let (core_id_part, _) = after_core.split_once(':')?;
@@ -2734,7 +2736,7 @@ fn parse_spike_core_id(line: &str) -> Option<u32> {
     if id_str.is_empty() || !id_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    id_str.parse::<u32>().ok()
+    Some(id_str.parse::<u32>().map_err(|_| ()))
 }
 
 /// 解析 Spike `-l --log-commits` 的反汇编前导行 `core   0: 0x<pc> (0x<enc>) ...`（无特权级字段）。
@@ -2757,10 +2759,10 @@ fn parse_spike_disasm_line(line: &str) -> Option<(u64, u32)> {
 /// 检测 Spike `-l --log-commits` 输出中的异常/中断/陷阱入口行
 /// （如 `core   0: exception trap_..., epc 0x...` 或 `core   0: interrupt trap_..., epc 0x...`）。
 pub fn is_spike_exception_line(line: &str) -> bool {
-    line.trim().strip_prefix("core").and_then(|rest| rest.split_once(':')).is_some_and(|(_, body)| {
-        let b = body.trim_start();
-        b.starts_with("exception ") || b.starts_with("interrupt ")
-    })
+    line.trim()
+        .strip_prefix("core")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(_, body)| body.split_whitespace().next().is_some_and(|w| matches!(w, "exception" | "interrupt")))
 }
 
 /// 统一加载 ELF 的初始 RAM 镜像、HTIF 邮箱地址集合、`tohost` 初值非零标志及入口地址 `e_entry`。
@@ -6091,40 +6093,37 @@ impl SpikeRollingState {
                         || is_fmvp
                         || matches!(f7, 0x68..=0x6b)
                         || (matches!(f7, 0x78..=0x7b) && rs2 == 0 && f3 == 0));
-                let is_p_pli = self.p_ext_enabled
-                    && matches!(
-                        line.encoding & 0xfe00_707f,
-                        0x3000_201b
-                            | 0x3400_201b
-                            | 0x7000_201b
-                            | 0xb000_201b
-                            | 0xb200_201b
-                            | 0xb400_201b
-                            | 0xf000_201b
-                            | 0xf200_201b
-                    );
-                let is_p_0x1b_rtype = self.p_ext_enabled
-                    && (line.encoding & 0x0800_707f) == 0x0800_201b
-                    && lookup_riscv_p_ext_op(line.encoding).is_some();
+                let p_xlen_flag = if self.xlen == 32 { P_FLAG_RV32 } else { P_FLAG_RV64 };
+                let p_op_flags = if self.p_ext_enabled {
+                    lookup_riscv_p_ext_op(line.encoding).filter(|&f| (f & p_xlen_flag) != 0)
+                } else {
+                    None
+                };
                 let is_fma = matches!(op, 0x43 | 0x47 | 0x4b | 0x4f);
                 let rs3 = (line.encoding >> 27) & 0x1f;
                 let fp_reads_gpr_rs2 =
                     self.zfinx && (is_fma || (op == 0x53 && matches!(f7, 0x00..=0x17 | 0x50..=0x53)));
-                let uses_rs1 = (!is_p_pli
-                    && matches!(op, 0x03 | 0x07 | 0x13 | 0x1b | 0x23 | 0x27 | 0x2f | 0x33 | 0x3b | 0x63 | 0x67))
-                    || (self.zfinx && is_fma)
-                    || (op == 0x73 && matches!(f3, 1 | 2 | 3))
-                    || is_riscv_hlv_hsv_encoding(line.encoding, 32)
-                    || is_riscv_cbo_zero(line.encoding, 32)
-                    || is_riscv_zicbom_encoding(line.encoding, 32)
-                    || fp_reads_gpr_rs1;
+                let uses_rs1 = if let Some(pf) = p_op_flags {
+                    (pf & P_FLAG_NO_RS1) == 0
+                } else {
+                    matches!(op, 0x03 | 0x07 | 0x13 | 0x1b | 0x23 | 0x27 | 0x2f | 0x33 | 0x3b | 0x63 | 0x67)
+                        || (self.zfinx && is_fma)
+                        || (op == 0x73 && matches!(f3, 1 | 2 | 3))
+                        || is_riscv_hlv_hsv_encoding(line.encoding, 32)
+                        || is_riscv_cbo_zero(line.encoding, 32)
+                        || is_riscv_zicbom_encoding(line.encoding, 32)
+                        || fp_reads_gpr_rs1
+                };
                 // Zibi `BEQI`/`BNEI` (opcode=0x63, funct3=2|3) 的 [24:20] 是 5 位立即数而非 rs2。
-                let uses_rs2 = matches!(op, 0x23 | 0x2f | 0x33 | 0x3b)
-                    || (op == 0x63 && !matches!(f3, 2 | 3))
-                    || is_riscv_hsv_encoding(line.encoding, 32)
-                    || is_p_0x1b_rtype
-                    || fp_reads_gpr_rs2
-                    || is_fmvp;
+                let uses_rs2 = if let Some(pf) = p_op_flags {
+                    (pf & P_FLAG_USES_RS2) != 0
+                } else {
+                    matches!(op, 0x23 | 0x2f | 0x33 | 0x3b)
+                        || (op == 0x63 && !matches!(f3, 2 | 3))
+                        || is_riscv_hsv_encoding(line.encoding, 32)
+                        || fp_reads_gpr_rs2
+                        || is_fmvp
+                };
                 let uses_rs3 = self.zfinx && is_fma;
                 if (uses_rs1 && rs1 >= 16) || (uses_rs2 && rs2 >= 16) || (uses_rs3 && rs3 >= 16) {
                     return false;
@@ -6307,6 +6306,13 @@ impl SpikeRollingState {
                 };
                 let sret_clears_sdt =
                     line.privilege == 1 || (line.privilege == 3 && (old_spp == Some(0) || old_spv == Some(1)));
+                let sret_to_vu = eff_virtualized == Some(false) && old_spv == Some(1) && old_spp == Some(0);
+                if sret_to_vu
+                    && self.csr_bits_known_one("vsstatus", 1u64 << 24)
+                    && !line.commits.iter().any(|c| matches!(c, SpikeCommit::Csr(n, _) if n == "vsstatus"))
+                {
+                    return false;
+                }
                 let hidden_sdt =
                     if eff_virtualized == Some(true) { self.hidden_vsdt_possible } else { self.hidden_sdt_possible };
                 if line.commits.iter().any(|c| match c {
@@ -6321,6 +6327,7 @@ impl SpikeRollingState {
                         let mdt_bad = line.privilege == 3
                             && ((self.xlen == 64 && n == "mstatus" && ((*v >> 42) & 1) != 0)
                                 || (self.xlen == 32 && n == "mstatush" && ((*v >> 10) & 1) != 0));
+                        let vu_vsdt_bad = sret_to_vu && n == "vsstatus" && ((*v >> 24) & 1) != 0;
                         let new_sie = (*v >> 1) & 1;
                         let new_sdt = (*v >> 24) & 1;
                         let spelp_bad = is_primary && ((*v >> 23) & 1) != 0;
@@ -6338,6 +6345,7 @@ impl SpikeRollingState {
                         (is_primary && (((*v >> 8) & 1) != 0 || ((*v >> 5) & 1) == 0))
                             || spelp_bad
                             || s_mode_sdt_bad
+                            || vu_vsdt_bad
                             || sie_bad
                             || mprv_bad
                             || spv_bad
@@ -6417,6 +6425,13 @@ impl SpikeRollingState {
                         .and_then(|&(pm, pv)| ((pm & (1 << 7)) != 0).then_some((pv >> 7) & 1))
                 });
                 let mnret_clears_sdt = old_mnpp.is_some_and(|p| p != 3) && (old_mnpp == Some(0) || old_mnpv == Some(1));
+                let mnret_to_vu = old_mnpv == Some(1) && old_mnpp == Some(0);
+                if mnret_to_vu
+                    && self.csr_bits_known_one("vsstatus", 1u64 << 24)
+                    && !line.commits.iter().any(|c| matches!(c, SpikeCommit::Csr(n, _) if n == "vsstatus"))
+                {
+                    return false;
+                }
                 if line.commits.iter().any(|c| match c {
                     SpikeCommit::Csr(n, v) if n == "mnstatus" => ((*v >> 3) & 1) == 0 || ((*v >> 9) & 1) != 0,
                     SpikeCommit::Csr(n, v) if n == "mstatus" && old_mnpp.is_some_and(|p| p != 3) => {
@@ -6424,6 +6439,7 @@ impl SpikeRollingState {
                             || (self.xlen == 64 && ((*v >> 42) & 1) != 0)
                             || (mnret_clears_sdt && ((*v >> 24) & 1) != 0)
                     }
+                    SpikeCommit::Csr(n, v) if n == "vsstatus" && mnret_to_vu => ((*v >> 24) & 1) != 0,
                     SpikeCommit::Csr(n, v)
                         if self.xlen == 32 && n == "mstatush" && old_mnpp.is_some_and(|p| p != 3) =>
                     {
@@ -16580,7 +16596,11 @@ impl<B: BV> OfflineReplayEvaluator<B> {
         observations: &mut Vec<DagClassKey>,
         step_count: &mut usize,
     ) -> bool {
-        if let Some(cid) = parse_spike_core_id(line) {
+        if let Some(cid_res) = parse_spike_core_id(line) {
+            let Ok(cid) = cid_res else {
+                diag.unparsed_spike_commits += 1;
+                return false;
+            };
             if let Some(exp_cid) = rolling.expected_core_id {
                 if cid != exp_cid {
                     diag.unparsed_spike_commits += 1;
@@ -16600,7 +16620,10 @@ impl<B: BV> OfflineReplayEvaluator<B> {
                         diag.unparsed_spike_commits += 1;
                         return false;
                     };
-                    if line.contains("exception ") {
+                    let is_sync_exception = line
+                        .split_once(':')
+                        .is_some_and(|(_, body)| body.split_whitespace().next() == Some("exception"));
+                    if is_sync_exception {
                         if let Some((dis_pc, _)) = rolling.last_disasm_insn {
                             if epc != dis_pc {
                                 diag.unparsed_spike_commits += 1;
@@ -16741,13 +16764,23 @@ impl<B: BV> OfflineReplayEvaluator<B> {
                                 Some(parsed.pc.wrapping_add(4) & full_mask)
                             }
                         }
-                        0x73 if matches!(
-                            parsed.encoding,
-                            0x0000_0073 | 0x0010_0073 | 0x1020_0073 | 0x3020_0073 | 0x7020_0073 | 0x7b20_0073
-                        ) =>
-                        {
-                            None
+                        0x73 if matches!(parsed.encoding, 0x1020_0073 | 0x3020_0073 | 0x7020_0073) => {
+                            let epc_csr = match parsed.encoding {
+                                0x3020_0073 => Some("mepc"),
+                                0x7020_0073 => Some("mnepc"),
+                                0x1020_0073 => match rolling.effective_virtualized(parsed.privilege) {
+                                    Some(true) => Some("vsepc"),
+                                    Some(false) => Some("sepc"),
+                                    None => None,
+                                },
+                                _ => None,
+                            };
+                            let ialign_mask: u64 = if rolling.effective_zca_enabled() { 1 } else { 3 };
+                            epc_csr
+                                .and_then(|name| rolling.csrs.get(name).copied())
+                                .map(|epc| (epc & !ialign_mask) & full_mask)
                         }
+                        0x73 if matches!(parsed.encoding, 0x0000_0073 | 0x0010_0073 | 0x7b20_0073) => None,
                         _ => Some(parsed.pc.wrapping_add(4) & full_mask),
                     }
                 } else {
@@ -25861,5 +25894,91 @@ core   1: 3 0x0000000080000000 (0x00100093) x1 0x0000000000000001
 ";
         let _ = empty_eval.evaluate_commitlog_stream(mixed_hart.as_bytes(), &mut r_hart, 10, &mut diag_hart);
         assert_eq!(diag_hart.unparsed_spike_commits, 1, "跨 hart (core 0 vs core 1) 日志必须拒绝");
+    }
+
+    #[test]
+    fn r87_fixes_core_id_overflow_tab_exception_ep_vu_sdt_and_xret_pc() {
+        let empty_eval = OfflineReplayEvaluator::<B64>::new(&[], None);
+
+        // 1. 溢出 u32 的 hart ID (core 4294967296:) 必须拒绝，不得绕过单 hart 校验。
+        let mut r_ovf = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64g");
+        let mut diag_ovf = ReplayEvalDiagnostics::default();
+        let ovf_log = "\
+core   0: 3 0x0000000080000000 (0x00100093) x1 0x0000000000000001
+core 4294967296: 3 0x0000000080000004 (0x00100113) x2 0x0000000000000001
+";
+        let _ = empty_eval.evaluate_commitlog_stream(ovf_log.as_bytes(), &mut r_ovf, 10, &mut diag_ovf);
+        assert_eq!(diag_ovf.unparsed_spike_commits, 1, "溢出 u32 的 hart ID 必须拒绝");
+
+        // 2. 制表符分隔的 `exception\t...` 必须识别为异常行并校验 EPC。
+        assert!(is_spike_exception_line("core   0: exception\ttrap_machine_ecall, epc 0x80000000"));
+        let mut r_tab_ex = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64g");
+        let mut diag_tab_ex = ReplayEvalDiagnostics::default();
+        let tab_ex_log = "\
+core   0: 3 0x0000000080000000 (0x00100093) x1 0x0000000000000001
+core   0: exception\ttrap_machine_ecall, epc 0x0000000080000008
+";
+        let _ = empty_eval.evaluate_commitlog_stream(tab_ex_log.as_bytes(), &mut r_tab_ex, 10, &mut diag_tab_ex);
+        assert_eq!(diag_tab_ex.unparsed_spike_commits, 1, "制表符分隔的同步异常行 EPC 失配必须拒绝");
+
+        // 3. E+P 精确使用 P_FLAG_NO_RS1 / P_FLAG_USES_RS2：PSLLI.W (0x0000109b) 不读 rs2（shamt[24:20]=16 合法），
+        //    而 PLI.B (0x3000209b) 不读 rs1（imm[19:15]=16 合法），PADD.B (0x800000bb) 读 rs2=x16 必须拒绝。
+        let r_ep64 = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64ep");
+        // PSLLI.W x1, x1, 16: enc = 0x0000_109b | (16 << 20) | (1 << 15) = 0x0100_909b (opcode=0x1b, f3=1, f7=0)
+        assert!(r_ep64
+            .validate_commit_line(&parse_spike_commit_line("core   0: 3 0x80000000 (0x0100909b) x1 0x0").unwrap()));
+        // PADD.B x1, x1, x16 (0x8000003b | rs2=16 | rs1=1 | rd=1 = 0x810080bb) 必须拒绝
+        assert!(!r_ep64
+            .validate_commit_line(&parse_spike_commit_line("core   0: 3 0x80000004 (0x810080bb) x1 0x0").unwrap()));
+
+        // 4. SRET 与 MNRET 返回 VU 时必须清除 vsstatus.SDT，且旧 vsstatus.SDT=1 时不得省略 vsstatus 提交。
+        let mut r_sret_vu = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gch_ssdbltrp");
+        r_sret_vu.apply_commits(&[
+            SpikeCommit::Csr("mstatus".into(), 0x0000_000a_0100_0000), // SPP=U, SDT=1
+            SpikeCommit::Csr("hstatus".into(), 0x0000_0002_0000_0080), // SPV=1
+            SpikeCommit::Csr("vsstatus".into(), 0x0000_0002_0100_0000), // vsstatus.SDT=1
+        ]);
+        assert!(!r_sret_vu.validate_commit_line(
+            &parse_spike_commit_line(
+                "core   0: 3 0x80000000 (0x10200073) c512_vsstatus 0x0000000201000000 c768_mstatus 0x0000000a00000020 c1536_hstatus 0x0000000200000000"
+            )
+            .unwrap()
+        ));
+        assert!(!r_sret_vu.validate_commit_line(
+            &parse_spike_commit_line(
+                "core   0: 3 0x80000000 (0x10200073) c768_mstatus 0x0000000a00000020 c1536_hstatus 0x0000000200000000"
+            )
+            .unwrap()
+        ));
+
+        let mut r_mnret_vu = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gch_smrnmi_ssdbltrp");
+        r_mnret_vu.apply_commits(&[
+            SpikeCommit::Csr("mnstatus".into(), 1u64 << 7), // MNPV=1, MNPP=U
+            SpikeCommit::Csr("vsstatus".into(), 0x0000_0002_0100_0000), // vsstatus.SDT=1
+        ]);
+        assert!(!r_mnret_vu.validate_commit_line(
+            &parse_spike_commit_line(
+                "core   0: 3 0x80000000 (0x70200073) c512_vsstatus 0x0000000201000000 c768_mstatus 0x0000000a00000000 c1860_mnstatus 0x88"
+            )
+            .unwrap()
+        ));
+        assert!(!r_mnret_vu.validate_commit_line(
+            &parse_spike_commit_line(
+                "core   0: 3 0x80000000 (0x70200073) c768_mstatus 0x0000000a00000000 c1860_mnstatus 0x88"
+            )
+            .unwrap()
+        ));
+
+        // 5. MRET 在 mepc 已知时强制校验下一条 PC 等于 mepc。
+        let mut r_mret_pc = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64g");
+        r_mret_pc
+            .apply_commits(&[SpikeCommit::Csr("mstatus".into(), 0x1880), SpikeCommit::Csr("mepc".into(), 0x8000_0100)]);
+        let mut diag_mret = ReplayEvalDiagnostics::default();
+        let bad_mret_next = "\
+core   0: 3 0x0000000080000000 (0x30200073) c768_mstatus 0x0000000000000088
+core   0: 3 0x0000000080000200 (0x00100093) x1 0x0000000000000001
+";
+        let _ = empty_eval.evaluate_commitlog_stream(bad_mret_next.as_bytes(), &mut r_mret_pc, 10, &mut diag_mret);
+        assert_eq!(diag_mret.unparsed_spike_commits, 1, "MRET 后未跳转到已知 mepc 必须拒绝");
     }
 }
