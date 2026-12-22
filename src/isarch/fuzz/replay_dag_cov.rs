@@ -3368,13 +3368,13 @@ impl SpikeRollingState {
                         if committed_csrs.contains(alias) {
                             continue;
                         }
-                        // 对齐 Spike `csrs.cc:1866-1876`：从未写入（复位 0）或已知全 0 的下级 *stateen0，在写入上级 mstateen0/hstateen0 后仍恒为 0。
+                        // 对齐 Spike `csrs.cc:1866-1876`：仅当 *stateen0 从未被写入（仍为复位 0）时，写入上级 mstateen0/hstateen0 后仍恒为 0；
+                        // 若此前曾写入过（即使当时被上级屏蔽读回 0），底层可能藏有 1 位，须正常失效。
                         if matches!(alias, "hstateen0" | "hstateen0h" | "sstateen0")
-                            && (self.csrs.get(alias) == Some(&0)
-                                || (self.isa_configured
-                                    && !self.csrs.contains_key(alias)
-                                    && !self.partial_csrs.contains_key(alias)
-                                    && !self.invalidated_csrs.contains(alias)))
+                            && self.isa_configured
+                            && !self.csrs.contains_key(alias)
+                            && !self.partial_csrs.contains_key(alias)
+                            && !self.invalidated_csrs.contains(alias)
                         {
                             continue;
                         }
@@ -3915,16 +3915,21 @@ impl SpikeRollingState {
         false
     }
 
-    /// 扫描当前已知 `pmpcfg*` 锁定位，返回 `0..self.pmp_regions` 中最高已锁定 PMP 项编号（无锁定位返回 -1）。
+    /// 扫描当前已知 M 态 PMP 锁定位（优先查 `pmp_cfg_bytes`，不因 SPMP 失效 `pmpcfg*` 而丢失 M 态锁定证据），返回 `0..self.pmp_regions` 中最高已锁定项编号（无返回 -1）。
     fn max_locked_pmp_index(&self) -> isize {
         let mut max_locked = -1isize;
         for idx in 0..self.pmp_regions.min(64) {
-            let (csr_name, shift) = if self.xlen == 64 {
-                (format!("pmpcfg{}", (idx / 8) * 2), (idx % 8) * 8)
+            let locked = if let Some(b) = self.pmp_cfg_bytes[idx] {
+                (b & 0x80) != 0
             } else {
-                (format!("pmpcfg{}", idx / 4), (idx % 4) * 8)
+                let (csr_name, shift) = if self.xlen == 64 {
+                    (format!("pmpcfg{}", (idx / 8) * 2), (idx % 8) * 8)
+                } else {
+                    (format!("pmpcfg{}", idx / 4), (idx % 4) * 8)
+                };
+                self.csrs.get(&csr_name).is_some_and(|&v| ((v >> shift) & 0x80) != 0)
             };
-            if self.csrs.get(&csr_name).is_some_and(|&v| ((v >> shift) & 0x80) != 0) {
+            if locked {
                 max_locked = idx as isize;
             }
         }
@@ -4545,7 +4550,7 @@ impl SpikeRollingState {
                 self.resolve_indirect_eff_v(target_csr, line.privilege, true, eff_virtualized).flatten();
             if line.privilege == 1 && !matches!(target_csr, 0x151..=0x153 | 0x155..=0x157) {
                 if let Some(vs_csr) = virtualized_s_to_vs_csr(target_csr) {
-                    let effective_target = match eff_virtualized {
+                    let effective_target = match indirect_eff_v.or(eff_virtualized) {
                         Some(true) => Some(vs_csr),
                         Some(false) => Some(target_csr),
                         None => None,
