@@ -38,9 +38,10 @@ impl<T> SolverCache<T> {
         let mut entry = if let Some(i) = self.entries.iter().position(|e| (e.key.0.as_str(), e.key.1) == key) {
             self.entries.remove(i)
         } else {
-            let start = Instant::now();
+            let start = self.scan.then(Instant::now);
             let value = build()?;
-            Entry { key: (key.0.to_owned(), key.1), restore_time: start.elapsed(), value }
+            let restore_time = start.map_or(Duration::ZERO, |start| start.elapsed());
+            Entry { key: (key.0.to_owned(), key.1), restore_time, value }
         };
         let result = visit(&mut entry.value)?;
         if !can_reuse(&result) {
@@ -110,6 +111,7 @@ mod tests {
             assert_eq!(actual, visit(&mut Solver::from_checkpoint(&ctx, point.clone())).unwrap());
         }
         assert_eq!(opens.get(), 1);
+        assert_eq!(cache.entries[0].restore_time, Duration::ZERO, "懒生成缓存不计恢复耗时");
         cache.with(("B", 7), build, |_| Ok(()), |_| true).unwrap();
         assert_eq!(opens.get(), 2);
         for (i, error) in [
