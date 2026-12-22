@@ -4894,8 +4894,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             match next {
                 None => break,
                 Some(tr) => {
-                    if interruptible && crate::executor::program_control::stopping() {
-                        return Err(SmtError::ProgramStopped);
+                    if interruptible {
+                        z3_timeout::check_build_budget()?;
                     }
                     checkpoints.push(tr);
                     next = &*tr.tail
@@ -4922,6 +4922,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     pub fn from_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
         Self::new(ctx).restore_checkpoint(point, ReplayMode::History, false).unwrap()
+    }
+
+    /// 可中断地按原始顺序重放变异历史，保留普通见证的求解器配置。
+    pub fn try_from_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Result<Self, ExecError> {
+        check_interruptible_query()?;
+        let solver = Self::new(ctx).restore_checkpoint(point, ReplayMode::History, true).map_err(ExecError::Smt)?;
+        check_interruptible_query()?;
+        Ok(solver)
     }
 
     /// 竞争认证只需判定给定输入，允许联合改写整个基础层。生成随机见证时仍逐条
