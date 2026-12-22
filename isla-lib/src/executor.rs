@@ -1911,17 +1911,15 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
             {
                 break;
             }
-            // 每个普通任务都会新建上下文。水位未回落时先让在途工作归还内存，
-            // 最后一个名额仍可推进队列，不能等待只有执行任务才能释放的检查点。
-            if permits.active != 0 {
-                let memory = crate::smt::SolverOptions::current().memory;
-                if memory.budget_mb != 0 && memory.under_pressure(crate::smt::memory_reclaim::estimated_bytes()) {
-                    pressure = true;
-                    break;
-                }
+            // 高水位只保留一个推进名额，按入队顺序派发，避免连续分叉饿死旧任务。
+            let memory = crate::smt::SolverOptions::current().memory;
+            pressure = memory.budget_mb != 0 && memory.under_pressure(crate::smt::memory_reclaim::estimated_bytes());
+            if pressure && permits.active != 0 {
+                break;
             }
-            // 优先继续最近分叉，避免宽前沿同时驻留。
-            let task = permits.queued_tasks.pop_back().unwrap();
+            // 正常水位优先继续最近分叉，避免宽前沿同时驻留。
+            let task =
+                if pressure { permits.queued_tasks.pop_front() } else { permits.queued_tasks.pop_back() }.unwrap();
             permits.active += 1;
             if let Some(workers) = &self.workers {
                 workers.push(WorkerJob::Task(task));
