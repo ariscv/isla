@@ -631,11 +631,12 @@ fn 纯mret模式拒绝空白pmp零根页表和mprv置位并允许合法分页() 
                 .collect(),
         )
     };
-    let check = |member: usize, status: u64, satp: u64, pmp: (u8, u8)| {
+    let check_enc = |mode: EntryMode, enc: u32, member: usize, status: u64, satp: u64, pmp: (u8, u8)| {
         let (mut shared, mut path) = user_path();
         let priv_id = shared.symtab.intern("zPrivilege");
         let priv_val = Val::Enum(EnumMember { enum_id: isla_lib::smt::EnumId::from_name(priv_id), member });
         let cfg = pmp_cfg(pmp.0, pmp.1, &mut shared.symtab);
+        path.pre.insert("$encoding".into(), Val::Bits(B64::new(u64::from(enc), 32)));
         path.pre.insert("cur_privilege".into(), priv_val.clone());
         path.post.insert("cur_privilege".into(), priv_val);
         path.pre.insert("mstatus".into(), bv(status));
@@ -644,18 +645,28 @@ fn 纯mret模式拒绝空白pmp零根页表和mprv置位并允许合法分页() 
         let ctx = Context::new(Config::for_model());
         let mut solver = Solver::new(&ctx);
         let isa = Riscv64Isa::with_replay(config());
-        isa.bind_replay(&[&path], ReplayContext::default(), EntryMode::Mret, &shared, &mut solver).unwrap();
+        isa.bind_replay(&[&path], ReplayContext::default(), mode, &shared, &mut solver).unwrap();
         solver.check_sat_for_witness(None).unwrap()
     };
+    let check = |member, status, satp, pmp| check_enc(EntryMode::Mret, 0x13, member, status, satp, pmp);
     // 空白 PMP：U/S 均必须 UNSAT。
     assert_eq!(check(0, 0xa00000000, SATP, (0, 0)), false);
     assert_eq!(check(1, 0xa00000000, SATP, (0, 0)), false);
+    // 可代理 LD 指令 (0x0000b103) + 空白 PMP：Mprv 下走代理可 SAT，Mret 下严禁代理必须 UNSAT。
+    assert_eq!(check_enc(EntryMode::Mprv, 0x0000_b103, 0, 0xa00000000, SATP, (0, 0)), true);
+    assert_eq!(check_enc(EntryMode::Mret, 0x0000_b103, 0, 0xa00000000, SATP, (0, 0)), false);
+    assert_eq!(check_enc(EntryMode::Mprv, 0x0000_b103, 1, 0xa00000800, SATP, (0, 0)), true);
+    assert_eq!(check_enc(EntryMode::Mret, 0x0000_b103, 1, 0xa00000800, SATP, (0, 0)), false);
     // 零根页表 (Sv39 MODE=8, PPN=0)：U/S 均必须 UNSAT。
     assert_eq!(check(0, 0xa00000000, 8 << 60, (0x1d, 0x19)), false);
     assert_eq!(check(1, 0xa00000000, 8 << 60, (0x1d, 0x19)), false);
-    // MPRV=1：真实 mret 进入 S/U 会清零 MPRV，U/S 均必须 UNSAT。
+    // MPRV=1：真实 mret 进入 S/U 会清零 MPRV，U/S 均必须 UNSAT；Machine 下 MPRV=0/1 仍合法。
     assert_eq!(check(0, 0xa00020000, SATP, (0x1d, 0x19)), false);
     assert_eq!(check(1, 0xa00020800, SATP, (0x1d, 0x19)), false);
+    assert_eq!(check(2, 0xa00000000, 0, (0, 0)), true);
+    assert_eq!(check(2, 0xa00021800, 0, (0, 0)), true);
+    // 保留 MPP=2 必须 UNSAT。
+    assert_eq!(check(2, 0xa00001000, 0, (0, 0)), false);
     // 合法 U/S Sv39 分页 + 非零 PMP + MPRV=0：均必须 SAT。
     assert_eq!(check(0, 0xa00000000, SATP, (0x1d, 0x19)), true);
     assert_eq!(check(1, 0xa00000800, SATP, (0x1d, 0x19)), true);

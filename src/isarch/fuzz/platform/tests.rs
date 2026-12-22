@@ -1064,6 +1064,21 @@ fn entry_mode_mret_disables_mprv_proxy_and_parses_runners() {
     assert_eq!(runners::riscv::payload_privilege(&s_case, EntryMode::Mprv), Privilege::Machine);
     assert_eq!(runners::riscv::payload_privilege(&s_case, EntryMode::Mret), Privilege::Supervisor);
 
+    // 具体回放在 EntryMode::Mret 下必须与联合求解一致，拒绝 S/U 携带 MPRV=1。
+    for (priv_name, status) in [("User", 0xa00020000u64), ("Supervisor", 0xa00020800u64)] {
+        let mut mprv_sample = sample();
+        mprv_sample.pre_registers.insert("cur_privilege".into(), json!({"enum": priv_name}));
+        mprv_sample.post_registers.insert("cur_privilege".into(), json!({"enum": priv_name}));
+        mprv_sample
+            .pre_registers
+            .insert("mstatus".into(), json!({"struct": {"bits": {"bits": format!("{status:064b}")}}}));
+        let mprv_case = platform.isa().generate_case(&mprv_sample).unwrap();
+        assert_eq!(
+            runners::riscv::prepare(&mprv_case, EntryMode::Mret, None, true).err(),
+            Some(CaseGenerationError::UnobservableState("入口改变 mstatus.MPRV/MPP 有效数据特权级".into()))
+        );
+    }
+
     // XiangShan 解析 entry_mode = "mret"（配置与 CLI 覆盖）及拒绝非法值。
     let mut xs_mret = config();
     xs_mret.runner_config.insert("entry_mode".into(), "mret".into());

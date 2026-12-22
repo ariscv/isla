@@ -303,7 +303,7 @@ CLI 拒绝已废弃的 `--fuzz-avoid-known-ppn-overflow`。历史的分页 A/B �
 
 统一配置下，`run-manifest.json` 记录实际使用的配置文件、合并后的 TOML、资产路径、规则和命令行覆盖项。逐例观测及差分报告使用 `dut_name`、`ref_name`、`dut_cause` 和 `ref_cause`；`isla_consistent_side` 的取值为 `dut`、`ref`、`both`、`neither` 或 `unobserved`。
 
-`[platform.harness]` 提供测试程序窗口、叶 PPN 宽度、分页扩展及入口模式。统一配置默认用 `[[toolchain]]` 的汇编器、链接器及检查工具，`--testcase-compiler` 可显式选用 GCC。由 `--testcase-entry-mode mprv|s` 覆盖配置时，`s` 要求 Supervisor 样本。
+`[platform.harness]` 提供测试程序窗口、叶 PPN 宽度与分页扩展，`[platform.runner_config]` 提供入口模式。统一配置默认用 `[[toolchain]]` 的汇编器、链接器及检查工具，`--testcase-compiler` 可显式选用 GCC。由 `--testcase-entry-mode mprv|s|mret` 覆盖配置时，`s` 要求 Supervisor 样本；`mret` 对 S/U 样本禁用 MPRV 代理并使用真实 `mret` 入口，Machine 样本保持原特权级。
 
 ### 旧版差分配置
 
