@@ -14,7 +14,7 @@ use isla_lib::executor::samples::{
     UnknownReason,
 };
 use isla_lib::ir::{BitsSegment, Name, SharedState, Val};
-use isla_lib::smt::{smtlib::Exp, Config, Context, ManagedContext, Solver};
+use isla_lib::smt::{smtlib::Exp, Config, Context, ManagedContext, Solver, Sym};
 use isla_lib::source_loc::SourceLoc;
 use isla_lib::zencode;
 use serde_json::{json, Value};
@@ -520,8 +520,22 @@ fn mixed_bits_may_match<B: BV>(segments: &[BitsSegment<B>], bits: &str) -> bool 
 
 /// 纯内存静态前态兼容检查：仅在数学上必然 UNSAT 时返回 `false`，任何符号项或无法静态判定的结构一律返回 `true`。
 pub(super) fn val_may_match<B: BV>(reg_val: &Val<B>, input_val: &Value, shared: &SharedState<B>) -> bool {
+    visit_matching_value(reg_val, input_val, shared, &mut |_, _| {})
+}
+
+fn visit_matching_value<'a, B: BV>(
+    reg_val: &Val<B>,
+    input_val: &'a Value,
+    shared: &SharedState<B>,
+    bind: &mut dyn FnMut(Sym, &'a Value),
+) -> bool {
     match reg_val {
+        Val::Symbolic(symbol) => {
+            bind(*symbol, input_val);
+            true
+        }
         Val::Poison => false,
+        // 只有与分支选择无关的输入才能用于反证。
         Val::Guarded(_, values) => {
             val_may_match(&values.0, input_val, shared) || val_may_match(&values.1, input_val, shared)
         }
@@ -559,28 +573,34 @@ pub(super) fn val_may_match<B: BV>(reg_val: &Val<B>, input_val: &Value, shared: 
         },
         Val::Ctor(id, inner) => match (input_val.get("ctor").and_then(Value::as_str), input_val.get("value")) {
             (Some(ctor_name), Some(inner_val)) => {
-                zencode::decode(shared.symtab.to_str(*id)) == ctor_name && val_may_match(inner, inner_val, shared)
+                zencode::decode(shared.symtab.to_str(*id)) == ctor_name
+                    && visit_matching_value(inner, inner_val, shared, bind)
             }
             _ => true,
         },
         Val::Struct(fields) => match input_val.get("struct").and_then(Value::as_object) {
             Some(map) if map.len() == fields.len() => fields.iter().all(|(id, field_val)| {
                 let key = zencode::decode(shared.symtab.to_str(*id));
-                map.get(&key).is_none_or(|iv| val_may_match(field_val, iv, shared))
+                map.get(&key).is_none_or(|iv| visit_matching_value(field_val, iv, shared, bind))
             }),
             _ => true,
         },
         Val::Vector(vals) => match input_val.get("vector").and_then(Value::as_array) {
-            Some(arr) => vals.len() == arr.len() && vals.iter().zip(arr).all(|(v, iv)| val_may_match(v, iv, shared)),
+            Some(arr) => {
+                vals.len() == arr.len() && vals.iter().zip(arr).all(|(v, iv)| visit_matching_value(v, iv, shared, bind))
+            }
             None => true,
         },
         Val::List(vals) => match input_val.get("list").and_then(Value::as_array) {
-            Some(arr) => vals.len() == arr.len() && vals.iter().zip(arr).all(|(v, iv)| val_may_match(v, iv, shared)),
+            Some(arr) => {
+                vals.len() == arr.len() && vals.iter().zip(arr).all(|(v, iv)| visit_matching_value(v, iv, shared, bind))
+            }
             None => true,
         },
         Val::VectorPrefix { slots, .. } => match input_val.get("vector").and_then(Value::as_array) {
             Some(arr) => {
-                arr.len() <= slots.len() && slots.iter().zip(arr).all(|(slot, iv)| val_may_match(slot, iv, shared))
+                arr.len() <= slots.len()
+                    && slots.iter().zip(arr).all(|(slot, iv)| visit_matching_value(slot, iv, shared, bind))
             }
             None => true,
         },
@@ -588,12 +608,13 @@ pub(super) fn val_may_match<B: BV>(reg_val: &Val<B>, input_val: &Value, shared: 
     }
 }
 
-fn pre_state_may_match<B: BV>(
+fn pre_state_may_match<'a, B: BV>(
     path: &ResidentPath<B>,
-    input: &Sample,
+    input: &'a Sample,
     shared: &SharedState<B>,
     forbidden: Option<&BTreeSet<String>>,
     relocating: Option<&dyn Isa>,
+    mut bind: impl FnMut(Sym, &'a Value),
 ) -> bool {
     for (name, reg_val) in &path.path.pre {
         // 非确定寄存器的任意字段见证都不能用于静态剪枝。位置寄存器在平移后再比较。
@@ -605,7 +626,7 @@ fn pre_state_may_match<B: BV>(
         let Some(input_val) = input.pre_registers.get(name) else {
             continue;
         };
-        if !val_may_match(reg_val, input_val, shared) {
+        if !visit_matching_value(reg_val, input_val, shared, &mut bind) {
             return false;
         }
     }
@@ -882,7 +903,7 @@ pub(super) fn classify_step<B: BV>(
         if scope.is_some_and(|id| id != path.clause_id) {
             continue;
         }
-        if !pre_state_may_match(path, input, shared, forbidden, isa) {
+        if !pre_state_may_match(path, input, shared, forbidden, isa, |_, _| {}) {
             continue;
         }
         let clause = &clauses[&path.clause_id];
@@ -925,7 +946,19 @@ pub(super) fn classify_step<B: BV>(
                 }
             }
         }
-        if !pre_state_may_match(path, &local, shared, forbidden, None) {
+        let mut leaves = ahash::AHashMap::new();
+        if !pre_state_may_match(path, &local, shared, forbidden, None, |sym, value| {
+            leaves.insert(sym, value);
+        }) {
+            continue;
+        }
+        // 先完成位置平移。链式禁读可能要求按不同字段集重验，仍交给完整判定。
+        if forbidden.is_none_or(BTreeSet::is_empty)
+            && !leaves.is_empty()
+            && path
+                .checkpoint
+                .refutes_input(|sym, ty| isla_lib::executor::samples::leaf_json_to_exp(ty, leaves.get(&sym)?, shared))
+        {
             continue;
         }
         let mut preserved = PreservedFields::new();
@@ -2081,6 +2114,50 @@ fn multi_worker_certify_corpus_soft_stop_does_not_reject_chained() {
     assert_eq!(err, "初始 corpus 认证因 time-limit 停止，未发布正式文件");
     assert!(rejected.is_empty(), "软停止中止认证不得把链式序列样本写入 rejected 映射：{rejected:?}");
     assert_eq!(corpus.len(), 4);
+}
+
+#[cfg(test)]
+#[test]
+fn 竞争认证不把守卫分支中的符号当作无条件绑定() {
+    let shared = SharedState::<isla_lib::bitvector::b64::B64>::empty(isla_lib::ir::Symtab::new());
+    let direct = Sym::from_u32(1);
+    let guarded = Val::Guarded(Sym::from_u32(2), Box::new((Val::Symbolic(Sym::from_u32(3)), Val::Bool(false))));
+    let reg = Val::Vector(vec![Val::Symbolic(direct), guarded]);
+    let input = json!({"vector":[{"bool":true},{"bool":false}]});
+    let mut bindings = Vec::new();
+    assert!(visit_matching_value(&reg, &input, &shared, &mut |sym, value| bindings.push((sym, value))));
+    assert_eq!(bindings, [(direct, &input["vector"][0])]);
+}
+
+#[cfg(test)]
+#[test]
+fn 竞争认证只跳过前态已证伪的断言() {
+    let ([mut path], facts) = super::tests::two_bit_input_path();
+    let Val::Symbolic(high) = path.path.result else { unreachable!() };
+    path.checkpoint = path
+        .checkpoint
+        .with_extra_assertions(vec![Exp::Eq(Box::new(Exp::Var(high)), Box::new(isla_lib::smt::smtlib::bits64(1, 1)))]);
+    let paths = [path];
+    let shared = SharedState::empty(isla_lib::ir::Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let clauses = live_clauses(&paths, &shared, &target);
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let mut input = super::tests::example_sample();
+    input.pre_memory.clear();
+    let mut ctx = ManagedContext::new(Config::for_model());
+    let mut classify = |sample: &Sample| {
+        classify_step(sample, Classification::Certified, view, Solvers::Scan(&mut ctx), &shared, &target, None, None)
+            .unwrap()
+    };
+    TEST_SCAN.set((0, 0, 0));
+    input.pre_registers.insert("x".into(), json!({"bits":"01"}));
+    assert!(matches!(classify(&input), CertifyOutcome::Rejected(JudgeReject::NoMatch)));
+    assert_eq!(TEST_SCAN.get(), (0, 0, 0));
+    input.pre_registers.insert("x".into(), json!({"bits":"10"}));
+    assert!(matches!(classify(&input), CertifyOutcome::Accepted(_)));
+    input.pre_registers.remove("x");
+    assert!(matches!(classify(&input), CertifyOutcome::Unknown(UnknownReason::MissingInput)));
+    assert_eq!(TEST_SCAN.get(), (0, 1, 2));
 }
 
 #[cfg(test)]

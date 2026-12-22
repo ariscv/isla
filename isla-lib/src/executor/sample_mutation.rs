@@ -1363,27 +1363,6 @@ impl<B: BV> PathMutator<B> {
         shared: &SharedState<B>,
         parent: &Sample,
     ) -> Vec<Option<Exp<Sym>>> {
-        fn leaf_json_to_exp<B: BV>(ty: &Ty, json_val: &Value, shared: &SharedState<B>) -> Option<Exp<Sym>> {
-            match ty {
-                Ty::BitVec(w) => {
-                    let bits_str = json_val.get("bits")?.as_str()?;
-                    if bits_str.len() != *w as usize || *w == 0 {
-                        return None;
-                    }
-                    crate::smt::smtlib::smt_bits_from_str(&format!("#b{bits_str}"))
-                }
-                Ty::Bool => Some(Exp::Bool(json_val.get("bool")?.as_bool()?)),
-                Ty::Enum(enum_id) => {
-                    let member_str = json_val.get("enum")?.as_str()?;
-                    let sym_name = shared.symtab.get(&zencode::encode(member_str))?;
-                    let &(member_idx, _, enum_name) = shared.type_info.enum_members.get(&sym_name)?;
-                    (enum_id.to_name() == enum_name)
-                        .then_some(Exp::Enum(crate::smt::EnumMember { enum_id: *enum_id, member: member_idx }))
-                }
-                _ => None,
-            }
-        }
-
         fn collect_leaves<B: BV>(
             value: &Val<B>,
             parent_json: Option<&Value>,

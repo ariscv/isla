@@ -454,6 +454,38 @@ fn ground_assertions_decline_unknowns_and_keep_the_z3_result() {
 }
 
 #[test]
+fn checkpoint_refutation_preserves_unknowns_and_rebindings() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, loc);
+    let flag = solver.declare_const(Ty::Bool, loc);
+    let sum = solver.define_bitvector(Bvadd(Box::new(Var(x)), Box::new(bits64(1, 8))), loc);
+    let test = Eq(Box::new(Var(sum)), Box::new(bits64(0, 8)));
+    solver.assert(Or(Box::new(Var(flag)), Box::new(test)));
+    let point = checkpoint(&mut solver);
+    let bind = |value, active: Option<bool>| {
+        move |sym, _: &Ty| {
+            if sym == x {
+                Some(bits64(value, 8))
+            } else {
+                active.map(Bool)
+            }
+        }
+    };
+    assert!(!point.refutes_input(bind(0, None)));
+    assert!(!point.refutes_input(bind(0, Some(true))));
+    assert!(point.refutes_input(bind(0, Some(false))));
+    assert!(!point.refutes_input(bind(255, Some(false))));
+    solver.add(Def::DefineConst(x, bits64(0, 8)));
+    let rebound = checkpoint(&mut solver);
+    // 新的 x=0 不能代入旧断言。原绑定仍可取 255。
+    assert!(!rebound.refutes_input(bind(0, Some(false))));
+    assert_eq!(solver.check_sat_with(&Not(Box::new(Var(flag))), loc), SmtResult::Sat);
+}
+
+#[test]
 fn ground_assertions_follow_deep_definition_chains() {
     let mut definitions = HashMap::new();
     for i in 1..=20_000 {

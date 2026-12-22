@@ -333,6 +333,51 @@ impl Op {
     }
 }
 
+impl<B: BV> Checkpoint<B> {
+    /// 只在已知入口值能证伪某条断言时排除路径。未绑定符号、未支持的运算和
+    /// 同名重绑都不能当作冲突。整个检查点共用一次求值表，不跨输入保留。
+    pub fn refutes_input(&self, mut input: impl FnMut(Sym, &Ty) -> Option<Exp<Sym>>) -> bool {
+        let Some(trace) = self.trace() else { return false };
+        let mut seen = ahash::AHashSet::new();
+        let mut definitions = ahash::AHashMap::new();
+        let mut assigned = ahash::AHashMap::new();
+        let mut assertions = Vec::new();
+        for event in trace.events_rev() {
+            if stopping() || event.defines().is_some_and(|symbol| !seen.insert(symbol)) {
+                return false;
+            }
+            match event {
+                Event::Smt(Def::DeclareConst(symbol, ty), ..) => {
+                    if let Some(value) = input(*symbol, ty) {
+                        assigned.insert(*symbol, value);
+                    }
+                }
+                Event::Smt(Def::DefineConst(symbol, exp), ..) => {
+                    definitions.insert(*symbol, exp);
+                }
+                Event::Smt(Def::Assert(exp), attrs, _) => {
+                    if attrs.is_abbreviation() {
+                        let (symbol, rhs) = abbreviation_parts(exp);
+                        definitions.insert(symbol, rhs);
+                    }
+                    assertions.push(exp);
+                }
+                _ => (),
+            }
+        }
+        let mut memo = ahash::AHashMap::new();
+        assertions.into_iter().rev().any(|root| {
+            evaluate::<true, _, _>(
+                root,
+                |node| node as *const Exp<Sym>,
+                |exp| exp_term(exp, |node| node, |sym| assigned.get(&sym).or_else(|| definitions.get(&sym).copied())),
+                |_| (),
+                &mut memo,
+            ) == Some(Value::Bool(false))
+        })
+    }
+}
+
 /// 使用本候选的符号赋值及已有定义。缺少具体输入时不产生判定。
 pub(super) fn eval_assertion<'a>(
     exp: &'a Exp<Sym>,
