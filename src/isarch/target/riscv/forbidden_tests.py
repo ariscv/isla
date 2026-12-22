@@ -102,6 +102,10 @@ reserved = [0x80000000, 0x80100000]
 
     def test_excluded_boundary(self):
         self.assertEqual(self.solve(0x0ffc), [])
+        self.assertEqual(
+            self.solve(0x0ff8),
+            [("Retire_Success(())", [("read", "64'h0000_0000_0000_0ff8", 8)])],
+        )
 
     def test_dram(self):
         for store in (False, True):

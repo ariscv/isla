@@ -48,6 +48,7 @@ fn excluded_ranges(
             ranges.push((start, end));
         }
     }
+    ranges.retain(|(start, end)| start < end);
     ranges.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
     for (start, end) in ranges {
@@ -66,21 +67,33 @@ fn address_expression(
     ty: &Ty<Name>,
     function: &str,
 ) -> Result<Exp<Name>, String> {
-    match ty {
-        Ty::Bits(64) => Ok(Exp::Id(address)),
+    let (address, width) = match ty {
+        Ty::Bits(width) => (Exp::Id(address), *width),
         Ty::Struct(struct_name) => {
             let fields = type_info
                 .structs
                 .get(struct_name)
                 .ok_or_else(|| format!("RISC-V 函数 {function} 的物理地址 struct 缺少类型信息"))?;
-            let candidates: Vec<_> =
-                fields.iter().filter_map(|(field, ty)| matches!(ty, Ty::Bits(64)).then_some(*field)).collect();
+            let candidates: Vec<_> = fields
+                .iter()
+                .filter_map(|(field, ty)| match ty {
+                    Ty::Bits(width) => Some((*field, *width)),
+                    _ => None,
+                })
+                .collect();
             match candidates.as_slice() {
-                [field] => Ok(Exp::Field(Box::new(Exp::Id(address)), *field)),
-                _ => Err(format!("RISC-V 函数 {function} 的物理地址 struct 必须恰有一个 %bv64 字段")),
+                [(field, width)] => (Exp::Field(Box::new(Exp::Id(address)), *field), *width),
+                _ => return Err(format!("RISC-V 函数 {function} 的物理地址 struct 必须恰有一个 %bv1..%bv64 字段")),
             }
         }
-        _ => Err(format!("RISC-V 函数 {function} 的物理地址参数必须是 %bv64 或单字段 %struct")),
+        _ => {
+            return Err(format!("RISC-V 函数 {function} 的物理地址参数必须是 %bv1..%bv64 或含唯一位向量字段的 %struct"))
+        }
+    };
+    match width {
+        1..=63 => Ok(Exp::Call(Op::ZeroExtend(64 - width), vec![address])),
+        64 => Ok(address),
+        _ => Err(format!("RISC-V 函数 {function} 的物理地址位宽必须在 1..=64")),
     }
 }
 
@@ -122,7 +135,8 @@ fn width_to_bits<B: BV>(
 
 /// 构造“任意实际访问字节都不落在 excluded 区间”的断言条件。
 /// `start - address < width` 使用 64 位模距离，因而同时覆盖起点落入区间、
-/// 访问跨到区间起点和地址回绕；语义与 `smt_disjoint_ranges` 一致。
+/// 访问跨到区间起点和地址回绕。此前提依赖 Sail 物理访问宽度为
+/// `1 <= width <= 4096`，即正且小于 `2^64`。
 fn unsigned_compare<B: BV>(
     symtab: &mut Symtab,
     prefix: &mut Vec<LabeledInstr<B>>,
@@ -253,14 +267,10 @@ pub fn configure_excluded_accesses<B: BV>(
     inject_excluded_guard(symtab, arch, &type_info, read.0, read.1, read.2, &ranges)?;
     inject_excluded_guard(symtab, arch, &type_info, write.0, write.1, write.2, &ranges)?;
 
-    // 上述四层在本模型中形成唯一调用链：mem_* 先进入 phys_access_check，
-    // 之后才可能到 pmaCheck/pmpCheck、MMIO/CLINT 分派或 read_ram/write_ram。
-    // 非对齐翻译会在完整访问前单独查询 PMA/PMP，因此这两个检查入口也必须守卫。
-    for (name, address, width) in [("zpmaCheck", 0, 1), ("zpmpCheck", 0, 1)] {
-        inject_excluded_guard(symtab, arch, &type_info, name, address, width, &ranges)?;
-    }
-    // mem_write_ea 覆盖不经过 mem_write_value 的 cbo.zero 与原子预写路径。
-    // 其余下游节点不重复加守卫，避免一个访存多次分裂同一符号条件。
+    // 上述四层覆盖 zphys_access_check、mem_write_ea，以及读写入口各一个。
+    // 这些入口在本模型中形成唯一调用链，之后才可能到 pmaCheck/pmpCheck、
+    // MMIO/CLINT 分派或 read_ram/write_ram；下游不重复加守卫，避免一个访存
+    // 多次分裂同一符号条件。
     Ok(())
 }
 
@@ -487,30 +497,68 @@ mod excluded_access_tests {
         argument_count: usize,
         address_index: usize,
         width_index: usize,
+        address_ty: Ty<Name>,
     ) -> Vec<Def<Name, B64>> {
         let function = symtab.intern(name);
-        let argument = symtab.intern("zguard_argument");
+        let arguments: Vec<_> = (0..argument_count).map(|_| symtab.gensym()).collect();
         let mut signature = vec![Ty::Bool; argument_count];
-        signature[address_index] = Ty::Bits(64);
+        signature[address_index] = address_ty;
         signature[width_index] = Ty::I64;
-        vec![
-            Def::Val(function, signature, Ty::Unit),
-            Def::Fn(function, vec![argument; argument_count], vec![Instr::End]),
-        ]
+        vec![Def::Val(function, signature, Ty::Unit), Def::Fn(function, arguments, vec![Instr::End])]
     }
 
-    fn old_entry_arch(symtab: &mut Symtab) -> Vec<Def<Name, B64>> {
+    fn old_entry_arch_with_address_type(symtab: &mut Symtab, address_ty: Ty<Name>) -> Vec<Def<Name, B64>> {
         let to_bits = symtab.intern("zto_bits");
         let i64_to_i = symtab.intern("zz5i64zDzKz5i");
         let mut arch =
             vec![Def::Val(to_bits, vec![Ty::I128, Ty::I128], Ty::AnyBits), Def::Val(i64_to_i, vec![Ty::I64], Ty::I128)];
-        arch.extend(guard_function(symtab, "zphys_access_check", 5, 2, 3));
-        arch.extend(guard_function(symtab, "zmem_read_priv_meta", 8, 2, 3));
-        arch.extend(guard_function(symtab, "zmem_write_value_priv_meta", 9, 0, 1));
-        arch.extend(guard_function(symtab, "zmem_write_ea", 5, 0, 1));
-        arch.extend(guard_function(symtab, "zpmaCheck", 4, 0, 1));
-        arch.extend(guard_function(symtab, "zpmpCheck", 4, 0, 1));
+        arch.extend(guard_function(symtab, "zphys_access_check", 5, 2, 3, address_ty.clone()));
+        arch.extend(guard_function(symtab, "zmem_read_priv_meta", 8, 2, 3, address_ty.clone()));
+        arch.extend(guard_function(symtab, "zmem_write_value_priv_meta", 9, 0, 1, address_ty.clone()));
+        arch.extend(guard_function(symtab, "zmem_write_ea", 5, 0, 1, address_ty.clone()));
+        arch.extend(guard_function(symtab, "zpmaCheck", 4, 0, 1, address_ty.clone()));
+        arch.extend(guard_function(symtab, "zpmpCheck", 4, 0, 1, address_ty));
         arch
+    }
+
+    fn old_entry_arch(symtab: &mut Symtab) -> Vec<Def<Name, B64>> {
+        old_entry_arch_with_address_type(symtab, Ty::Bits(64))
+    }
+
+    fn contains_zero_extend(expression: &Exp<Name>, extension: u32, operand: &Exp<Name>) -> bool {
+        match expression {
+            Exp::Call(Op::ZeroExtend(actual_extension), arguments) => {
+                let matches_operand = match (arguments.as_slice(), operand) {
+                    ([Exp::Id(actual)], Exp::Id(expected)) => actual == expected,
+                    ([Exp::Field(actual_base, actual_field)], Exp::Field(expected_base, expected_field)) => {
+                        actual_field == expected_field
+                            && matches!(
+                                (&**actual_base, &**expected_base),
+                                (Exp::Id(actual), Exp::Id(expected)) if actual == expected
+                            )
+                    }
+                    _ => false,
+                };
+                (*actual_extension == extension && matches_operand)
+                    || arguments.iter().any(|argument| contains_zero_extend(argument, extension, operand))
+            }
+            Exp::Call(_, arguments) => {
+                arguments.iter().any(|argument| contains_zero_extend(argument, extension, operand))
+            }
+            Exp::Struct(_, fields) => fields.iter().any(|(_, value)| contains_zero_extend(value, extension, operand)),
+            Exp::Kind(_, value) | Exp::Unwrap(_, value) | Exp::Field(value, _) => {
+                contains_zero_extend(value, extension, operand)
+            }
+            Exp::Id(_)
+            | Exp::Ref(_)
+            | Exp::Bool(_)
+            | Exp::Bits(_)
+            | Exp::String(_)
+            | Exp::Unit
+            | Exp::I64(_)
+            | Exp::I128(_)
+            | Exp::Undefined(_) => false,
+        }
     }
 
     fn test_config(symtab: &mut Symtab, arch: &[Def<Name, B64>], body: &str) -> ISAConfig<B64> {
@@ -534,12 +582,20 @@ mod excluded_access_tests {
         .parse()
         .unwrap();
         let platform = RiscvPlatformConfig::from_merged_toml(&config).unwrap();
-        let memory = [MemoryRegionConfig {
-            name: "excluded".to_string(),
-            base: 0x1000,
-            size: 0x1000,
-            region_type: MemoryRegionType::Excluded,
-        }];
+        let memory = [
+            MemoryRegionConfig {
+                name: "excluded".to_string(),
+                base: 0x1000,
+                size: 0x1000,
+                region_type: MemoryRegionType::Excluded,
+            },
+            MemoryRegionConfig {
+                name: "empty".to_string(),
+                base: 0x4000,
+                size: 0,
+                region_type: MemoryRegionType::Excluded,
+            },
+        ];
         assert_eq!(excluded_ranges(Some(&memory), &platform).unwrap(), vec![(0x1000, 0x4000)]);
     }
 
@@ -575,7 +631,7 @@ mod excluded_access_tests {
     }
 
     #[test]
-    fn excluded_guard_缺关键函数体硬失败() {
+    fn excluded_guard_缺类型声明硬失败() {
         let mut symtab = Symtab::new();
         symtab.intern("zmissing");
         let mut arch: Vec<Def<Name, B64>> = Vec::new();
@@ -583,6 +639,18 @@ mod excluded_access_tests {
         let error = inject_excluded_guard(&mut symtab, &mut arch, &type_info, "zmissing", 0, 1, &[(0x1000, 0x2000)])
             .unwrap_err();
         assert_eq!(error, "RISC-V 模型缺少函数 zmissing 的类型声明");
+    }
+
+    #[test]
+    fn excluded_guard_缺关键函数体硬失败() {
+        let mut symtab = Symtab::new();
+        let function = symtab.intern("zmissing_body");
+        let mut arch: Vec<Def<Name, B64>> = vec![Def::Val(function, vec![Ty::Bits(64), Ty::I64], Ty::Unit)];
+        let type_info = IRTypeInfo::new(&arch);
+        let error =
+            inject_excluded_guard(&mut symtab, &mut arch, &type_info, "zmissing_body", 0, 1, &[(0x1000, 0x2000)])
+                .unwrap_err();
+        assert_eq!(error, "RISC-V 模型缺少关键物理访存函数体 zmissing_body");
     }
 
     #[test]
@@ -611,7 +679,15 @@ mod excluded_access_tests {
                 )
             })
             .count();
-        assert_eq!(injected, 6);
+        assert_eq!(injected, 4);
+        for name in ["zphys_access_check", "zmem_read_priv_meta", "zmem_write_value_priv_meta", "zmem_write_ea"] {
+            let function = symtab.get(name).unwrap();
+            assert!(arch.iter().any(|definition| matches!(definition, Def::Fn(candidate, _, body) if *candidate == function && body.iter().any(|instruction| matches!(instruction, Instr::Call(_, _, called, _, _) if *called == SAIL_ASSERT)))));
+        }
+        for name in ["zpmaCheck", "zpmpCheck"] {
+            let function = symtab.get(name).unwrap();
+            assert!(arch.iter().any(|definition| matches!(definition, Def::Fn(candidate, _, body) if *candidate == function && !body.iter().any(|instruction| matches!(instruction, Instr::Call(_, _, called, _, _) if *called == SAIL_ASSERT)))));
+        }
 
         let mut empty_symtab = Symtab::new();
         let mut empty_arch = Vec::new();
@@ -619,5 +695,52 @@ mod excluded_access_tests {
         let empty_config = test_config(&mut empty_symtab, &empty_arch, "");
         configure_excluded_accesses(&empty_merged, &empty_config, &mut empty_symtab, &mut empty_arch).unwrap();
         assert!(empty_arch.is_empty());
+    }
+
+    #[test]
+    fn excluded_guard_rv32物理地址零扩展到64位() {
+        let mut bare_symtab = Symtab::new();
+        let mut bare_arch = old_entry_arch_with_address_type(&mut bare_symtab, Ty::Bits(34));
+        let merged: toml::Value =
+            "[[memory_regions]]\nname = 'excluded'\nbase = 4096\nsize = 4096\nregion_type = 'excluded'"
+                .parse()
+                .unwrap();
+        let bare_config = test_config(
+            &mut bare_symtab,
+            &bare_arch,
+            "[[memory_regions]]\nname = 'excluded'\nbase = 4096\nsize = 4096\nregion_type = 'excluded'",
+        );
+        configure_excluded_accesses(&merged, &bare_config, &mut bare_symtab, &mut bare_arch).unwrap();
+        let bare_function = bare_symtab.get("zphys_access_check").unwrap();
+        let bare_address = bare_arch
+            .iter()
+            .find_map(|definition| match definition {
+                Def::Fn(function, arguments, _) if *function == bare_function => Some(arguments[2]),
+                _ => None,
+            })
+            .unwrap();
+        assert!(bare_arch.iter().any(|definition| matches!(definition, Def::Fn(_, _, body) if body.iter().any(|instruction| matches!(instruction, Instr::PrimopBinary(_, _, left, right, _) if contains_zero_extend(left, 30, &Exp::Id(bare_address)) || contains_zero_extend(right, 30, &Exp::Id(bare_address)))))));
+
+        let mut struct_symtab = Symtab::new();
+        let struct_name = struct_symtab.intern("zphysaddr34");
+        let field = struct_symtab.intern("zbits34");
+        let mut struct_arch = vec![Def::Struct(struct_name, vec![(field, Ty::Bits(34))])];
+        struct_arch.extend(old_entry_arch_with_address_type(&mut struct_symtab, Ty::Struct(struct_name)));
+        let struct_config = test_config(
+            &mut struct_symtab,
+            &struct_arch,
+            "[[memory_regions]]\nname = 'excluded'\nbase = 4096\nsize = 4096\nregion_type = 'excluded'",
+        );
+        configure_excluded_accesses(&merged, &struct_config, &mut struct_symtab, &mut struct_arch).unwrap();
+        let struct_function = struct_symtab.get("zphys_access_check").unwrap();
+        let struct_address = struct_arch
+            .iter()
+            .find_map(|definition| match definition {
+                Def::Fn(function, arguments, _) if *function == struct_function => Some(arguments[2]),
+                _ => None,
+            })
+            .unwrap();
+        let field_expression = Exp::Field(Box::new(Exp::Id(struct_address)), field);
+        assert!(struct_arch.iter().any(|definition| matches!(definition, Def::Fn(_, _, body) if body.iter().any(|instruction| matches!(instruction, Instr::PrimopBinary(_, _, left, right, _) if contains_zero_extend(left, 30, &field_expression) || contains_zero_extend(right, 30, &field_expression))))));
     }
 }
