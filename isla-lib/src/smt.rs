@@ -5441,14 +5441,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let lowered = flat || sat_query.is_some();
         let query = if let Some(query) = flat_query.or(sat_query) {
             query
-        } else if fresh_prefix_solver {
-            if crate::executor::stats::region_progress::needs_footprint() {
-                self.profile_query_footprint(&assumptions, pending.len());
-            }
-            // 大型前缀认证的原生搜索状态随本次查询释放，Sat 模型照常缓存。
-            self.independent_query(&assumptions)
         } else {
-            match self.query_solver(&assumptions, pending.len(), snapshot_requested) {
+            let built = if fresh_prefix_solver {
+                if crate::executor::stats::region_progress::needs_footprint() {
+                    self.profile_query_footprint(&assumptions, pending.len());
+                }
+                // 大型前缀认证的原生搜索状态随本次查询释放，Sat 模型照常缓存。
+                self.independent_query(&assumptions)
+            } else {
+                self.query_solver(&assumptions, pending.len(), snapshot_requested)
+            };
+            match built {
                 Ok(query) => query,
                 Err(error) => return Error(error),
             }
@@ -5783,16 +5786,20 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let query = if let Some(query) = flat_query.or(sat_query) {
             query
         } else {
-            if partitioned_errors && !self.incremental_checks && SMT_CONFIG.get().unwrap().tactic == Tactic::Default {
+            let built = if partitioned_errors
+                && !self.incremental_checks
+                && SMT_CONFIG.get().unwrap().tactic == Tactic::Default
+            {
                 if crate::executor::stats::region_progress::needs_footprint() {
                     self.profile_query_footprint(&assumptions, pending.len());
                 }
                 self.independent_query(&assumptions)
             } else {
-                match self.query_solver(&assumptions, pending.len(), false) {
-                    Ok(query) => query,
-                    Err(error) => return Error(error),
-                }
+                self.query_solver(&assumptions, pending.len(), false)
+            };
+            match built {
+                Ok(query) => query,
+                Err(error) => return Error(error),
             }
         };
         let shadow = if lowered { None } else { self.shadow_probe(&assumptions) };
@@ -6022,12 +6029,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 输出当前求解器的声明与断言，供外部工具重放。
     pub fn write_smtlib(&self, mut output: impl Write) -> std::io::Result<()> {
-        if !self.sync_arm_entry_z3() || crate::executor::program_control::stopping() {
+        if z3_timeout::rewrite_stopped() || !self.sync_arm_entry_z3() {
             return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
         }
         let assertions: Vec<_> = self.native_assertion_asts().collect();
-        let snapshot = self.query_from_assertions(&assertions);
-        if crate::executor::program_control::stopping() {
+        let snapshot = self.query_from_assertions_in(self.ctx, &assertions).ok_or(std::io::ErrorKind::Interrupted)?;
+        if z3_timeout::rewrite_stopped() {
             return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
         }
         unsafe {

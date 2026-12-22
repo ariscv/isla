@@ -412,7 +412,7 @@ fn native_query_lowers_nested_zero_remainder_under_active_divisor_domain() {
             assert_eq!(actual.get_bool_value(), Some(expected));
         }
         let without_domain = Solver::<B64>::new(&ctx);
-        let query = without_domain.query_from_assertions(&[original.z3_ast]);
+        let query = without_domain.query_from_assertions(&[original.z3_ast]).unwrap();
         unsafe {
             let z3 = ctx.z3_ctx;
             let assertions = Z3_solver_get_assertions(z3, query.z3_solver);
@@ -6922,6 +6922,25 @@ fn 批量断言在原生提交中软超时只保留独立前缀() {
         solver.assert_eq(Var(d), *bv(2));
         assert_eq!(solver.check_sat_with(&Eq(Box::new(Var(x)), bv(2)), loc), Sat);
         assert_eq!(solver.check_sat_with(&Eq(Box::new(Var(x)), bv(3)), loc), Unsat);
+    });
+}
+
+#[test]
+fn 软超时中断快照构建且不写出断言() {
+    in_default_process("软超时中断快照构建且不写出断言", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let flag = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        solver.assert(Var(flag));
+        let roots: Vec<_> = solver.native_assertion_asts().collect();
+        let snapshot = z3_timeout::with_interruptible_timeout(Duration::ZERO, || solver.query_from_assertions(&roots));
+        assert!(matches!(snapshot, Err(SmtError::DeferredQuery { purpose: "interruptible_timeout", .. })));
+        let mut output = Vec::new();
+        let result = z3_timeout::with_interruptible_timeout(Duration::ZERO, || solver.write_smtlib(&mut output));
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert!(output.is_empty());
+        solver.write_smtlib(&mut output).unwrap();
+        assert!(String::from_utf8(output).unwrap().contains("(assert "));
     });
 }
 

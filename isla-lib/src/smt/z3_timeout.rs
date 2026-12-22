@@ -683,6 +683,11 @@ pub(super) fn rewrite_stopped() -> bool {
     !matches!(continue_probe(), Ok(true))
 }
 
+/// 完整查询不参与试探竞速，断言安装中断时必须有可交付的停止原因。
+pub(super) fn interrupted_build_error() -> SmtError {
+    check_query().and_then(|()| check_build_budget()).expect_err("完整查询不能被局部试探取消")
+}
+
 pub(super) fn partition_active() -> bool {
     PROBE_DEADLINE.get().is_some()
 }

@@ -122,7 +122,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             {
                 result
             } else {
-                let query = self.query_from_assertions(&roots);
+                let query = match self.query_from_assertions(&roots) {
+                    Ok(query) => query,
+                    Err(error) => return Error(error),
+                };
                 let result = self.check_feasibility_query(&query, &slice.condition, info);
                 match &result {
                     Sat => match self.install_verified_query_model(query.z3_solver, &reached) {
@@ -211,7 +214,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let fixed: Vec<_> = inputs.iter().map(|(x, v)| x.mk_eq(v)).collect();
         let mut roots: Vec<_> = fixed.iter().map(|ast| ast.z3_ast).collect();
         roots.extend([prefix.z3_ast, focus.z3_ast]);
-        let query = self.query_from_assertions(&roots);
+        let query = match self.query_from_assertions(&roots) {
+            Ok(query) => query,
+            Err(error) => return Some(Error(error)),
+        };
         let detail = crate::executor::stats::merge_diagnostics::detail_enabled();
         if detail {
             let (nodes, truncated) = unsafe { self.profile_ast_nodes(roots) };

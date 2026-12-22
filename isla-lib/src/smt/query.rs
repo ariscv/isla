@@ -1004,7 +1004,7 @@ impl<'ctx> RegionQuery<'ctx> {
                     Z3_mk_and(ctx.z3_ctx, base.len().try_into().expect("基础断言数超出Z3接口"), base.as_ptr()),
                 );
                 if !rewrite::narrow::assert_all(ctx, z3_solver, &[conjunction.z3_ast]) {
-                    return Err(z3_timeout::expired_bool_proof().unwrap_or(SmtError::ProgramStopped));
+                    return Err(z3_timeout::interrupted_build_error());
                 }
             }
             for &ast in base {
@@ -1208,10 +1208,9 @@ impl<'ctx> QuerySolver<'ctx> {
         }
     }
 
-    unsafe fn with_assertions(ctx: &'ctx Context, z3_solver: Z3_solver, assertions: &[Z3_ast]) -> Self {
+    unsafe fn with_assertions(ctx: &'ctx Context, z3_solver: Z3_solver, assertions: &[Z3_ast]) -> Option<Self> {
         let query = Self { ctx, z3_solver, independent: true, lowering: None, sat_model: None };
-        rewrite::narrow::assert_all(ctx, z3_solver, assertions);
-        query
+        rewrite::narrow::assert_all(ctx, z3_solver, assertions).then_some(query)
     }
 
     pub(super) fn record_complete_sat<B: BV>(
@@ -1425,14 +1424,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         assertions: &[Z3_ast],
         arm: Option<Z3_ast>,
     ) -> Result<QuerySolver<'ctx>, SmtError> {
-        match self.build_sat_lowering_probe(fragment, lowering, assertions, arm)? {
-            Some(query) => Ok(query),
-            None if crate::executor::program_control::stopping() => Err(SmtError::ProgramStopped),
-            None if z3_timeout::soft_deadline_expired() => {
-                Err(SmtError::DeferredQuery { source_loc: SourceLoc::unknown(), purpose: "interruptible_timeout" })
-            }
-            None => panic!("独立查询不能被竞速取消"),
-        }
+        self.build_sat_lowering_probe(fragment, lowering, assertions, arm)?
+            .ok_or_else(z3_timeout::interrupted_build_error)
     }
 
     unsafe fn build_sat_lowering_probe(
@@ -2036,27 +2029,31 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             && (snapshot_requested || self.floating_point_seen.get())
             && !self.incremental_checks;
         if independent {
-            Ok(self.copy_query(assumptions))
+            self.copy_query(assumptions)
         } else {
             unsafe { Z3_solver_inc_ref(self.ctx.z3_ctx, self.z3_solver) };
             Ok(QuerySolver { ctx: self.ctx, z3_solver: self.z3_solver, independent, lowering: None, sat_model: None })
         }
     }
 
-    pub(super) fn query_from_assertions(&self, assertions: &[Z3_ast]) -> QuerySolver<'ctx> {
-        self.query_from_assertions_in(self.ctx, assertions)
+    pub(super) fn query_from_assertions(&self, assertions: &[Z3_ast]) -> Result<QuerySolver<'ctx>, SmtError> {
+        self.query_from_assertions_in(self.ctx, assertions).ok_or_else(z3_timeout::interrupted_build_error)
     }
 
     pub(super) fn query_from_assertions_in<'query>(
         &self,
         ctx: &'query Context,
         assertions: &[Z3_ast],
-    ) -> QuerySolver<'query> {
+    ) -> Option<QuerySolver<'query>> {
         let _setup = WorkTimer::start(WorkKind::QuerySetup);
         self.build_query_from_assertions(ctx, assertions)
     }
 
-    fn build_query_from_assertions<'query>(&self, ctx: &'query Context, assertions: &[Z3_ast]) -> QuerySolver<'query> {
+    fn build_query_from_assertions<'query>(
+        &self,
+        ctx: &'query Context,
+        assertions: &[Z3_ast],
+    ) -> Option<QuerySolver<'query>> {
         let config = SMT_CONFIG.get().expect("查询前必须初始化SMT");
         unsafe {
             let z3_solver = new_z3_solver(
@@ -2123,13 +2120,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 同 Context、同配置和种子，复制完整逻辑式。
-    pub(super) fn independent_query(&self, assumptions: &[Z3_ast]) -> QuerySolver<'ctx> {
+    pub(super) fn independent_query(&self, assumptions: &[Z3_ast]) -> Result<QuerySolver<'ctx>, SmtError> {
         let _setup = WorkTimer::start(WorkKind::QuerySetup);
         self.copy_query(assumptions)
     }
 
-    fn copy_query(&self, assumptions: &[Z3_ast]) -> QuerySolver<'ctx> {
+    fn copy_query(&self, assumptions: &[Z3_ast]) -> Result<QuerySolver<'ctx>, SmtError> {
         self.with_witness_terms(assumptions, |assertions| self.build_query_from_assertions(self.ctx, assertions))
+            .ok_or_else(z3_timeout::interrupted_build_error)
     }
 
     /// 每条回边之间只采第一条真实查询；复用已经翻译的断言，不额外translate或check。
@@ -2373,7 +2371,7 @@ pub(super) mod tests {
         let mut replay = ArmErrorReplay::new(&ctx);
         let point = source.checkpoint_snapshot();
         let verifier = replay.restore(&point);
-        let query = source.query_from_assertions(&[]);
+        let query = source.query_from_assertions(&[]).unwrap();
         let native = query.z3_solver;
         assert_eq!(query.check_arm_error(verifier, &dead, info), Unsat);
         assert_eq!(z3_timeout::last_solver_query(), (native as usize, 1));
@@ -2396,7 +2394,7 @@ pub(super) mod tests {
         let left = Exp::Var(solver.declare_const(Ty::Bool, info));
         let right = Exp::Var(solver.declare_const(Ty::Bool, info));
         let goal = Exp::Or(Box::new(left), Box::new(right));
-        let query = solver.query_from_assertions(&[]);
+        let query = solver.query_from_assertions(&[]).unwrap();
         let (native, result) = if exit_group {
             let target = solver.translate_exp(&goal);
             let result = solver.check_sat_with_target(&goal, info, QueryPurpose::ExitObligationGroup, Some(target));
@@ -2615,7 +2613,7 @@ pub(super) mod tests {
             unsafe {
                 let root = parse_assertion(&ctx, &text);
                 let solver = Solver::<B64>::new(&ctx);
-                let original = solver.query_from_assertions(&[root.z3_ast]);
+                let original = solver.query_from_assertions(&[root.z3_ast]).unwrap();
                 assert_eq!(Z3_solver_check(ctx.z3_ctx, original.z3_solver), expected);
                 let query = lower_assertion(&solver, &root);
                 assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], SourceLoc::unknown()).unwrap(), expected);
@@ -2823,7 +2821,7 @@ pub(super) mod tests {
                 let root = parse_assertion(&ctx, &input);
                 let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
                 assert_eq!(
-                    Z3_solver_check(ctx.z3_ctx, solver.query_from_assertions(&[root.z3_ast]).z3_solver),
+                    Z3_solver_check(ctx.z3_ctx, solver.query_from_assertions(&[root.z3_ast]).unwrap().z3_solver),
                     if expected { Z3_L_FALSE } else { Z3_L_TRUE }
                 );
                 assert_eq!(
@@ -4119,7 +4117,7 @@ pub(super) mod tests {
             let terms = [root.z3_ast];
             let fragment = sat_lowering_fragment(&ctx, &terms, true).unwrap().unwrap();
             let exact = lower_assertion(&solver, &root);
-            let core_query = solver.query_from_assertions(&terms);
+            let core_query = solver.query_from_assertions(&terms).unwrap();
             let opposite = root.mk_not();
             let assumptions = [opposite.z3_ast];
             let check = || core_query.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions);
@@ -4130,7 +4128,7 @@ pub(super) mod tests {
                 (assert (= (bvmul ((_ zero_extend 128) a) ((_ zero_extend 128) b))
                     #x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed))",
             );
-            let native = solver.query_from_assertions(&[hard.z3_ast]);
+            let native = solver.query_from_assertions(&[hard.z3_ast]).unwrap();
             for operation in ["预处理", "取核", "检查", "补全模型"] {
                 assert_eq!(check(), Ok(Z3_L_FALSE));
                 let before = z3_timeout::path_smt_stats();
@@ -4539,7 +4537,7 @@ pub(super) mod tests {
         let solver = Solver::<B64>::new(&ctx);
         let info = SourceLoc::unknown();
         let a = unsafe { parse_assertion(&ctx, c"(declare-const a Bool) (assert a)") };
-        let query = solver.query_from_assertions(&[a.z3_ast]);
+        let query = solver.query_from_assertions(&[a.z3_ast]).unwrap();
         let opposite = a.mk_not();
         let assumptions = [opposite.z3_ast];
         let check = || query.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions);
@@ -4577,7 +4575,7 @@ pub(super) mod tests {
             solver.translate_exp(&smtlib::Exp::Var(symbol))
         });
         let premise = a.mk_and(&b).mk_not();
-        let query = solver.query_from_assertions(&[premise.z3_ast]);
+        let query = solver.query_from_assertions(&[premise.z3_ast]).unwrap();
         let assumptions = [a.z3_ast, b.z3_ast, c.z3_ast];
         assert_eq!(query.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions), Ok(Z3_L_FALSE));
         let core = || z3_timeout::assumption_core(ctx.z3_ctx, query.z3_solver, &assumptions, info);
@@ -4835,7 +4833,7 @@ pub(super) mod tests {
                 let root = parse_assertion(&ctx, &text);
                 let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
                 let solver = Solver::<B64>::new(&ctx);
-                let original = solver.query_from_assertions(&[root.z3_ast]);
+                let original = solver.query_from_assertions(&[root.z3_ast]).unwrap();
                 assert_eq!(
                     Z3_solver_check(ctx.z3_ctx, original.z3_solver),
                     if expected { Z3_L_FALSE } else { Z3_L_TRUE }
@@ -4885,7 +4883,7 @@ pub(super) mod tests {
                 let root = parse_assertion(&ctx, &text);
                 let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
                 let solver = Solver::<B64>::new(&ctx);
-                let original = solver.query_from_assertions(&[root.z3_ast]);
+                let original = solver.query_from_assertions(&[root.z3_ast]).unwrap();
                 assert_eq!(
                     Z3_solver_check(ctx.z3_ctx, original.z3_solver),
                     if expected { Z3_L_FALSE } else { Z3_L_TRUE }
@@ -4921,7 +4919,7 @@ pub(super) mod tests {
             let root = parse_assertion(&ctx, text);
             let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
             let solver = Solver::<B64>::new(&ctx);
-            let original = solver.query_from_assertions(&[root.z3_ast]);
+            let original = solver.query_from_assertions(&[root.z3_ast]).unwrap();
             assert_eq!(Z3_solver_check(ctx.z3_ctx, original.z3_solver), Z3_L_TRUE);
             let before = z3_timeout::test_query_count();
             assert!(!guard_cut::proves_unsat(&solver, &fragment, &root, 0, SourceLoc::unknown()).unwrap());
@@ -5048,7 +5046,7 @@ pub(super) mod tests {
                 let root = parse_assertion(&ctx, &text);
                 let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
                 let solver = Solver::<B64>::new(&ctx);
-                let original = solver.query_from_assertions(&[root.z3_ast]);
+                let original = solver.query_from_assertions(&[root.z3_ast]).unwrap();
                 assert_eq!(
                     Z3_solver_check(ctx.z3_ctx, original.z3_solver),
                     if expected { Z3_L_FALSE } else { Z3_L_TRUE }
@@ -5082,7 +5080,7 @@ pub(super) mod tests {
                 let root = parse_assertion(&ctx, &text);
                 let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
                 let solver = Solver::<B64>::new(&ctx);
-                let original = solver.query_from_assertions(&[root.z3_ast]);
+                let original = solver.query_from_assertions(&[root.z3_ast]).unwrap();
                 assert_eq!(
                     Z3_solver_check(ctx.z3_ctx, original.z3_solver),
                     if expected { Z3_L_FALSE } else { Z3_L_TRUE }
@@ -5119,7 +5117,7 @@ pub(super) mod tests {
                 let root = parse_assertion(&ctx, &text);
                 let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
                 let solver = Solver::<B64>::new(&ctx);
-                let original = solver.query_from_assertions(&[root.z3_ast]);
+                let original = solver.query_from_assertions(&[root.z3_ast]).unwrap();
                 assert_eq!(
                     Z3_solver_check(ctx.z3_ctx, original.z3_solver),
                     if expected { Z3_L_FALSE } else { Z3_L_TRUE }
@@ -5174,7 +5172,7 @@ pub(super) mod tests {
                 let root = parse_assertion(&ctx, &text);
                 let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
                 let solver = Solver::<B64>::new(&ctx);
-                let original = solver.query_from_assertions(&[root.z3_ast]);
+                let original = solver.query_from_assertions(&[root.z3_ast]).unwrap();
                 assert_eq!(
                     Z3_solver_check(ctx.z3_ctx, original.z3_solver),
                     if expected { Z3_L_FALSE } else { Z3_L_TRUE }
@@ -5212,7 +5210,7 @@ pub(super) mod tests {
                 let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
                 let solver = Solver::<B64>::new(&ctx);
                 let (_, comparisons) = field_slice::equalities(&ctx, &[root.z3_ast]).unwrap();
-                let original = solver.query_from_assertions(&[root.z3_ast]);
+                let original = solver.query_from_assertions(&[root.z3_ast]).unwrap();
                 assert_eq!(
                     Z3_solver_check(ctx.z3_ctx, original.z3_solver),
                     if expected { Z3_L_FALSE } else { Z3_L_TRUE }
@@ -5249,7 +5247,7 @@ pub(super) mod tests {
                 let root = parse_assertion(&ctx, &text);
                 let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
                 let solver = Solver::<B64>::new(&ctx);
-                let original = solver.query_from_assertions(&[root.z3_ast]);
+                let original = solver.query_from_assertions(&[root.z3_ast]).unwrap();
                 assert_eq!(
                     Z3_solver_check(ctx.z3_ctx, original.z3_solver),
                     if expected { Z3_L_FALSE } else { Z3_L_TRUE }
@@ -5291,7 +5289,7 @@ pub(super) mod tests {
                 let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
                 let solver = Solver::<B64>::new(&ctx);
                 let (_, comparisons) = field_slice::equalities(&ctx, &[root.z3_ast]).unwrap();
-                let original = solver.query_from_assertions(&[root.z3_ast]);
+                let original = solver.query_from_assertions(&[root.z3_ast]).unwrap();
                 assert_eq!(
                     Z3_solver_check(ctx.z3_ctx, original.z3_solver),
                     if expected { Z3_L_FALSE } else { Z3_L_TRUE }
@@ -5365,7 +5363,7 @@ pub(super) mod tests {
                         assert_eq!(z3_timeout::last_solver_query().1, 1);
                         assert_eq!(z3_timeout::test_query_count() - before, 2);
                     }
-                    let original = solver.query_from_assertions(&[root.z3_ast]);
+                    let original = solver.query_from_assertions(&[root.z3_ast]).unwrap();
                     assert_eq!(
                         Z3_solver_check(ctx.z3_ctx, original.z3_solver),
                         if expected { Z3_L_FALSE } else { Z3_L_TRUE }
@@ -5428,7 +5426,7 @@ pub(super) mod tests {
                 let fragment = sat_lowering_fragment(&ctx, &terms, true).unwrap().unwrap();
                 let next = EnumLowering::new(&ctx, &terms, &fragment, &codes).unwrap();
                 let solver = Solver::<B64>::new(&ctx);
-                let query = solver.query_from_assertions(&[next.term(root.z3_ast), next.term(input.z3_ast)]);
+                let query = solver.query_from_assertions(&[next.term(root.z3_ast), next.term(input.z3_ast)]).unwrap();
                 assert_eq!(Z3_solver_check(ctx.z3_ctx, query.z3_solver), Z3_L_TRUE);
             }
         }
@@ -5453,7 +5451,7 @@ pub(super) mod tests {
             let fragment = sat_lowering_fragment(&ctx, &terms, true).unwrap().unwrap();
             let next = EnumLowering::new(&ctx, &terms, &fragment, codes).unwrap();
             let solver = Solver::<B64>::new(&ctx);
-            let query = solver.query_from_assertions(&[next.term(root.z3_ast), next.term(input.z3_ast)]);
+            let query = solver.query_from_assertions(&[next.term(root.z3_ast), next.term(input.z3_ast)]).unwrap();
             assert_eq!(Z3_solver_check(ctx.z3_ctx, query.z3_solver), Z3_L_TRUE);
         }
     }
@@ -5478,7 +5476,7 @@ pub(super) mod tests {
             unsafe {
                 let formula = parse_assertion(&ctx, input);
                 let query = lower_assertion(&solver, &formula);
-                let original = solver.query_from_assertions(&[formula.z3_ast]);
+                let original = solver.query_from_assertions(&[formula.z3_ast]).unwrap();
                 assert_eq!(Z3_solver_check(z3, original.z3_solver), Z3_L_TRUE);
                 assert_eq!(
                     query.check_lowered(SmtOperation::CheckSat, &[], SourceLoc::unknown()).unwrap(),
