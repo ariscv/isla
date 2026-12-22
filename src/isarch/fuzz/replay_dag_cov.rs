@@ -115,7 +115,7 @@ pub struct ConcreteStepInput<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpikeCommit {
     XReg(usize, u64),
-    FReg(usize, u64),
+    FReg(usize, u128),
     Csr(String, u64),
     MemRead(u64),
     MemWrite(u64, u64, usize),
@@ -140,6 +140,14 @@ fn parse_hex_u64(token: &str) -> Option<u64> {
         return None;
     }
     u64::from_str_radix(hex, 16).ok()
+}
+
+fn parse_hex_u128(token: &str) -> Option<u128> {
+    let hex = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X"))?;
+    if hex.is_empty() || hex.len() > 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u128::from_str_radix(hex, 16).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2106,16 +2114,18 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
     let mut i = 0usize;
     while i < rest.len() {
         let tok = rest[i];
-        // 兼容空格填充形式：`x 1 0x...` / `f 2 0x...`
+        // 兼容空格填充形式：`x 1 0x...` / `f 2 0x...`（f 寄存器支持 32/64/128 位 FLEN 十六进制输出）
         if (tok == "x" || tok == "f") && i + 2 < rest.len() {
             if let Ok(reg_idx) = rest[i + 1].parse::<usize>() {
                 if reg_idx < 32 {
-                    if let Some(val) = parse_hex_u64(rest[i + 2]) {
-                        if tok == "x" {
+                    if tok == "x" {
+                        if let Some(val) = parse_hex_u64(rest[i + 2]) {
                             commits.push(SpikeCommit::XReg(reg_idx, val));
-                        } else {
-                            commits.push(SpikeCommit::FReg(reg_idx, val));
+                            i += 3;
+                            continue;
                         }
+                    } else if let Some(val) = parse_hex_u128(rest[i + 2]) {
+                        commits.push(SpikeCommit::FReg(reg_idx, val));
                         i += 3;
                         continue;
                     }
@@ -2143,7 +2153,7 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
         if let Some(reg_idx_str) = tok.strip_prefix('f') {
             if let Ok(reg_idx) = reg_idx_str.parse::<usize>() {
                 if reg_idx < 32 {
-                    if let Some(val) = rest.get(i + 1).and_then(|v| parse_hex_u64(v)) {
+                    if let Some(val) = rest.get(i + 1).and_then(|v| parse_hex_u128(v)) {
                         commits.push(SpikeCommit::FReg(reg_idx, val));
                         i += 2;
                         continue;
@@ -2677,8 +2687,8 @@ pub fn is_spike_exception_line(line: &str) -> bool {
     })
 }
 
-/// 从 ELF 的 `PT_LOAD` 段加载初始内存镜像（校验 `p_filesz <= p_memsz`、地址不溢出与总容量上限）。
-pub fn load_elf_initial_memory(elf_path: &Path) -> Result<BTreeMap<u64, u8>, String> {
+/// 统一加载 ELF 的初始 RAM 镜像、HTIF 邮箱地址集合，以及 `tohost` 初始是否非零（非零时 Spike 在首步前即可触发代理系统调用改写任意 RAM）。
+pub fn load_elf_image_for_replay(elf_path: &Path) -> Result<(BTreeMap<u64, u8>, BTreeSet<u64>, bool), String> {
     const MAX_ELF_LOAD_BYTES: usize = 64 * 1024 * 1024;
     let bytes = fs::read(elf_path).map_err(|e| format!("读取 ELF {} 失败：{e}", elf_path.display()))?;
     let elf = Elf::parse(&bytes).map_err(|e| format!("解析 ELF {} 失败：{e}", elf_path.display()))?;
@@ -2721,13 +2731,20 @@ pub fn load_elf_initial_memory(elf_path: &Path) -> Result<BTreeMap<u64, u8>, Str
             mem.insert(base_addr + (i as u64), 0);
         }
     }
-    // Spike `fesvr/htif.cc:205-207, 310-334`: HTIF 邮箱 `tohost`/`fromhost` 可由宿主异步清零，不作为普通 RAM 初始缓存。
+    // Spike `fesvr/htif.cc:305-322`: 若 ELF 初始 `tohost` 非零，宿主可在首条指令前执行代理系统调用改写任意 RAM；
+    // 先检查初始 `tohost` 值，再移除邮箱字节；若初值非零则保守清空整个初始镜像。
+    let mut htif_addrs = BTreeSet::new();
+    let mut initial_tohost_nonzero = false;
     for sym in &elf.syms {
         if let Some(name) = elf.strtab.get_at(sym.st_name) {
             if matches!(name, "tohost" | "fromhost") {
                 if let Some(addr) = sym.st_value.checked_add(load_bias) {
                     for off in 0..8u64 {
                         if let Some(a) = addr.checked_add(off) {
+                            htif_addrs.insert(a);
+                            if name == "tohost" && mem.get(&a).copied().unwrap_or(0) != 0 {
+                                initial_tohost_nonzero = true;
+                            }
                             mem.remove(&a);
                         }
                     }
@@ -2735,30 +2752,20 @@ pub fn load_elf_initial_memory(elf_path: &Path) -> Result<BTreeMap<u64, u8>, Str
             }
         }
     }
-    Ok(mem)
+    if initial_tohost_nonzero {
+        mem.clear();
+    }
+    Ok((mem, htif_addrs, initial_tohost_nonzero))
+}
+
+/// 从 ELF 的 `PT_LOAD` 段加载初始内存镜像（校验 `p_filesz <= p_memsz`、地址不溢出、容量上限及初始非零 `tohost`）。
+pub fn load_elf_initial_memory(elf_path: &Path) -> Result<BTreeMap<u64, u8>, String> {
+    load_elf_image_for_replay(elf_path).map(|(mem, _, _)| mem)
 }
 
 /// 提取 ELF 符号表中的 HTIF 邮箱地址区间（`tohost` / `fromhost` 各 8 字节），用于防止主机异步清零的邮箱被缓存为普通 RAM。
 pub fn load_elf_htif_addrs(elf_path: &Path) -> Result<BTreeSet<u64>, String> {
-    let bytes = fs::read(elf_path).map_err(|e| format!("读取 ELF {} 失败：{e}", elf_path.display()))?;
-    let elf = Elf::parse(&bytes).map_err(|e| format!("解析 ELF {} 失败：{e}", elf_path.display()))?;
-    const SPIKE_DRAM_BASE: u64 = 0x8000_0000;
-    let load_bias = if elf.header.e_type == goblin::elf::header::ET_DYN { SPIKE_DRAM_BASE } else { 0 };
-    let mut addrs = BTreeSet::new();
-    for sym in &elf.syms {
-        if let Some(name) = elf.strtab.get_at(sym.st_name) {
-            if matches!(name, "tohost" | "fromhost") {
-                if let Some(addr) = sym.st_value.checked_add(load_bias) {
-                    for off in 0..8u64 {
-                        if let Some(a) = addr.checked_add(off) {
-                            addrs.insert(a);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(addrs)
+    load_elf_image_for_replay(elf_path).map(|(_, addrs, _)| addrs)
 }
 
 /// 根据 Spike `--isa` 字符串判断是否启用了 Zfinx（含隐含 Zfinx 的 Zdinx/Zqinx/Zhinx/Zhinxmin；
@@ -3059,10 +3066,13 @@ fn spike_isa_enables_c(isa: &str) -> bool {
     singles.bytes().any(|b| b == b'c')
 }
 
-/// 根据 Spike `--isa` 扩展传递闭包推导 FLEN（对齐 Spike `processor.h:273-276` 与 `isa_parser.cc`；受 64 位 Sail 模型上限约束，D/Q 为 64，仅 F 为 32）。
+/// 根据 Spike `--isa` 扩展传递闭包推导 FLEN（对齐 Spike `processor.h:273-276` 与 `isa_parser.cc`：Q 为 128、D 为 64、仅 F 为 32）。
 fn spike_isa_flen(isa: &str) -> u32 {
     let (singles, multis) = expand_spike_isa_closure(isa);
-    if singles.contains(&'d') || singles.contains(&'q') || multis.contains("zdinx") || multis.contains("zqinx") {
+    if singles.contains(&'q') || multis.contains("zqinx") {
+        return 128;
+    }
+    if singles.contains(&'d') || multis.contains("zdinx") {
         return 64;
     }
     if singles.contains(&'f') {
@@ -3173,6 +3183,8 @@ pub struct SpikeRollingState {
     pub zhinx_enabled: bool,
     pub zhinxmin_enabled: bool,
     pub m_ext_enabled: bool,
+    pub zmmul_enabled: bool,
+    pub svadu_enabled: bool,
     pub zba_enabled: bool,
     pub zbb_enabled: bool,
     pub zcmp_enabled: bool,
@@ -3239,7 +3251,7 @@ pub struct SpikeRollingState {
     /// 滚动跟踪 RISC-V H 扩展虚拟化模式标志 `V`（`Some(false)`=非虚拟化，`Some(true)`=VS/VU，`None`=未知）。
     pub virtualized: Option<bool>,
     pub xregs: [u64; 32],
-    pub fregs: [u64; 32],
+    pub fregs: [u128; 32],
     pub csrs: BTreeMap<String, u64>,
     /// 尚未掌握完整值的 CSR 部分已知位域 `(known_mask, known_value)`（如仅观测到 `frm` 或 `fflags` 时的 `fcsr`）。
     pub partial_csrs: BTreeMap<String, (u64, u64)>,
@@ -3289,6 +3301,8 @@ impl SpikeRollingState {
             zhinx_enabled: true,
             zhinxmin_enabled: true,
             m_ext_enabled: true,
+            zmmul_enabled: true,
+            svadu_enabled: true,
             zba_enabled: true,
             zbb_enabled: true,
             zcmp_enabled: false,
@@ -3334,7 +3348,7 @@ impl SpikeRollingState {
             virtualized: Some(false),
             xregs: [0u64; 32],
             // 对齐 Spike `riscv/processor.cc:109` (`FPR.reset(freg(f32(-1)))`)：浮点寄存器复位值为全 1。
-            fregs: [u64::MAX; 32],
+            fregs: [u128::MAX; 32],
             csrs: BTreeMap::new(),
             partial_csrs: BTreeMap::new(),
             invalidated_csrs: BTreeSet::new(),
@@ -3382,7 +3396,9 @@ impl SpikeRollingState {
         state.zdinx_enabled = multis.contains("zdinx");
         state.zhinx_enabled = multis.contains("zhinx");
         state.zhinxmin_enabled = multis.contains("zhinxmin") || multis.contains("zhinx");
-        state.m_ext_enabled = singles.contains(&'m') || singles.contains(&'g') || multis.contains("zmmul");
+        state.m_ext_enabled = singles.contains(&'m') || singles.contains(&'g');
+        state.zmmul_enabled = multis.contains("zmmul");
+        state.svadu_enabled = multis.contains("svadu");
         state.zba_enabled = singles.contains(&'b') || multis.contains("zba");
         state.zbb_enabled = singles.contains(&'b') || multis.contains("zbb");
         state.zcmp_enabled = multis.contains("zcmp");
@@ -3439,9 +3455,22 @@ impl SpikeRollingState {
         let c_en_misa = spike_isa_enables_c(spike_isa);
         let m_en_misa = singles.contains(&'m') || singles.contains(&'g');
         let b_en_misa = singles.contains(&'b');
-        state.isa_misa_known_mask = (1u64 << 12) | (1u64 << 7) | (1u64 << 2) | (1u64 << 1) | 1u64;
-        state.isa_misa_known_val = (if m_en_misa { 1u64 << 12 } else { 0 })
+        let v_en_misa = singles.contains(&'v');
+        state.isa_misa_known_mask = (1u64 << 21)
+            | (1u64 << 16)
+            | (1u64 << 12)
+            | (1u64 << 7)
+            | (1u64 << 5)
+            | (1u64 << 3)
+            | (1u64 << 2)
+            | (1u64 << 1)
+            | 1u64;
+        state.isa_misa_known_val = (if v_en_misa { 1u64 << 21 } else { 0 })
+            | (if state.q_ext_enabled { 1u64 << 16 } else { 0 })
+            | (if m_en_misa { 1u64 << 12 } else { 0 })
             | (if state.h_ext_enabled { 1u64 << 7 } else { 0 })
+            | (if f_en { 1u64 << 5 } else { 0 })
+            | (if d_en { 1u64 << 3 } else { 0 })
             | (if c_en_misa { 1u64 << 2 } else { 0 })
             | (if b_en_misa { 1u64 << 1 } else { 0 })
             | u64::from(a_en);
@@ -3451,7 +3480,10 @@ impl SpikeRollingState {
     /// 根据当前已知 `misa` 动态推导 Spike 日志打印使用的 FLEN（对齐 Spike `processor.h:273-276` 与 `execute.cc:22,98`）。
     fn effective_log_flen(&self) -> u32 {
         if let Some(&m) = self.csrs.get("misa") {
-            if (m & ((1 << 3) | (1 << 16))) != 0 {
+            if (m & (1 << 16)) != 0 {
+                return 128;
+            }
+            if (m & (1 << 3)) != 0 {
                 return 64;
             }
             if (m & (1 << 5)) != 0 {
@@ -3552,10 +3584,15 @@ impl SpikeRollingState {
         registers.insert("cur_privilege".into(), priv_val);
         for i in 0..32 {
             registers.insert(format!("x{i}"), ConcreteInputVal::Bits { value: self.xregs[i], width: self.xlen });
-            registers.insert(
-                format!("f{i}"),
-                ConcreteInputVal::Bits { value: self.fregs[i] & mask_u64(self.flen), width: self.flen },
-            );
+            let fval = if self.flen <= 64 {
+                ConcreteInputVal::Bits { value: (self.fregs[i] as u64) & mask_u64(self.flen), width: self.flen }
+            } else if (self.fregs[i] >> 64) == u64::MAX as u128 {
+                // Q 扩展 (FLEN=128) 下对高 64 位全 1 的 NaN-boxed 窄浮点值安全投影到 64 位；真实 128 位值标记 Unknown 避免静默截断。
+                ConcreteInputVal::Bits { value: self.fregs[i] as u64, width: 64 }
+            } else {
+                ConcreteInputVal::Unknown
+            };
+            registers.insert(format!("f{i}"), fval);
         }
         fn csr_bit_width(name: &str, xlen: u32) -> u32 {
             if let Some(rest) = name.strip_prefix("mhpmevent") {
@@ -3673,10 +3710,12 @@ impl SpikeRollingState {
                 }
                 SpikeCommit::FReg(idx, val) => {
                     if *idx < 32 {
-                        // 对齐 Spike `decode_macros.h:283` 与 `execute.cc:22,98`：动态关闭 misa.D 时日志仅输出 32 位，
-                        // 写入 64 位浮点寄存器须执行 NaN-boxing（高 32 位置全 1）。
-                        self.fregs[*idx] = if self.flen == 64 && pre_log_flen == 32 {
-                            0xffff_ffff_0000_0000u64 | (*val & 0xffff_ffffu64)
+                        // 对齐 Spike `decode_macros.h:283` 与 `execute.cc:22,98`：动态关闭 misa.D/Q 时日志仅输出窄位宽，
+                        // 写入浮点寄存器须执行 NaN-boxing（高位补全 1）。
+                        self.fregs[*idx] = if self.flen > pre_log_flen {
+                            let low_mask = if pre_log_flen >= 128 { u128::MAX } else { (1u128 << pre_log_flen) - 1 };
+                            let flen_mask = if self.flen >= 128 { u128::MAX } else { (1u128 << self.flen) - 1 };
+                            (flen_mask & !low_mask) | (*val & low_mask)
                         } else {
                             *val
                         };
@@ -4272,6 +4311,36 @@ impl SpikeRollingState {
             return !self.invalidated_csrs.contains(name) && !hi_invalid;
         }
         !self.invalidated_csrs.contains(name)
+    }
+
+    /// Spike `riscv/mmu.cc:804-812`: 启用 Svadu 且处于分页模式且 `menvcfg.ADUE` / `henvcfg.ADUE` 未必为 0 时，
+    /// 取指或数据访存可由硬件直接改写页表项 A/D 位而无目标存储提交；在当前步校验/求值前保守清空 RAM 缓存。
+    fn invalidate_memory_if_svadu_active(&mut self, line: &SpikeCommitLine) {
+        if !self.svadu_enabled || self.memory.is_empty() {
+            return;
+        }
+        let mode_mask = if self.xlen == 64 { 0xfu64 << 60 } else { 1u64 << 31 };
+        let satp_bare = self.csr_bits_known_zero_or_reset("satp", mode_mask);
+        let vsatp_bare = self.csr_bits_known_zero_or_reset("vsatp", mode_mask);
+        let hgatp_bare = self.csr_bits_known_zero_or_reset("hgatp", mode_mask);
+        let m_adue_off = self.csr_bits_known_zero_or_reset("menvcfg", 1u64 << 61);
+        let h_adue_off = self.csr_bits_known_zero_or_reset("henvcfg", 1u64 << 61);
+        if m_adue_off && h_adue_off {
+            return;
+        }
+        let eff_v = self.effective_virtualized(line.privilege);
+        let paging_may_be_active = if line.privilege < 3 {
+            if eff_v == Some(false) {
+                !satp_bare && !m_adue_off
+            } else {
+                (!vsatp_bare || !hgatp_bare) && (!m_adue_off || !h_adue_off)
+            }
+        } else {
+            !self.is_data_mem_provably_physical(line)
+        };
+        if paging_may_be_active {
+            self.memory.clear();
+        }
     }
 
     /// 提取 `VSETVLI`/`VSETIVLI`/`VSETVL` 在执行前请求的 `vtype` 值（必须在 `apply_commits` 覆盖 `xregs` 之前调用）。
@@ -5559,12 +5628,16 @@ impl SpikeRollingState {
                 let f7 = (line.encoding >> 25) & 0x7f;
                 let rs1 = (line.encoding >> 15) & 0x1f;
                 let rs2 = (line.encoding >> 20) & 0x1f;
+                let is_fmvp = op == 0x53 && matches!(f7, 0x59 | 0x5b) && f3 == 0;
                 let fp_reads_gpr_rs1 = op == 0x53
-                    && (self.zfinx || matches!(f7, 0x68..=0x6b) || (matches!(f7, 0x78..=0x7b) && rs2 == 0 && f3 == 0));
+                    && (self.zfinx
+                        || is_fmvp
+                        || matches!(f7, 0x68..=0x6b)
+                        || (matches!(f7, 0x78..=0x7b) && rs2 == 0 && f3 == 0));
                 let uses_rs1 = matches!(op, 0x03 | 0x07 | 0x13 | 0x1b | 0x23 | 0x27 | 0x2f | 0x33 | 0x3b | 0x63 | 0x67)
                     || (op == 0x73 && matches!(f3, 1 | 2 | 3))
                     || fp_reads_gpr_rs1;
-                let uses_rs2 = matches!(op, 0x23 | 0x2f | 0x33 | 0x3b | 0x63);
+                let uses_rs2 = matches!(op, 0x23 | 0x2f | 0x33 | 0x3b | 0x63) || is_fmvp;
                 if (uses_rs1 && rs1 >= 16) || (uses_rs2 && rs2 >= 16) {
                     return false;
                 }
@@ -5585,6 +5658,17 @@ impl SpikeRollingState {
                     return false;
                 }
             }
+        }
+        // RV32 下内存读写提交地址不得超过 32 位 XLEN 范围，保证校验与应用使用同一地址。
+        if self.xlen == 32
+            && line.commits.iter().any(|c| match c {
+                SpikeCommit::MemRead(a) | SpikeCommit::MemWrite(a, _, _) | SpikeCommit::MemWriteWide(a, _) => {
+                    *a > 0xffff_ffff
+                }
+                _ => false,
+            })
+        {
+            return false;
         }
         if (line.width == 32 && matches!(line.encoding, 0x0000_0073 | 0x0010_0073 | 0x7b20_0073))
             || (line.width == 16 && line.encoding == 0x9002)
@@ -5622,6 +5706,26 @@ impl SpikeRollingState {
                         && !line.commits.iter().any(|c| matches!(c, SpikeCommit::XReg(r, v) if *r == rd && *v == 0))
                     {
                         return false;
+                    }
+                } else if ssrdp_active {
+                    // Spike `insns/ssrdp.h:3-6`: xSSE 开启时 SSRDP 返回当前 ssp（已知值或复位值 0）。
+                    let rd = ((line.encoding >> 7) & 0x1f) as usize;
+                    let known_ssp = self.csrs.get("ssp").copied().or_else(|| {
+                        if !self.invalidated_csrs.contains("ssp") {
+                            Some(0)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(exp_ssp) = known_ssp {
+                        let full_mask = if self.xlen == 64 { u64::MAX } else { 0xffff_ffffu64 };
+                        if rd != 0
+                            && !line.commits.iter().any(
+                                |c| matches!(c, SpikeCommit::XReg(r, v) if *r == rd && (*v & full_mask) == (exp_ssp & full_mask)),
+                            )
+                        {
+                            return false;
+                        }
                     }
                 }
             }
@@ -6194,28 +6298,6 @@ impl SpikeRollingState {
                 if let Some(nv) = new_misa {
                     new_misa_val = Some(nv);
                     let has_isa_support_info = self.isa_misa_known_mask != 0;
-                    if let Some(old_h) = self.misa_old_bit(resolved_misa_old, 7) {
-                        let new_h = (nv & (1 << 7)) != 0;
-                        let req_h = self.csr_write_bit_after(line.encoding, old_h, 7);
-                        if has_isa_support_info {
-                            if let Some(rh) = req_h {
-                                let exp_h = rh && self.h_ext_enabled;
-                                if new_h != exp_h {
-                                    return false;
-                                }
-                            }
-                            if old_h && !new_h {
-                                clearing_h = true;
-                            }
-                        } else if old_h && !new_h {
-                            if req_h != Some(false) {
-                                return false;
-                            }
-                            clearing_h = true;
-                        } else if !old_h && new_h && (req_h != Some(true) || !self.h_ext_enabled) {
-                            return false;
-                        }
-                    }
                     if let Some(old_c) = self.misa_old_bit(resolved_misa_old, 2) {
                         let new_c = (nv & (1 << 2)) != 0;
                         let req_c = self.csr_write_bit_after(line.encoding, old_c, 2);
@@ -6233,6 +6315,69 @@ impl SpikeRollingState {
                             }
                         } else if !old_c && new_c && req_c != Some(true) {
                             return false;
+                        }
+                    }
+                    let c_clear_ignored = self.misa_old_bit(resolved_misa_old, 2) == Some(true)
+                        && self.csr_write_bit_after(line.encoding, true, 2) == Some(false)
+                        && (line.pc & 2) != 0;
+                    if let Some(old_h) = self.misa_old_bit(resolved_misa_old, 7) {
+                        let new_h = (nv & (1 << 7)) != 0;
+                        let req_h = self.csr_write_bit_after(line.encoding, old_h, 7);
+                        if has_isa_support_info {
+                            if let Some(rh) = req_h {
+                                let exp_h = if c_clear_ignored { old_h } else { rh && self.h_ext_enabled };
+                                if new_h != exp_h {
+                                    return false;
+                                }
+                            }
+                            if old_h && !new_h {
+                                clearing_h = true;
+                            }
+                        } else if old_h && !new_h {
+                            if req_h != Some(false) {
+                                return false;
+                            }
+                            clearing_h = true;
+                        } else if !old_h && new_h && (req_h != Some(true) || !self.h_ext_enabled) {
+                            return false;
+                        }
+                    }
+                    // Spike `riscv/csrs.cc:880-912`: 校验全部已知可写位（A/B/M/F/D/Q/V）及 D->F、Q->D、V->D 依赖。
+                    if has_isa_support_info {
+                        let req_for = |bit: u32| -> Option<bool> {
+                            let old_b = self.misa_old_bit(resolved_misa_old, bit)?;
+                            let r = self.csr_write_bit_after(line.encoding, old_b, bit)?;
+                            Some(if c_clear_ignored { old_b } else { r })
+                        };
+                        let sup = |bit: u32| (self.isa_misa_known_val & (1u64 << bit)) != 0;
+                        for bit in [0u32, 1, 12] {
+                            if let Some(rb) = req_for(bit) {
+                                if ((nv & (1u64 << bit)) != 0) != (rb && sup(bit)) {
+                                    return false;
+                                }
+                            }
+                        }
+                        let eff_f = req_for(5).map(|rf| rf && sup(5));
+                        if let Some(ef) = eff_f {
+                            if ((nv & (1u64 << 5)) != 0) != ef {
+                                return false;
+                            }
+                        }
+                        let eff_d = req_for(3).zip(eff_f).map(|(rd, ef)| rd && ef && sup(3));
+                        if let Some(ed) = eff_d {
+                            if ((nv & (1u64 << 3)) != 0) != ed {
+                                return false;
+                            }
+                        }
+                        if let Some((rq, ed)) = req_for(16).zip(eff_d) {
+                            if ((nv & (1u64 << 16)) != 0) != (rq && ed && sup(16)) {
+                                return false;
+                            }
+                        }
+                        if let Some((rv, ed)) = req_for(21).zip(eff_d) {
+                            if ((nv & (1u64 << 21)) != 0) != (rv && ed && sup(21)) {
+                                return false;
+                            }
                         }
                     }
                 }
@@ -6836,12 +6981,24 @@ impl SpikeRollingState {
                 let misa_f_zero = self.csrs.get("misa").is_some_and(|&m| (m & (1 << 5)) == 0);
                 let misa_d_zero = self.csrs.get("misa").is_some_and(|&m| (m & (1 << 3)) == 0);
                 let misa_q_zero = self.csrs.get("misa").is_some_and(|&m| (m & (1 << 16)) == 0);
+                // Spike `decode_macros.h:167-169`: 使用舍入模式的 OP-FP 指令必须拒绝静态 rm=5/6 或动态 frm>4。
+                let uses_rm = opcode != 0x53
+                    || matches!(funct7, 0x00..=0x0f | 0x20..=0x23 | 0x2c..=0x2f | 0x60..=0x63 | 0x68..=0x6b);
+                if uses_rm {
+                    if matches!(funct3, 5 | 6) {
+                        return false;
+                    }
+                    if funct3 == 7 && known_field("frm", "fcsr", 5, 0x7).is_some_and(|frm| frm > 4) {
+                        return false;
+                    }
+                }
                 let is_bf16_cvt = opcode == 0x53 && ((funct7 == 0x22 && rs2 == 8) || (funct7 == 0x20 && rs2 == 6));
                 let is_fp_cvt = opcode == 0x53 && matches!(funct7, 0x20..=0x23);
                 let is_zfa_fround = is_fp_cvt && matches!(rs2, 4 | 5);
-                let is_fmv_h = opcode == 0x53 && matches!(funct7, 0x72 | 0x7a) && rs2 == 0 && funct3 == 0;
-                let is_fclass_h = opcode == 0x53 && funct7 == 0x72 && rs2 == 0 && funct3 == 1;
-                let is_fli_h = opcode == 0x53 && funct7 == 0x7a && rs2 == 1 && funct3 == 0;
+                let is_cvt_to_int = opcode == 0x53 && matches!(funct7, 0x60..=0x63);
+                let is_cvt_from_int = opcode == 0x53 && matches!(funct7, 0x68..=0x6b);
+                let is_fmv_or_fclass = opcode == 0x53 && matches!(funct7, 0x70..=0x73);
+                let is_fmv_from_x_or_fli = opcode == 0x53 && matches!(funct7, 0x78..=0x7b);
                 let fmt_allowed = |f: u32, allow_min: bool| -> bool {
                     match f {
                         0 => self.zfinx || (self.f_ext_enabled && !misa_f_zero),
@@ -6870,20 +7027,84 @@ impl SpikeRollingState {
                 } else if is_fp_cvt {
                     // Spike `riscv/encoding.h:1050-1061`: 仅允许完整 5 位 rs2 ∈ 0..=3 且源/目标格式不同。
                     rs2 <= 3 && rs2 != fmt && fmt_allowed(fmt, true) && fmt_allowed(rs2, true)
-                } else if is_fmv_h {
-                    // Spike `disasm/isa_parser.cc:448-450`: EXT_INTERNAL_ZFH_MOVE 由 Zfhmin 或 Zfbfmin 启用，不含 Zhinx*。
-                    !self.zfinx && (self.zfhmin_enabled || self.zfbfmin_enabled) && !misa_f_zero
-                } else if is_fclass_h {
-                    fmt_allowed(2, false)
-                } else if is_fli_h {
-                    !self.zfinx && self.zfa_enabled && (self.zfh_enabled || self.zvfh_enabled) && !misa_f_zero
-                } else if opcode == 0x53 && matches!(funct7, 0x72 | 0x7a) {
-                    false
+                } else if is_cvt_to_int {
+                    // FCVT.{W,WU,L,LU}.fmt（L/LU 仅 RV64）与 Zfa FCVTMOD.W.D（funct7=0x61, rs2=8, funct3=1）。
+                    if funct7 == 0x61 && rs2 == 8 && funct3 == 1 {
+                        !self.zfinx && self.zfa_enabled && self.d_ext_enabled && !misa_d_zero
+                    } else {
+                        (rs2 <= 1 || (matches!(rs2, 2 | 3) && self.xlen == 64)) && fmt_allowed(fmt, false)
+                    }
+                } else if is_cvt_from_int {
+                    (rs2 <= 1 || (matches!(rs2, 2 | 3) && self.xlen == 64)) && fmt_allowed(fmt, false)
+                } else if is_fmv_or_fclass {
+                    if rs2 == 0 && funct3 == 1 {
+                        // FCLASS.{S,D,H,Q}
+                        fmt_allowed(fmt, false)
+                    } else if rs2 == 0 && funct3 == 0 {
+                        // FMV.X.{W,D,H}（绝不允许在 Zfinx 下执行）
+                        !self.zfinx
+                            && match fmt {
+                                0 => self.f_ext_enabled && !misa_f_zero,
+                                1 => self.xlen == 64 && self.d_ext_enabled && !misa_d_zero,
+                                2 => (self.zfhmin_enabled || self.zfbfmin_enabled) && !misa_f_zero,
+                                _ => false,
+                            }
+                    } else if rs2 == 1 && funct3 == 0 && fmt == 1 && self.xlen == 32 {
+                        // Zfa FMVH.X.D
+                        !self.zfinx && self.zfa_enabled && self.d_ext_enabled && !misa_d_zero
+                    } else {
+                        false
+                    }
+                } else if is_fmv_from_x_or_fli {
+                    if rs2 == 0 && funct3 == 0 {
+                        // FMV.{W,D,H}.X（绝不允许在 Zfinx 下执行）
+                        !self.zfinx
+                            && match fmt {
+                                0 => self.f_ext_enabled && !misa_f_zero,
+                                1 => self.xlen == 64 && self.d_ext_enabled && !misa_d_zero,
+                                2 => (self.zfhmin_enabled || self.zfbfmin_enabled) && !misa_f_zero,
+                                _ => false,
+                            }
+                    } else if rs2 == 1 && funct3 == 0 {
+                        // Zfa FLI.{S,D,H,Q}
+                        !self.zfinx
+                            && self.zfa_enabled
+                            && match fmt {
+                                0 => self.f_ext_enabled && !misa_f_zero,
+                                1 => self.d_ext_enabled && !misa_d_zero,
+                                2 => (self.zfh_enabled || self.zvfh_enabled) && !misa_f_zero,
+                                3 => self.q_ext_enabled && !misa_q_zero,
+                                _ => false,
+                            }
+                    } else {
+                        false
+                    }
                 } else {
                     fmt_allowed(fmt, false)
                 };
                 if !fmt_ok {
                     return false;
+                }
+                // RV32 Zdinx 下双精度源寄存器对必须偶数对齐（Spike `decode_macros.h:93-96,112`）。
+                if self.zfinx && self.xlen == 32 {
+                    let rs1 = (line.encoding >> 15) & 0x1f;
+                    let rs3 = (line.encoding >> 27) & 0x1f;
+                    if opcode != 0x53 {
+                        if fmt == 1 && ((rs1 & 1) != 0 || (rs2 & 1) != 0 || (rs3 & 1) != 0) {
+                            return false;
+                        }
+                    } else if is_fp_cvt {
+                        if rs2 == 1 && (rs1 & 1) != 0 {
+                            return false;
+                        }
+                    } else if !is_cvt_from_int && fmt == 1 {
+                        if (rs1 & 1) != 0 {
+                            return false;
+                        }
+                        if matches!(funct7, 0x01 | 0x05 | 0x09 | 0x0d | 0x11 | 0x15 | 0x51) && (rs2 & 1) != 0 {
+                            return false;
+                        }
+                    }
                 }
                 if self.zfinx {
                     // Spike `insns/fadd_s.h`, `decode_macros.h:184`, `csrs.cc:1746-1757`: Zfinx 浮点运算受 Smstateen.FCSR (bit 1) 门控。
@@ -6985,6 +7206,45 @@ impl SpikeRollingState {
                 if !fload_ext_ok || status_off_for_fp() {
                     return false;
                 }
+                if self.isa_configured && self.is_data_mem_provably_physical(line) {
+                    let full_mask = if self.xlen == 64 { u64::MAX } else { 0xffff_ffffu64 };
+                    let rs1 = ((line.encoding >> 15) & 0x1f) as usize;
+                    let rd = ((line.encoding >> 7) & 0x1f) as usize;
+                    let imm = ((line.encoding as i32) >> 20) as i64 as u64;
+                    let exp_addr = (if rs1 == 0 { 0 } else { self.xregs[rs1] }).wrapping_add(imm) & full_mask;
+                    let reads: Vec<u64> = line
+                        .commits
+                        .iter()
+                        .filter_map(|c| match c {
+                            SpikeCommit::MemRead(a) => Some(*a),
+                            _ => None,
+                        })
+                        .collect();
+                    if reads.as_slice() != [exp_addr] {
+                        return false;
+                    }
+                    let bytes = 1usize << funct3;
+                    if (0..bytes).all(|off| {
+                        let a = exp_addr.wrapping_add(off as u64);
+                        self.is_normal_ram_addr(a) && self.memory.contains_key(&a)
+                    }) {
+                        let mut raw = 0u128;
+                        for off in 0..bytes {
+                            raw |= u128::from(self.memory[&(exp_addr.wrapping_add(off as u64))]) << (off * 8);
+                        }
+                        let log_flen = self.effective_log_flen();
+                        let flen_mask = if log_flen >= 128 { u128::MAX } else { (1u128 << log_flen) - 1 };
+                        let data_mask = if bytes == 16 { u128::MAX } else { (1u128 << (bytes * 8)) - 1 };
+                        let exp_val = (flen_mask & !data_mask) | (raw & data_mask);
+                        if !line
+                            .commits
+                            .iter()
+                            .any(|c| matches!(c, SpikeCommit::FReg(r, v) if *r == rd && *v == exp_val))
+                        {
+                            return false;
+                        }
+                    }
+                }
                 for c in &line.commits {
                     if let SpikeCommit::Csr(name, val) = c {
                         if matches!(name.as_str(), "mstatus" | "sstatus" | "vsstatus")
@@ -7008,6 +7268,45 @@ impl SpikeRollingState {
                     };
                 if !fstore_ext_ok || status_off_for_fp() {
                     return false;
+                }
+                if self.isa_configured && self.is_data_mem_provably_physical(line) {
+                    let full_mask = if self.xlen == 64 { u64::MAX } else { 0xffff_ffffu64 };
+                    let rs1 = ((line.encoding >> 15) & 0x1f) as usize;
+                    let rs2 = ((line.encoding >> 20) & 0x1f) as usize;
+                    let imm_raw = (((line.encoding >> 25) & 0x7f) << 5) | ((line.encoding >> 7) & 0x1f);
+                    let imm = (((imm_raw as i32) << 20) >> 20) as i64 as u64;
+                    let exp_addr = (if rs1 == 0 { 0 } else { self.xregs[rs1] }).wrapping_add(imm) & full_mask;
+                    let bytes = 1usize << funct3;
+                    if bytes <= 8 {
+                        let vmask = if bytes == 8 { u64::MAX } else { (1u64 << (bytes * 8)) - 1 };
+                        let exp_val = (self.fregs[rs2] as u64) & vmask;
+                        if !line.commits.iter().any(|c| match c {
+                            SpikeCommit::MemWrite(a, v, blen) => {
+                                (*a & full_mask) == exp_addr && *blen == bytes && (*v & vmask) == exp_val
+                            }
+                            _ => false,
+                        }) {
+                            return false;
+                        }
+                    } else {
+                        let exp_lo = self.fregs[rs2] as u64;
+                        let exp_hi = (self.fregs[rs2] >> 64) as u64;
+                        let exp_bytes = self.fregs[rs2].to_le_bytes();
+                        let ok_wide = line
+                            .commits
+                            .iter()
+                            .any(|c| matches!(c, SpikeCommit::MemWriteWide(a, b) if (*a & full_mask) == exp_addr && b.as_slice() == exp_bytes.as_slice()));
+                        let ok_split = line
+                            .commits
+                            .iter()
+                            .any(|c| matches!(c, SpikeCommit::MemWrite(a, v, 8) if (*a & full_mask) == exp_addr && *v == exp_lo))
+                            && line.commits.iter().any(|c| {
+                                matches!(c, SpikeCommit::MemWrite(a, v, 8) if (*a & full_mask) == (exp_addr.wrapping_add(8) & full_mask) && *v == exp_hi)
+                            });
+                        if !(ok_wide || ok_split) {
+                            return false;
+                        }
+                    }
                 }
             } else if let Some(p_flags) = lookup_riscv_p_ext_op(line.encoding) {
                 // P 扩展指令统一按 P 扩展开关与 XLEN 校验；饱和指令携带 vxsat=1，启用向量扩展时须 VS!=Off 且状态 CSR 置脏合法。
@@ -7599,7 +7898,7 @@ impl SpikeRollingState {
                 if !self.zilx_enabled || ((matches!(funct3, 3 | 6) || funct7 == 0x78) && self.xlen != 64) {
                     return false;
                 }
-                if line.privilege == 3 {
+                if self.is_data_mem_provably_physical(line) {
                     let full_mask = if self.xlen == 64 { u64::MAX } else { 0xffff_ffffu64 };
                     let rs1 = ((line.encoding >> 15) & 0x1f) as usize;
                     let rs2 = ((line.encoding >> 20) & 0x1f) as usize;
@@ -7651,8 +7950,8 @@ impl SpikeRollingState {
                 if !self.zalasr_enabled || (funct3 == 3 && self.xlen != 64) {
                     return false;
                 }
-                // M 态直访物理内存时核对 rs1 基址、存储值与已知普通 RAM 加载结果（Spike `insns/sw_rl.h`, `lw_aq.h`）。
-                if line.privilege == 3 {
+                // 可证明物理地址时核对 rs1 基址、存储值与已知普通 RAM 加载结果（Spike `insns/sw_rl.h`, `lw_aq.h`）。
+                if self.is_data_mem_provably_physical(line) {
                     let full_mask = if self.xlen == 64 { u64::MAX } else { 0xffff_ffffu64 };
                     let rs1 = ((line.encoding >> 15) & 0x1f) as usize;
                     let exp_addr = (if rs1 == 0 { 0 } else { self.xregs[rs1] }) & full_mask;
@@ -7719,9 +8018,11 @@ impl SpikeRollingState {
                 {
                     return false;
                 }
-                if line.privilege == 3 {
+                if self.is_data_mem_provably_physical(line) {
                     let full_mask = if self.xlen == 64 { u64::MAX } else { 0xffff_ffffu64 };
                     let rs1 = ((line.encoding >> 15) & 0x1f) as usize;
+                    let rd = ((line.encoding >> 7) & 0x1f) as usize;
+                    let rs2_idx = rs2 as usize;
                     let exp_addr = (if rs1 == 0 { 0 } else { self.xregs[rs1] }) & full_mask;
                     if line.commits.iter().any(|c| match c {
                         SpikeCommit::MemRead(a) | SpikeCommit::MemWrite(a, _, _) | SpikeCommit::MemWriteWide(a, _) => {
@@ -7731,8 +8032,112 @@ impl SpikeRollingState {
                     }) {
                         return false;
                     }
+                    if self.isa_configured {
+                        let bytes = 1usize << funct3;
+                        let vmask = if bytes == 8 { u64::MAX } else { (1u64 << (bytes * 8)) - 1 };
+                        let sext_bytes = |v: u64| -> u64 {
+                            if bytes == 8 {
+                                v
+                            } else {
+                                let shift = 64 - (bytes * 8);
+                                (((v << shift) as i64) >> shift) as u64
+                            }
+                        };
+                        let ram_known = (0..bytes).all(|off| {
+                            let a = exp_addr.wrapping_add(off as u64);
+                            self.is_normal_ram_addr(a) && self.memory.contains_key(&a)
+                        });
+                        if funct5 == 0x02 {
+                            // LR: 核对单次读及已知 RAM 旧值
+                            let reads: Vec<u64> = line
+                                .commits
+                                .iter()
+                                .filter_map(|c| match c {
+                                    SpikeCommit::MemRead(a) => Some(*a),
+                                    _ => None,
+                                })
+                                .collect();
+                            if reads.as_slice() != [exp_addr] {
+                                return false;
+                            }
+                            if rd != 0 && ram_known {
+                                let mut raw = 0u64;
+                                for off in 0..bytes {
+                                    raw |= u64::from(self.memory[&(exp_addr.wrapping_add(off as u64))]) << (off * 8);
+                                }
+                                let exp_rd = sext_bytes(raw) & full_mask;
+                                if !line.commits.iter().any(
+                                    |c| matches!(c, SpikeCommit::XReg(r, v) if *r == rd && (*v & full_mask) == exp_rd),
+                                ) {
+                                    return false;
+                                }
+                            }
+                        } else if funct5 == 0x03 {
+                            // SC: 成功写入时必须与 rs2 源值一致
+                            let has_write = line
+                                .commits
+                                .iter()
+                                .any(|c| matches!(c, SpikeCommit::MemWrite(..) | SpikeCommit::MemWriteWide(..)));
+                            if has_write {
+                                let exp_val = (if rs2_idx == 0 { 0 } else { self.xregs[rs2_idx] }) & vmask;
+                                if !line.commits.iter().any(|c| match c {
+                                    SpikeCommit::MemWrite(a, v, blen) => {
+                                        (*a & full_mask) == exp_addr && *blen == bytes && (*v & vmask) == exp_val
+                                    }
+                                    _ => false,
+                                }) {
+                                    return false;
+                                }
+                            }
+                        } else if ram_known {
+                            // AMO*: 核对已知 RAM 旧值写回 rd 与按操作语义计算出的新写回值
+                            let mut raw = 0u64;
+                            for off in 0..bytes {
+                                raw |= u64::from(self.memory[&(exp_addr.wrapping_add(off as u64))]) << (off * 8);
+                            }
+                            let old_sext = sext_bytes(raw);
+                            if rd != 0 {
+                                let exp_rd = old_sext & full_mask;
+                                if !line.commits.iter().any(
+                                    |c| matches!(c, SpikeCommit::XReg(r, v) if *r == rd && (*v & full_mask) == exp_rd),
+                                ) {
+                                    return false;
+                                }
+                            }
+                            let src = if rs2_idx == 0 { 0 } else { self.xregs[rs2_idx] };
+                            let old_u = raw & vmask;
+                            let src_u = src & vmask;
+                            let src_sext = sext_bytes(src);
+                            let exp_written = match funct5 {
+                                0x00 => old_u.wrapping_add(src_u) & vmask,
+                                0x01 => src_u,
+                                0x04 => (old_u ^ src_u) & vmask,
+                                0x08 => (old_u | src_u) & vmask,
+                                0x0c => (old_u & src_u) & vmask,
+                                0x10 => ((old_sext as i64).min(src_sext as i64) as u64) & vmask,
+                                0x14 => ((old_sext as i64).max(src_sext as i64) as u64) & vmask,
+                                0x18 => old_u.min(src_u),
+                                0x1c => old_u.max(src_u),
+                                _ => return false,
+                            };
+                            if !line.commits.iter().any(|c| match c {
+                                SpikeCommit::MemWrite(a, v, blen) => {
+                                    (*a & full_mask) == exp_addr && *blen == bytes && (*v & vmask) == exp_written
+                                }
+                                _ => false,
+                            }) {
+                                return false;
+                            }
+                        }
+                    }
                 }
-            } else if (opcode == 0x03 && matches!(funct3, 0..=6)) || (opcode == 0x23 && matches!(funct3, 0..=3)) {
+            } else if opcode == 0x03 || opcode == 0x23 {
+                // 显式拒绝保留 LOAD (funct3=7 / RV32 LWU funct3=6) 与保留 STORE (funct3>=4)。
+                if (opcode == 0x03 && (funct3 == 7 || (funct3 == 6 && self.xlen == 32)))
+                    || (opcode == 0x23 && funct3 >= 4)
+                {
+                    return false;
+                }
                 if self.xlen == 32 && funct3 == 3 {
                     // RV32 LD/SD 仅在启用 Zilsd 扩展时合法，且 SD 的源寄存器对 rs2 必须为偶数（对齐 Spike `insns/sd.h`）。
                     if !self.zilsd_enabled {
@@ -7742,7 +8147,7 @@ impl SpikeRollingState {
                         return false;
                     }
                 }
-                // 可证明物理地址时核对普通标量加载/存储的有效地址、存储值与已知普通 RAM 加载结果。
+                // 可证明物理地址时核对普通标量加载/存储的有效地址（精确单次读）、存储值与已知普通 RAM 加载结果。
                 if self.isa_configured && self.is_data_mem_provably_physical(line) {
                     let full_mask = if self.xlen == 64 { u64::MAX } else { 0xffff_ffffu64 };
                     let rs1 = ((line.encoding >> 15) & 0x1f) as usize;
@@ -7750,11 +8155,15 @@ impl SpikeRollingState {
                     if opcode == 0x03 {
                         let imm = ((line.encoding as i32) >> 20) as i64 as u64;
                         let exp_addr = base.wrapping_add(imm) & full_mask;
-                        if !line
+                        let reads: Vec<u64> = line
                             .commits
                             .iter()
-                            .any(|c| matches!(c, SpikeCommit::MemRead(a) if (*a & full_mask) == exp_addr))
-                        {
+                            .filter_map(|c| match c {
+                                SpikeCommit::MemRead(a) => Some(*a),
+                                _ => None,
+                            })
+                            .collect();
+                        if reads.as_slice() != [exp_addr] {
                             return false;
                         }
                         let rd = ((line.encoding >> 7) & 0x1f) as usize;
@@ -7881,8 +8290,8 @@ impl SpikeRollingState {
             if quad == 1 && funct3 == 4 && ((line.encoding >> 10) & 0x7) == 0b111 {
                 let sub = (line.encoding >> 5) & 0x3;
                 if sub == 0b10 {
-                    // C.MUL: 需 Zcb && 动态有效 (M || Zmmul)
-                    if !self.zcb_enabled || !self.effective_m_ext_enabled() {
+                    // C.MUL: 需 Zcb && (动态有效 M || 显式 Zmmul)（Spike `insns/c_mul.h:1-2`）
+                    if !self.zcb_enabled || !(self.effective_m_ext_enabled() || self.zmmul_enabled) {
                         return false;
                     }
                 } else if sub == 0b11 {
@@ -7908,6 +8317,165 @@ impl SpikeRollingState {
                 }
             }
             // RV32 下启用 Zclsd 时 (0|2, 3|7) 为整数压缩双字访存 C.LD/C.LDSP/C.SD/C.SDSP（需动态 Zca）；否则为压缩浮点访存（需动态 Zcf）。
+            // 压缩整数加载/存储（C.LW/C.LD/C.LWSP/C.LDSP/C.SW/C.SD/C.SWSP/C.SDSP 及 Zcb C.LBU/LHU/LH/SB/SH）物理地址与数据核验。
+            if self.isa_configured && self.is_data_mem_provably_physical(line) {
+                let e = line.encoding;
+                let full_mask = if self.xlen == 64 { u64::MAX } else { 0xffff_ffffu64 };
+                let int_ld_spec: Option<(usize, usize, u64, usize, bool)> = match (quad, funct3) {
+                    (0, 2) => {
+                        let rs1 = 8 + (((e >> 7) & 7) as usize);
+                        let rd = 8 + (((e >> 2) & 7) as usize);
+                        let imm = ((((e >> 6) & 1) << 2) | (((e >> 10) & 7) << 3) | (((e >> 5) & 1) << 6)) as u64;
+                        Some((rs1, rd, imm, 4, false))
+                    }
+                    (0, 3) if self.xlen == 64 || self.zclsd_enabled => {
+                        let rs1 = 8 + (((e >> 7) & 7) as usize);
+                        let rd = 8 + (((e >> 2) & 7) as usize);
+                        let imm = ((((e >> 10) & 7) << 3) | (((e >> 5) & 3) << 6)) as u64;
+                        Some((rs1, rd, imm, 8, false))
+                    }
+                    (2, 2) => {
+                        let rd = ((e >> 7) & 0x1f) as usize;
+                        let imm = ((((e >> 4) & 7) << 2) | (((e >> 12) & 1) << 5) | (((e >> 2) & 3) << 6)) as u64;
+                        Some((2, rd, imm, 4, false))
+                    }
+                    (2, 3) if self.xlen == 64 || self.zclsd_enabled => {
+                        let rd = ((e >> 7) & 0x1f) as usize;
+                        let imm = ((((e >> 5) & 3) << 3) | (((e >> 12) & 1) << 5) | (((e >> 2) & 7) << 6)) as u64;
+                        Some((2, rd, imm, 8, false))
+                    }
+                    (0, 4) => {
+                        let top6 = (e >> 10) & 0x3f;
+                        let rs1 = 8 + (((e >> 7) & 7) as usize);
+                        let rd = 8 + (((e >> 2) & 7) as usize);
+                        match top6 {
+                            0b100000 => {
+                                let imm = (((e >> 6) & 1) | (((e >> 5) & 1) << 1)) as u64;
+                                Some((rs1, rd, imm, 1, true))
+                            }
+                            0b100001 => {
+                                let imm = (((e >> 5) & 1) << 1) as u64;
+                                let signed = ((e >> 6) & 1) != 0;
+                                Some((rs1, rd, imm, 2, !signed))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((rs1, rd, imm, bytes, unsigned)) = int_ld_spec {
+                    let exp_addr = (if rs1 == 0 { 0 } else { self.xregs[rs1] }).wrapping_add(imm) & full_mask;
+                    let reads: Vec<u64> = line
+                        .commits
+                        .iter()
+                        .filter_map(|c| match c {
+                            SpikeCommit::MemRead(a) => Some(*a),
+                            _ => None,
+                        })
+                        .collect();
+                    if reads.as_slice() != [exp_addr] {
+                        return false;
+                    }
+                    if rd != 0
+                        && (0..bytes).all(|off| {
+                            let a = exp_addr.wrapping_add(off as u64);
+                            self.is_normal_ram_addr(a) && self.memory.contains_key(&a)
+                        })
+                    {
+                        let mut raw = 0u64;
+                        for off in 0..bytes {
+                            raw |= u64::from(self.memory[&(exp_addr.wrapping_add(off as u64))]) << (off * 8);
+                        }
+                        if self.xlen == 32 && bytes == 8 {
+                            if rd % 2 == 0 {
+                                let lo = raw & 0xffff_ffff;
+                                let hi = raw >> 32;
+                                let lo_ok = line.commits.iter().any(
+                                    |c| matches!(c, SpikeCommit::XReg(r, v) if *r == rd && (*v & full_mask) == lo),
+                                );
+                                let hi_ok = line.commits.iter().any(
+                                    |c| matches!(c, SpikeCommit::XReg(r, v) if *r == rd + 1 && (*v & full_mask) == hi),
+                                );
+                                if !(lo_ok && hi_ok) {
+                                    return false;
+                                }
+                            }
+                        } else {
+                            let exp_val = if unsigned || bytes == 8 {
+                                raw & full_mask
+                            } else {
+                                let shift = 64 - (bytes * 8);
+                                (((raw << shift) as i64) >> shift) as u64 & full_mask
+                            };
+                            if !line.commits.iter().any(
+                                |c| matches!(c, SpikeCommit::XReg(r, v) if *r == rd && (*v & full_mask) == exp_val),
+                            ) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                let int_st_spec: Option<(usize, usize, u64, usize)> = match (quad, funct3) {
+                    (0, 6) => {
+                        let rs1 = 8 + (((e >> 7) & 7) as usize);
+                        let rs2 = 8 + (((e >> 2) & 7) as usize);
+                        let imm = ((((e >> 6) & 1) << 2) | (((e >> 10) & 7) << 3) | (((e >> 5) & 1) << 6)) as u64;
+                        Some((rs1, rs2, imm, 4))
+                    }
+                    (0, 7) if self.xlen == 64 || self.zclsd_enabled => {
+                        let rs1 = 8 + (((e >> 7) & 7) as usize);
+                        let rs2 = 8 + (((e >> 2) & 7) as usize);
+                        let imm = ((((e >> 10) & 7) << 3) | (((e >> 5) & 3) << 6)) as u64;
+                        Some((rs1, rs2, imm, 8))
+                    }
+                    (2, 6) => {
+                        let rs2 = ((e >> 2) & 0x1f) as usize;
+                        let imm = ((((e >> 9) & 0xf) << 2) | (((e >> 7) & 3) << 6)) as u64;
+                        Some((2, rs2, imm, 4))
+                    }
+                    (2, 7) if self.xlen == 64 || self.zclsd_enabled => {
+                        let rs2 = ((e >> 2) & 0x1f) as usize;
+                        let imm = ((((e >> 10) & 7) << 3) | (((e >> 7) & 7) << 6)) as u64;
+                        Some((2, rs2, imm, 8))
+                    }
+                    (0, 4) => {
+                        let top6 = (e >> 10) & 0x3f;
+                        let rs1 = 8 + (((e >> 7) & 7) as usize);
+                        let rs2 = 8 + (((e >> 2) & 7) as usize);
+                        match top6 {
+                            0b100010 => {
+                                let imm = (((e >> 6) & 1) | (((e >> 5) & 1) << 1)) as u64;
+                                Some((rs1, rs2, imm, 1))
+                            }
+                            0b100011 => {
+                                let imm = (((e >> 5) & 1) << 1) as u64;
+                                Some((rs1, rs2, imm, 2))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((rs1, rs2, imm, bytes)) = int_st_spec {
+                    let exp_addr = (if rs1 == 0 { 0 } else { self.xregs[rs1] }).wrapping_add(imm) & full_mask;
+                    let vmask = if bytes == 8 { u64::MAX } else { (1u64 << (bytes * 8)) - 1 };
+                    let exp_val = if self.xlen == 32 && bytes == 8 {
+                        let lo = if rs2 == 0 { 0 } else { self.xregs[rs2] & 0xffff_ffff };
+                        let hi = if rs2 == 0 { 0 } else { self.xregs[rs2 + 1] & 0xffff_ffff };
+                        lo | (hi << 32)
+                    } else {
+                        (if rs2 == 0 { 0 } else { self.xregs[rs2] }) & vmask
+                    };
+                    if !line.commits.iter().any(|c| match c {
+                        SpikeCommit::MemWrite(a, v, blen) => {
+                            (*a & full_mask) == exp_addr && *blen == bytes && (*v & vmask) == exp_val
+                        }
+                        _ => false,
+                    }) {
+                        return false;
+                    }
+                }
+            }
             if self.xlen == 32 && matches!((quad, funct3), (0 | 2, 3)) {
                 if self.zclsd_enabled {
                     if !self.effective_zca_enabled()
@@ -13609,8 +14177,12 @@ impl<B: BV> OfflineReplayEvaluator<B> {
                 && rolling.last_disasm_insn.is_some_and(|(_, enc)| {
                     (enc & 0xffff_0000) == 0 && matches!(enc & 0xff03, 0xb802 | 0xba02 | 0xbc02 | 0xbe02)
                 });
-            // Spike `riscv/mmu.cc:411-428`: 非对齐跨页存储异常前可能已逐字节写入前几字节；清空内存镜像以防沿用过期值。
-            if line.contains("trap_store_") {
+            // Spike `riscv/mmu.cc:411-428` 与 `804-812`: 非对齐跨页存储异常或 Svadu 开启时陷入前可能隐式修改 RAM/PTE，清空镜像。
+            if line.contains("trap_store_")
+                || (rolling.svadu_enabled
+                    && (!rolling.csr_bits_known_zero_or_reset("menvcfg", 1u64 << 61)
+                        || !rolling.csr_bits_known_zero_or_reset("henvcfg", 1u64 << 61)))
+            {
                 rolling.memory.clear();
             }
             rolling.last_disasm_insn = None;
@@ -13638,6 +14210,7 @@ impl<B: BV> OfflineReplayEvaluator<B> {
                 if parsed.unparsed_commits > 0 {
                     return false;
                 }
+                rolling.invalidate_memory_if_svadu_active(&parsed);
                 if !rolling.validate_commit_line(&parsed) {
                     diag.unparsed_spike_commits += 1;
                     return false;
@@ -14329,12 +14902,11 @@ pub fn run_replay_dag_cov<B: BV>(
         .map_err(|e| format!("创建输出文件 {} 失败：{e}", config.output_path.display()))?;
 
     for entry in &entries {
-        let observations = match load_elf_initial_memory(&entry.elf) {
-            Ok(initial_mem) => {
+        let observations = match load_elf_image_for_replay(&entry.elf) {
+            Ok((initial_mem, htif_addrs, initial_tohost_nonzero)) => {
                 let mut rolling = SpikeRollingState::new_with_isa(xlen, initial_mem, &config.spike_isa);
-                if let Ok(htif_addrs) = load_elf_htif_addrs(&entry.elf) {
-                    rolling.htif_mailbox_addrs = htif_addrs;
-                }
+                rolling.htif_mailbox_addrs = htif_addrs;
+                rolling.htif_memory_untrusted = initial_tohost_nonzero;
                 match stream_spike_and_evaluate(config, &entry.elf, &evaluator, &mut rolling, &mut diag) {
                     Ok(obs) => obs,
                     Err(err) => {
@@ -19425,7 +19997,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         let mut r_h0 = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gch");
         r_h0.apply_commits(&[SpikeCommit::XReg(1, 0x80)]);
         let first_rd0_clrh =
-            parse_spike_commit_line("core   0: 3 0x80000000 (0x3010b073) c769_misa 0x104 c1536_hstatus 0x200000000")
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x3010b073) c769_misa 0x112d c1536_hstatus 0x200000000")
                 .unwrap();
         assert!(r_h0.validate_commit_line(&first_rd0_clrh), "rv64gch 首次 CSRRC x0,misa,x1 清 H 保持 C=1 必须放行");
         let r_c0 = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gc");
@@ -19470,7 +20042,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             SpikeCommit::XReg(1, 0x80),
             SpikeCommit::Csr("hstatus".into(), 0x20000_0080u64), // VSXL=2, SPV=1
         ]);
-        let clr_h_misa_only = parse_spike_commit_line("core   0: 3 0x80000000 (0x3010b073) c769_misa 0x104").unwrap();
+        let clr_h_misa_only = parse_spike_commit_line("core   0: 3 0x80000000 (0x3010b073) c769_misa 0x112d").unwrap();
         assert!(r_hs_clr.validate_commit_line(&clr_h_misa_only));
         r_hs_clr.apply_line_commits(&clr_h_misa_only);
         assert_eq!(
@@ -19653,6 +20225,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         r_dte.apply_commits(&[
             SpikeCommit::Csr("menvcfg".into(), 1u64 << 59),
             SpikeCommit::Csr("mstatus".into(), (1u64 << 24) | 0x2000), // SDT=1, FS=Initial
+            SpikeCommit::XReg(1, 0x1000),
         ]);
         r_dte.apply_commits(&[SpikeCommit::Csr("menvcfg".into(), 0)]); // DTE=0
         let flw_after_dte = parse_spike_commit_line(
@@ -19841,7 +20414,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             SpikeCommit::Csr("mstatus".into(), 0x8),
         ]);
         let rv32_clr_h_lo =
-            parse_spike_commit_line("core   0: 3 0x80000000 (0x3010b073) c769_misa 0x104 c768_mstatus 0x8").unwrap();
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x3010b073) c769_misa 0x1105 c768_mstatus 0x8").unwrap();
         assert!(r32_h.validate_commit_line(&rv32_clr_h_lo));
         r32_h.apply_line_commits(&rv32_clr_h_lo);
         assert_eq!(
@@ -20696,7 +21269,14 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         let csd32 =
             parse_spike_commit_line("core   0: 3 0x80000008 (0xe808) mem 0x80001000 0x0000000200000001").unwrap();
         let mut r_zilsd = SpikeRollingState::new_with_isa(32, BTreeMap::new(), "rv32i_zclsd");
-        r_zilsd.apply_commits(&[SpikeCommit::XReg(1, 0x8000_1000), SpikeCommit::XReg(2, 1), SpikeCommit::XReg(3, 2)]);
+        r_zilsd.apply_commits(&[
+            SpikeCommit::XReg(1, 0x8000_1000),
+            SpikeCommit::XReg(2, 1),
+            SpikeCommit::XReg(3, 2),
+            SpikeCommit::XReg(8, 0x8000_0ff0),
+            SpikeCommit::XReg(10, 1),
+            SpikeCommit::XReg(11, 2),
+        ]);
         assert!(r_zilsd.validate_commit_line(&ld32), "rv32i_zclsd 隐式启用 Zilsd，LD 寄存器对必须放行");
         assert!(r_zilsd.validate_commit_line(&sd32), "rv32i_zclsd SD 8B 写必须放行");
         assert!(r_zilsd.validate_commit_line(&csd32), "rv32i_zclsd C.SD 8B 写必须放行");
@@ -21024,7 +21604,8 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
     #[test]
     fn r68_fixes_zcmop_zalasr_zcmp_zcmt_commits_rv32e_zca_rd0_jvt_smstateen_aia_vgein_topei_and_vset_mtype() {
         // P1-1: Zcmop 隐含 Zca，rv64i_zcmop 合法放行 C.SD / C.LD。
-        let r_zcmop = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64i_zcmop");
+        let mut r_zcmop = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64i_zcmop");
+        r_zcmop.apply_commits(&[SpikeCommit::XReg(8, 0x8000_0ff0), SpikeCommit::XReg(10, 1)]);
         let csd = parse_spike_commit_line("core   0: 3 0x80000004 (0xe808) mem 0x80001000 0x0000000000000001").unwrap();
         assert_eq!(csd.unparsed_commits, 0);
         assert!(r_zcmop.validate_commit_line(&csd), "rv64i_zcmop 隐含 Zca，C.SD 必须放行");
@@ -21564,7 +22145,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
 
         // P2-4: rv64if_zfbfmin 放行 FLH/FSH/FMV.H.X/FMV.X.H。
         let mut r_bf = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64if_zfbfmin");
-        r_bf.apply_commits(&[SpikeCommit::Csr("mstatus".into(), 1 << 13)]);
+        r_bf.apply_commits(&[SpikeCommit::Csr("mstatus".into(), 1 << 13), SpikeCommit::XReg(8, 0x8000_1000)]);
         let flh = parse_spike_commit_line("core   0: 3 0x80000004 (0x00041287) f5 0xffff0000 mem 0x80001000").unwrap();
         let fmv_h_x = parse_spike_commit_line("core   0: 3 0x80000008 (0xf40002d3) f5 0xffff0000").unwrap();
         assert!(r_bf.validate_commit_line(&flh), "rv64if_zfbfmin 必须放行 FLH");
@@ -21623,5 +22204,102 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         let bad_fmv_e = parse_spike_commit_line("core   0: 3 0x80000008 (0xf00802d3) f5 0xffffffff00000000").unwrap();
         assert!(!r_ef.validate_commit_line(&bad_fcvt_e), "rv64ef FCVT.S.W 读 x16 必须拒绝");
         assert!(!r_ef.validate_commit_line(&bad_fmv_e), "rv64ef FMV.W.X 读 x16 必须拒绝");
+    }
+
+    #[test]
+    fn r74_fixes_svadu_128b_freg_zmmul_fli_rm_fcvt_fmvp_zdinx_ssrdp_misa_rsv_ls_xl32_clw_flw_amo_and_smode_phys() {
+        // P1-2: Svadu 开启且 S 态分页激活时，首条 `csrw satp, zero` 求值前必须清空 RAM 镜像以防旧 PTE 字节误导后续加载。
+        let mut r_svadu = SpikeRollingState::new_with_isa(64, BTreeMap::from([(0x8000_1010, 0x0b)]), "rv64gc_svadu");
+        r_svadu.apply_commits(&[
+            SpikeCommit::Csr("satp".into(), 8u64 << 60),
+            SpikeCommit::Csr("menvcfg".into(), 1u64 << 61),
+        ]);
+        let csrw_satp = parse_spike_commit_line("core   0: 1 0x80000000 (0x18001073) c384_satp 0x0").unwrap();
+        r_svadu.invalidate_memory_if_svadu_active(&csrw_satp);
+        assert!(r_svadu.memory.is_empty(), "Svadu 分页态取指必须清空 RAM 缓存");
+
+        // P2-1: rv64imafdq 128 位浮点寄存器日志正常解析，且 NaN-boxed 窄值安全投影到 64 位。
+        let fmv_q =
+            parse_spike_commit_line("core   0: 3 0x80000000 (0xf00002d3) f5 0xffffffffffffffffffffffff00000000")
+                .unwrap();
+        assert_eq!(fmv_q.unparsed_commits, 0);
+        let mut r_q = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64imafdq");
+        r_q.apply_commits(&[SpikeCommit::Csr("mstatus".into(), 1 << 13)]);
+        assert!(r_q.validate_commit_line(&fmv_q));
+        r_q.apply_line_commits(&fmv_q);
+        assert_eq!(r_q.fregs[5], 0xffff_ffff_ffff_ffff_ffff_ffff_0000_0000u128);
+
+        // P2-2: rv64imc_zcb_zmmul 关闭 misa.M 后 C.MUL 仍必须放行。
+        let mut r_zmmul = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64imc_zcb_zmmul");
+        r_zmmul.apply_commits(&[SpikeCommit::Csr("misa".into(), 0x8000_0000_0014_0104)]); // M=0
+        let cmul = parse_spike_commit_line("core   0: 3 0x80000004 (0x9c41) x8 0x0").unwrap();
+        assert!(r_zmmul.validate_commit_line(&cmul), "显式 Zmmul 下关闭 misa.M 仍须放行 C.MUL");
+
+        // P2-3, P2-4, P2-5, P2-6, P2-7: FLI.S/FMV.W.X/RM=5/FCVT rs2=4/FMVP.D.X x16/Zdinx 奇数源。
+        let mut r_if = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64if");
+        r_if.apply_commits(&[SpikeCommit::Csr("mstatus".into(), 1 << 13), SpikeCommit::Csr("frm".into(), 5)]);
+        let fli_s = parse_spike_commit_line("core   0: 3 0x80000000 (0xf01002d3) f5 0xbf800000").unwrap();
+        let bad_rm = parse_spike_commit_line("core   0: 3 0x80000004 (0xd00052d3) f5 0x0").unwrap();
+        let bad_dyn_rm = parse_spike_commit_line("core   0: 3 0x80000008 (0xd00072d3) f5 0x0").unwrap();
+        let bad_cvt_rs2 = parse_spike_commit_line("core   0: 3 0x8000000c (0xd04002d3) f5 0x0").unwrap();
+        assert!(!r_if.validate_commit_line(&fli_s), "无 Zfa 必须拒绝 FLI.S");
+        assert!(!r_if.validate_commit_line(&bad_rm), "静态 RM=5 必须拒绝");
+        assert!(!r_if.validate_commit_line(&bad_dyn_rm), "动态 frm=5 必须拒绝");
+        assert!(!r_if.validate_commit_line(&bad_cvt_rs2), "FCVT 保留 rs2=4 必须拒绝");
+        let r_zfinx = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64i_zfinx");
+        let fmv_zfinx = parse_spike_commit_line("core   0: 3 0x80000000 (0xf00002d3) x5 0x0").unwrap();
+        assert!(!r_zfinx.validate_commit_line(&fmv_zfinx), "Zfinx 下必须拒绝 FMV.W.X");
+        let mut r_ef_zfa = SpikeRollingState::new_with_isa(32, BTreeMap::new(), "rv32efd_zfa");
+        r_ef_zfa.apply_commits(&[SpikeCommit::Csr("mstatus".into(), 1 << 13)]);
+        let fmvp_bad_rs1 = parse_spike_commit_line("core   0: 3 0x80000000 (0xb20802d3) f5 0x0").unwrap();
+        let fmvp_bad_rs2 = parse_spike_commit_line("core   0: 3 0x80000004 (0xb30002d3) f5 0x0").unwrap();
+        assert!(!r_ef_zfa.validate_commit_line(&fmvp_bad_rs1), "rv32efd_zfa FMVP.D.X rs1=x16 必须拒绝");
+        assert!(!r_ef_zfa.validate_commit_line(&fmvp_bad_rs2), "rv32efd_zfa FMVP.D.X rs2=x16 必须拒绝");
+        let r_zdinx = SpikeRollingState::new_with_isa(32, BTreeMap::new(), "rv32i_zdinx");
+        let bad_zdinx_odd = parse_spike_commit_line("core   0: 3 0x80000000 (0x02008353) x6 0x0 x7 0x0").unwrap();
+        assert!(!r_zdinx.validate_commit_line(&bad_zdinx_odd), "rv32i_zdinx FADD.D 奇数源 rs1=x1 必须拒绝");
+
+        // P2-8, P2-9, P2-10, P2-11, P2-12, P2-13, P2-14, P2-15, P2-16:
+        let mut r_ss = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gc_zicfiss");
+        r_ss.apply_commits(&[SpikeCommit::Csr("menvcfg".into(), 1 << 3)]);
+        let bad_ssrdp = parse_spike_commit_line("core   0: 1 0x80000000 (0xcdc042f3) x5 0x8").unwrap();
+        assert!(!r_ss.validate_commit_line(&bad_ssrdp), "S 态 SSE=1 且 ssp 复位 0 时 SSRDP 返回 8 必须拒绝");
+
+        let mut r_gc = SpikeRollingState::new_with_isa(
+            64,
+            BTreeMap::from([(0x8000_0100, 0), (0x8000_0101, 0), (0x8000_0102, 0), (0x8000_0103, 0)]),
+            "rv64gc",
+        );
+        r_gc.apply_commits(&[SpikeCommit::XReg(8, 0x8000_0100), SpikeCommit::Csr("mstatus".into(), 1 << 13)]);
+        let bad_misa_q = parse_spike_commit_line("core   0: 3 0x80000000 (0x301022f3) x5 0x800000000015112d").unwrap();
+        assert!(!r_gc.validate_commit_line(&bad_misa_q), "rv64gc 首读 misa 虚构 Q 位必须拒绝");
+        let rsv_ld = parse_spike_commit_line("core   0: 3 0x80000004 (0x00047283) x5 0x0").unwrap();
+        let rsv_st = parse_spike_commit_line("core   0: 3 0x80000008 (0x00044023) mem 0x80000100 0x01").unwrap();
+        assert!(!r_gc.validate_commit_line(&rsv_ld), "保留 LOAD funct3=7 必须拒绝");
+        assert!(!r_gc.validate_commit_line(&rsv_st), "保留 STORE funct3=4 必须拒绝");
+        let dup_rd_lw =
+            parse_spike_commit_line("core   0: 3 0x8000000c (0x00042283) x5 0x0 mem 0x80000108 mem 0x80000100")
+                .unwrap();
+        assert!(!r_gc.validate_commit_line(&dup_rd_lw), "LW 带多余错地址读必须拒绝");
+        let bad_clw = parse_spike_commit_line("core   0: 3 0x80000010 (0x4004) x9 0x5 mem 0x80000100").unwrap();
+        let bad_csw = parse_spike_commit_line("core   0: 3 0x80000012 (0xc000) mem 0x80000108 0x000000ff").unwrap();
+        assert!(!r_gc.validate_commit_line(&bad_clw), "C.LW 篡改读值必须拒绝");
+        assert!(!r_gc.validate_commit_line(&bad_csw), "C.SW 篡改地址/值必须拒绝");
+        let bad_flw =
+            parse_spike_commit_line("core   0: 3 0x80000014 (0x00042287) f5 0xffffffff00000005 mem 0x80000100")
+                .unwrap();
+        assert!(!r_gc.validate_commit_line(&bad_flw), "FLW 篡改读值必须拒绝");
+        let bad_amo = parse_spike_commit_line(
+            "core   0: 3 0x80000018 (0x000422af) x5 0x0 mem 0x80000100 mem 0x80000100 0x000000ff",
+        )
+        .unwrap();
+        assert!(!r_gc.validate_commit_line(&bad_amo), "AMOADD.W 加 x0 却写 255 必须拒绝");
+        let bad_s_lr = parse_spike_commit_line("core   0: 1 0x8000001c (0x100422af) x5 0x0 mem 0x80000108").unwrap();
+        assert!(!r_gc.validate_commit_line(&bad_s_lr), "S 态 Bare 下 LR.W 错地址必须拒绝");
+        let mut r_rv32 = SpikeRollingState::new_with_isa(32, BTreeMap::new(), "rv32gc");
+        r_rv32.apply_commits(&[SpikeCommit::XReg(8, 0x8000_0100)]);
+        let bad_hi_sw =
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x00042023) mem 0x180000100 0x00000000").unwrap();
+        assert!(!r_rv32.validate_commit_line(&bad_hi_sw), "RV32 超过 32 位地址的 SW 必须拒绝");
     }
 }
