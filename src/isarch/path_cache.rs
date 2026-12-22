@@ -2377,8 +2377,9 @@ pub fn with_offline_replay_cache<B: BV, R>(
 
     for dir in dirs {
         let raw = read_manifest(dir);
-        let loaded = load_inner::<B>(dir, encoding, crosscheck, None, stages, true, raw);
+        let loaded = load_inner::<B>(dir, encoding, crosscheck, None, stages, false, raw);
         let dir_label = dir.display().to_string();
+        let mut cache_xlen: Option<u32> = None;
         let cache_shared = loaded.manifest.names.restore::<B>();
         let mut manifest_pc_vals: Vec<isla_lib::ir::Val<B>> = Vec::new();
         for (name_id, val) in &loaded.manifest.pre_state {
@@ -2435,6 +2436,15 @@ pub fn with_offline_replay_cache<B: BV, R>(
 
         for p in &loaded.paths {
             let mut record_pc_width = |w: u32| -> Result<(), String> {
+                if let Some(prev_cache_w) = cache_xlen {
+                    if prev_cache_w != w {
+                        return Err(format!(
+                            "多缓存 PC/XLEN 位宽不一致：{dir_label} 内部同时包含 {prev_cache_w} 位与 {w} 位 PC"
+                        ));
+                    }
+                } else {
+                    cache_xlen = Some(w);
+                }
                 if let Some((prev_w, prev_src)) = &detected_xlen {
                     if *prev_w != w {
                         return Err(format!(
@@ -2495,6 +2505,16 @@ pub fn with_offline_replay_cache<B: BV, R>(
         for val in &manifest_pc_vals {
             if let isla_lib::ir::Val::Bits(bv) = val {
                 if bv.len() == 32 || bv.len() == 64 {
+                    if let Some(prev_cache_w) = cache_xlen {
+                        if prev_cache_w != bv.len() {
+                            return Err(format!(
+                                "多缓存 PC/XLEN 位宽不一致：{dir_label} 内部同时包含 {prev_cache_w} 位与 {} 位 PC",
+                                bv.len()
+                            ));
+                        }
+                    } else {
+                        cache_xlen = Some(bv.len());
+                    }
                     if let Some((prev_w, prev_src)) = &detected_xlen {
                         if *prev_w != bv.len() {
                             return Err(format!(
@@ -2507,6 +2527,9 @@ pub fn with_offline_replay_cache<B: BV, R>(
                     }
                 }
             }
+        }
+        if dirs.len() > 1 && cache_xlen.is_none() {
+            return Err(format!("多缓存 PC/XLEN 校验失败：{dir_label} 缺少可静态证明的 32/64 位 PC 前态证据"));
         }
         let names_json = serde_json::to_string(&loaded.manifest.names)
             .map_err(|e| format!("序列化缓存 {} 的符号环境失败：{e}", dir.display()))?;

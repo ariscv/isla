@@ -190,18 +190,85 @@ fn is_riscv_store_encoding(encoding: u32, width: u32) -> bool {
     expected_riscv_scalar_store_bytes(encoding, width).is_some() || (width == 32 && (encoding & 0x7f) == 0x27)
 }
 
+/// RISC-V 原子指令（AMO/SC）按 `funct3` 规定的内存写入宽度（`.W`=4B, `.D`=8B）。
+fn expected_riscv_atomic_write_bytes(encoding: u32, width: u32) -> Option<usize> {
+    if width != 32 || (encoding & 0x7f) != 0x2f {
+        return None;
+    }
+    match (encoding >> 12) & 0x7 {
+        2 => Some(4),
+        3 => Some(8),
+        _ => None,
+    }
+}
+
+/// 确定必然写回非零 `rd` 的 32 位标准整数/访存/原子指令：返回期望的非零目标寄存器编号。
+fn expected_riscv_guaranteed_rd(encoding: u32, width: u32) -> Option<usize> {
+    if width != 32 {
+        return None;
+    }
+    let opcode = encoding & 0x7f;
+    if matches!(opcode, 0x37 | 0x17 | 0x6f | 0x67 | 0x03 | 0x13 | 0x33 | 0x1b | 0x3b | 0x2f) {
+        let rd = ((encoding >> 7) & 0x1f) as usize;
+        if rd != 0 {
+            return Some(rd);
+        }
+    }
+    None
+}
+
+/// XLEN 相关提交完整性校验（在已知当前架构 XLEN 后、单步求值前执行）：
+/// 例如 RV64 下压缩双字存储 `C.SD` / `C.SDSP`（`funct3 == 7`, `quad` in `0|2`）必须产生 `>= 8` 字节写入，
+/// 而 RV32 下同编码为 `C.FSW` / `C.FSWSP`（`>= 4` 字节）。
+fn validate_commit_line_for_xlen(line: &SpikeCommitLine, xlen: u32) -> bool {
+    if xlen == 64 && line.width == 16 {
+        let quad = line.encoding & 0x3;
+        let funct3 = (line.encoding >> 13) & 0x7;
+        if matches!((quad, funct3), (0 | 2, 7)) {
+            let max_write_bytes = line
+                .commits
+                .iter()
+                .filter_map(|c| match c {
+                    SpikeCommit::MemWrite(_, _, blen) => Some(*blen),
+                    SpikeCommit::MemWriteWide(_, bytes) => Some(bytes.len()),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            if max_write_bytes < 8 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// 统一判定 SC 指令的提交一致性与实际成败：
-/// - `rd == 0` 时按是否存在内存写判定；
-/// - `rd != 0` 时要求恰好存在一次 `XReg(rd, v)` 提交，且 `v == 0` 与 `has_mem_write` 严格一致；
-/// - 缺失、重复或矛盾均返回 `Err(())`。
+/// - `rd == 0` 时按是否存在完整宽度内存写判定；
+/// - `rd != 0` 时要求恰好存在一次 `XReg(rd, v)` 提交，且 `v == 0` 与完整宽度 `MemWrite` 严格一致；
+/// - 缺失、重复、截短写入或矛盾均返回 `Err(())`。
 fn extract_sc_commit_outcome(encoding: u32, width: u32, commits: &[SpikeCommit]) -> Result<Option<bool>, ()> {
     if !is_riscv_sc_encoding(encoding, width) {
         return Ok(None);
     }
-    let has_mem_write = commits.iter().any(|c| matches!(c, SpikeCommit::MemWrite(..) | SpikeCommit::MemWriteWide(..)));
+    let expected_bytes = expected_riscv_atomic_write_bytes(encoding, width).unwrap_or(4);
+    let max_write_bytes = commits
+        .iter()
+        .filter_map(|c| match c {
+            SpikeCommit::MemWrite(_, _, blen) => Some(*blen),
+            SpikeCommit::MemWriteWide(_, bytes) => Some(bytes.len()),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let has_any_write = max_write_bytes > 0;
+    let has_full_write = max_write_bytes >= expected_bytes;
     let rd = ((encoding >> 7) & 0x1f) as usize;
     if rd == 0 {
-        return Ok(Some(has_mem_write));
+        if has_any_write && !has_full_write {
+            return Err(());
+        }
+        return Ok(Some(has_full_write));
     }
     let mut rd_vals = commits.iter().filter_map(|c| match c {
         SpikeCommit::XReg(r, v) if *r == rd => Some(*v),
@@ -214,9 +281,9 @@ fn extract_sc_commit_outcome(encoding: u32, width: u32, commits: &[SpikeCommit])
         // 同一条 SC 出现重复的目标寄存器提交（如同时写 1 与 0）视为损坏提交。
         return Err(());
     }
-    match (first_val == 0, has_mem_write) {
-        (true, true) => Ok(Some(true)),
-        (false, false) => Ok(Some(false)),
+    match (first_val == 0, has_any_write, has_full_write) {
+        (true, true, true) => Ok(Some(true)),
+        (false, false, false) => Ok(Some(false)),
         _ => Err(()),
     }
 }
@@ -425,13 +492,48 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
         .max()
         .unwrap_or(0);
     if unparsed_commits == 0 {
+        // 校验通用/浮点寄存器重复提交（单条标量指令不得重复写回同一非零目标寄存器）。
+        let mut seen_xregs = [false; 32];
+        let mut seen_fregs = [false; 32];
+        let mut dup_reg = false;
+        for c in &commits {
+            match c {
+                SpikeCommit::XReg(r, _) if *r != 0 && *r < 32 => {
+                    if seen_xregs[*r] {
+                        dup_reg = true;
+                        break;
+                    }
+                    seen_xregs[*r] = true;
+                }
+                SpikeCommit::FReg(r, _) if *r < 32 => {
+                    if seen_fregs[*r] {
+                        dup_reg = true;
+                        break;
+                    }
+                    seen_fregs[*r] = true;
+                }
+                _ => {}
+            }
+        }
+        if dup_reg {
+            unparsed_commits += 1;
+        } else if let Some(rd) = expected_riscv_guaranteed_rd(encoding, width) {
+            if !seen_xregs[rd] {
+                unparsed_commits += 1;
+            }
+        }
+    }
+    if unparsed_commits == 0 {
         if let Some(min_bytes) = expected_riscv_scalar_store_bytes(encoding, width) {
             // 标量存储退休且未陷入时必然产生至少 min_bytes 字节的内存写；缺失或写值被截短均判为损坏提交。
             if max_write_bytes < min_bytes {
                 unparsed_commits += 1;
             }
-        } else if is_riscv_amo_encoding(encoding, width) && max_write_bytes == 0 {
-            unparsed_commits += 1;
+        } else if is_riscv_amo_encoding(encoding, width) {
+            let min_amo_bytes = expected_riscv_atomic_write_bytes(encoding, width).unwrap_or(4);
+            if max_write_bytes < min_amo_bytes {
+                unparsed_commits += 1;
+            }
         } else if extract_sc_commit_outcome(encoding, width, &commits).is_err() {
             unparsed_commits += 1;
         }
@@ -651,6 +753,16 @@ impl SpikeRollingState {
                         }
                         continue;
                     }
+                    // 中断挂起位（mip/sip/hip/hvip/vsip）可由硬件异步更新而不产生 CSR 写提交：
+                    // 始终标记为未观测（Unknown），杜绝中断到达后沿用过期挂起位。
+                    if matches!(name.as_str(), "mip" | "sip" | "hip" | "hvip" | "vsip") {
+                        for alias in ["mip", "sip", "hip", "hvip", "vsip"] {
+                            self.csrs.remove(alias);
+                            self.partial_csrs.remove(alias);
+                            self.invalidated_csrs.insert(alias.into());
+                        }
+                        continue;
+                    }
                     // Sail 将事件选择器建模为向量寄存器 `mhpmevent`；无论 RV32 还是 RV64，写入任意 `mhpmevent*` 均同步失效原名 `mhpmevent`。
                     if name == "mhpmevent" {
                         self.csrs.remove("mhpmevent");
@@ -854,7 +966,8 @@ impl SpikeRollingState {
     pub fn invalidate_trap_affected_csrs(&mut self) {
         const TRAP_AFFECTED_CSRS: &[&str] = &[
             "mstatus", "mstatush", "sstatus", "vsstatus", "hstatus", "mepc", "mcause", "mtval", "mtval2", "mtinst",
-            "sepc", "scause", "stval", "htval", "htinst", "vsepc", "vscause", "vstval", "tcontrol",
+            "sepc", "scause", "stval", "htval", "htinst", "vsepc", "vscause", "vstval", "tcontrol", "mip", "sip",
+            "hip", "hvip", "vsip",
         ];
         for csr in TRAP_AFFECTED_CSRS {
             self.csrs.remove(*csr);
@@ -2880,6 +2993,7 @@ struct CompiledResidentPath<B: BV> {
     encoding_mask: Option<StaticEncodingMask>,
     defs: HashMap<Sym, Exp<Sym>>,
     sym_lengths: HashMap<Sym, u32>,
+    sym_bools: HashSet<Sym>,
     sym_enums: HashMap<Sym, isla_lib::smt::EnumId>,
     sym_array_val_bits: HashMap<Sym, u32>,
     enum_members_by_name: HashMap<(isla_lib::smt::EnumId, String), EnumMember>,
@@ -2899,6 +3013,7 @@ impl<B: BV> CompiledResidentPath<B> {
         let is_execution_error = matches!(path.path.terminal, Terminal::ExecutionError { .. });
         let mut defs = HashMap::new();
         let mut sym_lengths = HashMap::new();
+        let mut sym_bools = HashSet::new();
         let mut sym_enums = HashMap::new();
         let mut sym_array_val_bits = HashMap::new();
         let mut asserts = Vec::new();
@@ -2908,6 +3023,9 @@ impl<B: BV> CompiledResidentPath<B> {
                     match def {
                         Def::DeclareConst(sym, isla_lib::smt::smtlib::Ty::BitVec(w)) => {
                             sym_lengths.insert(*sym, *w);
+                        }
+                        Def::DeclareConst(sym, isla_lib::smt::smtlib::Ty::Bool) => {
+                            sym_bools.insert(*sym);
                         }
                         Def::DeclareConst(sym, isla_lib::smt::smtlib::Ty::Enum(enum_id)) => {
                             sym_enums.insert(*sym, *enum_id);
@@ -3182,6 +3300,7 @@ impl<B: BV> CompiledResidentPath<B> {
             encoding_mask,
             defs,
             sym_lengths,
+            sym_bools,
             sym_enums,
             sym_array_val_bits,
             enum_members_by_name,
@@ -3233,11 +3352,22 @@ impl<B: BV> CompiledResidentPath<B> {
         // 无论跨寄存器还是同寄存器不同位段（如 `MixedBits([s, s])`），重复出现即引入未经观测证实的等值约束，一律拒绝。
         let mut unknown_sym_seen: HashSet<Sym> = HashSet::new();
         let mut partial_unknown_masks: HashMap<Sym, u64> = HashMap::new();
-        // 独占写（SC）结果符号及其全部传递自由依赖均禁止由路径断言反向盲猜；
-        // 实际成败在步内访存事件按各独占写自身的激活守卫 `guard_exp` 精确绑定或核验。
+        // 独占写（SC）自由结果符号及其纯别名链末端禁止由路径断言反向盲猜；
+        // 复合定义（如未激活分支的 `Not(g)`）不阻断独立可由已观测输入推导的守卫缩写 `g`。
         for &sc_sym in &self.exclusive_write_syms {
-            self.collect_free_deps_from_val(&Val::Symbolic(sc_sym), &mut forbidden_free_syms);
             forbidden_free_syms.insert(sc_sym);
+            let mut cur = sc_sym;
+            let mut seen = HashSet::new();
+            while seen.insert(cur) {
+                match self.defs.get(&cur) {
+                    None => {
+                        forbidden_free_syms.insert(cur);
+                        break;
+                    }
+                    Some(Exp::Var(next)) => cur = *next,
+                    Some(_) => break,
+                }
+            }
         }
         let record_partial_sym = |sym: Sym,
                                   seg_mask: u64,
@@ -3708,6 +3838,9 @@ impl<B: BV> CompiledResidentPath<B> {
                             }
                         }
                         if let Some(leaf) = leaf_free {
+                            if !self.sym_bools.contains(&leaf) {
+                                return Err(ConcreteEvalResult::Unsupported("non_bool_exclusive_write_sym"));
+                            }
                             let expected_bool = Exp::Bool(succeeded);
                             if let Some(existing) = evaluator.env.get(&leaf) {
                                 if concrete_eq(existing, &expected_bool) != Some(true) {
@@ -3847,10 +3980,7 @@ impl<B: BV> CompiledResidentPath<B> {
         self.propagate_free_equalities(&mut evaluator, &forbidden_free_syms);
 
         // 若有依赖步内 ReadMem 或跨寄存器依赖的 `Val::Guarded` 寄存器前态，此时迭代收敛至不动点。
-        if step.exclusive_write_succeeded == Some(true)
-            && !self.exclusive_write_syms.is_empty()
-            && !active_exclusive_committed
-        {
+        if step.exclusive_write_succeeded == Some(true) && !active_exclusive_committed {
             // 参考模型报告 SC 成功提交内存写，但该路径没有任何激活的独占写事件，拒绝该路径。
             return Ok(None);
         }
@@ -4785,6 +4915,10 @@ impl<B: BV> OfflineReplayEvaluator<B> {
                         // 本步存在未解析、截短或自相矛盾的提交：不点亮当前步守卫，并立即停止后续可信重放。
                         break;
                     }
+                    if !validate_commit_line_for_xlen(&parsed, rolling.xlen) {
+                        diag.unparsed_spike_commits += 1;
+                        break;
+                    }
                     let prestate = rolling.prestate_for_line(&parsed);
                     if let Some(obs) = self.evaluate_single_step(&prestate, diag) {
                         observations.push(obs);
@@ -4852,6 +4986,10 @@ fn stream_spike_and_evaluate<B: BV>(
             SpikeLineParse::Parsed(parsed) => {
                 diag.unparsed_spike_commits += parsed.unparsed_commits;
                 if parsed.unparsed_commits > 0 {
+                    return false;
+                }
+                if !validate_commit_line_for_xlen(&parsed, rolling.xlen) {
+                    diag.unparsed_spike_commits += 1;
                     return false;
                 }
                 let prestate = rolling.prestate_for_line(&parsed);
@@ -5643,6 +5781,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             encoding_mask: Some(StaticEncodingMask { width: 32, fixed_mask: 0x7f, fixed_value: 0x13 }),
             defs,
             sym_lengths: HashMap::from([(x, 64), (y, 64)]),
+            sym_bools: HashSet::new(),
             sym_enums: HashMap::new(),
             sym_array_val_bits: HashMap::new(),
             enum_members_by_name: HashMap::new(),
@@ -5673,6 +5812,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             encoding_mask: Some(StaticEncodingMask { width: 32, fixed_mask: 0x7f, fixed_value: 0x13 }),
             defs: HashMap::new(),
             sym_lengths: HashMap::new(),
+            sym_bools: HashSet::new(),
             sym_enums: HashMap::new(),
             sym_array_val_bits: HashMap::new(),
             enum_members_by_name: HashMap::new(),
@@ -5710,6 +5850,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             encoding_mask: Some(StaticEncodingMask { width: 32, fixed_mask: 0x7f, fixed_value: 0x13 }),
             defs: HashMap::new(),
             sym_lengths: HashMap::new(),
+            sym_bools: HashSet::new(),
             sym_enums: HashMap::new(),
             sym_array_val_bits: HashMap::new(),
             enum_members_by_name: HashMap::new(),
@@ -5728,6 +5869,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             encoding_mask: Some(StaticEncodingMask { width: 32, fixed_mask: 0x7f, fixed_value: 0x13 }),
             defs: HashMap::new(),
             sym_lengths: HashMap::new(),
+            sym_bools: HashSet::new(),
             sym_enums: HashMap::new(),
             sym_array_val_bits: HashMap::new(),
             enum_members_by_name: HashMap::new(),
@@ -5816,6 +5958,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             encoding_mask: Some(StaticEncodingMask { width: 32, fixed_mask: 0x7f, fixed_value: 0x13 }),
             defs: HashMap::new(),
             sym_lengths: HashMap::from([(read_sym, 8)]),
+            sym_bools: HashSet::new(),
             sym_enums: HashMap::new(),
             sym_array_val_bits: arr_bits.clone(),
             enum_members_by_name: HashMap::new(),
@@ -7716,7 +7859,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             memory: &empty_mem,
             exclusive_write_succeeded: Some(false),
         };
-        assert!(matches!(c_sc_der.evaluate_step(&step_sc_der_fail), Err(ConcreteEvalResult::Unbound(_)) | Ok(None)));
+        assert_eq!(c_sc_der.evaluate_step(&step_sc_der_fail), Ok(None));
 
         // (b) SC 缺失 rd 提交、SC 自相矛盾（x3=1 + mem write）、FSW/C.SB 缺失整段 mem write 均计入 unparsed_commits；
         assert_eq!(parse_spike_commit_line("core   0: 3 0x80000000 (0x1820a1af)").unwrap().unparsed_commits, 1);
@@ -7865,6 +8008,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             )
             .unwrap();
         assert_eq!(diag_sc_bad.unparsed_spike_commits, 1);
+        assert_eq!(diag_sc_bad.total_steps, 0, "损坏 SC 提交行必须在进入求值前即被拦截");
         assert!(obs_sc_bad.is_empty(), "损坏 SC 提交行不得点亮当前步骤守卫");
 
         // (c) 同一未知寄存器内部重复自由符号 `mepc = MixedBits([s, s])` 必须拒绝；
@@ -7924,5 +8068,126 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             c_part_bool.evaluate_step(&step_arr_part),
             Err(ConcreteEvalResult::Unsupported("non_bv_reg_sym_decl"))
         );
+
+        // 22. r37 回归：
+        // (a) 成功 SC 不得命中无独占写事件的路径；派生 SC 失败路径 `Assert(Not(sc_ok))` 在失败时命中、成功时拒绝；
+        let mut s_sc_empty = Solver::<B64>::new(&context);
+        let res_sc_empty = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "SC_NO_WRITE_EVENT".into(),
+            signature: 128,
+            checkpoint: checkpoint(&mut s_sc_empty),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Bits(B64::new(0x1820_a1af, 32)))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_sc_empty = CompiledResidentPath::from_resident(&res_sc_empty, None, true);
+        assert_eq!(c_sc_empty.evaluate_step(&step_sc_der_ok), Ok(None));
+
+        let mut s_sc_neg = Solver::<B64>::new(&context);
+        let sc_b_neg = s_sc_neg.declare_const(Ty::Bool, loc);
+        let sc_ok_neg = s_sc_neg.define_const(Exp::Var(sc_b_neg), loc);
+        s_sc_neg.assert(Exp::Not(Box::new(Exp::Var(sc_ok_neg))));
+        let res_sc_neg = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "SC_DERIVED_NEG".into(),
+            signature: 129,
+            checkpoint: checkpoint(&mut s_sc_neg),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Bits(B64::new(0x1820_a1af, 32)))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: vec![isla_lib::smt::Event::WriteMem {
+                    value: sc_ok_neg,
+                    write_kind: Val::Unit,
+                    address: Val::Bits(B64::new(0x1000, 64)),
+                    data: Val::Bits(B64::new(1, 32)),
+                    bytes: 4,
+                    tag_value: None,
+                    opts: isla_lib::smt::WriteOpts::exclusive(),
+                    region: "ram",
+                }],
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_sc_neg = CompiledResidentPath::from_resident(&res_sc_neg, None, true);
+        assert_eq!(c_sc_neg.evaluate_step(&step_sc_der_fail), Ok(Some(DagClassKey::new("SC_DERIVED_NEG", 129, ""))));
+        assert_eq!(c_sc_neg.evaluate_step(&step_sc_der_ok), Ok(None));
+
+        // (b) SC 别名链末端非 Bool（BitVec(1)）声明必须拒绝；
+        let mut s_sc_bv1 = Solver::<B64>::new(&context);
+        let bv1_sym = s_sc_bv1.declare_const(Ty::BitVec(1), loc);
+        let sc_bv1 = s_sc_bv1.define_const(Exp::Var(bv1_sym), loc);
+        let res_sc_bv1 = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "SC_NON_BOOL_LEAF".into(),
+            signature: 130,
+            checkpoint: checkpoint(&mut s_sc_bv1),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Bits(B64::new(0x1820_a1af, 32)))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: vec![isla_lib::smt::Event::WriteMem {
+                    value: sc_bv1,
+                    write_kind: Val::Unit,
+                    address: Val::Bits(B64::new(0x1000, 64)),
+                    data: Val::Bits(B64::new(1, 32)),
+                    bytes: 4,
+                    tag_value: None,
+                    opts: isla_lib::smt::WriteOpts::exclusive(),
+                    region: "ram",
+                }],
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_sc_bv1 = CompiledResidentPath::from_resident(&res_sc_bv1, None, true);
+        assert_eq!(
+            c_sc_bv1.evaluate_step(&step_sc_der_ok),
+            Err(ConcreteEvalResult::Unsupported("non_bool_exclusive_write_sym"))
+        );
+
+        // (c) RV64 C.SD 截短写（4B）、SC.W/AMOADD.W 截短写（1B）、ADDI 缺失或重复 rd 提交均被拦截；
+        let csd_4b = parse_spike_commit_line("core   0: 3 0x80000000 (0xe000) mem 0x1000 0x00000001").unwrap();
+        assert!(validate_commit_line_for_xlen(&csd_4b, 32));
+        assert!(!validate_commit_line_for_xlen(&csd_4b, 64));
+        assert_eq!(
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x1820a1af) x3 0x0 mem 0x1000 0x01")
+                .unwrap()
+                .unparsed_commits,
+            1
+        );
+        assert_eq!(
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x0020a1af) x3 0x0 mem 0x1000 0x01")
+                .unwrap()
+                .unparsed_commits,
+            1
+        );
+        assert_eq!(parse_spike_commit_line("core   0: 3 0x80000000 (0x00500093)").unwrap().unparsed_commits, 1);
+        assert_eq!(
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x00500093) x1 0x5 x1 0x0").unwrap().unparsed_commits,
+            1
+        );
+
+        // (d) mip/sip 异步硬件挂起位始终视为 Unknown，中断后不沿用旧值 0；
+        let mut r_mip = SpikeRollingState::new(64, BTreeMap::new());
+        r_mip.apply_commits(&[SpikeCommit::Csr("mip".into(), 0)]);
+        assert!(!r_mip.csrs.contains_key("mip"));
+        assert_eq!(r_mip.prestate_for_line(&line).registers.get("mip"), Some(&ConcreteInputVal::Unknown));
     }
 }
