@@ -148,23 +148,29 @@ enum SpikeLineParse {
 }
 
 fn is_riscv_store_encoding(encoding: u32, width: u32) -> bool {
-    if width == 16 {
-        let quad = encoding & 0x3;
-        let funct3 = (encoding >> 13) & 0x7;
-        matches!((quad, funct3), (0 | 2, 5..=7))
-    } else {
-        matches!(encoding & 0x7f, 0x23 | 0x27)
-    }
+    is_riscv_scalar_store_encoding(encoding, width) || (width == 32 && (encoding & 0x7f) == 0x27)
 }
 
-/// 标量存储指令（退休且未陷入时必然产生至少一次内存写）：32 位 `STORE` (`0x23`) 及 16 位压缩存储。
+/// 标量存储指令（退休且未陷入时必然产生至少一次内存写）：
+/// 32 位 `STORE` (`0x23`)、32 位标量浮点存储 (`0x27`, `funct3` in `1..=4`: `FSH`/`FSW`/`FSD`/`FSQ`)，
+/// 以及 16 位压缩存储（C 扩展 `funct3` in `5..=7` 与 Zcb `C.SB`/`C.SH`）。
 fn is_riscv_scalar_store_encoding(encoding: u32, width: u32) -> bool {
     if width == 16 {
         let quad = encoding & 0x3;
         let funct3 = (encoding >> 13) & 0x7;
-        matches!((quad, funct3), (0 | 2, 5..=7))
+        if matches!((quad, funct3), (0 | 2, 5..=7)) {
+            return true;
+        }
+        if quad == 0 {
+            let top6 = (encoding >> 10) & 0x3f;
+            // Zcb: C.SB (100010) 与 C.SH (100011 且 bit6 == 0)
+            return top6 == 0b100010 || (top6 == 0b100011 && ((encoding >> 6) & 1) == 0);
+        }
+        false
     } else {
-        (encoding & 0x7f) == 0x23
+        let opcode = encoding & 0x7f;
+        let funct3 = (encoding >> 12) & 0x7;
+        opcode == 0x23 || (opcode == 0x27 && matches!(funct3, 1..=4))
     }
 }
 
@@ -368,11 +374,20 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
         {
             // 标量存储或 AMO 退休且未陷入时必然产生内存写；若整段缺失，记入 unparsed_commits 阻止沿用过期内存。
             unparsed_commits += 1;
-        } else if is_riscv_sc_encoding(encoding, width) && !has_mem_write {
-            // SC 若显式写出 rd=0（成功）却缺少内存写，同样属于写入缺失。
+        } else if is_riscv_sc_encoding(encoding, width) {
+            // SC 当 rd != 0 时必写目标寄存器，且 rd==0 与 has_mem_write 必须一致（缺失或自相矛盾均判为损坏提交）。
             let rd = ((encoding >> 7) & 0x1f) as usize;
-            if rd != 0 && commits.iter().any(|c| matches!(c, SpikeCommit::XReg(r, 0) if *r == rd)) {
-                unparsed_commits += 1;
+            if rd != 0 {
+                let rd_val = commits.iter().rev().find_map(|c| match c {
+                    SpikeCommit::XReg(r, v) if *r == rd => Some(*v),
+                    _ => None,
+                });
+                match rd_val {
+                    None => unparsed_commits += 1,
+                    Some(0) if !has_mem_write => unparsed_commits += 1,
+                    Some(v) if v != 0 && has_mem_write => unparsed_commits += 1,
+                    Some(_) => {}
+                }
             }
         }
     }
@@ -528,14 +543,19 @@ impl SpikeRollingState {
         let exclusive_write_succeeded = if is_riscv_sc_encoding(line.encoding, line.width) {
             let has_mem_write =
                 line.commits.iter().any(|c| matches!(c, SpikeCommit::MemWrite(..) | SpikeCommit::MemWriteWide(..)));
-            if has_mem_write {
-                Some(true)
+            let rd = ((line.encoding >> 7) & 0x1f) as usize;
+            if rd == 0 {
+                Some(has_mem_write)
             } else {
-                let rd = ((line.encoding >> 7) & 0x1f) as usize;
-                if rd == 0 || line.commits.iter().any(|c| matches!(c, SpikeCommit::XReg(r, v) if *r == rd && *v != 0)) {
-                    Some(false)
-                } else {
-                    None
+                let rd_val = line.commits.iter().rev().find_map(|c| match c {
+                    SpikeCommit::XReg(r, v) if *r == rd => Some(*v),
+                    _ => None,
+                });
+                match rd_val {
+                    Some(0) if has_mem_write => Some(true),
+                    Some(v) if v != 0 && !has_mem_write => Some(false),
+                    // 缺失 rd 提交或 rd 与 mem_write 自相矛盾：返回 None 禁止点亮任何成功/失败分支。
+                    _ => None,
                 }
             }
         } else {
@@ -3166,20 +3186,24 @@ impl<B: BV> CompiledResidentPath<B> {
         // 绑定并校验全部顶层前态寄存器（支持 Sail 单字段 bitfield 结构体、已证明 PC 无关重定位、共享符号冲突、派生定义、Val::Guarded 与部分已知位域校验）。
         let mut derived_pre_checks: Vec<(Sym, Exp<Sym>)> = Vec::new();
         let mut derived_enum_checks: Vec<(Sym, String)> = Vec::new();
-        let mut guarded_pre_checks: Vec<(&Val<B>, &ConcreteInputVal)> = Vec::new();
+        let mut guarded_pre_checks: Vec<(usize, &Val<B>, &ConcreteInputVal)> = Vec::new();
         // 异常失效 CSR 对应的自由符号集合：禁止 propagate_free_equalities 通过路径断言反向绑定。
         let mut forbidden_free_syms: HashSet<Sym> = HashSet::new();
         // 异常失效 CSR 直接引用的自由符号：若同时被其他真实观测寄存器绑定，等价于断言未知 CSR 等于该寄存器值，须报 Unsupported。
         let mut unknown_direct_syms: Vec<Sym> = Vec::new();
+        let mut unknown_sym_owner: HashMap<Sym, usize> = HashMap::new();
         let mut partial_unknown_masks: HashMap<Sym, u64> = HashMap::new();
         // 独占写（SC）成败结果优先按参考模型实际观测绑定：
-        // - 已知成败时直接绑定布尔值（失败 SC 立即拒绝 `Assert(Var(sc_ok))` 成功路径）；
-        // - 未知成败时禁止自由等式传播通过路径自身断言盲猜 `sc_ok = true`。
+        // - 自由结果符号：已知成败直接绑定布尔值，未知禁止断言盲猜；
+        // - 派生结果符号（DefineConst）：禁止其全部传递自由依赖被断言反向猜测，已知成败加入 derived_pre_checks 核验。
         for &sc_sym in &self.exclusive_write_syms {
-            if let Some(succeeded) = step.exclusive_write_succeeded {
-                if !self.defs.contains_key(&sc_sym) {
-                    env.insert(sc_sym, Exp::Bool(succeeded));
+            if self.defs.contains_key(&sc_sym) {
+                self.collect_free_deps_from_val(&Val::Symbolic(sc_sym), &mut forbidden_free_syms);
+                if let Some(succeeded) = step.exclusive_write_succeeded {
+                    derived_pre_checks.push((sc_sym, Exp::Bool(succeeded)));
                 }
+            } else if let Some(succeeded) = step.exclusive_write_succeeded {
+                env.insert(sc_sym, Exp::Bool(succeeded));
             } else {
                 forbidden_free_syms.insert(sc_sym);
             }
@@ -3217,7 +3241,7 @@ impl<B: BV> CompiledResidentPath<B> {
             }
             true
         };
-        for (name, val) in &self.pre {
+        for (reg_idx, (name, val)) in self.pre.iter().enumerate() {
             if name == "$encoding" || name == "$instruction" {
                 continue;
             }
@@ -3225,7 +3249,7 @@ impl<B: BV> CompiledResidentPath<B> {
             let Some(observed) = step.registers.get(name) else {
                 // 未观测架构寄存器前态与显式 `ConcreteInputVal::Unknown` 完全对齐：
                 // 拒绝具体约束（Val::Bits/Enum/Vector 等）、派生定义符号及含具体段的 MixedBits；
-                // `Guarded` 交由守卫解析按 `Unknown` 校验；自由 `Symbolic`/`MixedBits` 禁止共享绑定与断言反向推断。
+                // `Guarded` 交由守卫解析按 `Unknown` 校验；自由 `Symbolic`/`MixedBits` 禁止跨寄存器共享绑定与断言反向推断。
                 let leaf_unobs = unwrap_single_field_struct(val);
                 let mut deps = HashSet::new();
                 self.collect_free_deps_from_val(leaf_unobs, &mut deps);
@@ -3233,10 +3257,19 @@ impl<B: BV> CompiledResidentPath<B> {
                 match leaf_unobs {
                     Val::Poison => return Ok(None),
                     Val::Unit => {}
-                    Val::Guarded(..) => guarded_pre_checks.push((leaf_unobs, &UNKNOWN_INPUT_VAL)),
+                    Val::Guarded(..) => guarded_pre_checks.push((reg_idx, leaf_unobs, &UNKNOWN_INPUT_VAL)),
                     Val::Symbolic(sym) => {
                         if self.defs.contains_key(sym) {
                             return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                        }
+                        for &d in &deps {
+                            if let Some(&prev) = unknown_sym_owner.get(&d) {
+                                if prev != reg_idx {
+                                    return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                                }
+                            } else {
+                                unknown_sym_owner.insert(d, reg_idx);
+                            }
                         }
                         unknown_direct_syms.extend(deps);
                     }
@@ -3251,6 +3284,15 @@ impl<B: BV> CompiledResidentPath<B> {
                                         return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
                                     }
                                 }
+                            }
+                        }
+                        for &d in &deps {
+                            if let Some(&prev) = unknown_sym_owner.get(&d) {
+                                if prev != reg_idx {
+                                    return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                                }
+                            } else {
+                                unknown_sym_owner.insert(d, reg_idx);
                             }
                         }
                         unknown_direct_syms.extend(deps);
@@ -3279,12 +3321,33 @@ impl<B: BV> CompiledResidentPath<B> {
                 }
                 (Val::Bits(expected_bv), ConcreteInputVal::PartialBits { known_mask, value, .. }) => {
                     let w = expected_bv.len();
-                    let mask = *known_mask & mask_u64(w);
+                    let full_mask = mask_u64(w);
+                    let mask = *known_mask & full_mask;
                     if (expected_bv.lower_u64() & mask) != (*value & mask) {
                         return Ok(None);
                     }
+                    // 未观测位上存在具体常量约束：无法证实运行态高位与常量一致，保守拒绝。
+                    if (full_mask & !mask) != 0 {
+                        return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                    }
                 }
                 (Val::Symbolic(sym), ConcreteInputVal::PartialBits { known_mask, value, width }) => {
+                    let w = self.sym_lengths.get(sym).copied().unwrap_or(*width);
+                    let full_mask = mask_u64(w);
+                    let unk_mask = full_mask & !*known_mask;
+                    // 若 PartialBits 存在未观测位且符号为 DefineConst（含纯常量定义），拒绝用缓存常量补全未知位。
+                    if unk_mask != 0 && self.defs.contains_key(sym) {
+                        return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                    }
+                    if unk_mask != 0 {
+                        if let Some(&prev) = unknown_sym_owner.get(sym) {
+                            if prev != reg_idx {
+                                return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                            }
+                        } else {
+                            unknown_sym_owner.insert(*sym, reg_idx);
+                        }
+                    }
                     self.record_partial_unknown_sym(
                         *sym,
                         *known_mask,
@@ -3332,7 +3395,21 @@ impl<B: BV> CompiledResidentPath<B> {
                         }
                         shift -= seg_w;
                         let seg_mask = if shift >= 64 { 0 } else { (*known_mask >> shift) & mask_u64(seg_w) };
+                        let seg_full = mask_u64(seg_w);
+                        let seg_unk = seg_full & !seg_mask;
                         if let BitsSegment::Symbolic(sym) = seg {
+                            if seg_unk != 0 && self.defs.contains_key(sym) {
+                                return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                            }
+                            if seg_unk != 0 {
+                                if let Some(&prev) = unknown_sym_owner.get(sym) {
+                                    if prev != reg_idx {
+                                        return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                                    }
+                                } else {
+                                    unknown_sym_owner.insert(*sym, reg_idx);
+                                }
+                            }
                             self.record_partial_unknown_sym(
                                 *sym,
                                 seg_mask,
@@ -3341,17 +3418,20 @@ impl<B: BV> CompiledResidentPath<B> {
                                 &mut partial_unknown_masks,
                             );
                         }
-                        if seg_mask == 0 {
-                            continue;
-                        }
                         let seg_val = if shift >= 64 { 0 } else { (*value >> shift) & mask_u64(seg_w) };
                         match seg {
                             BitsSegment::Concrete(bv) => {
                                 if (bv.lower_u64() & seg_mask) != (seg_val & seg_mask) {
                                     return Ok(None);
                                 }
+                                if seg_unk != 0 {
+                                    return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                                }
                             }
                             BitsSegment::Symbolic(sym) => {
+                                if seg_mask == 0 {
+                                    continue;
+                                }
                                 if !record_partial_sym(
                                     *sym,
                                     seg_mask,
@@ -3368,10 +3448,11 @@ impl<B: BV> CompiledResidentPath<B> {
                     }
                 }
                 (Val::Enum(expected_enum), ConcreteInputVal::EnumName(obs_name)) => {
-                    if let Some(exp_name) = self.enum_names_by_member.get(expected_enum) {
-                        if exp_name != obs_name {
-                            return Ok(None);
-                        }
+                    let Some(exp_name) = self.enum_names_by_member.get(expected_enum) else {
+                        return Err(ConcreteEvalResult::Unsupported("unknown_enum_prestate"));
+                    };
+                    if exp_name != obs_name {
+                        return Ok(None);
                     }
                 }
                 (Val::Symbolic(sym), ConcreteInputVal::Bits { value, width }) => {
@@ -3407,7 +3488,11 @@ impl<B: BV> CompiledResidentPath<B> {
                             } else {
                                 env.insert(*sym, bound);
                             }
+                        } else {
+                            return Err(ConcreteEvalResult::Unsupported("unknown_enum_prestate"));
                         }
+                    } else {
+                        return Err(ConcreteEvalResult::Unsupported("unknown_enum_prestate"));
                     }
                 }
                 (Val::MixedBits(segments), ConcreteInputVal::Bits { value, width }) => {
@@ -3461,11 +3546,18 @@ impl<B: BV> CompiledResidentPath<B> {
                     }
                 }
                 (Val::Guarded(..), obs) => {
-                    guarded_pre_checks.push((leaf_val, obs));
+                    guarded_pre_checks.push((reg_idx, leaf_val, obs));
                 }
                 (Val::Symbolic(sym), ConcreteInputVal::Unknown) => {
                     if self.defs.contains_key(sym) || env.contains_key(sym) {
                         return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                    }
+                    if let Some(&prev) = unknown_sym_owner.get(sym) {
+                        if prev != reg_idx {
+                            return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                        }
+                    } else {
+                        unknown_sym_owner.insert(*sym, reg_idx);
                     }
                     forbidden_free_syms.insert(*sym);
                     unknown_direct_syms.push(*sym);
@@ -3479,6 +3571,13 @@ impl<B: BV> CompiledResidentPath<B> {
                             BitsSegment::Symbolic(sym) => {
                                 if self.defs.contains_key(sym) || env.contains_key(sym) {
                                     return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                                }
+                                if let Some(&prev) = unknown_sym_owner.get(sym) {
+                                    if prev != reg_idx {
+                                        return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                                    }
+                                } else {
+                                    unknown_sym_owner.insert(*sym, reg_idx);
                                 }
                                 forbidden_free_syms.insert(*sym);
                                 unknown_direct_syms.push(*sym);
@@ -3530,6 +3629,7 @@ impl<B: BV> CompiledResidentPath<B> {
             &mut evaluator,
             &mut forbidden_free_syms,
             &mut unknown_direct_syms,
+            &mut unknown_sym_owner,
             &mut partial_unknown_masks,
             &mut derived_pre_checks,
             &mut derived_enum_checks,
@@ -3675,6 +3775,7 @@ impl<B: BV> CompiledResidentPath<B> {
                                         &mut evaluator,
                                         &mut forbidden_free_syms,
                                         &mut unknown_direct_syms,
+                                        &mut unknown_sym_owner,
                                         &mut partial_unknown_masks,
                                         &mut derived_pre_checks,
                                         &mut derived_enum_checks,
@@ -3712,6 +3813,7 @@ impl<B: BV> CompiledResidentPath<B> {
                 &mut evaluator,
                 &mut forbidden_free_syms,
                 &mut unknown_direct_syms,
+                &mut unknown_sym_owner,
                 &mut partial_unknown_masks,
                 &mut derived_pre_checks,
                 &mut derived_enum_checks,
@@ -4145,10 +4247,11 @@ impl<B: BV> CompiledResidentPath<B> {
     #[allow(clippy::too_many_arguments)]
     fn resolve_guarded_pre_checks<'p>(
         &'p self,
-        pending: &mut Vec<(&'p Val<B>, &'p ConcreteInputVal)>,
+        pending: &mut Vec<(usize, &'p Val<B>, &'p ConcreteInputVal)>,
         evaluator: &mut ConcreteEvaluator<'_>,
         forbidden_free_syms: &mut HashSet<Sym>,
         unknown_direct_syms: &mut Vec<Sym>,
+        unknown_sym_owner: &mut HashMap<Sym, usize>,
         partial_unknown_masks: &mut HashMap<Sym, u64>,
         derived_pre_checks: &mut Vec<(Sym, Exp<Sym>)>,
         derived_enum_checks: &mut Vec<(Sym, String)>,
@@ -4159,7 +4262,7 @@ impl<B: BV> CompiledResidentPath<B> {
             let mut progressed = false;
             let mut next_pending = Vec::new();
             let mut first_unbound_err: Option<ConcreteEvalResult> = None;
-            for (orig_val, observed) in std::mem::take(pending) {
+            for (reg_idx, orig_val, observed) in std::mem::take(pending) {
                 let mut cur_val = orig_val;
                 let mut deferred = false;
                 let has_unobserved_bits = match observed {
@@ -4184,7 +4287,7 @@ impl<B: BV> CompiledResidentPath<B> {
                             if first_unbound_err.is_none() {
                                 first_unbound_err = Some(err);
                             }
-                            next_pending.push((cur_val, observed));
+                            next_pending.push((reg_idx, cur_val, observed));
                             deferred = true;
                             break;
                         }
@@ -4202,6 +4305,13 @@ impl<B: BV> CompiledResidentPath<B> {
                         if self.defs.contains_key(sym) || evaluator.env.contains_key(sym) {
                             return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
                         }
+                        if let Some(&prev) = unknown_sym_owner.get(sym) {
+                            if prev != reg_idx {
+                                return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                            }
+                        } else {
+                            unknown_sym_owner.insert(*sym, reg_idx);
+                        }
                         forbidden_free_syms.insert(*sym);
                         unknown_direct_syms.push(*sym);
                     }
@@ -4214,6 +4324,15 @@ impl<B: BV> CompiledResidentPath<B> {
                                 BitsSegment::Symbolic(sym) => {
                                     if self.defs.contains_key(sym) || evaluator.env.contains_key(sym) {
                                         return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                                    }
+                                    if let Some(&prev) = unknown_sym_owner.get(sym) {
+                                        if prev != reg_idx {
+                                            return Err(ConcreteEvalResult::Unsupported(
+                                                "unknown_trap_invalidated_csr",
+                                            ));
+                                        }
+                                    } else {
+                                        unknown_sym_owner.insert(*sym, reg_idx);
                                     }
                                     forbidden_free_syms.insert(*sym);
                                     unknown_direct_syms.push(*sym);
@@ -4232,9 +4351,13 @@ impl<B: BV> CompiledResidentPath<B> {
                     }
                     (Val::Bits(expected_bv), ConcreteInputVal::PartialBits { known_mask, value, .. }) => {
                         let w = expected_bv.len();
-                        let mask = *known_mask & mask_u64(w);
+                        let full_mask = mask_u64(w);
+                        let mask = *known_mask & full_mask;
                         if (expected_bv.lower_u64() & mask) != (*value & mask) {
                             return Ok(false);
+                        }
+                        if (full_mask & !mask) != 0 {
+                            return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
                         }
                     }
                     (Val::Symbolic(sym), ConcreteInputVal::Bits { value, width }) => {
@@ -4257,6 +4380,21 @@ impl<B: BV> CompiledResidentPath<B> {
                         }
                     }
                     (Val::Symbolic(sym), ConcreteInputVal::PartialBits { known_mask, value, width }) => {
+                        let w = self.sym_lengths.get(sym).copied().unwrap_or(*width);
+                        let full_mask = mask_u64(w);
+                        let unk_mask = full_mask & !*known_mask;
+                        if unk_mask != 0 && self.defs.contains_key(sym) {
+                            return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                        }
+                        if unk_mask != 0 {
+                            if let Some(&prev) = unknown_sym_owner.get(sym) {
+                                if prev != reg_idx {
+                                    return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                                }
+                            } else {
+                                unknown_sym_owner.insert(*sym, reg_idx);
+                            }
+                        }
                         self.record_partial_unknown_sym(
                             *sym,
                             *known_mask,
@@ -4264,8 +4402,7 @@ impl<B: BV> CompiledResidentPath<B> {
                             unknown_direct_syms,
                             partial_unknown_masks,
                         );
-                        let w = self.sym_lengths.get(sym).copied().unwrap_or(*width);
-                        let mask = *known_mask & mask_u64(w);
+                        let mask = *known_mask & full_mask;
                         let val = *value & mask;
                         if mask != 0 {
                             if !self.defs.contains_key(sym) {
@@ -4332,7 +4469,10 @@ impl<B: BV> CompiledResidentPath<B> {
                         }
                     }
                     (Val::Enum(expected_enum), ConcreteInputVal::EnumName(obs_name)) => {
-                        if self.enum_names_by_member.get(expected_enum).is_some_and(|n| n != obs_name) {
+                        let Some(exp_name) = self.enum_names_by_member.get(expected_enum) else {
+                            return Err(ConcreteEvalResult::Unsupported("unknown_enum_prestate"));
+                        };
+                        if exp_name != obs_name {
                             return Ok(false);
                         }
                     }
@@ -4423,7 +4563,23 @@ impl<B: BV> CompiledResidentPath<B> {
                             }
                             shift -= seg_w;
                             let seg_mask = if shift >= 64 { 0 } else { (*known_mask >> shift) & mask_u64(seg_w) };
+                            let seg_full = mask_u64(seg_w);
+                            let seg_unk = seg_full & !seg_mask;
                             if let BitsSegment::Symbolic(sym) = seg {
+                                if seg_unk != 0 && self.defs.contains_key(sym) {
+                                    return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                                }
+                                if seg_unk != 0 {
+                                    if let Some(&prev) = unknown_sym_owner.get(sym) {
+                                        if prev != reg_idx {
+                                            return Err(ConcreteEvalResult::Unsupported(
+                                                "unknown_trap_invalidated_csr",
+                                            ));
+                                        }
+                                    } else {
+                                        unknown_sym_owner.insert(*sym, reg_idx);
+                                    }
+                                }
                                 self.record_partial_unknown_sym(
                                     *sym,
                                     seg_mask,
@@ -4432,17 +4588,20 @@ impl<B: BV> CompiledResidentPath<B> {
                                     partial_unknown_masks,
                                 );
                             }
-                            if seg_mask == 0 {
-                                continue;
-                            }
                             let seg_val = if shift >= 64 { 0 } else { (*value >> shift) & mask_u64(seg_w) };
                             match seg {
                                 BitsSegment::Concrete(bv) => {
                                     if (bv.lower_u64() & seg_mask) != (seg_val & seg_mask) {
                                         return Ok(false);
                                     }
+                                    if seg_unk != 0 {
+                                        return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                                    }
                                 }
                                 BitsSegment::Symbolic(sym) => {
+                                    if seg_mask == 0 {
+                                        continue;
+                                    }
                                     let (acc_mask, acc_val) = if let Some(prev) = partial_sym_known.get_mut(sym) {
                                         let overlap = prev.0 & seg_mask;
                                         if (prev.1 & overlap) != (seg_val & overlap) {
@@ -4857,17 +5016,28 @@ fn stream_spike_and_evaluate<B: BV>(
     let status = if stopped_by_limit || aborted_untrusted || read_error.is_some() {
         child.wait().map_err(|e| format!("等待 Spike 进程退出失败：{e}"))?
     } else {
-        // 即使子进程提前关闭 stderr，仍须严格遵守 spike_timeout，绝不无限制阻塞在 wait()。
+        // 即使子进程提前关闭 stderr，仍须严格遵守 spike_timeout，绝不无限制阻塞在 wait() 或接收超时后的退出。
         loop {
+            if started.elapsed() >= config.spike_timeout {
+                kill_process_group(&mut child);
+                let _ = child.wait();
+                return Err(format!("Spike 执行 {} 超时（{:?}）", elf_path.display(), config.spike_timeout));
+            }
             match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
+                Ok(Some(status)) => {
                     if started.elapsed() >= config.spike_timeout {
+                        return Err(format!("Spike 执行 {} 超时（{:?}）", elf_path.display(), config.spike_timeout));
+                    }
+                    break status;
+                }
+                Ok(None) => {
+                    let remaining = config.spike_timeout.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
                         kill_process_group(&mut child);
                         let _ = child.wait();
                         return Err(format!("Spike 执行 {} 超时（{:?}）", elf_path.display(), config.spike_timeout));
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
                 }
                 Err(e) => return Err(format!("等待 Spike 进程退出失败：{e}")),
             }
@@ -6643,7 +6813,10 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         rv32_trap.invalidate_trap_affected_csrs();
         rv32_trap.apply_commits(&[SpikeCommit::Csr("mstatus".into(), 0)]);
         let pre_rv32_partial = rv32_trap.prestate_for_line(&line);
-        assert_eq!(c_p1.evaluate_step(&pre_rv32_partial), Err(ConcreteEvalResult::Unbound(s_free)));
+        assert_eq!(
+            c_p1.evaluate_step(&pre_rv32_partial),
+            Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"))
+        );
 
         // 5. r20 P2-3: 跨字 Concat(word1, word0) 窄切片 Extract(71, 56, ...) 仅需 0x1007 与 0x1008 两字节。
         let arr2 = Sym::from_u32(910);
@@ -7473,5 +7646,160 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             c_bool_reg.evaluate_step(&step_x1_only),
             Err(ConcreteEvalResult::Unsupported("non_bv_reg_sym_decl"))
         );
+
+        // 20. r35 回归：
+        // (a) 派生 SC 结果 `DefineConst(sc_ok, Var(b))` 在 `exclusive_write_succeeded = Some(false)` 时拒绝；
+        let mut s_sc_der = Solver::<B64>::new(&context);
+        let sc_b = s_sc_der.declare_const(Ty::Bool, loc);
+        let sc_ok_der = s_sc_der.define_const(Exp::Var(sc_b), loc);
+        s_sc_der.assert(Exp::Var(sc_ok_der));
+        let res_sc_der = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "SC_DERIVED_FAIL".into(),
+            signature: 122,
+            checkpoint: checkpoint(&mut s_sc_der),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Bits(B64::new(0x1820_a1af, 32)))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: vec![isla_lib::smt::Event::WriteMem {
+                    value: sc_ok_der,
+                    write_kind: Val::Unit,
+                    address: Val::Bits(B64::new(0x1000, 64)),
+                    data: Val::Bits(B64::new(1, 32)),
+                    bytes: 4,
+                    tag_value: None,
+                    opts: isla_lib::smt::WriteOpts::exclusive(),
+                    region: "ram",
+                }],
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_sc_der = CompiledResidentPath::from_resident(&res_sc_der, None, true);
+        let step_sc_der_fail = ConcreteStepInput {
+            encoding: 0x1820_a1af,
+            width: 32,
+            registers: BTreeMap::new(),
+            relocatable_regs: BTreeSet::new(),
+            memory: &empty_mem,
+            exclusive_write_succeeded: Some(false),
+        };
+        assert!(matches!(c_sc_der.evaluate_step(&step_sc_der_fail), Err(ConcreteEvalResult::Unbound(_)) | Ok(None)));
+
+        // (b) SC 缺失 rd 提交、SC 自相矛盾（x3=1 + mem write）、FSW/C.SB 缺失整段 mem write 均计入 unparsed_commits；
+        assert_eq!(parse_spike_commit_line("core   0: 3 0x80000000 (0x1820a1af)").unwrap().unparsed_commits, 1);
+        let sc_contra =
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x1820a1af) x3 0x1 mem 0x1000 0x00000001").unwrap();
+        assert_eq!(sc_contra.unparsed_commits, 1);
+        assert_eq!(
+            SpikeRollingState::new(64, BTreeMap::new()).prestate_for_line(&sc_contra).exclusive_write_succeeded,
+            None
+        );
+        assert_eq!(parse_spike_commit_line("core   0: 3 0x80000000 (0x0020a027)").unwrap().unparsed_commits, 1);
+        assert_eq!(parse_spike_commit_line("core   0: 3 0x80000000 (0x8800)").unwrap().unparsed_commits, 1);
+
+        // (c) PartialBits 拒绝常量 DefineConst 补全未知高位；
+        let mut s_pconst = Solver::<B64>::new(&context);
+        let d_const_hi = s_pconst.define_const(bits64(1u64 << 41, 64), loc);
+        let res_pconst = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "PARTIAL_CONST_HI".into(),
+            signature: 123,
+            checkpoint: checkpoint(&mut s_pconst),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0000_0013, 32))),
+                    ("mstatus".into(), Val::Symbolic(d_const_hi)),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_pconst = CompiledResidentPath::from_resident(&res_pconst, None, true);
+        assert_eq!(
+            c_pconst.evaluate_step(&step_arr_part),
+            Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"))
+        );
+
+        // (d) 多个未观测寄存器共享同一自由符号（mepc == mcause）必须拒绝；
+        let res_two_unobs = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "TWO_UNOBS_SHARED".into(),
+            signature: 124,
+            checkpoint: checkpoint(&mut s_shared),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0000_0013, 32))),
+                    ("mepc".into(), Val::Symbolic(sh_s)),
+                    ("mcause".into(), Val::Symbolic(sh_s)),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_two_unobs = CompiledResidentPath::from_resident(&res_two_unobs, None, true);
+        let step_empty_regs = ConcreteStepInput {
+            encoding: 0x0000_0013,
+            width: 32,
+            registers: BTreeMap::new(),
+            relocatable_regs: BTreeSet::new(),
+            memory: &empty_mem,
+            exclusive_write_succeeded: None,
+        };
+        assert_eq!(
+            c_two_unobs.evaluate_step(&step_empty_regs),
+            Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"))
+        );
+
+        // (e) 普通枚举前态映射失败必须返回 unknown_enum_prestate（禁止断言反向绑定）；
+        let res_bad_enum = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "BAD_ENUM_PRE".into(),
+            signature: 125,
+            checkpoint: checkpoint(&mut s_shared),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0000_0013, 32))),
+                    ("cur_privilege".into(), Val::Symbolic(sh_s)),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_bad_enum = CompiledResidentPath::from_resident(&res_bad_enum, None, true);
+        let step_priv = ConcreteStepInput {
+            encoding: 0x0000_0013,
+            width: 32,
+            registers: BTreeMap::from([("cur_privilege".into(), ConcreteInputVal::EnumName("Machine".into()))]),
+            relocatable_regs: BTreeSet::new(),
+            memory: &empty_mem,
+            exclusive_write_succeeded: None,
+        };
+        assert_eq!(c_bad_enum.evaluate_step(&step_priv), Err(ConcreteEvalResult::Unsupported("unknown_enum_prestate")));
     }
 }

@@ -2276,39 +2276,103 @@ pub fn with_offline_replay_cache<B: BV, R>(
         defs: &std::collections::HashMap<isla_lib::smt::Sym, isla_lib::smt::smtlib::Exp<isla_lib::smt::Sym>>,
     ) -> Option<u32> {
         use isla_lib::smt::smtlib::Exp;
-        fn exp_w(
-            e: &Exp<isla_lib::smt::Sym>,
-            decl_widths: &std::collections::HashMap<isla_lib::smt::Sym, u32>,
-            defs: &std::collections::HashMap<isla_lib::smt::Sym, Exp<isla_lib::smt::Sym>>,
-            visited: &mut std::collections::HashSet<isla_lib::smt::Sym>,
-        ) -> Option<u32> {
-            match e {
-                Exp::Bits64(bv) => Some(bv.len()),
-                Exp::Bits(bits) => u32::try_from(bits.len()).ok(),
-                Exp::Extract(hi, lo, _) => hi.checked_sub(*lo).and_then(|d| d.checked_add(1)),
-                Exp::ZeroExtend(ext, inner) | Exp::SignExtend(ext, inner) => {
-                    exp_w(inner, decl_widths, defs, visited)?.checked_add(*ext)
-                }
-                Exp::Concat(a, b) => {
-                    exp_w(a, decl_widths, defs, visited)?.checked_add(exp_w(b, decl_widths, defs, visited)?)
-                }
-                Exp::Ite(_, t, _) => exp_w(t, decl_widths, defs, visited),
-                Exp::Var(s) => {
-                    if let Some(&w) = decl_widths.get(s) {
-                        return Some(w);
+        enum Frame<'a> {
+            Enter(&'a Exp<isla_lib::smt::Sym>),
+            AddExt(u32),
+            ConcatSecond(&'a Exp<isla_lib::smt::Sym>),
+            ConcatFinish,
+            FallbackSecond(&'a Exp<isla_lib::smt::Sym>),
+            LeaveSym(isla_lib::smt::Sym),
+        }
+        let root_exp = Exp::Var(root);
+        let mut stack = vec![Frame::Enter(&root_exp)];
+        let mut results: Vec<Option<u32>> = Vec::new();
+        let mut visiting = std::collections::HashSet::new();
+        let mut memo: std::collections::HashMap<isla_lib::smt::Sym, Option<u32>> = std::collections::HashMap::new();
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(e) => match e {
+                    Exp::Bits64(bv) => results.push(Some(bv.len())),
+                    Exp::Bits(bits) => results.push(u32::try_from(bits.len()).ok()),
+                    Exp::Extract(hi, lo, _) => results.push(hi.checked_sub(*lo).and_then(|d| d.checked_add(1))),
+                    Exp::ZeroExtend(ext, inner) | Exp::SignExtend(ext, inner) => {
+                        stack.push(Frame::AddExt(*ext));
+                        stack.push(Frame::Enter(inner));
                     }
-                    if !visited.insert(*s) {
-                        return None;
+                    Exp::Concat(a, b) => {
+                        stack.push(Frame::ConcatSecond(b));
+                        stack.push(Frame::Enter(a));
                     }
-                    let res = defs.get(s).and_then(|def| exp_w(def, decl_widths, defs, visited));
-                    visited.remove(s);
-                    res
+                    Exp::Bvnot(a) | Exp::Bvneg(a) => stack.push(Frame::Enter(a)),
+                    Exp::Bvand(a, b)
+                    | Exp::Bvor(a, b)
+                    | Exp::Bvxor(a, b)
+                    | Exp::Bvnand(a, b)
+                    | Exp::Bvnor(a, b)
+                    | Exp::Bvxnor(a, b)
+                    | Exp::Bvadd(a, b)
+                    | Exp::Bvsub(a, b)
+                    | Exp::Bvmul(a, b)
+                    | Exp::Bvudiv(a, b)
+                    | Exp::Bvsdiv(a, b)
+                    | Exp::Bvurem(a, b)
+                    | Exp::Bvsrem(a, b)
+                    | Exp::Bvsmod(a, b)
+                    | Exp::Bvshl(a, b)
+                    | Exp::Bvlshr(a, b)
+                    | Exp::Bvashr(a, b)
+                    | Exp::Ite(_, a, b) => {
+                        stack.push(Frame::FallbackSecond(b));
+                        stack.push(Frame::Enter(a));
+                    }
+                    Exp::Var(s) => {
+                        if let Some(&w) = decl_widths.get(s) {
+                            results.push(Some(w));
+                        } else if let Some(&cached) = memo.get(s) {
+                            results.push(cached);
+                        } else if !visiting.insert(*s) {
+                            results.push(None);
+                        } else if let Some(def) = defs.get(s) {
+                            stack.push(Frame::LeaveSym(*s));
+                            stack.push(Frame::Enter(def));
+                        } else {
+                            visiting.remove(s);
+                            results.push(None);
+                        }
+                    }
+                    _ => results.push(None),
+                },
+                Frame::AddExt(ext) => {
+                    let w = results.pop().flatten().and_then(|v| v.checked_add(ext));
+                    results.push(w);
                 }
-                _ => None,
+                Frame::ConcatSecond(b) => {
+                    if results.last().copied().flatten().is_none() {
+                        // 首段未知则整体未知
+                    } else {
+                        stack.push(Frame::ConcatFinish);
+                        stack.push(Frame::Enter(b));
+                    }
+                }
+                Frame::ConcatFinish => {
+                    let wb = results.pop().flatten();
+                    let wa = results.pop().flatten();
+                    results.push(wa.and_then(|a| wb.and_then(|b| a.checked_add(b))));
+                }
+                Frame::FallbackSecond(b) => {
+                    if results.last().copied().flatten().is_none() {
+                        results.pop();
+                        stack.push(Frame::Enter(b));
+                    }
+                }
+                Frame::LeaveSym(s) => {
+                    visiting.remove(&s);
+                    let w = results.last().copied().flatten();
+                    memo.insert(s, w);
+                }
             }
         }
-        let mut visited = std::collections::HashSet::new();
-        exp_w(&Exp::Var(root), decl_widths, defs, &mut visited)
+        results.pop().flatten()
     }
 
     for dir in dirs {
@@ -2372,7 +2436,13 @@ pub fn with_offline_replay_cache<B: BV, R>(
                         if let Some(w) = infer_pc_sym_width(*sym, widths, defs) {
                             if w == 32 || w == 64 {
                                 record_pc_width(w)?;
+                            } else if dirs.len() > 1 {
+                                return Err(format!(
+                                    "多缓存 PC/XLEN 位宽非法：{dir_label} 含非 32/64 位符号 PC（{w} 位）"
+                                ));
                             }
+                        } else if dirs.len() > 1 {
+                            return Err(format!("多缓存 PC/XLEN 校验失败：{dir_label} 含无法静态确定位宽的符号 PC"));
                         }
                     }
                     _ => {}
