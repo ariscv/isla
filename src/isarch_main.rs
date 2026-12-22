@@ -847,6 +847,10 @@ fn isla_main() -> i32 {
     let assertion_mode = AssertionMode::Optimistic;
     let use_model_reg_init = !matches.opt_present("no-model-reg-init");
 
+    // 缓存校验保留配置文件中的 runner_config.entry_mode，命令行入口覆盖只用于回放。
+    let path_cache = matches!(subcommand, Subcommand::SolveState { .. } | Subcommand::Fuzz { .. })
+        .then(|| isarch::path_cache::Options::parse(&matches).with_merged_config(&merged_config));
+
     // RISC-V target 解释平台配置并准备具体默认值，CLI 不解释 PMA 字段。
     if let (Some(mode), Some(platform)) = (matches.opt_str("testcase-entry-mode"), merged_config.get_mut("platform")) {
         let runner = platform
@@ -1019,7 +1023,7 @@ fn isla_main() -> i32 {
                 } else {
                     isa_config.execution.execution_limits.filter_model_exceptions.clone()
                 },
-                path_cache: isarch::path_cache::Options::parse(&matches).with_merged_config(&merged_config),
+                path_cache: path_cache.expect("solve-state 和 fuzz 必须已解析缓存选项"),
                 fuzz: fuzz_options,
                 check: matches.opt_str("check-samples").map(std::path::PathBuf::from),
                 limit: match matches.opt_str("check-samples-limit").map(|text| text.parse::<usize>()) {
