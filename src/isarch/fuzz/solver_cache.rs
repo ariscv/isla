@@ -44,14 +44,18 @@ impl<T> SolverCache<T> {
             Entry { key: (key.0.to_owned(), key.1), restore_time, value }
         };
         let result = visit(&mut entry.value)?;
-        if !can_reuse(&result) {
-            return Ok(result);
+        if can_reuse(&result) {
+            self.insert(entry);
         }
+        Ok(result)
+    }
+
+    fn insert(&mut self, entry: Entry<T>) {
         if self.entries.len() == self.capacity {
             if self.scan {
                 let (index, shortest) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.restore_time).unwrap();
                 if entry.restore_time <= shortest.restore_time {
-                    return Ok(result);
+                    return;
                 }
                 self.entries.swap_remove(index);
             } else {
@@ -59,7 +63,6 @@ impl<T> SolverCache<T> {
             }
         }
         self.entries.push(entry);
-        Ok(result)
     }
 }
 
@@ -150,20 +153,33 @@ mod tests {
     }
 
     #[test]
-    fn 全池扫描保留恢复最慢的路径且异常展开后重建() {
+    fn 全池扫描保留恢复最慢的八条路径() {
         let mut cache = SolverCache::for_scan();
-        for i in 0..cache.capacity as u64 {
-            cache.with(("类", i), || Ok(i), |_| Ok(()), |_| true).unwrap();
+        assert_eq!(cache.capacity, 8);
+        let entry = |signature, cost| Entry {
+            key: ("类".into(), signature),
+            restore_time: Duration::from_millis(cost),
+            value: (),
+        };
+        let keys = |cache: &SolverCache<()>| {
+            let mut keys = cache.entries.iter().map(|e| e.key.1).collect::<Vec<_>>();
+            keys.sort_unstable();
+            keys
+        };
+        for (signature, cost) in [(1, 80), (2, 60), (3, 10), (4, 40), (5, 20), (6, 70), (7, 30), (8, 50)] {
+            cache.insert(entry(signature, cost));
         }
-        // 使用固定成本，避免依赖测试机器的计时精度。
-        for entry in &mut cache.entries {
-            entry.restore_time = Duration::MAX;
-        }
-        cache.with(("类", 100), || Ok(100), |_| Ok(()), |_| true).unwrap();
-        assert_eq!(cache.entries.len(), cache.capacity);
+        cache.insert(entry(9, 5));
+        assert_eq!(keys(&cache), [1, 2, 3, 4, 5, 6, 7, 8]);
+        cache.insert(entry(10, 15));
+        assert_eq!(keys(&cache), [1, 2, 4, 5, 6, 7, 8, 10]);
+    }
+
+    #[test]
+    fn 全池扫描异常展开后重建() {
+        let mut cache = SolverCache::for_scan();
         let key = ("类", 0);
-        let hit = cache.with(key, || panic!("慢路径不应被逐出"), |v| Ok(*v), |_| true).unwrap();
-        assert_eq!(hit, 0);
+        cache.with(key, || Ok(0), |_| Ok(()), |_| true).unwrap();
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _: Result<(), _> = cache.with(key, || unreachable!(), |_| panic!("中断查询"), |_| true);
         }));
