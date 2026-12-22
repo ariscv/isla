@@ -14,11 +14,113 @@ use isla_lib::executor::samples::Sample;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     fs::File,
     path::Path,
     time::Instant,
 };
+
+pub(super) const RETIRE_UNOBSERVED_WARN_THRESHOLD: usize = 16;
+
+#[derive(Default)]
+struct OutcomeExecutionBucket {
+    can_retire: bool,
+    generated: usize,
+    hardware_executed: usize,
+    unobserved: usize,
+    rejection_reasons: BTreeMap<String, usize>,
+}
+
+impl OutcomeExecutionBucket {
+    fn top_rejection(&self) -> Option<(&str, usize)> {
+        // BTreeMap 按原因升序遍历，min_by_key 在计数相同时保留首项。
+        self.rejection_reasons
+            .iter()
+            .min_by_key(|&(_, count)| Reverse(*count))
+            .map(|(reason, &count)| (reason.as_str(), count))
+    }
+
+    fn summary_json(&self) -> Value {
+        let (reason, count) = self.top_rejection().map_or((None, 0), |(reason, count)| (Some(reason), count));
+        json!({
+            "generated":self.generated,"hardware_executed":self.hardware_executed,"unobserved":self.unobserved,
+            "top_rejection_reason":reason,"top_rejection_count":count
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct OutcomeExecutionStats {
+    by_ctor: BTreeMap<String, OutcomeExecutionBucket>,
+    warned_retire_unobserved: bool,
+}
+
+impl OutcomeExecutionStats {
+    fn retire_totals(&self) -> OutcomeExecutionBucket {
+        let mut totals = OutcomeExecutionBucket::default();
+        for bucket in self.by_ctor.values().filter(|bucket| bucket.can_retire) {
+            totals.generated += bucket.generated;
+            totals.hardware_executed += bucket.hardware_executed;
+            totals.unobserved += bucket.unobserved;
+            for (reason, count) in &bucket.rejection_reasons {
+                *totals.rejection_reasons.entry(reason.clone()).or_default() += count;
+            }
+        }
+        totals
+    }
+
+    pub(super) fn record(&mut self, ctor: &str, can_retire: bool, status: &RunStatus) -> Option<String> {
+        let bucket = self.by_ctor.entry(ctor.to_owned()).or_default();
+        bucket.can_retire |= can_retire;
+        bucket.generated += 1;
+        match status {
+            RunStatus::Completed => bucket.hardware_executed += 1,
+            RunStatus::Unreplayable(reason) => {
+                bucket.unobserved += 1;
+                let reason = if reason.is_empty() { "<empty>" } else { reason.as_str() };
+                *bucket.rejection_reasons.entry(reason.to_owned()).or_default() += 1;
+            }
+            RunStatus::Cancelled | RunStatus::InfraError(_) => (),
+        }
+
+        // 一旦有可退休结果完成执行，后续只需在停机时合并拦截原因。
+        if self.warned_retire_unobserved
+            || !bucket.can_retire
+            || self.by_ctor.values().any(|bucket| bucket.can_retire && bucket.hardware_executed > 0)
+        {
+            return None;
+        }
+        let retire = self.retire_totals();
+        if retire.generated < RETIRE_UNOBSERVED_WARN_THRESHOLD || retire.unobserved == 0 {
+            return None;
+        }
+        self.warned_retire_unobserved = true;
+        let ctors = self
+            .by_ctor
+            .iter()
+            .filter(|(_, bucket)| bucket.can_retire && bucket.generated > 0)
+            .map(|(ctor, _)| ctor.as_str())
+            .collect::<Vec<_>>()
+            .join("、");
+        let (top_reason, top_count) = retire.top_rejection().expect("未观测样本缺少拦截原因");
+        Some(format!(
+            "[FUZZ_WARNING] 警告：已生成 {} 条可退休结果样本（{ctors}），但实际进入硬件执行为 0 条（{} 条 unobserved/unreplayable）；\
+             Top 1 拦截原因：{top_reason}（{top_count} 条）。fuzz 可能未按预期在硬件上执行目标指令。",
+            retire.generated, retire.unobserved
+        ))
+    }
+
+    pub(super) fn summary_json(&self) -> Value {
+        let mut by_ctor = serde_json::Map::new();
+        for (ctor, bucket) in &self.by_ctor {
+            let mut summary = bucket.summary_json();
+            summary["can_retire"] = json!(bucket.can_retire);
+            by_ctor.insert(ctor.clone(), summary);
+        }
+        json!({"by_ctor":by_ctor,"retire":self.retire_totals().summary_json()})
+    }
+}
 
 #[derive(Default)]
 pub(super) struct DifftestResults {
@@ -221,6 +323,7 @@ pub(super) struct CampaignOutput<'a> {
     report: ReportWriter<'a>,
     journal: Journal,
     hardware: DifftestResults,
+    outcome_execution: OutcomeExecutionStats,
     pub(super) stages: super::timing::Stages,
     pub(super) campaign_started: Instant,
     pub(super) attempts: usize,
@@ -397,6 +500,7 @@ impl<'a> CampaignOutput<'a> {
                     .collect(),
                 ..DifftestResults::default()
             },
+            outcome_execution: Default::default(),
             stages: Default::default(),
             campaign_started,
             attempts: 0,
@@ -1025,6 +1129,18 @@ impl<'a> CampaignOutput<'a> {
         let Some(mut result) = result else {
             return PreparedFields { model: input.feature.clone(), ..PreparedFields::default() };
         };
+        if let Some(isa) = self.replay_isa {
+            let ctor = input
+                .judged
+                .as_ref()
+                .and_then(|judged| judged["sample"]["result"]["ctor"].as_str())
+                .or_else(|| input.sample.result.get("ctor").and_then(Value::as_str))
+                .unwrap_or("unknown");
+            let can_retire = isa.outcome_ctor_can_retire(ctor);
+            if let Some(warning) = self.outcome_execution.record(ctor, can_retire, &result.observation.status) {
+                eprintln!("{warning}");
+            }
+        }
         let points = result.read_coverage();
         let cancelled = result.observation.status == RunStatus::Cancelled;
         let completed = result.observation.status == RunStatus::Completed;
@@ -1048,6 +1164,10 @@ impl<'a> CampaignOutput<'a> {
             dut_cpu_secs,
             dut_cpu_percent,
         }
+    }
+
+    pub(super) fn outcome_execution_summary(&self) -> Value {
+        self.outcome_execution.summary_json()
     }
 
     pub(super) fn finish(
