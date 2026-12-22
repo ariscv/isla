@@ -812,15 +812,17 @@ mod tests {
             let args = [arch_key.into(), arch.display().to_string(), config_key.into(), path.display().to_string()];
             Value::Object(dag_inputs(&args, &contents.parse().unwrap()))
         };
-        let source: SourceRecord = serde_json::from_value(json!({
-            "command":[], "binary":{"path":"test","sha256":"binary"},
-            "inputs":inputs("original.toml", config, "-A", "-C")
-        }))
-        .unwrap();
-        let mut legacy = source.clone();
-        legacy.inputs.get_mut("-C").unwrap().dag_sha256 = None;
+        let original = inputs("original.toml", config, "-A", "-C");
+        let mut manifest_source = json!({"command":[], "binary":{"path":"test","sha256":"binary"}, "inputs":original});
+        let source: SourceRecord = serde_json::from_value(manifest_source.clone()).unwrap();
+        manifest_source["inputs"]["-C"].as_object_mut().unwrap().remove("dag_sha256").unwrap();
+        let legacy: SourceRecord = serde_json::from_value(manifest_source).unwrap();
+        assert!(source_matches(&legacy, &original), "旧缓存必须匹配原配置");
+        let mask_only =
+            inputs("nompv.toml", &config.replace("0x0000040001000000", "0x000004c001000000"), "--arch", "--config");
+        assert!(source_matches(&legacy, &mask_only), "旧缓存必须匹配仅改回放掩码的配置");
+        assert!(source_matches(&source, &mask_only));
         for (before, after, expected) in [
-            ("0x0000040001000000", "0x000004c001000000", true),
             ("25000", "50000", true),
             ("300", "600", true),
             ("mret", "s", true),
