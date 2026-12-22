@@ -2387,6 +2387,52 @@ pub fn with_offline_replay_cache<B: BV, R>(
                 manifest_pc_vals.push(val.clone().into());
             }
         }
+        fn collect_pc_val_widths<B: BV>(
+            root_val: &isla_lib::ir::Val<B>,
+            decl_widths: &std::collections::HashMap<isla_lib::smt::Sym, u32>,
+            defs: &std::collections::HashMap<isla_lib::smt::Sym, isla_lib::smt::smtlib::Exp<isla_lib::smt::Sym>>,
+        ) -> Result<Vec<u32>, ()> {
+            let mut out = Vec::new();
+            let mut stack = vec![root_val];
+            while let Some(v) = stack.pop() {
+                match v {
+                    isla_lib::ir::Val::Poison => {}
+                    isla_lib::ir::Val::Struct(fields) if fields.len() == 1 => {
+                        if let Some(inner) = fields.values().next() {
+                            stack.push(inner);
+                        }
+                    }
+                    isla_lib::ir::Val::Bits(bv) => out.push(bv.len()),
+                    isla_lib::ir::Val::Symbolic(sym) => match infer_pc_sym_width(*sym, decl_widths, defs) {
+                        Some(w) => out.push(w),
+                        None => return Err(()),
+                    },
+                    isla_lib::ir::Val::MixedBits(segments) => {
+                        let mut total = 0u32;
+                        for seg in segments {
+                            let seg_w = match seg {
+                                isla_lib::ir::BitsSegment::Concrete(bv) => bv.len(),
+                                isla_lib::ir::BitsSegment::Symbolic(sym) => {
+                                    infer_pc_sym_width(*sym, decl_widths, defs).ok_or(())?
+                                }
+                            };
+                            total = total.checked_add(seg_w).ok_or(())?;
+                        }
+                        if total == 0 {
+                            return Err(());
+                        }
+                        out.push(total);
+                    }
+                    isla_lib::ir::Val::Guarded(_, branches) => {
+                        stack.push(&branches.0);
+                        stack.push(&branches.1);
+                    }
+                    _ => return Err(()),
+                }
+            }
+            Ok(out)
+        }
+
         for p in &loaded.paths {
             let mut record_pc_width = |w: u32| -> Result<(), String> {
                 if let Some((prev_w, prev_src)) = &detected_xlen {
@@ -2405,47 +2451,43 @@ pub fn with_offline_replay_cache<B: BV, R>(
                 std::collections::HashMap<isla_lib::smt::Sym, isla_lib::smt::smtlib::Exp<isla_lib::smt::Sym>>,
             )> = None;
             for val in ["PC", "pc"].into_iter().filter_map(|k| p.path.pre.get(k)).chain(manifest_pc_vals.iter()) {
-                match val {
-                    isla_lib::ir::Val::Bits(bv) if bv.len() == 32 || bv.len() == 64 => {
-                        record_pc_width(bv.len())?;
-                    }
-                    isla_lib::ir::Val::Symbolic(sym) => {
-                        let (widths, defs) = sym_env.get_or_insert_with(|| {
-                            let mut widths = std::collections::HashMap::new();
-                            let mut defs = std::collections::HashMap::new();
-                            if let Some(trace) = p.checkpoint.trace() {
-                                for event in trace.to_vec().into_iter().rev() {
-                                    if let isla_lib::smt::Event::Smt(def, ..) = event {
-                                        match def {
-                                            isla_lib::smt::smtlib::Def::DeclareConst(
-                                                s,
-                                                isla_lib::smt::smtlib::Ty::BitVec(w),
-                                            ) => {
-                                                widths.insert(*s, *w);
-                                            }
-                                            isla_lib::smt::smtlib::Def::DefineConst(s, exp) => {
-                                                defs.insert(*s, exp.clone());
-                                            }
-                                            _ => {}
-                                        }
+                let (widths, defs) = sym_env.get_or_insert_with(|| {
+                    let mut widths = std::collections::HashMap::new();
+                    let mut defs = std::collections::HashMap::new();
+                    if let Some(trace) = p.checkpoint.trace() {
+                        for event in trace.to_vec().into_iter().rev() {
+                            if let isla_lib::smt::Event::Smt(def, ..) = event {
+                                match def {
+                                    isla_lib::smt::smtlib::Def::DeclareConst(
+                                        s,
+                                        isla_lib::smt::smtlib::Ty::BitVec(w),
+                                    ) => {
+                                        widths.insert(*s, *w);
                                     }
+                                    isla_lib::smt::smtlib::Def::DefineConst(s, exp) => {
+                                        defs.insert(*s, exp.clone());
+                                    }
+                                    _ => {}
                                 }
                             }
-                            (widths, defs)
-                        });
-                        if let Some(w) = infer_pc_sym_width(*sym, widths, defs) {
+                        }
+                    }
+                    (widths, defs)
+                });
+                match collect_pc_val_widths(val, widths, defs) {
+                    Ok(ws) => {
+                        for w in ws {
                             if w == 32 || w == 64 {
                                 record_pc_width(w)?;
                             } else if dirs.len() > 1 {
-                                return Err(format!(
-                                    "多缓存 PC/XLEN 位宽非法：{dir_label} 含非 32/64 位符号 PC（{w} 位）"
-                                ));
+                                return Err(format!("多缓存 PC/XLEN 位宽非法：{dir_label} 含非 32/64 位 PC（{w} 位）"));
                             }
-                        } else if dirs.len() > 1 {
-                            return Err(format!("多缓存 PC/XLEN 校验失败：{dir_label} 含无法静态确定位宽的符号 PC"));
                         }
                     }
-                    _ => {}
+                    Err(()) if dirs.len() > 1 => {
+                        return Err(format!("多缓存 PC/XLEN 校验失败：{dir_label} 含无法静态确定位宽的 PC 前态"));
+                    }
+                    Err(()) => {}
                 }
             }
         }
