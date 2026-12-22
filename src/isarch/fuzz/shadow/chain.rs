@@ -702,7 +702,7 @@ fn solve_next_step<B: BV>(
     path_index: usize,
     sig: &ClauseIoSignature,
     profiles: &[ChainStepProfile],
-    csrs: &[isla_lib::config::SymbolicRegisterConfig],
+    target: &dyn Target<B>,
     state: &ChainState,
     base_sample: &Sample,
     pc_name: &str,
@@ -817,6 +817,18 @@ fn solve_next_step<B: BV>(
                 }
             }
 
+            let mut prefix = state.clone().finalize(base_sample, pc_name, next_name);
+            prefix.shadow = Some(ShadowSpec { chained_suffix: state.suffix.clone(), ..Default::default() });
+            let replay = match target.bind_replay(
+                &[&resident.path],
+                crate::isarch::samples::ReplayContext { prefix: Some(&prefix), suffix: None },
+                shared,
+                solver,
+            ) {
+                Ok(plan) => plan,
+                Err(ExecError::ProgramStopped) => return StepSolveOutcome::Cancelled,
+                Err(e) => return StepSolveOutcome::SolverError(e.to_string()),
+            };
             // 5. 软冒险引导：在子事务内尝试 RAW 寄存器绑定与访存前递/合并地址约束，UNSAT 即回滚。
             let mut try_solve_with_hints = |extra: &[Exp<Sym>]| -> Result<Option<Sample>, StepSolveOutcome> {
                 let remaining = chain_deadline.saturating_duration_since(Instant::now()).min(step_timeout);
@@ -828,24 +840,31 @@ fn solve_next_step<B: BV>(
                     solver.assert(e.clone());
                 }
                 let query = isla_lib::smt::with_interruptible_query(remaining, || {
-                    let idle = crate::isarch::target::idle_register_preference(csrs, &shared.symtab, solver, |name| {
-                        resident.path.pre.get(name)
-                    });
+                    let idle = crate::isarch::target::idle_register_preference(
+                        target.symbolic_csrs(),
+                        &shared.symtab,
+                        solver,
+                        |name| resident.path.pre.get(name),
+                    );
                     if !solver.check_sat_for_witness(idle)? {
                         return Ok(Some(Err(())));
                     }
                     let mode = if resident.records.is_empty() { "fork" } else { "merge" };
                     let mut model = Model::new(solver);
-                    resident
-                        .path
-                        .materialize(&mut model, shared, mode, resident.signature, None)
-                        .map(|sample| Some(Ok(sample)))
+                    let mut sample = resident.path.materialize(&mut model, shared, mode, resident.signature, None)?;
+                    replay.concretize(&mut sample, &mut model)?;
+                    Ok(Some(Ok(sample)))
                 });
                 solver.rollback_transaction(sub);
                 match query {
                     Ok(Some(Ok(sample))) => Ok(Some(sample)),
                     Ok(Some(Err(()))) => Ok(None),
-                    Ok(None) => Err(StepSolveOutcome::Timeout),
+                    // 单步资源耗尽同样没有可用见证，终止当前候选的所有软引导尝试。
+                    Ok(None)
+                    | Err(
+                        ExecError::Smt(SmtError::Z3ResourceExhausted(_))
+                        | ExecError::Unproven(SmtError::Z3ResourceExhausted(_)),
+                    ) => Err(StepSolveOutcome::Timeout),
                     Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
                         Err(StepSolveOutcome::Cancelled)
                     }
@@ -1205,7 +1224,7 @@ impl<B: BV> ShadowCatalog<B> {
         parent: &Sample,
         credit: usize,
         config: ShadowGrowthConfig,
-        csrs: &[isla_lib::config::SymbolicRegisterConfig],
+        target: &dyn Target<B>,
         shared: &SharedState<B>,
         isa: &dyn Isa,
         rng: &mut (impl RngCore + ?Sized),
@@ -1332,7 +1351,7 @@ impl<B: BV> ShadowCatalog<B> {
                     sig.path_index,
                     sig,
                     &self.chain_profiles,
-                    csrs,
+                    target,
                     &state,
                     parent,
                     pc_name,

@@ -152,6 +152,9 @@ pub trait Installation {
 /// 供通用 fuzz 引擎（Shadow / Prelude / 外部基线策略）按能力接口查询的 ISA 语义。
 /// 通用层禁止直接假设具体架构寄存器名、指令格式或编码位布局。
 pub trait FuzzIsa {
+    /// 独立认证只物化路径访问。保留已由输入明确给出的测试桩依赖，不能覆盖路径后态。
+    fn restore_replay_inputs(&self, _: &Sample, _: &mut Sample) {}
+
     fn installation(&self) -> Option<&dyn Installation> {
         None
     }

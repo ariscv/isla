@@ -183,6 +183,7 @@ pub struct SolverMutator<'a, 'ctx, 'ir, B: BV> {
     target: &'a dyn Target<B>,
     solver: RefCell<Solver<'ctx, B>>,
     mutator: RefCell<PathMutator<B>>,
+    replay: Result<crate::isarch::samples::ReplayPlan, ExecError>,
     pub changes: RefCell<Vec<Value>>,
 }
 impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
@@ -197,6 +198,7 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
     ) -> Self {
         let mut solver = Solver::from_checkpoint(context, path.checkpoint.clone());
         crate::isarch::samples::bind_payload(&path.path, target, &mut solver);
+        let replay = target.bind_replay(&[&path.path], Default::default(), shared, &mut solver);
         let schema = schema_slot.get_or_init(|| Arc::new(PathMutationSchema::new(&path.path, &solver, &path.records)));
         let mut mutator = PathMutator::from_schema(Arc::clone(schema), &solver, history);
         mutator.witness_preference = crate::isarch::samples::idle_preference(&path.path, target, shared, &solver);
@@ -208,6 +210,7 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
             target,
             solver: RefCell::new(solver),
             mutator: RefCell::new(mutator),
+            replay,
             changes: RefCell::new(Vec::new()),
         }
     }
@@ -218,6 +221,7 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
     }
 
     fn finish_sample(&self, sample: &mut Sample, model: &mut Model<B>) -> Result<(), ExecError> {
+        self.replay.as_ref().map_err(Clone::clone)?.concretize(sample, model)?;
         sample.clause_id.clone_from(&self.path.clause_id);
         sample.path_signature = self.path.signature;
         sample.mode = if self.path.records.is_empty() { "fork" } else { "merge" }.into();
@@ -255,6 +259,9 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
             consume,
         ) {
             Ok(CertifyOutcome::Accepted(mut row)) => {
+                if let Some(isa) = self.isa {
+                    isa.restore_replay_inputs(&sample, &mut row.sample);
+                }
                 row.sample.pre_memory = sample.pre_memory;
                 Ok(Ok(row))
             }
@@ -289,6 +296,7 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         assert_eq!(parent.clause_id, identity.clause_id);
         let mut solver = self.solver.borrow_mut();
         let mut mutator = self.mutator.borrow_mut();
+        self.replay.as_ref().map_err(Clone::clone)?;
         let outcome = mutator.generate_with_model(
             &self.path.path,
             &mut solver,
@@ -326,6 +334,7 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         let mut solver = self.solver.borrow_mut();
         let mut mutator = self.mutator.borrow_mut();
         solve_mutation(smt_timeout, || {
+            self.replay.as_ref().map_err(Clone::clone)?;
             let changed = mutator.generate_cross_path_with_model(
                 &self.path.path,
                 &mut solver,

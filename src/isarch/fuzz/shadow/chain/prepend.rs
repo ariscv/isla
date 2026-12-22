@@ -8,58 +8,7 @@ use crate::isarch::{
 };
 use isla_lib::executor::program_control;
 
-fn retirement<B: BV>(
-    result: &Val<B>,
-    shared: &SharedState<B>,
-    isa: &dyn Isa,
-    solver: &mut Solver<B>,
-) -> Result<Exp<Sym>, ExecError> {
-    let accepts = |name| isa.outcome_ctor_can_retire(&zencode::decode(shared.symtab.to_str(name)));
-    let mut pending = vec![(result, false)];
-    let mut values = Vec::new();
-    while let Some((value, finish)) = pending.pop() {
-        if program_control::stopping() {
-            return Err(ExecError::ProgramStopped);
-        }
-        let condition = match value {
-            Val::Unit => Exp::Bool(true),
-            Val::Bool(b) => Exp::Bool(*b),
-            Val::Symbolic(s) if solver.is_bool(*s) => Exp::Var(*s),
-            Val::Ctor(name, _) => Exp::Bool(accepts(*name)),
-            Val::Guarded(_, arms) if !finish => {
-                pending.extend([(value, true), (&arms.1, false), (&arms.0, false)]);
-                continue;
-            }
-            Val::Guarded(g, _) => {
-                let no = values.pop().unwrap();
-                let yes = values.pop().unwrap();
-                let condition = Exp::Ite(Box::new(Exp::Var(*g)), Box::new(yes), Box::new(no)).eval();
-                match condition {
-                    Exp::Bool(_) | Exp::Var(_) => condition,
-                    _ => Exp::Var(solver.define_const(condition, SourceLoc::unknown())),
-                }
-            }
-            Val::SymbolicCtor(tag, choices) => {
-                let mut any = Exp::Bool(false);
-                for name in choices.keys() {
-                    if program_control::stopping() {
-                        return Err(ExecError::ProgramStopped);
-                    }
-                    if accepts(*name) {
-                        any = Exp::Or(
-                            Box::new(any),
-                            Box::new(Exp::Eq(Box::new(Exp::Var(*tag)), Box::new(name.to_smt()))),
-                        );
-                    }
-                }
-                any.eval()
-            }
-            _ => Exp::Bool(false),
-        };
-        values.push(condition);
-    }
-    Ok(values.pop().unwrap())
-}
+use crate::isarch::samples::retirement;
 
 /// 入口按指令长度绑定。非末步还必须退休并将有效下一地址推进至后继槽位。
 fn bind_position<B: BV>(
@@ -139,12 +88,19 @@ fn concrete<B: BV>(
         solver.assert(condition);
     }
     p.bind_step_memory(solver, &BTreeMap::new(), &BTreeMap::new(), Some(anchor))?;
+    let replay = target.bind_replay(
+        &[p],
+        crate::isarch::samples::ReplayContext { prefix: None, suffix: Some(anchor) },
+        shared,
+        solver,
+    )?;
     let idle = crate::isarch::samples::idle_preference(p, target, shared, solver);
     if !solver.check_sat_for_witness(idle)? {
         return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch));
     }
     let mode = if path.records.is_empty() { "fork" } else { "merge" };
-    let mut sample = p.materialize(&mut Model::new(solver), shared, mode, path.signature, None)?;
+    let mut model = Model::new(solver);
+    let mut sample = p.materialize(&mut model, shared, mode, path.signature, None)?;
     sample.sample_id = anchor.sample_id;
     sample.clause_id = path.clause_id.clone();
     // 前导未定义的后继输入来自整链初态。写后读不反向约束原值。
@@ -184,6 +140,7 @@ fn concrete<B: BV>(
         post.insert(cell.address, cell.clone());
     }
     sample.post_memory = post.into_values().collect();
+    replay.concretize(&mut sample, &mut model)?;
     sample.shadow =
         Some(ShadowSpec { topology: "chained_sequence".into(), chained_suffix: suffix.to_vec(), ..Default::default() });
     Ok(CertifyOutcome::Accepted(Witness { input: sample, classes: None }))

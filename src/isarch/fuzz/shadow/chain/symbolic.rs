@@ -127,6 +127,7 @@ pub(super) fn generate<B: BV>(
         slot = end;
     }
     SamplePath::bind_chain_memory(&paths, solver, &BTreeMap::new(), &BTreeMap::new(), None)?;
+    let replay = target.bind_replay(&paths, Default::default(), shared, solver)?;
     let idle = crate::isarch::samples::idle_preference(paths[0], target, shared, solver);
     if !solver.check_sat_for_witness(idle)? {
         return Ok(Rejected(JudgeReject::NoMatch));
@@ -160,6 +161,7 @@ pub(super) fn generate<B: BV>(
         state.current_pc += bytes.len() as u64;
     }
     let mut candidate = state.finalize(base, pc_name, next_name);
+    replay.concretize(&mut candidate, &mut model)?;
     candidate.shadow =
         Some(ShadowSpec { topology: "chained_sequence".into(), chained_suffix: suffix.to_vec(), ..Default::default() });
     Ok(Accepted(Witness { input: candidate, classes: Some(classes) }))

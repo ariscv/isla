@@ -1047,7 +1047,7 @@ fn 前向链式非零寄存器_raw_推进与增量生长及重认证() {
         &parent,
         0,
         cfg,
-        &[],
+        &target,
         &shared,
         &isa,
         &mut rng,
@@ -1099,7 +1099,7 @@ fn 前向链式非零寄存器_raw_推进与增量生长及重认证() {
             &child,
             0,
             cfg,
-            &[],
+            &target,
             &shared,
             &isa,
             &mut rng,
@@ -1115,7 +1115,7 @@ fn 前向链式非零寄存器_raw_推进与增量生长及重认证() {
             &child,
             1,
             cfg.frozen_initial(),
-            &[],
+            &target,
             &shared,
             &isa,
             &mut rng,
@@ -1130,7 +1130,7 @@ fn 前向链式非零寄存器_raw_推进与增量生长及重认证() {
         &child,
         1,
         cfg,
-        &[],
+        &target,
         &shared,
         &isa,
         &mut rng,
@@ -1332,7 +1332,7 @@ fn 前向链式_store_to_load_真实内存前递与认证() {
         &parent,
         0,
         cfg,
-        &[],
+        &target,
         &shared,
         &isa,
         &mut rng,
@@ -1507,7 +1507,7 @@ fn 前向链式中途触发_trap_自然收口() {
         &parent,
         0,
         cfg,
-        &[],
+        &target,
         &shared,
         &isa,
         &mut rng,
@@ -1894,7 +1894,7 @@ fn 链式序列拦截跨步读取非确定寄存器并校验确定性覆写与�
             &parent,
             0,
             cfg,
-            &[],
+            &target,
             &shared,
             &isa,
             &mut rng,
@@ -1922,7 +1922,7 @@ fn 链式序列拦截跨步读取非确定寄存器并校验确定性覆写与�
         &parent,
         0,
         cfg,
-        &[],
+        &target,
         &shared,
         &isa,
         &mut rng,
@@ -1950,7 +1950,7 @@ fn 链式序列拦截跨步读取非确定寄存器并校验确定性覆写与�
         &parent,
         0,
         cfg,
-        &[],
+        &target,
         &shared,
         &isa,
         &mut rng,
@@ -2053,7 +2053,7 @@ fn 在线合成仅生成见证并由整链认证拒绝同编码多路径接纳()
         &parent,
         0,
         cfg,
-        &[],
+        &target,
         &shared,
         &isa,
         &mut rng,
@@ -2224,6 +2224,7 @@ fn rematerialized_early_trap_certifies_in_place_without_full_scan() {
 
 #[test]
 fn chained_sequence_timeout_and_ineligible_parent_record_exact_metrics() {
+    let target = crate::isarch::target::riscv::RV64::<B64>::default();
     let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
     let (shared, paths) = build_chain_raw_paths();
     let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
@@ -2280,7 +2281,7 @@ fn chained_sequence_timeout_and_ineligible_parent_record_exact_metrics() {
         &parent,
         0,
         cfg,
-        &[],
+        &target,
         &shared,
         &isa,
         &mut rng,
@@ -2306,7 +2307,7 @@ fn chained_sequence_timeout_and_ineligible_parent_record_exact_metrics() {
         &parent,
         0,
         cfg,
-        &[],
+        &target,
         &shared,
         &isa,
         &mut rng,
@@ -2315,6 +2316,9 @@ fn chained_sequence_timeout_and_ineligible_parent_record_exact_metrics() {
         &mut rlimit_metrics,
         Duration::from_secs(5),
     );
+    if let ShadowSynthesizeOutcome::SolverError(err) = &rlimit_out {
+        panic!("资源限额被当作内部错误：{err}");
+    }
     assert!(matches!(rlimit_out, ShadowSynthesizeOutcome::Unknown));
     assert_eq!(rlimit_metrics.attempts, 1);
     assert_eq!(rlimit_metrics.synthesized, 0);
@@ -2336,7 +2340,7 @@ fn chained_sequence_timeout_and_ineligible_parent_record_exact_metrics() {
         &parent,
         0,
         cfg,
-        &[],
+        &target,
         &shared,
         &isa,
         &mut rng,
@@ -2360,7 +2364,7 @@ fn chained_sequence_timeout_and_ineligible_parent_record_exact_metrics() {
         &parent,
         0,
         cfg,
-        &[],
+        &target,
         &shared,
         &isa,
         &mut rng,
@@ -2381,7 +2385,7 @@ fn chained_sequence_timeout_and_ineligible_parent_record_exact_metrics() {
         &parent,
         0,
         cfg,
-        &[],
+        &target,
         &shared,
         &isa,
         &mut rng,

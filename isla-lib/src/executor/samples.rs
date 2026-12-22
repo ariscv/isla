@@ -392,7 +392,7 @@ pub fn equal<B: BV>(
     smt_value(&eq_anything(left.clone(), right, solver, SourceLoc::unknown())?, SourceLoc::unknown())
 }
 
-type MemoryAccess = (Exp<Sym>, Exp<Sym>, Exp<Sym>, bool);
+pub type MemoryAccess = (Exp<Sym>, Exp<Sym>, Exp<Sym>, bool);
 fn bytes<B: BV>(event: &Event<B>) -> Result<Vec<MemoryAccess>, ExecError> {
     let info = SourceLoc::unknown();
     let (address, value, count, commit, read) = match event {
@@ -568,7 +568,8 @@ impl<B: BV> SamplePath<B> {
         out
     }
 
-    fn accesses(&self) -> Result<Vec<MemoryAccess>, ExecError> {
+    /// 按执行顺序返回字节地址、值、提交守卫和读标记，供联合求解共享。
+    pub fn accesses(&self) -> Result<Vec<MemoryAccess>, ExecError> {
         for index in self.memory_guards.keys() {
             assert!(self.memory.get(*index).expect("访存条件的序号必须存在").is_memory_read_or_write());
         }
@@ -1141,7 +1142,7 @@ impl<B: BV> SamplePath<B> {
             drop(timing);
             self.bind_incremental(solver, shared, input, &judged.sample)?;
             let mut nondeterministic = BTreeSet::new();
-            if !self.check_post_bound(solver, shared, &judged.sample, &mut nondeterministic)? {
+            if !self.check_post_bound(solver, shared, &judged.sample, &mut nondeterministic, &BTreeMap::new())? {
                 return Ok(CertifyOutcome::Rejected(JudgeReject::NonUniquePostState));
             }
             judged.sample.checks.nondeterministic_registers = nondeterministic;
@@ -1163,8 +1164,18 @@ impl<B: BV> SamplePath<B> {
         shared: &SharedState<B>,
         sample: &Sample,
     ) -> Result<Option<bool>, ExecError> {
+        self.check_with_installation(solver, shared, sample, &BTreeMap::new())
+    }
+
+    fn check_with_installation(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        sample: &Sample,
+        installed: &BTreeMap<u64, u8>,
+    ) -> Result<Option<bool>, ExecError> {
         let mut nondeterministic = BTreeSet::new();
-        let checked = self.check_post(solver, shared, sample, &mut nondeterministic)?;
+        let checked = self.check_post(solver, shared, sample, &mut nondeterministic, installed)?;
         if checked != Some(true) {
             return Ok(checked);
         }
@@ -1222,6 +1233,7 @@ impl<B: BV> SamplePath<B> {
         shared: &SharedState<B>,
         sample: &Sample,
         nondeterministic: &mut BTreeSet<String>,
+        installed: &BTreeMap<u64, u8>,
     ) -> Result<Option<bool>, ExecError> {
         assert_eq!(solver.transaction_depth(), 0, "成员检查必须在路径结束后运行");
         let timing = profile::Span::new("savepoint");
@@ -1234,7 +1246,7 @@ impl<B: BV> SamplePath<B> {
             if !accepted {
                 return Ok(None);
             }
-            self.check_post_bound(solver, shared, sample, nondeterministic).map(Some)
+            self.check_post_bound(solver, shared, sample, nondeterministic, installed).map(Some)
         })();
         let timing = profile::Span::new("rollback");
         solver.rollback_transaction(tx);
@@ -1248,6 +1260,7 @@ impl<B: BV> SamplePath<B> {
         shared: &SharedState<B>,
         sample: &Sample,
         nondeterministic: &mut BTreeSet<String>,
+        installed: &BTreeMap<u64, u8>,
     ) -> Result<bool, ExecError> {
         let timing = profile::Span::new("post_prepare");
         let accesses = self.accesses()?;
@@ -1287,8 +1300,11 @@ impl<B: BV> SamplePath<B> {
         for cell in &sample.post_memory {
             let byte = cell.value.expect("后置内存必须具体");
             let mut written = Exp::Bool(false);
-            let mut seen = Exp::Bool(false);
-            let mut final_value = Exp::Bits64(B64::new(0, 8));
+            // 目标已核对的辅助安装字节可保持原值。实际访问和提交写仍逐项验证。
+            let (mut seen, mut final_value) = match installed.get(&cell.address) {
+                Some(value) => (Exp::Bool(true), Exp::Bits64(B64::new(u64::from(*value), 8))),
+                None => (Exp::Bool(false), Exp::Bits64(B64::new(0, 8))),
+            };
             for (index, (address, value, commit, read)) in accesses.iter().enumerate() {
                 if index % 32 == 0 && super::program_control::stopping() {
                     return Err(ExecError::ProgramStopped);
@@ -1753,16 +1769,39 @@ impl SampleChecker {
         shared: &SharedState<B>,
         signature: u64,
         records: &[super::RegionMergeRecord<B>],
+        consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+    ) -> Result<(), ExecError> {
+        self.check_path_with_installation(path, solver, shared, signature, records, consume, |_, _| {})
+    }
+
+    pub fn check_path_with_installation<B: BV>(
+        &self,
+        path: &SamplePath<B>,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        signature: u64,
+        records: &[super::RegionMergeRecord<B>],
         mut consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+        restore: impl Fn(&Sample, &mut Sample),
     ) -> Result<(), ExecError> {
         for (index, sample) in self.samples.iter().enumerate() {
-            if let Some(consistent) =
-                self.record_execution_error(index, signature, path.check(solver, shared, sample))?
-            {
+            let mut installed = BTreeMap::new();
+            if !sample.pre_memory.is_empty() {
+                let mut extra = sample.clone();
+                extra.pre_memory.clear();
+                restore(sample, &mut extra);
+                installed.extend(extra.pre_memory.iter().filter_map(|c| c.value.map(|b| (c.address, b))));
+            }
+            if let Some(consistent) = self.record_execution_error(
+                index,
+                signature,
+                path.check_with_installation(solver, shared, sample, &installed),
+            )? {
                 if let Some(output) = &self.judge_output {
-                    let judged = path
+                    let mut judged = path
                         .judge(solver, shared, sample, records, signature, &mut consume)?
                         .expect("J1 接纳的输入必须可被 judge 接纳");
+                    restore(sample, &mut judged.sample);
                     let mut output = output.lock().unwrap();
                     serde_json::to_writer(&mut *output, &judged).expect("judge 输出序列化失败");
                     output.write_all(b"\n").expect("写入 judge 输出失败");
