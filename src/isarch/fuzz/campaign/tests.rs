@@ -786,6 +786,51 @@ fn campaign_mutators_and_classifiers_keep_three_clauses_with_one_signature() {
 }
 
 #[test]
+fn 竞争认证局部软超时不打开求解器且不签发证书() {
+    use super::super::classifier::{live_clauses, ResidentView, TEST_SCAN};
+    let (paths, facts) = super::super::tests::two_bit_input_path();
+    let shared = SharedState::empty(Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let ctx = Context::new(Config::for_model());
+    let clauses = live_clauses(&paths, &shared, &target);
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let mut cache = SolverCache::for_scan();
+    let mut sample = super::super::tests::example_sample();
+    sample.pre_memory.clear();
+    sample.pre_registers.insert("x".into(), json!({"bits":"01"}));
+    let mut record = json!({"actual_certified":true});
+    TEST_SCAN.set((0, 0, 0));
+    let mut run = |limit| {
+        let outcome = certify_candidate(
+            &sample,
+            &mut record,
+            view,
+            Solvers::Cached(&ctx, &mut cache),
+            &shared,
+            &target,
+            None,
+            limit,
+        )
+        .unwrap();
+        (outcome, record["actual_certified"].clone())
+    };
+    let (expired, certified) = run(Duration::ZERO);
+    assert!(matches!(expired, CertifyOutcome::Unknown(UnknownReason::SoftTimeout)));
+    assert_eq!(certified, false);
+    assert_eq!(TEST_SCAN.get(), (0, 0, 0));
+    isla_lib::smt::check_interruptible_query().unwrap();
+    let (accepted, certified) = run(Duration::from_secs(3));
+    assert!(matches!(accepted, CertifyOutcome::Accepted(_)));
+    assert_eq!(certified, true);
+    assert_eq!(TEST_SCAN.get(), (1, 1, 1));
+    let (expired, certified) =
+        isla_lib::smt::with_interruptible_timeout(Duration::ZERO, || run(Duration::from_secs(3)));
+    assert!(matches!(expired, CertifyOutcome::Unknown(UnknownReason::SoftTimeout)));
+    assert_eq!(certified, false);
+    assert_eq!(TEST_SCAN.get(), (1, 1, 1));
+}
+
+#[test]
 fn 默认调度拒绝懒生成和原地变异的双路径见证() {
     use isla_lib::{bitvector::BV, executor::samples::CertifyOutcome, smt::Model};
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
@@ -864,6 +909,7 @@ fn 默认调度拒绝懒生成和原地变异的双路径见证() {
                 &shared,
                 &target,
                 None,
+                Duration::from_secs(3),
             )
             .unwrap();
             if filtered {
@@ -876,9 +922,17 @@ fn 默认调度拒绝懒生成和原地变异的双路径见证() {
             }
             assert_eq!(record["actual_certified"], !filtered);
         }
-        let certified =
-            certify_candidate(&sample, &mut record, view, Solvers::Cached(&ctx, &mut cache), &shared, &target, None)
-                .unwrap();
+        let certified = certify_candidate(
+            &sample,
+            &mut record,
+            view,
+            Solvers::Cached(&ctx, &mut cache),
+            &shared,
+            &target,
+            None,
+            Duration::from_secs(3),
+        )
+        .unwrap();
         assert!(matches!(
             certified,
             CertifyOutcome::Rejected(isla_lib::executor::samples::JudgeReject::AmbiguousCrossPath)
@@ -889,9 +943,17 @@ fn 默认调度拒绝懒生成和原地变异的双路径见证() {
             fallthrough: vec![vec![0x13, 0, 0, 0]],
             ..Default::default()
         });
-        let inherited =
-            certify_candidate(&sample, &mut record, view, Solvers::Cached(&ctx, &mut cache), &shared, &target, None)
-                .unwrap();
+        let inherited = certify_candidate(
+            &sample,
+            &mut record,
+            view,
+            Solvers::Cached(&ctx, &mut cache),
+            &shared,
+            &target,
+            None,
+            Duration::from_secs(3),
+        )
+        .unwrap();
         assert!(matches!(
             inherited,
             CertifyOutcome::Rejected(isla_lib::executor::samples::JudgeReject::AmbiguousCrossPath)

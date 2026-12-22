@@ -692,6 +692,9 @@ pub(super) fn certify_input<B: BV, T>(
 ) -> CertifyResult<T> {
     let isa = replay.or_else(|| target.sample_isa());
     for path in view.paths {
+        if let Err(error) = isla_lib::smt::check_interruptible_query() {
+            return CertifyOutcome::from_error(error);
+        }
         if input.clause_id.is_empty() || input.clause_id == path.clause_id {
             if let Err(error) = validate_input(input, &path.path.pre, shared, isa, allow_prelude) {
                 return Ok(CertifyOutcome::Rejected(JudgeReject::InvalidInput(error)));
@@ -910,9 +913,7 @@ pub(super) fn classify_step<B: BV>(
     let mut unknown = None;
     let mut rejection = None;
     for (index, (path, fact)) in paths.iter().zip(facts).enumerate() {
-        if isla_lib::executor::program_control::stopping() {
-            return Err(ExecError::ProgramStopped);
-        }
+        isla_lib::smt::check_interruptible_query()?;
         if scope.is_some_and(|id| id != path.clause_id) {
             continue;
         }

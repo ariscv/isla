@@ -1665,6 +1665,13 @@ struct Preparation {
     lazy_prestate: LazyPrestateStats,
 }
 
+impl Preparation {
+    fn defer_certification(&mut self, reason: UnknownReason) {
+        self.deferred_smt += 1;
+        *self.deferred_smt_reasons.entry(reason).or_default() += 1;
+    }
+}
+
 struct Prepared {
     sample: Sample,
     judged_sample: Option<Sample>,
@@ -1771,29 +1778,36 @@ fn certify_candidate<B: BV>(
     shared: &SharedState<B>,
     target: &dyn Target<B>,
     replay: Option<&dyn crate::isarch::isa::Isa>,
+    smt_timeout: Duration,
 ) -> Result<CertifyOutcome<(Value, Sample)>, ExecError> {
     use super::classifier::{certify_input, Classification};
     record["actual_certified"] = json!(false);
-    match certify_input(
-        sample,
-        Classification::Certified,
-        view,
-        solvers,
-        shared,
-        target,
-        replay,
-        true,
-        None,
-        |row, _, value| (value, row.sample),
-    ) {
-        Ok(outcome) => {
-            record["actual_certified"] = json!(matches!(outcome, CertifyOutcome::Accepted(_)));
-            Ok(outcome)
+    let checked = isla_lib::smt::with_interruptible_query(smt_timeout, || {
+        match certify_input(
+            sample,
+            Classification::Certified,
+            view,
+            solvers,
+            shared,
+            target,
+            replay,
+            true,
+            None,
+            |row, _, value| (value, row.sample),
+        ) {
+            Ok(outcome) => Ok(Some(outcome)),
+            Err(CertifyFatal::Stopped) => Err(ExecError::ProgramStopped),
+            Err(CertifyFatal::Internal(error)) => Err(error),
+            Err(CertifyFatal::InvalidCorpus(_)) => unreachable!("内部候选不导入语料"),
         }
-        Err(CertifyFatal::Stopped) => Err(ExecError::ProgramStopped),
-        Err(CertifyFatal::Internal(error)) => Err(error),
-        Err(CertifyFatal::InvalidCorpus(_)) => unreachable!("内部候选不导入语料"),
-    }
+    })?;
+    // 局部原生中断可能以 ProgramStopped 返回，整场停止由 with_interruptible_query 单独传播。
+    let outcome = match checked {
+        Some(outcome) => outcome,
+        None => CertifyOutcome::Unknown(UnknownReason::SoftTimeout),
+    };
+    record["actual_certified"] = json!(matches!(outcome, CertifyOutcome::Accepted(_)));
+    Ok(outcome)
 }
 
 fn until_program_stop<T>(result: Result<T, ExecError>, operation: &str) -> Option<T> {
@@ -2560,6 +2574,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         }
                         true
                     };
+                    let smt_timeout = Duration::from_secs(options.mut_smt_timeout_secs.unwrap_or(3));
                     let mut lazy_solvers = SolverCache::new(4);
                     let mut certification = SolverCache::for_scan();
                     let mut mutators = super::mutator::HotMutators::new(histories, schemas);
@@ -3315,7 +3330,6 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         } = scheduled
                         {
                             let generate_started = Instant::now();
-                            let smt_timeout = Duration::from_secs(options.mut_smt_timeout_secs.unwrap_or(3));
                             let mut claimed = None;
                             let mut synth_unknown = false;
                             let mut synth_cancelled = false;
@@ -3593,6 +3607,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     shared,
                                     target,
                                     replay_isa,
+                                    smt_timeout,
                                 );
                                 preparation.certify.record(started.elapsed());
                                 let Some(proof) = until_program_stop(checked, "阴影候选竞争认证失败") else {
@@ -3605,7 +3620,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         preparation.chain_certify_rejected += 1;
                                         continue;
                                     }
-                                    CertifyOutcome::Unknown(_) => {
+                                    CertifyOutcome::Unknown(reason) => {
+                                        preparation.defer_certification(reason);
                                         synth_unknown = true;
                                         break;
                                     }
@@ -4105,7 +4121,6 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 let sample_id_hint = job.record["sample_id"].as_u64().unwrap();
                                 let generate_started = Instant::now();
                                 let mut jumped = None;
-                                let smt_timeout = Duration::from_secs(options.mut_smt_timeout_secs.unwrap_or(3));
                                 let mut stopped = false;
 
                                 'plan: for step in &plan {
@@ -4365,19 +4380,16 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     !is_hardware_only_sample(&job.parent),
                                     "非 SMT 认证样本不得进入 Isla SMT 路径变异"
                                 );
-                                let attempt = solve_mutation(
-                                    Duration::from_secs(options.mut_smt_timeout_secs.unwrap_or(3)),
-                                    || {
-                                        let mutator = mutators.for_path(
-                                            resident,
-                                            facts_by_key.get(&key).copied(),
-                                            ctx,
-                                            shared,
-                                            target,
-                                        )?;
-                                        mutator.generate_with_reason(&job.parent, &job.record, &mut job.rng)
-                                    },
-                                );
+                                let attempt = solve_mutation(smt_timeout, || {
+                                    let mutator = mutators.for_path(
+                                        resident,
+                                        facts_by_key.get(&key).copied(),
+                                        ctx,
+                                        shared,
+                                        target,
+                                    )?;
+                                    mutator.generate_with_reason(&job.parent, &job.record, &mut job.rng)
+                                });
                                 preparation.mutate.record(generate_started.elapsed());
                                 let candidate = match attempt {
                                     Attempt::Stopped => break 'produce,
@@ -4480,6 +4492,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 shared,
                                 target,
                                 replay_isa,
+                                smt_timeout,
                             );
                             preparation.certify.record(started.elapsed());
                             let Some(proof) = until_program_stop(result, "候选竞争认证失败") else { break };
@@ -4487,8 +4500,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 CertifyOutcome::Accepted(proof) => proof,
                                 CertifyOutcome::Rejected(_) => continue,
                                 CertifyOutcome::Unknown(reason) => {
-                                    preparation.deferred_smt += 1;
-                                    *preparation.deferred_smt_reasons.entry(reason).or_default() += 1;
+                                    preparation.defer_certification(reason);
                                     continue;
                                 }
                             };
