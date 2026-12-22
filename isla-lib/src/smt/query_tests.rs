@@ -506,11 +506,17 @@ fn checkpoint_lowers_shared_remainder_dag_once() {
         let other = Context::new(Config::new());
         let hits = || rewrite::diagnostics()["effective-width"].as_u64().unwrap();
         let before = hits();
-        let mut restored = Solver::from_checkpoint(&other, point);
+        let mut restored = Solver::from_checkpoint_for_scan(&other, point.clone());
         assert_eq!(hits() - before, 1, "检查点内四条断言共用一次位宽缩减");
         assert_eq!(restored.native_assertion_asts().count(), 5);
+        let random_ctx = Context::new(Config::new());
+        let before = hits();
+        let mut random = Solver::from_randomized_witness_checkpoint(&random_ctx, point, 7);
+        assert_eq!(hits() - before, 4, "固定种子的见证必须保持逐条改写顺序");
         for (value, expected) in [(40, Sat), (41, Unsat), (48, Unsat)] {
-            assert_eq!(restored.check_sat_with(&Eq(Box::new(Var(x)), bv(value)), info), expected);
+            let condition = Eq(Box::new(Var(x)), bv(value));
+            assert_eq!(restored.check_sat_with(&condition, info), expected);
+            assert_eq!(random.check_sat_with(&condition, info), expected);
         }
     });
 }

@@ -332,7 +332,7 @@ pub(super) struct ScanSolver<'ctx, B: BV>(Solver<'ctx, B>);
 
 impl<'ctx, B: BV> ScanSolver<'ctx, B> {
     fn open(ctx: &'ctx Context, path: &ResidentPath<B>) -> Self {
-        let solver = Solver::from_checkpoint(ctx, path.checkpoint.clone());
+        let solver = Solver::from_checkpoint_for_scan(ctx, path.checkpoint.clone());
         #[cfg(test)]
         {
             let (active, peak, opened) = TEST_SCAN.get();
