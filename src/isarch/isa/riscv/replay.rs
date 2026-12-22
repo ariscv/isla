@@ -7,6 +7,7 @@ use isla_lib::{
     ir::{SharedState, Val},
     primop_util::{length_bits, smt_value},
     smt::{
+        check_interruptible_query,
         smtlib::{bits64, Exp},
         Solver, Sym,
     },
@@ -397,11 +398,12 @@ fn allows(ranges: &[Range], a: &Expr, n: u64, perm: u64, machine: Expr, cleared:
 }
 
 impl State {
-    fn ranges<B: BV>(&self, config: &RiscvReplayConfig, solver: &mut Solver<B>) -> Vec<Range> {
+    fn ranges<B: BV>(&self, config: &RiscvReplayConfig, solver: &mut Solver<B>) -> Result<Vec<Range>, ExecError> {
         let mut ranges = Vec::new();
-        let Some(p) = &config.pmp else { return ranges };
+        let Some(p) = &config.pmp else { return Ok(ranges) };
         let mut previous = word(0);
         for (i, (cfg, addr)) in self.pmp.iter().enumerate() {
+            check_interruptible_query()?;
             solver.assert(field(addr, u64::MAX << p.address_bits, 0));
             if i >= p.usable_entries {
                 solver.assert_eq(cfg.clone(), bits64(0, 8));
@@ -437,7 +439,7 @@ impl State {
             ranges.push(Range { cfg, start, end });
             previous = shl(&base, 2);
         }
-        ranges
+        Ok(ranges)
     }
 
     fn constrain<B: BV>(
@@ -450,7 +452,8 @@ impl State {
         post: Expr,
         retired: Expr,
         next: Expr,
-    ) -> ReplayPlan {
+    ) -> Result<ReplayPlan, ExecError> {
+        check_interruptible_query()?;
         let mut plan = ReplayPlan::default();
         let mode = shr(&self.satp, 60);
         let mut modes = eq(mode.clone(), word(0));
@@ -469,12 +472,15 @@ impl State {
         // 代理设置 MPP 为原特权级。MRET 则清 MPRV，不能据此丢掉原有的权限依赖。
         solver.assert(or(or(native.clone(), field(&self.status, MPRV, 0)), eq(mpp, self.privilege.clone())));
         solver.assert(field(&self.status, config.mstatus_clear_mask, 0));
-        let ranges = self.ranges(config, solver);
+        let ranges = self.ranges(config, solver)?;
         let entry = define(solver, ite(proxy.clone(), machine.clone(), self.privilege.clone()));
         let exit = define(solver, ite(proxy, machine.clone(), post));
         let [start, end] = config.harness.reserved;
+        // 此后只定义新符号，不重绑已有值。按原顺序一起提交共享访存守卫和页表子图的断言。
+        let mut assertions = Vec::new();
         let mut seen = Vec::new();
         for (a, _, guard, read) in accesses {
+            check_interruptible_query()?;
             let slot = mask(a, !7);
             if seen.contains(&(slot.clone(), guard.clone(), *read)) {
                 continue;
@@ -482,17 +488,18 @@ impl State {
             seen.push((slot.clone(), guard.clone(), *read));
             let allowed =
                 installation_range(config, &slot, 8, |r| if *read { r.is_readable_memory() } else { r.is_ram() });
-            solver.assert(or(not(guard.clone()), allowed));
+            assertions.push(or(not(guard.clone()), allowed));
             if !ranges.is_empty() {
-                solver.assert(or(not(guard.clone()), allows(&ranges, &slot, 8, 1, Exp::Bool(true), true)));
+                assertions.push(or(not(guard.clone()), allows(&ranges, &slot, 8, 1, Exp::Bool(true), true)));
             }
         }
         let layout = config.harness_layout(fetches.iter().map(|(_, len, _)| len).sum());
         let mut pages = Vec::new();
         for (pc, len, at) in fetches {
-            solver.assert(not(lt(pc.clone(), word(start))));
-            solver.assert(lt(pc.clone(), word(end - len - 3)));
+            assertions.push(not(lt(pc.clone(), word(start))));
+            assertions.push(lt(pc.clone(), word(end - len - 3)));
             self.fetch(
+                &mut assertions,
                 config,
                 solver,
                 &ranges,
@@ -505,13 +512,14 @@ impl State {
                 *len,
                 *at,
                 false,
-            );
+            )?;
         }
         let (last, len, _) = fetches.last().unwrap();
         let sequential = eq(next.clone(), plus(last, *len));
         // 非顺序退休在目标处安装取证指令。已固定的拒绝由跳转落点检查保留。
         let sequential_exit = and(retired.clone(), sequential.clone());
         self.fetch(
+            &mut assertions,
             config,
             solver,
             &ranges,
@@ -524,20 +532,22 @@ impl State {
             4,
             accesses.len(),
             false,
-        );
+        )?;
         let jump = define(solver, and(retired, not(sequential)));
         if jump != Exp::Bool(false) {
             let ram = installation_range(config, &next, 4, |r| r.is_ram() && r.attributes.executable);
             let paged = and(not(eq(exit.clone(), machine)), not(field(&self.satp, 15 << 60, 0)));
-            solver.assert(or(not(and(jump.clone(), paged)), lt(mask(&next, 4095), word(4093))));
-            solver.assert(or(not(jump.clone()), and(ram, field(&next, 1, 0))));
+            assertions.push(or(not(and(jump.clone(), paged)), lt(mask(&next, 4095), word(4093))));
+            assertions.push(or(not(jump.clone()), and(ram, field(&next, 1, 0))));
             for (slot, active, _) in &seen {
-                solver.assert(not(and(
+                check_interruptible_query()?;
+                assertions.push(not(and(
                     and(jump.clone(), active.clone()),
                     and(lt(next.clone(), plus(slot, 8)), lt(slot.clone(), plus(&next, 4))),
                 )));
             }
             self.fetch(
+                &mut assertions,
                 config,
                 solver,
                 &ranges,
@@ -550,9 +560,10 @@ impl State {
                 4,
                 accesses.len(),
                 true,
-            );
+            )?;
             for (active, slot, _) in &plan.slots {
-                solver.assert(not(and(
+                check_interruptible_query()?;
+                assertions.push(not(and(
                     and(jump.clone(), active.clone()),
                     and(lt(next.clone(), plus(slot, 8)), lt(slot.clone(), plus(&next, 4))),
                 )));
@@ -567,7 +578,9 @@ impl State {
                     seen.iter().map(|(a, g, _)| (a, g)).chain(plan.slots.iter().map(|(g, a, _)| (a, g)))
                 {
                     let mut first = guard.clone();
+                    check_interruptible_query()?;
                     for (a, g) in &words {
+                        check_interruptible_query()?;
                         first = and(first, not(and(g.clone(), eq(a.clone(), slot.clone()))));
                     }
                     let first = define(solver, first);
@@ -577,18 +590,20 @@ impl State {
                         (offset.clone(), first.clone()),
                         (plus(&offset, 8), and(first.clone(), not(self.hardware_only.clone()))),
                     ] {
-                        solver.assert(or(not(guard), allows(&ranges, &a, 8, 1, Exp::Bool(true), true)));
+                        assertions.push(or(not(guard), allows(&ranges, &a, 8, 1, Exp::Bool(true), true)));
                     }
                     offset = define(solver, ite(first, plus(&offset, 16), offset));
                 }
-                layout.constrain(solver, &ranges, self, offset, words.len());
+                layout.constrain(&mut assertions, &ranges, self, offset, words.len())?;
             }
         }
-        plan
+        solver.assert_batch(assertions)?;
+        Ok(plan)
     }
 
     fn fetch<B: BV>(
         &self,
+        assertions: &mut Vec<Expr>,
         config: &RiscvReplayConfig,
         solver: &mut Solver<B>,
         ranges: &[Range],
@@ -601,9 +616,10 @@ impl State {
         len: u64,
         at: usize,
         landing: bool,
-    ) {
+    ) -> Result<(), ExecError> {
+        check_interruptible_query()?;
         if guard == Exp::Bool(false) {
-            return;
+            return Ok(());
         }
         let machine = eq(privilege.clone(), bits64(3, 2));
         if config.pmp.as_ref().is_some_and(|p| p.entries != 0) {
@@ -612,14 +628,14 @@ impl State {
                 // 落点首半字被拒绝时，测试桩用取指访问异常作为跳转证据。
                 executable = or(executable, not(allows(ranges, pc, 2, 4, machine.clone(), false)));
             }
-            solver.assert(or(not(guard.clone()), executable));
+            assertions.push(or(not(guard.clone()), executable));
         }
         let Some(paging) = &config.paging else {
-            return;
+            return Ok(());
         };
         let paged = define(solver, and(guard, and(not(machine), not(field(&self.satp, 15 << 60, 0)))));
         if paged == Exp::Bool(false) {
-            return;
+            return Ok(());
         }
         let writes = accesses[..at].iter().filter(|e| !e.3).count();
         let first = mask(pc, !4095);
@@ -639,11 +655,12 @@ impl State {
             let canonical = |bits: u32| {
                 eq(va.clone(), Exp::SignExtend(64 - bits, Exp::Extract(bits - 1, 0, va.clone().into()).into()))
             };
-            solver.assert(or(not(enabled.clone()), ite(sv48.clone(), canonical(48), canonical(39))));
+            assertions.push(or(not(enabled.clone()), ite(sv48.clone(), canonical(48), canonical(39))));
             let mut table = shl(&mask(&self.satp, PPN), 12);
             let mut active = enabled;
             let mut ancestors = Vec::new();
             for level in (0..=if paging.sv48 { 3 } else { 2 }).rev() {
+                check_interruptible_query()?;
                 let shift = 12 + level * 9;
                 let visit = define(solver, if level == 3 { and(active.clone(), sv48.clone()) } else { active.clone() });
                 if visit == Exp::Bool(false) {
@@ -651,15 +668,17 @@ impl State {
                 }
                 let offset = mask(&shr(&va, shift - 3), 0xff8);
                 let address = define(solver, Exp::Bvor(table.clone().into(), offset.into()).eval());
-                solver.assert(or(not(visit.clone()), installation_range(config, &address, 8, sample::Region::is_ram)));
+                assertions
+                    .push(or(not(visit.clone()), installation_range(config, &address, 8, sample::Region::is_ram)));
                 if config.pmp.as_ref().is_some_and(|p| p.entries != 0) {
-                    solver.assert(or(not(visit.clone()), allows(ranges, &address, 8, 1, Exp::Bool(false), false)));
-                    solver.assert(or(not(visit.clone()), allows(ranges, &address, 8, 1, Exp::Bool(true), true)));
+                    assertions.push(or(not(visit.clone()), allows(ranges, &address, 8, 1, Exp::Bool(false), false)));
+                    assertions.push(or(not(visit.clone()), allows(ranges, &address, 8, 1, Exp::Bool(true), true)));
                 }
                 let initial = Exp::Var(solver.declare_bitvector(64, SourceLoc::unknown()));
                 for (other, a, v) in &plan.slots {
+                    check_interruptible_query()?;
                     let same = and(and(visit.clone(), other.clone()), eq(a.clone(), address.clone()));
-                    solver.assert(or(not(same), eq(initial.clone(), v.clone())));
+                    assertions.push(or(not(same), eq(initial.clone(), v.clone())));
                 }
                 // 每个字节按路径顺序与最近一次写绑定。未触及的字节由联合模型决定。
                 let mut current = initial.clone();
@@ -667,6 +686,7 @@ impl State {
                 let mut written = word(0);
                 let mut pte = initial.clone();
                 for (index, (a, v, commit, read)) in accesses.iter().enumerate() {
+                    check_interruptible_query()?;
                     let hit = define(solver, and(commit.clone(), eq(mask(a, !7), address.clone())));
                     let pos = shl(&mask(a, 7), 3);
                     // 只有首次写入之前的读才能确定安装初值。后续读看到的是写后值。
@@ -679,7 +699,7 @@ impl State {
                     }
                     if *read {
                         let byte = Exp::Extract(7, 0, Exp::Bvlshr(current.clone().into(), pos.into()).into());
-                        solver.assert(or(not(and(visit.clone(), hit)), eq(byte, v.clone())));
+                        assertions.push(or(not(and(visit.clone(), hit)), eq(byte, v.clone())));
                     } else {
                         let clear = Exp::Bvnot(Exp::Bvshl(word(255).into(), pos.clone().into()).into());
                         let data = Exp::Bvshl(Exp::ZeroExtend(56, v.clone().into()).into(), pos.into());
@@ -721,26 +741,28 @@ impl State {
                     | (if paging.svrsw60t59b { 0 } else { 3 << 59 })
                     | ((PPN & (u64::MAX << config.harness.leaf_ppn_bits())) << 10);
                 let legal = and(field(&pte, reserved | 1, 1), not(field(&pte, 6, 4)));
-                solver.assert(or(not(visit.clone()), and(legal, ite(nonleaf.clone(), directory, leaf))));
+                assertions.push(or(not(visit.clone()), and(legal, ite(nonleaf.clone(), directory, leaf))));
                 // 空槽可直接建立超级页，也可下钻到独占的 RAM 页。已存在的目录可与数据翻译共享。
                 let pointer = (((1u64 << config.harness.leaf_ppn_bits()) - 1) << 10) | 15;
                 let existing =
                     and(field(&observed, pointer, pointer), eq(mask(&initial, pointer), mask(&pte, pointer)));
                 let new_page = define(solver, and(and(visit.clone(), nonleaf.clone()), not(existing)));
                 ancestors.push(table.clone());
-                solver
-                    .assert(or(not(new_page.clone()), installation_range(config, &next, 4096, sample::Region::is_ram)));
+                assertions
+                    .push(or(not(new_page.clone()), installation_range(config, &next, 4096, sample::Region::is_ram)));
                 for page in &ancestors {
-                    solver.assert(not(and(new_page.clone(), eq(next.clone(), page.clone()))));
+                    assertions.push(not(and(new_page.clone(), eq(next.clone(), page.clone()))));
                 }
                 for (a, _, guard, _) in accesses {
-                    solver.assert(not(and(and(new_page.clone(), guard.clone()), eq(mask(a, !4095), next.clone()))));
+                    check_interruptible_query()?;
+                    assertions.push(not(and(and(new_page.clone(), guard.clone()), eq(mask(a, !4095), next.clone()))));
                 }
                 plan.slots.push((visit.clone(), address, initial));
                 table = define(solver, ite(visit.clone(), next, table));
                 active = define(solver, and(active, or(not(visit), nonleaf)));
             }
         }
+        Ok(())
     }
 }
 
@@ -815,6 +837,7 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
         solver: &mut Solver<B>,
     ) -> Result<ReplayPlan, ExecError> {
         let Some(config) = self.replay.as_deref() else { return Ok(Default::default()) };
+        check_interruptible_query()?;
         let info = SourceLoc::unknown();
         let first = paths[0];
         let last = paths.last().unwrap();
@@ -939,6 +962,7 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
          -> Result<(), ExecError> {
             let bytes = sample::instruction_encoding(sample).map_err(|e| ExecError::Type(format!("{e:?}"), info))?;
             for cell in &sample.pre_memory {
+                check_interruptible_query()?;
                 if let Some(v) = cell.value {
                     memory.push((word(cell.address), bits64(v as u64, 8), Exp::Bool(true), true));
                 }
@@ -961,6 +985,7 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
                     continue;
                 };
                 for (&address, &byte) in changes {
+                    check_interruptible_query()?;
                     memory.push((word(address), bits64(byte.into(), 8), Exp::Bool(true), false));
                 }
             }
@@ -970,6 +995,7 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             fixed(prefix, &mut instructions, &mut accesses)?;
         }
         for (index, path) in paths.iter().enumerate() {
+            check_interruptible_query()?;
             // 桩只安装一次地址空间。链内改变翻译或权限控制的路径无法用该布局证明。
             for name in ["satp", "pmpcfg_n", "pmpaddr_n", "menvcfg", "cur_privilege"] {
                 if name == "cur_privilege" && index + 1 == paths.len() && context.suffix.is_none() {
@@ -1039,11 +1065,12 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             (retired, post, next)
         };
         proxy = define(solver, and(and(proxy, scalar_access), or(not(retired.clone()), eq(post.clone(), privilege))));
-        let mut plan = state.constrain(config, solver, &accesses, proxy, &fetches, post, retired, next);
+        let mut plan = state.constrain(config, solver, &accesses, proxy, &fetches, post, retired, next)?;
         for fixed in [context.prefix, context.suffix].into_iter().flatten() {
             if fixed.shadow.as_ref().is_some_and(|s| s.is_chained() && s.step_writes.is_empty()) {
                 for (active, slot, _) in &plan.slots {
                     for a in &fixed.checks.written_memory {
+                        check_interruptible_query()?;
                         solver.assert(not(and(active.clone(), eq(slot.clone(), word(a & !7)))));
                     }
                 }
@@ -1053,6 +1080,7 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             // 本步与前缀的连接点使用前缀写后的值，链的初值仍由前缀保留。
             for (_, address, value) in &mut plan.slots {
                 for cell in prefix.post_memory.iter().filter(|c| prefix.checks.written_memory.contains(&c.address)) {
+                    check_interruptible_query()?;
                     let shift = (cell.address & 7) * 8;
                     let data = word(u64::from(cell.value.unwrap()) << shift);
                     let updated = Exp::Bvor(mask(value, !(255 << shift)).into(), data.into());
@@ -1060,6 +1088,7 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
                 }
             }
         }
+        check_interruptible_query()?;
         plan.vectors = vectors;
         Ok(plan)
     }
