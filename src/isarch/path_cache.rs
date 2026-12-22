@@ -2502,29 +2502,36 @@ pub fn with_offline_replay_cache<B: BV, R>(
                 }
             }
         }
-        // 即使某缓存不含路径，也核验其 manifest.pre_state 中的具体 PC 位宽。
+        // 先独立核验 manifest.pre_state 中不依赖符号声明的复合具体 PC（含单字段结构体、MixedBits、Guarded），
+        // 确保零路径缓存与非空路径缓存对清单 PC 位宽证据的处理完全一致。
+        let empty_widths = std::collections::HashMap::new();
+        let empty_defs = std::collections::HashMap::new();
         for val in &manifest_pc_vals {
-            if let isla_lib::ir::Val::Bits(bv) = val {
-                if bv.len() == 32 || bv.len() == 64 {
-                    if let Some(prev_cache_w) = cache_xlen {
-                        if prev_cache_w != bv.len() {
-                            return Err(format!(
-                                "多缓存 PC/XLEN 位宽不一致：{dir_label} 内部同时包含 {prev_cache_w} 位与 {} 位 PC",
-                                bv.len()
-                            ));
+            if let Ok(ws) = collect_pc_val_widths(val, &empty_widths, &empty_defs) {
+                for w in ws {
+                    if w == 32 || w == 64 {
+                        if let Some(prev_cache_w) = cache_xlen {
+                            if prev_cache_w != w {
+                                return Err(format!(
+                                    "多缓存 PC/XLEN 位宽不一致：{dir_label} 内部同时包含 {prev_cache_w} 位与 {w} 位 PC"
+                                ));
+                            }
+                        } else {
+                            cache_xlen = Some(w);
                         }
-                    } else {
-                        cache_xlen = Some(bv.len());
-                    }
-                    if let Some((prev_w, prev_src)) = &detected_xlen {
-                        if *prev_w != bv.len() {
-                            return Err(format!(
-                                "多缓存 PC/XLEN 位宽不一致：{dir_label} 清单 pre_state 含 {} 位 PC，而 {prev_src} 含 {prev_w} 位 PC",
-                                bv.len()
-                            ));
+                        if let Some((prev_w, prev_src)) = &detected_xlen {
+                            if *prev_w != w {
+                                return Err(format!(
+                                    "多缓存 PC/XLEN 位宽不一致：{dir_label} 清单 pre_state 含 {w} 位 PC，而 {prev_src} 含 {prev_w} 位 PC"
+                                ));
+                            }
+                        } else {
+                            detected_xlen = Some((w, dir_label.clone()));
                         }
-                    } else {
-                        detected_xlen = Some((bv.len(), dir_label.clone()));
+                    } else if dirs.len() > 1 {
+                        return Err(format!(
+                            "多缓存 PC/XLEN 位宽非法：{dir_label} 清单 pre_state 含非 32/64 位 PC（{w} 位）"
+                        ));
                     }
                 }
             }

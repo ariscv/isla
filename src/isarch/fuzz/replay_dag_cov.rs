@@ -192,8 +192,8 @@ fn is_riscv_store_encoding(encoding: u32, width: u32) -> bool {
     expected_riscv_scalar_store_bytes(encoding, width).is_some() || (width == 32 && (encoding & 0x7f) == 0x27)
 }
 
-/// RISC-V 原子指令（AMO/SC）按 `funct3` 规定的内存写入宽度（Zabha `.B`=1B, `.H`=2B, `.W`=4B, `.D`=8B）。
-fn expected_riscv_atomic_write_bytes(encoding: u32, width: u32) -> Option<usize> {
+/// RISC-V `AMO*` 指令按 `funct3` 规定的内存写入宽度（Zabha `.B`=1B, `.H`=2B, `.W`=4B, `.D`=8B）。
+fn expected_riscv_amo_write_bytes(encoding: u32, width: u32) -> Option<usize> {
     if width != 32 || (encoding & 0x7f) != 0x2f {
         return None;
     }
@@ -204,6 +204,29 @@ fn expected_riscv_atomic_write_bytes(encoding: u32, width: u32) -> Option<usize>
         3 => Some(8),
         _ => None,
     }
+}
+
+/// RISC-V `SC` 指令按 `funct3` 规定的合法内存写入宽度（仅 `.W`=4B, `.D`=8B）。
+fn expected_riscv_sc_write_bytes(encoding: u32, width: u32) -> Option<usize> {
+    if !is_riscv_sc_encoding(encoding, width) {
+        return None;
+    }
+    match (encoding >> 12) & 0x7 {
+        2 => Some(4),
+        3 => Some(8),
+        _ => None,
+    }
+}
+
+/// 判断 32 位 `SYSTEM` (`0x73`) 指令是否必然产生 CSR 写回提交：
+/// `CSRRW`/`CSRRWI` 始终写 CSR；`CSRRS`/`CSRRC`/`CSRRSI`/`CSRRCI` 当 `rs1/uimm != 0` 时写 CSR。
+fn is_riscv_guaranteed_csr_write(encoding: u32, width: u32) -> bool {
+    if width != 32 || (encoding & 0x7f) != 0x73 {
+        return false;
+    }
+    let funct3 = (encoding >> 12) & 0x7;
+    let rs1_uimm = (encoding >> 15) & 0x1f;
+    matches!(funct3, 1 | 5) || (matches!(funct3, 2 | 3 | 6 | 7) && rs1_uimm != 0)
 }
 
 /// 确定必然写回非零 `rd` 的 32 位标准整数/访存/原子/CSR 及 16 位压缩整数指令：返回期望的非零目标寄存器编号。
@@ -264,8 +287,8 @@ fn expected_riscv_guaranteed_rd(encoding: u32, width: u32) -> Option<usize> {
 }
 
 /// XLEN 相关提交完整性校验（在已知当前架构 XLEN 后、单步求值前执行）：
-/// 例如 RV64 下压缩双字存储 `C.SD` / `C.SDSP`（`funct3 == 7`, `quad` in `0|2`）必须恰好产生 1 次 8 字节写入，
-/// 而 RV32 下同编码为 `C.FSW` / `C.FSWSP`（恰好 1 次 4 字节写入）。
+/// 1. 压缩存储 `C.SD`/`C.SDSP`（RV64: 8B）与 `C.FSW`/`C.FSWSP`（RV32: 4B）精确单次写入宽度；
+/// 2. 依赖 XLEN 的压缩指令目标寄存器写回：RV64 `C.LD`/`C.LDSP`/`C.ADDIW` 与 RV32 `C.JAL`。
 fn validate_commit_line_for_xlen(line: &SpikeCommitLine, xlen: u32) -> bool {
     if line.width == 16 {
         let quad = line.encoding & 0x3;
@@ -285,6 +308,25 @@ fn validate_commit_line_for_xlen(line: &SpikeCommitLine, xlen: u32) -> bool {
                 return false;
             }
         }
+        let expected_rd: Option<usize> = if xlen == 64 {
+            match (quad, funct3) {
+                (0, 3) => Some((((line.encoding >> 2) & 7) + 8) as usize), // C.LD
+                (1, 1) | (2, 3) => {
+                    let rd = ((line.encoding >> 7) & 0x1f) as usize;
+                    (rd != 0).then_some(rd) // C.ADDIW / C.LDSP
+                }
+                _ => None,
+            }
+        } else if xlen == 32 && quad == 1 && funct3 == 1 {
+            Some(1) // C.JAL -> x1
+        } else {
+            None
+        };
+        if let Some(rd) = expected_rd {
+            if !line.commits.iter().any(|c| matches!(c, SpikeCommit::XReg(r, _) if *r == rd)) {
+                return false;
+            }
+        }
     }
     true
 }
@@ -297,7 +339,7 @@ fn extract_sc_commit_outcome(encoding: u32, width: u32, commits: &[SpikeCommit])
     if !is_riscv_sc_encoding(encoding, width) {
         return Ok(None);
     }
-    let Some(expected_bytes) = expected_riscv_atomic_write_bytes(encoding, width) else {
+    let Some(expected_bytes) = expected_riscv_sc_write_bytes(encoding, width) else {
         return Err(());
     };
     let writes: Vec<usize> = commits
@@ -408,8 +450,24 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
     if enc_hex.is_empty() || enc_hex.len() > 8 || !enc_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let width = if enc_hex.len() <= 4 { 16 } else { 32 };
     let encoding = u32::from_str_radix(enc_hex, 16).ok()?;
+    // 交叉校验十六进制编码长度与 RISC-V 低位长度标记：
+    // - 低 2 位 != 0b11 为 16 位压缩指令（必须 <= 4 位十六进制且值 <= 0xffff）；
+    // - 低 2 位 == 0b11 且低 5 位 != 0b11111 为 32 位指令（必须 5..=8 位十六进制，拒绝截短的如 `0x0093`）；
+    // - 低 5 位 == 0b11111 为 >32 位指令（暂不支持，按损坏提交拒绝）。
+    let width = if (encoding & 0x3) != 0x3 {
+        if enc_hex.len() > 4 || encoding > 0xffff {
+            return None;
+        }
+        16
+    } else if (encoding & 0x1f) == 0x1f {
+        return None;
+    } else {
+        if enc_hex.len() <= 4 {
+            return None;
+        }
+        32
+    };
 
     let rest: Vec<&str> = tokens.collect();
     let mut commits = Vec::new();
@@ -582,14 +640,17 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
                 unparsed_commits += 1;
             }
         } else if is_riscv_amo_encoding(encoding, width) {
-            if let Some(expected_amo_bytes) = expected_riscv_atomic_write_bytes(encoding, width) {
-                if write_byte_lens.as_slice() != [expected_amo_bytes] {
-                    unparsed_commits += 1;
-                }
-            } else if write_byte_lens.is_empty() {
-                unparsed_commits += 1;
+            match expected_riscv_amo_write_bytes(encoding, width) {
+                Some(expected_amo_bytes) if write_byte_lens.as_slice() == [expected_amo_bytes] => {}
+                // 未知/尚未支持的原子宽度（如 AMOCAS.Q funct3=4）或写入次数/长度不符一律拒绝。
+                _ => unparsed_commits += 1,
             }
         } else if extract_sc_commit_outcome(encoding, width, &commits).is_err() {
+            unparsed_commits += 1;
+        } else if is_riscv_guaranteed_csr_write(encoding, width)
+            && !commits.iter().any(|c| matches!(c, SpikeCommit::Csr(..)))
+        {
+            // 必然写 CSR 的指令（如 CSRRW/CSRRWI 或 rs1/uimm!=0 的 CSRRS/CSRRC）缺失 CSR 提交时阻断重放。
             unparsed_commits += 1;
         }
     }
@@ -871,15 +932,20 @@ impl SpikeRollingState {
                         "sstatus" => &["mstatus", "mstatush", "vsstatus"],
                         "mstatus" | "mstatush" => &["sstatus", "vsstatus"],
                         "hstatus" | "vsstatus" => &["mstatus", "mstatush", "sstatus"],
-                        "sie" => &["mie", "hie", "vsie"],
-                        "mie" => &["sie", "hie", "vsie"],
-                        "hie" => &["mie", "sie", "vsie"],
-                        "vsie" => &["mie", "sie", "hie"],
-                        "sip" => &["mip", "hip", "hvip", "vsip"],
-                        "mip" => &["sip", "hip", "hvip", "vsip"],
-                        "mideleg" => &["sie", "sip", "hie", "hip", "vsie", "vsip"],
-                        "hideleg" => &["vsie", "vsip", "hie", "hip", "mie", "mip"],
-                        "hvien" => &["vsie", "vsip"],
+                        "sie" | "sieh" => &["mie", "mieh", "hie", "hieh", "vsie", "vsieh"],
+                        "mie" | "mieh" => &["sie", "sieh", "hie", "hieh", "vsie", "vsieh"],
+                        "hie" | "hieh" => &["mie", "mieh", "sie", "sieh", "vsie", "vsieh"],
+                        "vsie" | "vsieh" => &["mie", "mieh", "sie", "sieh", "hie", "hieh"],
+                        "sip" | "siph" => &["mip", "miph", "hip", "hvip", "vsip"],
+                        "mip" | "miph" => &["sip", "siph", "hip", "hvip", "vsip"],
+                        "mideleg" | "midelegh" => {
+                            &["sie", "sieh", "sip", "hie", "hieh", "hip", "vsie", "vsieh", "vsip"]
+                        }
+                        "hideleg" | "hidelegh" => {
+                            &["vsie", "vsieh", "vsip", "hie", "hieh", "hip", "mie", "mieh", "mip"]
+                        }
+                        "mvien" | "mvienh" => &["sie", "sieh", "sip", "vsie", "vsieh", "vsip"],
+                        "hvien" | "hvienh" => &["vsie", "vsieh", "vsip"],
                         "tselect" => &[
                             "tdata1", "tdata2", "tdata3", "tinfo", "tdata1_0", "tdata1_1", "tdata1_2", "tdata1_3",
                             "tdata2_0", "tdata2_1", "tdata2_2", "tdata2_3", "tdata3_0", "tdata3_1", "tdata3_2",
@@ -1890,8 +1956,27 @@ impl<'a> ConcreteEvaluator<'a> {
                         stack.push(EvalFrame::ExtractSlice { exp: a, hi, lo });
                     }
                     Exp::Bvand(a, b) => {
-                        stack.push(EvalFrame::ExtractAndMask { lhs: a, hi, lo });
-                        stack.push(EvalFrame::ExtractSlice { exp: b, hi, lo });
+                        let is_const_operand = |e: &Exp<Sym>| -> bool {
+                            let mut cur = e;
+                            let mut seen = HashSet::new();
+                            loop {
+                                match cur {
+                                    Exp::Bits64(_) | Exp::Bits(_) => return true,
+                                    Exp::Var(s) if seen.insert(*s) => match self.defs.get(s) {
+                                        Some(def) => cur = def,
+                                        None => return false,
+                                    },
+                                    _ => return false,
+                                }
+                            }
+                        };
+                        if is_const_operand(a) && !is_const_operand(b) {
+                            stack.push(EvalFrame::ExtractAndMask { lhs: b, hi, lo });
+                            stack.push(EvalFrame::ExtractSlice { exp: a, hi, lo });
+                        } else {
+                            stack.push(EvalFrame::ExtractAndMask { lhs: a, hi, lo });
+                            stack.push(EvalFrame::ExtractSlice { exp: b, hi, lo });
+                        }
                     }
                     Exp::Ite(c, t, e) => {
                         stack.push(EvalFrame::ExtractIte { t, e, hi, lo });
@@ -3529,11 +3614,11 @@ impl<B: BV> CompiledResidentPath<B> {
             match (leaf_val, observed) {
                 (Val::Bits(expected_bv), ConcreteInputVal::Bits { value, width }) => {
                     let w = expected_bv.len();
+                    if w != *width {
+                        return Ok(None);
+                    }
                     if self.pc_independent && step.relocatable_regs.contains(name) {
                         // 仅当路径已被静态证明 PC 无关时，允许同位宽可重定位 PC 寄存器在不同地址执行。
-                        if w != *width {
-                            return Ok(None);
-                        }
                     } else if (expected_bv.lower_u64() & mask_u64(w)) != (*value & mask_u64(w)) {
                         return Ok(None);
                     }
@@ -3675,6 +3760,9 @@ impl<B: BV> CompiledResidentPath<B> {
                         let Some(&w) = self.sym_lengths.get(sym) else {
                             return Err(ConcreteEvalResult::Unsupported("non_bv_reg_sym_decl"));
                         };
+                        if w != *width {
+                            return Ok(None);
+                        }
                         let bound = bits64(*value & mask_u64(w), w);
                         if let Some(existing) = env.get(sym) {
                             if concrete_eq(existing, &bound) != Some(true) {
@@ -3885,7 +3973,7 @@ impl<B: BV> CompiledResidentPath<B> {
 
         // 按顺序执行步内访存事件（支持写后读字节前递，独占写按各自激活守卫与参考模型实际成败核验/绑定）。
         let mut local_writes: BTreeMap<u64, u8> = BTreeMap::new();
-        let mut active_exclusive_committed = false;
+        let mut active_exclusive_committed_count = 0usize;
         for ev in &self.mem_events {
             match ev {
                 CompiledMemEvent::Write { data_exp, addr_exp, guard_exp, bytes, exclusive_sym } => {
@@ -3937,7 +4025,11 @@ impl<B: BV> CompiledResidentPath<B> {
                             // 独占写失败：不执行字节前递。
                             continue;
                         }
-                        active_exclusive_committed = true;
+                        active_exclusive_committed_count += 1;
+                        if active_exclusive_committed_count > 1 {
+                            // 单条 SC 在参考模型上至多提交一次独占写，拒绝重复激活独占写事件的路径。
+                            return Ok(None);
+                        }
                     }
                     let addr_val = match evaluator.eval_exp(addr_exp) {
                         ConcreteEvalResult::Value(v) => v,
@@ -3947,7 +4039,8 @@ impl<B: BV> CompiledResidentPath<B> {
                         ConcreteEvalResult::Value(v) => v,
                         other => return Err(other),
                     };
-                    let (Some((addr_u128, _)), Some((data_u128, _))) = (exp_to_u128(&addr_val), exp_to_u128(&data_val))
+                    let (Some((addr_u128, _)), Some((data_u128, data_w))) =
+                        (exp_to_u128(&addr_val), exp_to_u128(&data_val))
                     else {
                         return Err(ConcreteEvalResult::Unsupported("non_bv_mem_write"));
                     };
@@ -3955,6 +4048,9 @@ impl<B: BV> CompiledResidentPath<B> {
                         return Err(ConcreteEvalResult::Unsupported("mem_write_addr_out_of_u64_range"));
                     };
                     if exclusive_sym.is_some() {
+                        if data_w < *bytes * 8 {
+                            return Err(ConcreteEvalResult::Unsupported("narrow_exclusive_write_data"));
+                        }
                         // 参考模型报告 SC 成功时，核验实际提交的写入宽度、数据与地址与路径激活独占写一致。
                         if let Some((obs_addr, obs_data, obs_bytes)) = step.exclusive_write_commit {
                             let mask = if *bytes >= 16 { u128::MAX } else { (1u128 << (*bytes * 8)) - 1 };
@@ -4068,8 +4164,8 @@ impl<B: BV> CompiledResidentPath<B> {
         self.propagate_free_equalities(&mut evaluator, &forbidden_free_syms);
 
         // 若有依赖步内 ReadMem 或跨寄存器依赖的 `Val::Guarded` 寄存器前态，此时迭代收敛至不动点。
-        if step.exclusive_write_succeeded == Some(true) && !active_exclusive_committed {
-            // 参考模型报告 SC 成功提交内存写，但该路径没有任何激活的独占写事件，拒绝该路径。
+        if step.exclusive_write_succeeded == Some(true) && active_exclusive_committed_count != 1 {
+            // 参考模型报告 SC 成功提交内存写，但该路径未恰好激活一次独占写事件，拒绝该路径。
             return Ok(None);
         }
         if !guarded_pre_checks.is_empty() {
@@ -4391,27 +4487,16 @@ impl<B: BV> CompiledResidentPath<B> {
         }
     }
 
-    /// 剥离顶层静态恒真/恒假 `Val::Guarded`（含沿 `DefineConst` 链求值为 `Exp::Bool(true/false)` 的选择器），
+    /// 剥离顶层可静态常量求值（无需任何自由输入）的 `Val::Guarded`（含复合常量表达式如 `Not(Bool(false))` 及嵌套 `Guarded`），
     /// 避免未知/部分已知寄存器的死分支依赖污染 `forbidden_free_syms` 阻断独立守卫缩写。
     fn peel_const_guarded<'p>(&'p self, mut cur: &'p Val<B>) -> &'p Val<B> {
+        let mut const_eval = ConcreteEvaluator::new(&self.defs, HashMap::new());
+        const_eval.set_sym_lengths(&self.sym_lengths);
         while let Val::Guarded(guard_sym, branches) = cur {
-            let mut s = *guard_sym;
-            let mut seen = HashSet::new();
-            let mut const_bool = None;
-            while seen.insert(s) {
-                match self.defs.get(&s) {
-                    Some(Exp::Bool(b)) => {
-                        const_bool = Some(*b);
-                        break;
-                    }
-                    Some(Exp::Var(next)) => s = *next,
-                    _ => break,
-                }
-            }
-            match const_bool {
-                Some(true) => cur = unwrap_single_field_struct(&branches.0),
-                Some(false) => cur = unwrap_single_field_struct(&branches.1),
-                None => break,
+            match const_eval.eval_bool(&Exp::Var(*guard_sym)) {
+                Ok(true) => cur = unwrap_single_field_struct(&branches.0),
+                Ok(false) => cur = unwrap_single_field_struct(&branches.1),
+                Err(_) => break,
             }
         }
         cur
@@ -4627,9 +4712,9 @@ impl<B: BV> CompiledResidentPath<B> {
                     (Val::Bits(_) | Val::Enum(_), ConcreteInputVal::Unknown) => {
                         return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
                     }
-                    (Val::Bits(expected_bv), ConcreteInputVal::Bits { value, .. }) => {
+                    (Val::Bits(expected_bv), ConcreteInputVal::Bits { value, width }) => {
                         let w = expected_bv.len();
-                        if (expected_bv.lower_u64() & mask_u64(w)) != (*value & mask_u64(w)) {
+                        if w != *width || (expected_bv.lower_u64() & mask_u64(w)) != (*value & mask_u64(w)) {
                             return Ok(false);
                         }
                     }
@@ -4653,6 +4738,9 @@ impl<B: BV> CompiledResidentPath<B> {
                             let Some(&w) = self.sym_lengths.get(sym) else {
                                 return Err(ConcreteEvalResult::Unsupported("non_bv_reg_sym_decl"));
                             };
+                            if w != *width {
+                                return Ok(false);
+                            }
                             let bound = bits64(*value & mask_u64(w), w);
                             if let Some(existing) = evaluator.env.get(sym) {
                                 if concrete_eq(existing, &bound) != Some(true) {
@@ -8463,5 +8551,111 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             exclusive_write_commit: None,
         };
         assert_eq!(c_dead_g.evaluate_step(&step_dead_g), Ok(Some(DagClassKey::new("GUARDED_DEAD_BRANCH", 132, ""))));
+
+        // 24. r39 回归：
+        // (a) XLEN 相关压缩指令缺失写回（RV64 C.LD/C.LDSP/C.ADDIW, RV32 C.JAL）、截短编码 `(0x0093)`、
+        // 未知 AMO 宽度（AMOCAS.Q funct3=4）、CSR 写缺失（CSRRWI）、mvien 失效 sie；
+        let cld_missing = parse_spike_commit_line("core   0: 3 0x80000000 (0x6000) mem 0x1000").unwrap();
+        assert!(!validate_commit_line_for_xlen(&cld_missing, 64));
+        let cldsp_missing = parse_spike_commit_line("core   0: 3 0x80000002 (0x6082) mem 0x1000").unwrap();
+        assert!(!validate_commit_line_for_xlen(&cldsp_missing, 64));
+        let caddiw_missing = parse_spike_commit_line("core   0: 3 0x80000004 (0x2085)").unwrap();
+        assert!(!validate_commit_line_for_xlen(&caddiw_missing, 64));
+        assert!(!validate_commit_line_for_xlen(&caddiw_missing, 32)); // RV32 C.JAL 同样要求 x1
+        assert_eq!(classify_spike_commit_line("core   0: 3 0x80000000 (0x0093)"), SpikeLineParse::MalformedCommitLine);
+        assert_eq!(
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x2840c12f) x2 0x0 mem 0x1000 mem 0x1000 0x01")
+                .unwrap()
+                .unparsed_commits,
+            1
+        );
+        assert_eq!(parse_spike_commit_line("core   0: 3 0x80000004 (0x3400d073)").unwrap().unparsed_commits, 1);
+        let mut r_mvien = SpikeRollingState::new(64, BTreeMap::new());
+        r_mvien.apply_commits(&[
+            SpikeCommit::Csr("mvien".into(), 1 << 16),
+            SpikeCommit::Csr("sie".into(), 1 << 16),
+            SpikeCommit::Csr("mvien".into(), 0),
+        ]);
+        assert_eq!(r_mvien.prestate_for_line(&line).registers.get("sie"), Some(&ConcreteInputVal::Unknown));
+
+        // (b) 复合常量守卫 `Not(Bool(false))` 剥离死分支 + 交换 Bvand 操作数对称求值 + 寄存器位宽不匹配拒绝；
+        let t_not_false = s_dead_g.define_const(Exp::Not(Box::new(Exp::Bool(false))), loc);
+        let res_dead_g2 = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "GUARDED_COMPOUND_CONST".into(),
+            signature: 133,
+            checkpoint: checkpoint(&mut s_dead_g),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0000_0013, 32))),
+                    ("x1".into(), Val::Symbolic(x1_dg)),
+                    ("mepc".into(), Val::Guarded(t_not_false, Box::new((Val::Symbolic(s_dg), Val::Symbolic(d_dg))))),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_dead_g2 = CompiledResidentPath::from_resident(&res_dead_g2, None, true);
+        assert_eq!(
+            c_dead_g2.evaluate_step(&step_dead_g),
+            Ok(Some(DagClassKey::new("GUARDED_COMPOUND_CONST", 133, "")))
+        );
+
+        let arr_sym_sw = Sym::from_u32(991);
+        let mem_sw = BTreeMap::from([(0x1001u64, 0x12u8)]);
+        let arr_bits_sw = HashMap::from([(arr_sym_sw, 64u32)]);
+        let mut eval_sw = ConcreteEvaluator::with_memory(&defs_empty, HashMap::new(), &mem_sw, &arr_bits_sw);
+        let swapped_bvand = Exp::Extract(
+            15,
+            0,
+            Box::new(Exp::Bvor(
+                Box::new(Exp::Bvand(
+                    Box::new(bits64(0xffff_ffff_ffff_ff00, 64)),
+                    Box::new(Exp::Select(Box::new(Exp::Var(arr_sym_sw)), Box::new(bits64(0x200, 64)))),
+                )),
+                Box::new(bits64(0x34, 64)),
+            )),
+        );
+        assert_eq!(eval_sw.eval_exp(&swapped_bvand), ConcreteEvalResult::Value(bits64(0x1234, 16)));
+
+        let mut s_w8 = Solver::<B64>::new(&context);
+        let x1_w8 = s_w8.declare_const(Ty::BitVec(8), loc);
+        s_w8.assert(Exp::Eq(Box::new(Exp::Var(x1_w8)), Box::new(bits64(0, 8))));
+        let res_w8 = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "REG_WIDTH_MISMATCH".into(),
+            signature: 134,
+            checkpoint: checkpoint(&mut s_w8),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("$encoding".into(), Val::Bits(B64::new(0x0000_0013, 32))), ("x1".into(), Val::Symbolic(x1_w8))]
+                    .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let c_w8 = CompiledResidentPath::from_resident(&res_w8, None, true);
+        let step_x1_0x100 = ConcreteStepInput {
+            encoding: 0x0000_0013,
+            width: 32,
+            registers: BTreeMap::from([("x1".into(), ConcreteInputVal::Bits { value: 0x100, width: 64 })]),
+            relocatable_regs: BTreeSet::new(),
+            memory: &empty_mem,
+            exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
+        };
+        assert_eq!(c_w8.evaluate_step(&step_x1_0x100), Ok(None));
     }
 }
