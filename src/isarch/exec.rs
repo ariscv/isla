@@ -1415,7 +1415,8 @@ pub fn solve_state_main<'ir, B: BV>(
         Vec::new()
     };
 
-    if clause_set.is_empty() && samples.fuzz.is_some() && !resolved_cache_dirs.is_empty() {
+    let derive_from_cache = clause_set.is_empty() && samples.fuzz.is_some() && !resolved_cache_dirs.is_empty();
+    if derive_from_cache {
         match super::path_cache::discover_manifest_clauses(&resolved_cache_dirs) {
             Ok(derived) => clause_set.extend(derived),
             Err(error) => {
@@ -1423,11 +1424,37 @@ pub fn solve_state_main<'ir, B: BV>(
                 return false;
             }
         }
-    } else if !clause_set.is_empty() && !run_all && !resolved_cache_dirs.is_empty() {
+    }
+
+    if let Some(path) = &samples.path_cache.cache_tiers {
+        let tiers = match super::path_cache::tiers::TierManifest::load(path) {
+            Ok(tiers) => tiers,
+            Err(error) => {
+                eprintln!("{error}");
+                return false;
+            }
+        };
+        let mut candidates: Vec<_> = clause_set.iter().cloned().collect();
+        candidates.sort_unstable();
+        eprintln!("[CACHE_TIERS] {}\n{}", tiers.model, tiers.summarize(&candidates).format_summary());
+        if let Some(tier) = samples.path_cache.cache_tier_filter {
+            clause_set = tiers.filter_clauses(&candidates, tier).into_iter().collect();
+            if clause_set.is_empty() {
+                eprintln!("缓存分级筛选后没有可执行的子句");
+                return false;
+            }
+        }
+    }
+
+    // 分级筛选也适用于 --all 和从缓存推导子句的 fuzz，目录必须与筛选结果同步。
+    if !clause_set.is_empty()
+        && !resolved_cache_dirs.is_empty()
+        && ((!derive_from_cache && !run_all) || samples.path_cache.cache_tier_filter.is_some())
+    {
         match super::path_cache::filter_cache_dirs_by_clauses(&resolved_cache_dirs, &clause_set) {
             Ok(filtered) => resolved_cache_dirs = filtered,
             Err(error) => {
-                eprintln!("按显式 clause 筛选路径缓存失败：{error}");
+                eprintln!("按子句筛选路径缓存失败：{error}");
                 return false;
             }
         }

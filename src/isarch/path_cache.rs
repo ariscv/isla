@@ -1679,7 +1679,7 @@ mod tests {
 }
 
 use super::{
-    resident::{ClauseCoverage, ClausePositionCoverage, ResidentPath},
+    resident::{ClauseCoverage, ClausePositionCoverage, PathPositionSemantics, ResidentPath},
     target::Target,
 };
 use isla_lib::{
@@ -1785,7 +1785,7 @@ impl Options {
         );
         opts.optmulti("", "force-cache", "指定允许按旧语义加载的缓存目录（可重复）", "<path>");
         opts.optopt("", "cache-tiers", "子句耗时分级清单", "<path>");
-        opts.optopt("", "cache-tier-filter", "按耗时分级筛选子句", "<fast|medium|slow>");
+        opts.optopt("", "cache-tier-filter", "按 --cache-tiers 清单中的耗时分级筛选子句", "<fast|medium|slow>");
         opts.optopt("", "path-cache-format", "写出格式 json、bin、both，默认 both", "<format>");
         opts.optopt("", "path-cache-encoding", "读入格式 json、bin，默认 json", "<encoding>");
         opts.optflag("", "path-cache-crosscheck", "同时解码 JSON 和 bin，逐字段核对");
@@ -1809,11 +1809,23 @@ impl Options {
             "bin" => Encoding::Bin,
             value => panic!("缓存读取格式无效：{value}"),
         };
-        for name in
-            ["path-cache-encoding", "path-cache-crosscheck", "path-cache-export-dag", "path-cache-recompute-facts"]
-        {
+        for name in [
+            "force-cache",
+            "path-cache-encoding",
+            "path-cache-crosscheck",
+            "path-cache-export-dag",
+            "path-cache-recompute-facts",
+        ] {
             assert!(!matches.opt_present(name) || read.is_some(), "--{name} 需要 --path-cache-read");
         }
+        let cache_tiers = matches.opt_str("cache-tiers").map(PathBuf::from);
+        let cache_tier_filter = matches.opt_str("cache-tier-filter").map(|value| match value.as_str() {
+            "fast" => tiers::CacheTier::Fast,
+            "medium" => tiers::CacheTier::Medium,
+            "slow" => tiers::CacheTier::Slow,
+            _ => panic!("缓存分级无效：{value}"),
+        });
+        assert!(cache_tier_filter.is_none() || cache_tiers.is_some(), "--cache-tier-filter 需要 --cache-tiers");
         assert!(
             !matches.opt_present("path-cache-format") || write.is_some(),
             "--path-cache-format 需要 --path-cache-write"
@@ -1827,8 +1839,8 @@ impl Options {
             read,
             extra_reads,
             force_cache: matches.opt_strs("force-cache").into_iter().map(PathBuf::from).collect(),
-            cache_tiers: None,
-            cache_tier_filter: None,
+            cache_tiers,
+            cache_tier_filter,
             write,
             format,
             encoding: Some(encoding),
@@ -2066,10 +2078,16 @@ pub fn build_manifest_memory_layout<B: BV>(
     ManifestMemoryLayout::normalized(regions)
 }
 
-/// 红灯阶段沿用所有缓存都需要严格校验的假设，待接入样例和检查点的访存事件。
+/// 样例只保留部分事件，检查点主迹也可能单独记录访存。布局依赖不要求能具体化地址。
 pub fn paths_have_memory_events<B: BV>(paths: &[ResidentPath<B>]) -> bool {
-    let _ = paths;
-    true
+    paths.iter().any(|resident| {
+        resident.path.memory.iter().any(|event| event.is_memory_read_or_write())
+            || resident
+                .checkpoint
+                .trace()
+                .as_ref()
+                .is_some_and(|trace| trace.events_with_guards_rev().any(|(event, _)| event.is_memory_read_or_write()))
+    })
 }
 
 /// 校验单个缓存的 `memory_layout` 与当前配置是否一致。
@@ -2079,22 +2097,20 @@ pub fn validate_manifest_memory_layout(
     current: Option<&ManifestMemoryLayout>,
     has_memory_events: bool,
 ) -> Result<(), String> {
-    let _ = has_memory_events;
+    if !has_memory_events {
+        return Ok(());
+    }
     match (cached, current) {
-        (None, None) => Ok(()),
-        (Some(c), Some(cur)) if c == cur => Ok(()),
-        (Some(c), Some(cur)) => {
-            let detail = ManifestMemoryLayout::describe_diff(clause, Some(c), "当前配置", Some(cur))
-                .expect("不等布局必须产生差异描述");
-            Err(format!("缓存 {clause} 的 PMA/内存布局与当前配置不一致，请重新生成对应 DAG 缓存：{detail}"))
-        }
         (None, Some(cur)) if cur.has_strict_constraints() => Err(format!(
             "缓存 {clause} 缺少 memory_layout 摘要，但当前配置声明了 forbidden/code 区域，PMA/内存布局与当前配置不一致，请重新生成对应 DAG 缓存"
         )),
         (Some(c), None) if c.has_strict_constraints() => Err(format!(
             "缓存 {clause} 声明了 forbidden/code 区域，但当前配置未声明 memory_layout，PMA/内存布局与当前配置不一致，请重新生成对应 DAG 缓存"
         )),
-        _ => Ok(()),
+        _ => match ManifestMemoryLayout::describe_diff(clause, cached, "当前配置", current) {
+            Some(detail) => Err(format!("缓存 {clause} 的 PMA/内存布局与当前配置不一致，请重新生成对应 DAG 缓存：{detail}")),
+            None => Ok(()),
+        },
     }
 }
 
@@ -2107,7 +2123,9 @@ pub fn validate_multi_cache_memory_layouts(
     other: Option<&ManifestMemoryLayout>,
     other_has_memory_events: bool,
 ) -> Result<(), String> {
-    let _ = (first_has_memory_events, other_has_memory_events);
+    if !first_has_memory_events || !other_has_memory_events {
+        return Ok(());
+    }
     if let Some(detail) = ManifestMemoryLayout::describe_diff(first_clause, first, other_clause, other) {
         return Err(format!(
             "多子句缓存 {first_clause} 与 {other_clause} 的 PMA/内存布局不一致，请重新生成对应 DAG 缓存：{detail}"
@@ -2224,31 +2242,40 @@ impl<B: BV> ResidentCache<B> {
 /// 逐份校验并移走驻留数据，只保留首份清单供后续诊断使用。
 pub(super) struct MultiCache<B: BV> {
     first: Option<Loaded<B>>,
+    /// 首个未强载的访存子句。缺失布局本身也是需要比较的值。
+    memory_reference: Option<(String, Option<ManifestMemoryLayout>)>,
     caches: Vec<ResidentCache<B>>,
 }
 
 impl<B: BV> MultiCache<B> {
     pub(super) fn new() -> Self {
-        Self { first: None, caches: Vec::new() }
+        Self { first: None, memory_reference: None, caches: Vec::new() }
     }
 
     pub(super) fn push(&mut self, mut loaded: Loaded<B>) -> Result<(), String> {
-        if let Some(first) = &self.first {
-            validate_multi_cache_memory_layouts(
-                &first.manifest.clause,
-                first.manifest.memory_layout.as_ref(),
-                first.has_memory_events,
-                &loaded.manifest.clause,
-                loaded.manifest.memory_layout.as_ref(),
-                loaded.has_memory_events,
-            )?;
+        if loaded.has_memory_events && !loaded.forced_legacy {
+            if let Some((clause, layout)) = &self.memory_reference {
+                validate_multi_cache_memory_layouts(
+                    clause,
+                    layout.as_ref(),
+                    true,
+                    &loaded.manifest.clause,
+                    loaded.manifest.memory_layout.as_ref(),
+                    true,
+                )?;
+            } else {
+                self.memory_reference = Some((loaded.manifest.clause.clone(), loaded.manifest.memory_layout.clone()));
+            }
         }
         self.caches.push(ResidentCache {
             paths: std::mem::take(&mut loaded.paths),
             facts: std::mem::take(&mut loaded.facts),
             clauses: std::mem::take(&mut loaded.clauses),
         });
-        if self.first.is_none() {
+        if let Some(first) = &mut self.first {
+            first.forced_legacy |= loaded.forced_legacy;
+            first.has_memory_events |= loaded.has_memory_events;
+        } else {
             self.first = Some(loaded);
         }
         Ok(())
@@ -2346,11 +2373,13 @@ fn extension(encoding: Encoding) -> &'static str {
 }
 #[test]
 fn 活前导缓存要求完整来源和全部子句路径() {
-    let source: SourceRecord = serde_json::from_value(json!({"command":[],"inputs":{
+    let mut source: SourceRecord = serde_json::from_value(json!({"command":[],"inputs":{
         "-A":{"path":"ir","sha256":"a"},"-C":{"path":"config","sha256":"b"}},
         "binary":{"path":"test","sha256":"c"}}))
     .unwrap();
     let mut inputs = json!({"--arch":{"sha256":"a"},"--config":{"sha256":"b"}});
+    assert!(source_matches(&source, &inputs));
+    source.binary.sha256 = "另一个二进制哈希".into();
     assert!(source_matches(&source, &inputs));
     inputs["--arch"]["sha256"] = json!("d");
     assert!(!source_matches(&source, &inputs));
@@ -2611,7 +2640,7 @@ fn load_checked<B: BV>(
     stages: &Stages,
     allow_uncertified: bool,
 ) -> Loaded<B> {
-    let loaded = load_inner(
+    let mut loaded = load_inner(
         dir,
         options.encoding.unwrap(),
         options.crosscheck,
@@ -2620,13 +2649,34 @@ fn load_checked<B: BV>(
         allow_uncertified,
         read_manifest(dir),
     );
-    validate_manifest_memory_layout(
-        &loaded.manifest.clause,
-        loaded.manifest.memory_layout.as_ref(),
-        current_layout,
-        loaded.has_memory_events,
-    )
-    .unwrap_or_else(|e| panic!("{e}"));
+    let checking = Instant::now();
+    let clause = &loaded.manifest.clause;
+    if !options.force_cache.is_empty() {
+        let canonical = fs::canonicalize(dir).expect("无法解析已加载的缓存目录");
+        loaded.forced_legacy = options.force_cache.iter().any(|path| {
+            fs::canonicalize(path)
+                .unwrap_or_else(|error| panic!("无法解析 --force-cache 目录 {}：{error}", path.display()))
+                == canonical
+        });
+    }
+    if loaded.forced_legacy {
+        stages.record(
+            "cache_force",
+            checking.elapsed().as_secs_f64(),
+            json!({"clause":clause,"path":dir,"forced_legacy":true}),
+        );
+    } else {
+        let coverage =
+            loaded.manifest.position_coverage.unwrap_or_else(|| panic!("缓存 {clause} 缺少 position_coverage"));
+        assert!(coverage.proof_version != 0, "缓存 {clause} 缺少 position_coverage.proof_version");
+        validate_manifest_memory_layout(
+            clause,
+            loaded.manifest.memory_layout.as_ref(),
+            current_layout,
+            loaded.has_memory_events,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
     loaded
 }
 
@@ -2827,7 +2877,7 @@ fn load_inner<B: BV>(
         && manifest.errors.execution_timeouts == 0
         && manifest.errors.smt_timeouts == 0
         && manifest.errors.model_query_timeouts == 0;
-    let restored_paths: Vec<ResidentPath<B>> = paths
+    let mut restored_paths: Vec<ResidentPath<B>> = paths
         .iter()
         .enumerate()
         .map(|(index, p)| {
@@ -2886,12 +2936,17 @@ fn load_inner<B: BV>(
             (isla_lib::zencode::decode(&manifest.names.symbols[name.as_u32() as usize]), val.clone().into())
         })
         .collect();
-    let mut coverage = manifest.position_coverage.unwrap_or_else(|| ClauseCoverage {
-        complete: !restored_paths.is_empty(),
-        source_matches: true,
-        path_count: restored_paths.len(),
-        ..Default::default()
-    });
+    let mut coverage =
+        manifest.position_coverage.unwrap_or(ClauseCoverage { path_count: restored_paths.len(), ..Default::default() });
+    // 缺少子句位置证明时，逐路径记录不能证明整个子句可平移或已完整探索。
+    if coverage.proof_version == 0 {
+        coverage.position = PathPositionSemantics::EntryOnly;
+        coverage.complete = false;
+        for path in &mut restored_paths {
+            path.coverage.position = PathPositionSemantics::EntryOnly;
+            path.coverage.complete = false;
+        }
+    }
     coverage.source_matches &= source_matches;
     coverage.complete &= complete;
     let ResidentCache { paths, facts, clauses } = ResidentCache::from_clause(

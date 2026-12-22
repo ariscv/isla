@@ -19,21 +19,30 @@ pub struct TierEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawTierManifest")]
 pub struct TierManifest {
     pub model: String,
-    #[serde(deserialize_with = "deserialize_entries")]
     entries: Vec<TierEntry>,
 }
 
-fn deserialize_entries<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<TierEntry>, D::Error> {
-    let entries = Vec::<TierEntry>::deserialize(input)?;
-    let mut seen = std::collections::BTreeSet::new();
-    for entry in &entries {
-        if !seen.insert(&entry.clause) {
-            return Err(serde::de::Error::custom(format!("重复的分级子句：{}", entry.clause)));
+#[derive(Deserialize)]
+struct RawTierManifest {
+    model: String,
+    entries: Vec<TierEntry>,
+}
+
+impl TryFrom<RawTierManifest> for TierManifest {
+    type Error = String;
+
+    fn try_from(raw: RawTierManifest) -> Result<Self, String> {
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in &raw.entries {
+            if !seen.insert(&entry.clause) {
+                return Err(format!("重复的分级子句：{}", entry.clause));
+            }
         }
+        Ok(Self { model: raw.model, entries: raw.entries })
     }
-    Ok(entries)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -50,28 +59,46 @@ impl TierManifest {
     }
 
     pub fn from_toml_str(input: &str) -> Result<Self, String> {
-        todo!("解析分级清单并检查重复子句（{} 字节）", input.len())
+        toml::from_str(input).map_err(|error| error.to_string())
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
-        todo!("读取分级清单 {}", path.display())
+        let input =
+            std::fs::read_to_string(path).map_err(|error| format!("读取分级清单 {} 失败：{error}", path.display()))?;
+        Self::from_toml_str(&input).map_err(|error| format!("解析分级清单 {} 失败：{error}", path.display()))
     }
 
     pub fn tier_of(&self, clause: &str) -> Option<CacheTier> {
-        todo!("查询子句 {clause} 的分级")
+        self.entries.iter().find(|entry| entry.clause == clause).map(|entry| entry.tier)
     }
 
     pub fn filter_clauses(&self, clauses: &[String], tier: CacheTier) -> Vec<String> {
-        todo!("从 {} 个子句中筛选 {tier:?}", clauses.len())
+        clauses.iter().filter(|clause| self.tier_of(clause) == Some(tier)).cloned().collect()
     }
 
     pub fn summarize(&self, clauses: &[String]) -> TierSummary {
-        todo!("汇总 {} 个子句的分级", clauses.len())
+        let mut summary = TierSummary::default();
+        for clause in clauses {
+            let group = match self.tier_of(clause) {
+                Some(CacheTier::Fast) => &mut summary.fast,
+                Some(CacheTier::Medium) => &mut summary.medium,
+                Some(CacheTier::Slow) => &mut summary.slow,
+                None => &mut summary.unknown,
+            };
+            group.push(clause.clone());
+        }
+        summary
     }
 }
 
 impl TierSummary {
     pub fn format_summary(&self) -> String {
-        todo!("按固定顺序输出分级摘要")
+        format!(
+            "fast: {}\nmedium: {}\nslow: {}\nunknown: {}",
+            self.fast.join(", "),
+            self.medium.join(", "),
+            self.slow.join(", "),
+            self.unknown.join(", ")
+        )
     }
 }

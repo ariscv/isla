@@ -124,6 +124,11 @@ fn cli_rejects_invalid_tier() {
         panic_message(|| parse(&["--cache-tiers", "toy.toml", "--cache-tier-filter", "unknown"])),
         "缓存分级无效：unknown"
     );
+    assert_eq!(
+        panic_message(|| parse(&["--cache-tiers", "toy.toml", "--cache-tier-filter", "FAST"])),
+        "缓存分级无效：FAST"
+    );
+    assert_eq!(panic_message(|| parse(&["--cache-tier-filter", "fast"])), "--cache-tier-filter 需要 --cache-tiers");
 }
 
 fn layout(size: u64) -> ManifestMemoryLayout {
@@ -212,6 +217,54 @@ fn read(dir: &Path, options: &Options, size: u64) -> Loaded<B64> {
         Some(&layout(size)),
         &Stages::new(None, Instant::now()),
     )
+}
+
+#[test]
+fn solve_filters_clauses_and_discovered_directories_together() {
+    use crate::isarch::{exec::solve_state_main, samples::SampleOptions};
+    use isla_lib::{ir::Bindings, register::RegisterBindings};
+
+    let temp = TempDiscoveryDir::new("solve-tiers");
+    let selected = format!("zTierSelected{}", std::process::id());
+    save_fixture(&temp.join("A"), &selected, arithmetic_path(), 0x1000);
+    // 未选中的旧缓存一旦被加载就会触发缺少位置证明的错误。
+    save_legacy(&temp.join("B"), "zOther", 0x1000);
+    let file = temp.join("tiers.toml");
+    fs::write(&file, format!("model='toy'\n[[entries]]\nclause='{selected}'\ntier='fast'")).unwrap();
+    let root = temp.to_path_buf();
+    let path_cache = parse(&[
+        "--path-cache-read",
+        root.to_str().unwrap(),
+        "--cache-tiers",
+        file.to_str().unwrap(),
+        "--cache-tier-filter",
+        "fast",
+    ]);
+    assert!(solve_state_main(
+        &SharedState::empty(Symtab::new()),
+        &RegisterBindings::new(),
+        &Bindings::default(),
+        None,
+        &mut TestTarget::default(),
+        &[selected.clone(), "zOther".into()],
+        &[],
+        &[],
+        false,
+        Default::default(),
+        None,
+        1,
+        None,
+        &Default::default(),
+        &Default::default(),
+        &[],
+        None,
+        &[],
+        &SampleOptions { path_cache, ..Default::default() },
+    ));
+    let output = format!("output/test64_{selected}.json");
+    let result: Value = serde_json::from_reader(File::open(&output).unwrap()).unwrap();
+    fs::remove_file(output).unwrap();
+    assert_eq!(result["summary"]["target-clause"], selected);
 }
 
 #[test]
@@ -382,6 +435,57 @@ fn forced_unversioned_coverage_preserves_entry_only() {
     let loaded = read(&dir, &options(&dir, &[&dir]), 0x1000);
     assert_legacy(&loaded, "toy");
     assert_eq!(loaded.clauses["toy"].coverage.proof_version, 0);
+}
+
+#[test]
+fn forced_missing_position_proof_cannot_borrow_independence_from_paths() {
+    let temp = TempDiscoveryDir::new("proof-scope");
+    let dir = temp.join("cache");
+    let mut manifest = save_fixture(&dir, "toy", read_path(), 0x1000);
+    manifest["position_coverage"].as_object_mut().unwrap().remove("proof_version").unwrap();
+    for remove_coverage in [false, true] {
+        if remove_coverage {
+            manifest.as_object_mut().unwrap().remove("position_coverage").unwrap();
+        }
+        write_manifest(&dir, &manifest);
+        let loaded = read(&dir, &options(&dir, &[&dir]), 0x1000);
+        assert_legacy(&loaded, "toy");
+        let coverage = loaded.clauses["toy"].coverage;
+        assert_eq!(coverage.proof_version, 0);
+        assert!(!coverage.complete);
+    }
+}
+
+#[test]
+fn layout_only_force_matches_leaf_and_logs_path() {
+    let temp = TempDiscoveryDir::new("leaf");
+    let dir = temp.join("A");
+    let sibling = temp.join("AB");
+    save_fixture(&dir, "first", read_path(), 0x1000);
+    save_fixture(&sibling, "second", read_path(), 0x1000);
+    let root = temp.to_path_buf();
+    let opts = options(&root, &[&dir]);
+    for wrong in [&opts, &options(&root, &[&root])] {
+        assert_eq!(
+            panic_message(|| read(&sibling, wrong, 0x2000)),
+            single_mismatch("second", &size_diff("second", "当前配置", 0x1000, 0x2000))
+        );
+    }
+    let log = temp.join("log");
+    let loaded = load_with_manifest_clause::<B64>(
+        &dir,
+        &opts,
+        &SharedState::empty(Symtab::new()),
+        Some(&layout(0x2000)),
+        &Stages::new(Some(&log), Instant::now()),
+    );
+    assert!(loaded.forced_legacy);
+    assert_eq!(loaded.clauses["first"].coverage.position, PathPositionSemantics::Independent);
+    let rows = fs::read_to_string(log.join("path-cache-stages.jsonl")).unwrap();
+    assert!(rows
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .any(|row| { row["forced_legacy"] == true && row["clause"] == "first" && row["path"] == json!(dir) }));
 }
 
 #[test]
@@ -566,6 +670,7 @@ fn force_cache_never_swallows_corrupt_or_invalid_cache() {
         ("schema_version", json!(0), "assertion `left == right` failed: 缓存 schema 不兼容，请重新生成缓存"),
         ("bit_width", json!(129), "assertion `left == right` failed: 缓存位宽不兼容"),
         ("path_signatures", json!([43]), "assertion `left == right` failed: 缓存 manifest 路径清单不同"),
+        ("normal_paths", json!(2), "assertion `left == right` failed: 缓存正常终态计数不一致"),
     ] {
         let mut manifest = original.clone();
         manifest[key] = value;
