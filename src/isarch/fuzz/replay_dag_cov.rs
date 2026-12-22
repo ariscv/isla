@@ -1295,7 +1295,7 @@ const P_EXT_OPS: &[(u32, u32, u8)] = &[
     (0xfff0707f, 0x6070101b, 2),
     (0xfff0707f, 0x69f05013, 3),
     (0xfff0707f, 0x6b005013, 2),
-    (0xfff0707f, 0x6bf05013, 3),
+    (0xfff0707f, 0x6bf05013, 2),
     (0xfff0707f, 0xe040201b, 3),
     (0xfff0707f, 0xe070201b, 11),
     (0xfff0707f, 0xe240201b, 2),
@@ -3651,7 +3651,13 @@ impl SpikeRollingState {
             if (pmask & mask) == mask {
                 return (pval & mask) == 0;
             }
-            return false;
+            if (pval & pmask & mask) != 0 {
+                return false;
+            }
+            // 未观测位（如 RV32 仅写 menvcfg 低 32 位时未修改的高 32 位）若未被失效则仍处于架构复位态 0。
+            let hi_invalid =
+                self.xlen == 32 && ((mask & !pmask) >> 32) != 0 && self.invalidated_csrs.contains(&format!("{name}h"));
+            return !self.invalidated_csrs.contains(name) && !hi_invalid;
         }
         !self.invalidated_csrs.contains(name)
     }
@@ -3893,7 +3899,7 @@ impl SpikeRollingState {
         Some((raw & 0x7f).min(64) as usize)
     }
 
-    /// 查询间接 CSR 选择器（`miselect`/`siselect`/`vsiselect`）的已知前态（含复位态 0）。
+    /// 按具体虚拟化态 `v` 查询间接 CSR 选择器（`miselect`/`siselect`/`vsiselect`）的已知前态（含复位态 0）。
     fn indirect_selector_val(&self, target_csr: u16, eff_v: Option<bool>) -> Option<u64> {
         let sel_name = match target_csr {
             0x351 | 0x352 => "miselect",
@@ -3910,29 +3916,66 @@ impl SpikeRollingState {
         }
     }
 
-    /// 判断间接 CSR 访问在已知选择器前态下是否必然命中未映射槽位（Spike `csrs.cc:2170-2182` 必触发非法/虚拟指令异常）。
-    fn indirect_csr_selector_is_unmapped(&self, target_csr: u16, eff_v: Option<bool>) -> bool {
-        let Some(sel) = self.indirect_selector_val(target_csr, eff_v) else {
+    /// 判断在给定具体虚拟化态 `v` 下，间接 CSR 访问是否必然因未映射槽位或权限检查（CDE/`mcounteren`）触发陷阱
+    /// （对齐 Spike `csr_init.cc:489-558`、`imsic.cc:134-153`、`csrs.cc:2113-2182`）。
+    fn indirect_csr_selector_is_unmapped_for_v(&self, target_csr: u16, v: bool) -> bool {
+        let Some(sel) = self.indirect_selector_val(target_csr, Some(v)) else {
             return false;
         };
         let mapped_sspmp = self.sspmp_enabled
             && (0x100..=0x13f).contains(&sel)
-            && (matches!(target_csr, 0x351 | 0x352) || (matches!(target_csr, 0x151 | 0x152) && eff_v == Some(false)));
+            && (matches!(target_csr, 0x351 | 0x352) || (matches!(target_csr, 0x151 | 0x152) && !v));
         let mapped_aia = matches!(target_csr, 0x351 | 0x151)
             && ((target_csr == 0x351 && self.smaia_enabled) || (target_csr == 0x151 && self.ssaia_enabled))
-            && ((0x30..=0x3f).contains(&sel) || (0x70..=0xff).contains(&sel));
-        let mapped_smcdeleg = self.smcdeleg_enabled
+            && (((!v && (0x30..=0x3f).contains(&sel)) && (self.xlen == 32 || (sel & 1) == 0))
+                || matches!(sel, 0x70 | 0x71 | 0x72)
+                || ((0x80..=0xff).contains(&sel) && (self.xlen == 32 || (sel & 1) == 0)));
+        let counter_slot_mapped = self.scountinhibit_enabled
             && matches!(target_csr, 0x151 | 0x152)
-            && eff_v == Some(false)
-            && (0x40..=0x5f).contains(&sel);
-        !(mapped_sspmp || mapped_aia || mapped_smcdeleg)
+            && !v
+            && ((matches!(sel, 0x40 | 0x42) && self.zicntr_enabled)
+                || ((0x43..=0x5f).contains(&sel) && self.zihpm_enabled));
+        let mapped_counter = if counter_slot_mapped {
+            if self.smcdeleg_enabled {
+                let offset = sel - 0x40;
+                !self.csr_bits_known_zero_or_reset("menvcfg", 1u64 << 60)
+                    && !self.csr_bits_known_zero_or_reset("mcounteren", 1u64 << offset)
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        !(mapped_sspmp || mapped_aia || mapped_counter)
     }
 
-    /// 依据指令目标与前态（绝不依赖日志内容）判断是否走 Sspmp 间接代理（对齐 Spike `csr_init.cc:633-642`、`processor.cc:231-240`、`csrs.cc:351-420`）：
+    /// 依据前态（绝不看日志）消解间接 CSR 访问的有效虚拟化态 `V`：
+    /// - 返回 `None` 表示当前唯一或全部可行虚拟化上下文均必触发陷阱（应拒绝）；
+    /// - 返回 `Some(resolved_v)` 表示可行上下文（若原 `eff_v == None` 且仅 S 或 VS 之一可行，则唯一确定为 `Some(false)` / `Some(true)`）。
+    fn resolve_indirect_eff_v(&self, target_csr: u16, eff_v: Option<bool>) -> Option<Option<bool>> {
+        if !matches!(target_csr, 0x151 | 0x152 | 0x351 | 0x352) {
+            return Some(eff_v);
+        }
+        match eff_v {
+            Some(v) => (!self.indirect_csr_selector_is_unmapped_for_v(target_csr, v)).then_some(Some(v)),
+            None => {
+                let s_ok = !self.indirect_csr_selector_is_unmapped_for_v(target_csr, false);
+                let vs_ok = !self.indirect_csr_selector_is_unmapped_for_v(target_csr, true);
+                match (s_ok, vs_ok) {
+                    (false, false) => None,
+                    (true, false) => Some(Some(false)),
+                    (false, true) => Some(Some(true)),
+                    (true, true) => Some(None),
+                }
+            }
+        }
+    }
+
+    /// 依据指令目标与前态（绝不依赖日志内容）判断是否走 Sspmp 间接代理（对齐 Spike `csr_init.cc:633-642`、`processor.cc:231-240`、`csrs.cc:97-102, 351-420`）：
     /// 返回 `Some((is_cfg, off, outcome))`：
     /// - `outcome = (None, false)`：确定无 CSR 提交（越界、命中 `const_csr_t`、已锁定或 `next_locked_and_tor()`）；
     /// - `outcome = (Some(raw_num), true)`：确定必须提交唯一底层编号 `raw_num`；
-    /// - `outcome = (Some(raw_num), false)`：锁定状态未知，允许提交 `raw_num` 或空提交（均禁止外层 `mireg*`/`sireg*`）。
+    /// - `outcome = (Some(raw_num), false)`：锁定/RLB 状态未知，允许提交 `raw_num` 或空提交（均禁止外层 `mireg*`/`sireg*`）。
     fn sspmp_proxy_target(
         &self,
         target_csr: u16,
@@ -3967,13 +4010,25 @@ impl SpikeRollingState {
                 None => Some((true, off, Some(off as u16), false)),
             }
         } else {
-            // Spike `csrs.cc:351-358`: (prv != PRV_M && locked) || next_locked_and_tor() 时返回 false（无提交）。
+            // Spike `csrs.cc:97-102, 351-358`:
+            // `(prv != PRV_M && locked) || (!mseccfg.RLB && next_locked && next_tor)` 时返回 false（无提交）。
             let self_locked =
                 if privilege != 3 { self.pmp_cfg_bytes[idx].map(|cfg| (cfg & 0x80) != 0) } else { Some(false) };
-            let next_locked_tor = if idx + 1 < MAX_PMP {
-                self.pmp_cfg_bytes[idx + 1].map(|cfg| (cfg & 0x80) != 0 && ((cfg >> 3) & 0x3) == 1)
-            } else {
+            let rlb_zero = self.csr_bits_known_zero_or_reset("mseccfg", 1u64 << 2);
+            let rlb_one = self.csrs.get("mseccfg").is_some_and(|&v| (v & 4) != 0)
+                || self.partial_csrs.get("mseccfg").is_some_and(|&(pm, pv)| (pm & 4) != 0 && (pv & 4) != 0);
+            let next_locked_tor = if idx + 1 >= MAX_PMP || rlb_one {
                 Some(false)
+            } else if let Some(cfg) = self.pmp_cfg_bytes[idx + 1] {
+                if (cfg & 0x80) == 0 || ((cfg >> 3) & 0x3) != 1 {
+                    Some(false)
+                } else if rlb_zero {
+                    Some(true)
+                } else {
+                    None
+                }
+            } else {
+                None
             };
             if self_locked == Some(true) || next_locked_tor == Some(true) {
                 Some((false, off, None, false))
@@ -4172,7 +4227,7 @@ impl SpikeRollingState {
                 }
             }
             if matches!(target_csr, 0x151 | 0x152 | 0x351 | 0x352)
-                && self.indirect_csr_selector_is_unmapped(target_csr, eff_virtualized)
+                && self.resolve_indirect_eff_v(target_csr, eff_virtualized).is_none()
             {
                 return false;
             }
@@ -4201,7 +4256,8 @@ impl SpikeRollingState {
             let target_csr = ((line.encoding >> 20) & 0xfff) as u16;
             // 虚拟化状态下的 S 态 CSR 写目标与允许列表复核（V=true -> VS 态 CSR；V=false -> S 态 CSR）。
             // Sspmp 代理写入由下方 `sspmp_proxy_target` 独立校验（提交底层 spmp 编号或空提交）。
-            if line.privilege == 1 && self.sspmp_proxy_target(target_csr, line.privilege, eff_virtualized).is_none() {
+            let indirect_eff_v = self.resolve_indirect_eff_v(target_csr, eff_virtualized).flatten();
+            if line.privilege == 1 && self.sspmp_proxy_target(target_csr, line.privilege, indirect_eff_v).is_none() {
                 if let Some(vs_csr) = virtualized_s_to_vs_csr(target_csr) {
                     let effective_target = match eff_virtualized {
                         Some(true) => Some(vs_csr),
@@ -4297,37 +4353,81 @@ impl SpikeRollingState {
             }
             if matches!(target_csr, 0x151 | 0x152 | 0x351 | 0x352) {
                 // 依据指令与前态先决定是否走 Sspmp 代理（绝不依赖日志是否包含外层 mireg*/sireg*），代理与外层提交严格互斥。
-                let csr_names: Vec<&str> = line
+                let csr_commits: Vec<(&str, u64)> = line
                     .commits
                     .iter()
                     .filter_map(|c| match c {
-                        SpikeCommit::Csr(n, _) => Some(n.as_str()),
+                        SpikeCommit::Csr(n, v) => Some((n.as_str(), *v)),
                         _ => None,
                     })
                     .collect();
-                match self.sspmp_proxy_target(target_csr, line.privilege, eff_virtualized) {
-                    Some((_, _, Some(exp_raw_num), must_commit)) => {
-                        if csr_names.is_empty() {
+                match self.sspmp_proxy_target(target_csr, line.privilege, indirect_eff_v) {
+                    Some((is_cfg, off, Some(exp_raw_num), must_commit)) => {
+                        if csr_commits.is_empty() {
                             if must_commit {
                                 return false;
                             }
-                        } else if csr_names.len() != 1 || spike_csr_name_to_low_num(csr_names[0]) != Some(exp_raw_num) {
+                        } else if csr_commits.len() != 1
+                            || spike_csr_name_to_low_num(csr_commits[0].0) != Some(exp_raw_num)
+                        {
                             return false;
+                        } else if is_cfg {
+                            // Spike `csr_init.cc:634`: spmpcfg 掩码为 0x3ff；按 CSR 操作数校验完整写入结果。
+                            let committed_val = csr_commits[0].1;
+                            if (committed_val & !0x3ff) != 0 {
+                                return false;
+                            }
+                            let funct3 = (line.encoding >> 12) & 0x7;
+                            let rs1_uimm = ((line.encoding >> 15) & 0x1f) as usize;
+                            let idx = self.pmp_regions + off;
+                            let src = if funct3 >= 5 { u64::from(rs1_uimm as u32) } else { self.xregs[rs1_uimm] };
+                            match funct3 {
+                                1 | 5 => {
+                                    if committed_val != (src & 0x3ff) {
+                                        return false;
+                                    }
+                                }
+                                2 | 6 => {
+                                    let req_set = src & 0x3ff;
+                                    if (committed_val & req_set) != req_set {
+                                        return false;
+                                    }
+                                    if let Some(old_lo) = self.pmp_cfg_bytes.get(idx).copied().flatten() {
+                                        if (committed_val & 0xff) != ((u64::from(old_lo) | req_set) & 0xff) {
+                                            return false;
+                                        }
+                                    }
+                                }
+                                3 | 7 => {
+                                    let req_clr = src & 0x3ff;
+                                    if (committed_val & req_clr) != 0 {
+                                        return false;
+                                    }
+                                    if let Some(old_lo) = self.pmp_cfg_bytes.get(idx).copied().flatten() {
+                                        if (committed_val & 0xff) != ((u64::from(old_lo) & !req_clr) & 0xff) {
+                                            return false;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     Some((_, _, None, _)) => {
-                        if !csr_names.is_empty() {
+                        if !csr_commits.is_empty() {
                             return false;
                         }
                     }
                     None => {
-                        let eff_t = if eff_virtualized == Some(true) {
+                        let eff_t = if indirect_eff_v == Some(true) {
                             virtualized_s_to_vs_csr(target_csr).unwrap_or(target_csr)
                         } else {
                             target_csr
                         };
                         let expected_outer = canonical_standard_csr_name(eff_t);
-                        if csr_names.is_empty() || csr_names.iter().any(|&nm| expected_outer.as_deref() != Some(nm)) {
+                        if csr_commits.is_empty()
+                            || csr_commits.iter().any(|&(nm, _)| expected_outer.as_deref() != Some(nm))
+                        {
                             return false;
                         }
                     }
@@ -4431,7 +4531,10 @@ impl SpikeRollingState {
                     if (s & !m) != 0 {
                         return false;
                     }
-                    if let Some(&mce) = self.csrs.get("mcounteren") {
+                    let known_mce = self.csrs.get("mcounteren").copied().or_else(|| {
+                        (self.isa_configured && !self.invalidated_csrs.contains("mcounteren")).then_some(0)
+                    });
+                    if let Some(mce) = known_mce {
                         if s != (m & (mce & 0xffff_ffff)) {
                             return false;
                         }
@@ -4767,26 +4870,23 @@ impl SpikeRollingState {
                     return false;
                 }
             } else if let Some(p_flags) = lookup_riscv_p_ext_op(line.encoding) {
-                // P 扩展指令按 XLEN 与扩展开关校验；饱和指令携带 vxsat=1，启用向量扩展时同步允许状态 CSR 置脏 VS。
+                // P 扩展指令统一按 P 扩展开关与 XLEN 校验；饱和指令携带 vxsat=1，启用向量扩展时须 VS!=Off 且状态 CSR 置脏合法。
                 let xlen_bit = if self.xlen == 32 { P_FLAG_RV32 } else { P_FLAG_RV64 };
-                if (p_flags & xlen_bit) == 0
-                    || (self.xlen == 32 && matches!(opcode, 0x1b | 0x3b) && !self.p_ext_enabled)
-                {
+                if !self.p_ext_enabled || (p_flags & xlen_bit) == 0 {
                     return false;
                 }
                 let has_vxsat = line.commits.iter().any(|c| matches!(c, SpikeCommit::Csr(n, _) if n == "vxsat"));
+                if self.vector_enabled && has_vxsat && status_off_for_vec() {
+                    return false;
+                }
                 for c in &line.commits {
                     if let SpikeCommit::Csr(name, val) = c {
                         if name == "vxsat" {
-                            if !self.p_ext_enabled || (p_flags & P_FLAG_VXSAT) == 0 || *val != 1 {
+                            if (p_flags & P_FLAG_VXSAT) == 0 || *val != 1 {
                                 return false;
                             }
                         } else if matches!(name.as_str(), "mstatus" | "sstatus" | "vsstatus") {
-                            if !self.p_ext_enabled
-                                || !self.vector_enabled
-                                || !has_vxsat
-                                || !check_dirty_status_commit(name, *val, 9)
-                            {
+                            if !self.vector_enabled || !has_vxsat || !check_dirty_status_commit(name, *val, 9) {
                                 return false;
                             }
                         } else {
@@ -4948,36 +5048,102 @@ impl SpikeRollingState {
                     return false;
                 }
                 // 复位态或已知 widen == 0 时 MSETTK/MSETTM 不得正常退休（对齐 Spike `insns/msettk.h`、`msettm.h`）。
-                let mtype_widen_zero = match self.csrs.get("mtype").copied() {
-                    Some(mt) => (mt & 0x3) == 0,
-                    None => self.isa_configured && !self.invalidated_csrs.contains("mtype"),
-                };
+                let old_mtype = self
+                    .csrs
+                    .get("mtype")
+                    .copied()
+                    .or_else(|| (self.isa_configured && !self.invalidated_csrs.contains("mtype")).then_some(0));
+                let mtype_widen_zero = old_mtype.is_some_and(|mt| (mt & 0x3) == 0);
+                let mtype_widen_nonzero = old_mtype.is_some_and(|mt| (mt & 0x3) != 0);
                 if matches!(mkind, MatrixConfigKind::MsetTk | MatrixConfigKind::MsetTm) && mtype_widen_zero {
                     return false;
                 }
-                // 按子类型核验必需提交：MSETTK/MSETTM/MSETMTYPE[I] 必提交 mtype；MSETTN/MSETMTYPE[I] 必提交 vl。
-                let has_mtype = line.commits.iter().any(|c| matches!(c, SpikeCommit::Csr(n, _) if n == "mtype"));
-                let has_vl = line.commits.iter().any(|c| matches!(c, SpikeCommit::Csr(n, _) if n == "vl"));
-                if matches!(
-                    mkind,
-                    MatrixConfigKind::MsetTk
-                        | MatrixConfigKind::MsetTm
-                        | MatrixConfigKind::MsetMtype
-                        | MatrixConfigKind::MsetMtypei
-                ) && !has_mtype
-                {
-                    return false;
-                }
-                if matches!(
-                    mkind,
-                    MatrixConfigKind::MsetTn | MatrixConfigKind::MsetMtype | MatrixConfigKind::MsetMtypei
-                ) && !has_vl
-                {
-                    return false;
+                let rd = ((line.encoding >> 7) & 0x1f) as usize;
+                let rd_val = (rd != 0)
+                    .then(|| {
+                        line.commits.iter().find_map(|c| match c {
+                            SpikeCommit::XReg(r, v) if *r == rd => Some(*v),
+                            _ => None,
+                        })
+                    })
+                    .flatten();
+                let committed_mtype = line.commits.iter().find_map(|c| match c {
+                    SpikeCommit::Csr(n, v) if n == "mtype" => Some(*v),
+                    _ => None,
+                });
+                let committed_vl = line.commits.iter().find_map(|c| match c {
+                    SpikeCommit::Csr(n, v) if n == "vl" => Some(*v),
+                    _ => None,
+                });
+                let committed_vtype = line.commits.iter().find_map(|c| match c {
+                    SpikeCommit::Csr(n, v) if n == "vtype" => Some(*v),
+                    _ => None,
+                });
+                // 按子类型核验必需提交与禁止提交（对齐 Spike `vector_unit.cc:35-102`）。
+                match mkind {
+                    MatrixConfigKind::MsetTk => {
+                        let Some(mt) = committed_mtype else {
+                            return false;
+                        };
+                        if committed_vl.is_some() || committed_vtype.is_some() || (mt & 0x3) == 0 {
+                            return false;
+                        }
+                        if let Some(old_mt) = old_mtype {
+                            if (mt & 0x3) != (old_mt & 0x3) || ((mt >> 10) & 0x3fff) != ((old_mt >> 10) & 0x3fff) {
+                                return false;
+                            }
+                        }
+                        if let Some(rv) = rd_val {
+                            if rv != ((mt >> 5) & 0x7) {
+                                return false;
+                            }
+                        }
+                    }
+                    MatrixConfigKind::MsetTm => {
+                        let Some(mt) = committed_mtype else {
+                            return false;
+                        };
+                        if committed_vl.is_some() || committed_vtype.is_some() || (mt & 0x3) == 0 {
+                            return false;
+                        }
+                        if let Some(old_mt) = old_mtype {
+                            if (mt & 0x3) != (old_mt & 0x3) || ((mt >> 5) & 0x7) != ((old_mt >> 5) & 0x7) {
+                                return false;
+                            }
+                        }
+                        if let Some(rv) = rd_val {
+                            if rv != ((mt >> 10) & 0x3fff) {
+                                return false;
+                            }
+                        }
+                    }
+                    MatrixConfigKind::MsetTn => {
+                        let Some(vl) = committed_vl else {
+                            return false;
+                        };
+                        if let Some(rv) = rd_val {
+                            if rv != vl {
+                                return false;
+                            }
+                        }
+                        if mtype_widen_nonzero {
+                            if committed_mtype.is_some() || committed_vtype.is_some() {
+                                return false;
+                            }
+                        } else if mtype_widen_zero && committed_mtype != Some(0) {
+                            return false;
+                        }
+                    }
+                    MatrixConfigKind::MsetMtype | MatrixConfigKind::MsetMtypei => {
+                        if committed_mtype.is_none() || committed_vl.is_none() {
+                            return false;
+                        }
+                    }
                 }
                 // Spike `vector_unit.cc:71-77`：read_mtype() 有效位仅为 widen[1:0] | tk[7:5] | tm[23:10] (0x00ff_fce3)。
                 const MTYPE_VALID_MASK: u64 = 0x00ff_fce3;
-                // 依据 Spike `vector_unit.cc:35-69` 推导 MSETMTYPEI 请求配置是否受当前 ISA 支持。
+                let vill_bit = if self.xlen == 64 { 1u64 << 63 } else { 1u64 << 31 };
+                // 依据 Spike `vector_unit.cc:35-69` 推导 MSETMTYPEI 请求配置是否受当前 ISA 支持与唯一精确 LMUL。
                 let msetmtypei_info = (mkind == MatrixConfigKind::MsetMtypei).then(|| {
                     let req_mtype = u64::from((line.encoding >> 15) & 0x3);
                     let req_vtype = u64::from((line.encoding >> 20) & 0x118);
@@ -5000,8 +5166,8 @@ impl SpikeRollingState {
                         _ => false,
                     };
                     let is_legal = !self.isa_configured || (vsew_ok && altfmt_ok && matrix_ok);
-                    let max_vlmul = if twiden == 0 {
-                        0u64
+                    let (exact_vlmul, max_vlmul) = if twiden == 0 {
+                        (Some(0u64), 0u64)
                     } else {
                         let kmax = (32 / vsew.max(1)).max(1) as u64;
                         let bound = (8 / kmax).min(8 / twiden).max(1);
@@ -5011,23 +5177,46 @@ impl SpikeRollingState {
                             let ete = u64::from(if tew == 64 { self.zvt_te / 2 } else { self.zvt_te });
                             let eve = u64::from((vlen / vsew.max(1)).max(1));
                             let ratio = (ete / eve).max(1);
-                            bound.min(ratio).max(1).trailing_zeros() as u64
+                            let exact = bound.min(ratio).max(1).trailing_zeros() as u64;
+                            (Some(exact), exact)
                         } else {
-                            cap
+                            (None, cap)
                         }
                     };
-                    (req_mtype, req_vtype, twiden, is_legal, max_vlmul)
+                    (req_mtype, req_vtype, twiden, is_legal, exact_vlmul, max_vlmul)
                 });
-                let vill_bit = if self.xlen == 64 { 1u64 << 63 } else { 1u64 << 31 };
+                // 若 MSETMTYPEI 未提交 vtype，须能证明前态 vtype 已等于目标值（复位态 vtype=vill，合法配置必触发提交）。
+                if let Some((_, req_vt, twiden, is_legal, exact_vlmul, _)) = msetmtypei_info {
+                    if committed_vtype.is_none() {
+                        let old_vtype = self.csrs.get("vtype").copied().or_else(|| {
+                            (self.isa_configured && !self.invalidated_csrs.contains("vtype")).then_some(vill_bit)
+                        });
+                        if let Some(old_vt) = old_vtype {
+                            if is_legal {
+                                let expected_hi = if twiden != 0 { req_vt | 0xc0 } else { req_vt };
+                                if (old_vt & vill_bit) != 0
+                                    || (old_vt & !0x1ff) != 0
+                                    || (old_vt & 0x1f8) != expected_hi
+                                    || exact_vlmul.is_some_and(|ex| (old_vt & 0x7) != ex)
+                                {
+                                    return false;
+                                }
+                            } else if old_vt != vill_bit {
+                                return false;
+                            }
+                        }
+                    }
+                }
                 for c in &line.commits {
                     if let SpikeCommit::Csr(name, val) = c {
                         if name == "mtype" {
                             if (*val & !MTYPE_VALID_MASK) != 0 {
                                 return false;
                             }
-                            if let Some((req_mt, _, _, is_legal, _)) = msetmtypei_info {
+                            if let Some((req_mt, _, _, is_legal, _, _)) = msetmtypei_info {
                                 if is_legal {
-                                    if (*val & 0x3) != req_mt {
+                                    // MSETMTYPEI 仅提供 2 位立即数 mtype，tk/tm 恒为 0，故结果必等于完整 req_mt。
+                                    if *val != req_mt {
                                         return false;
                                     }
                                 } else if *val != 0 {
@@ -5039,14 +5228,15 @@ impl SpikeRollingState {
                         } else if name == "vl" && msetmtypei_info.is_some() && *val != 0 {
                             return false;
                         } else if name == "vtype" {
-                            if let Some((_, req_vt, twiden, is_legal, max_vlmul)) = msetmtypei_info {
+                            if let Some((_, req_vt, twiden, is_legal, exact_vlmul, max_vlmul)) = msetmtypei_info {
                                 if is_legal {
                                     if (*val & vill_bit) != 0 {
                                         return false;
                                     }
                                     let expected_hi = if twiden != 0 { req_vt | 0xc0 } else { req_vt };
                                     let vlmul = *val & 0x7;
-                                    if (*val & !0x1ff) != 0 || (*val & 0x1f8) != expected_hi || vlmul > max_vlmul {
+                                    let lmul_ok = exact_vlmul.map_or(vlmul <= max_vlmul, |ex| vlmul == ex);
+                                    if (*val & !0x1ff) != 0 || (*val & 0x1f8) != expected_hi || !lmul_ok {
                                         return false;
                                     }
                                 } else if *val != vill_bit {
@@ -5217,9 +5407,17 @@ impl SpikeRollingState {
             self.virtualized = Some(false);
         }
         // Sspmp 间接代理写入（mireg/mireg2/sireg/sireg2）：依据指令与前态先判定代理身份，禁止将其内部偏移提交污染真实 fflags/fcsr 等 CSR，
-        // 同时将 spmpcfg 写入同步到 `pmp_cfg_bytes` 与关联 `pmpcfg*` 视图。
+        // 同时将 spmpcfg 写入同步到 `pmp_cfg_bytes` 与关联 `pmpcfg*` 视图；若前态唯一确定了 V，则同步恢复 `self.virtualized`。
+        let resolved_indirect_v = if is_riscv_guaranteed_csr_write(line.encoding, line.width) {
+            self.resolve_indirect_eff_v(((line.encoding >> 20) & 0xfff) as u16, eff_v).flatten()
+        } else {
+            eff_v
+        };
+        if self.virtualized.is_none() && resolved_indirect_v.is_some() {
+            self.virtualized = resolved_indirect_v;
+        }
         let sspmp_proxy = if is_riscv_guaranteed_csr_write(line.encoding, line.width) {
-            self.sspmp_proxy_target(((line.encoding >> 20) & 0xfff) as u16, line.privilege, eff_v)
+            self.sspmp_proxy_target(((line.encoding >> 20) & 0xfff) as u16, line.privilege, resolved_indirect_v)
         } else {
             None
         };
@@ -16745,8 +16943,8 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         r_sp.apply_commits(&[SpikeCommit::Csr("miselect".into(), 0x130)]);
         let mireg2_oob = parse_spike_commit_line("core   0: 3 0x8000000c (0x3520d073)").unwrap();
         assert!(r_sp.validate_commit_line(&mireg2_oob), "n_pmp=16, off=48 (idx=64) 越界写 mireg2 合法无提交");
-        r_sp.apply_commits(&[SpikeCommit::Csr("miselect".into(), 0x100)]);
-        let mireg2_lock = parse_spike_commit_line("core   0: 3 0x80000010 (0x3520d073) c0_unknown-csr 0x80").unwrap();
+        r_sp.apply_commits(&[SpikeCommit::Csr("miselect".into(), 0x100), SpikeCommit::XReg(1, 0x80)]);
+        let mireg2_lock = parse_spike_commit_line("core   0: 3 0x80000010 (0x35209073) c0_unknown-csr 0x80").unwrap();
         assert!(r_sp.validate_commit_line(&mireg2_lock));
         r_sp.apply_line_commits(&mireg2_lock);
         let mireg2_locked_noop = parse_spike_commit_line("core   0: 3 0x80000014 (0x3520d073)").unwrap();
@@ -16839,5 +17037,122 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         // P2-5: 尾随 p 版本号 rv64im2p 不得误判为 P 扩展。
         let r_im2p = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64im2p");
         assert!(!r_im2p.p_ext_enabled, "rv64im2p 尾随 p 不得误判为 P 扩展");
+    }
+
+    #[test]
+    fn r62_fixes_rlb_pretrap_siselect_ssccfg_spmp_val_aia_p_ext_rev_vs_off_mset_and_rv32_cde() {
+        // P1-1: mseccfg.RLB=1 时，相邻 spmpcfg1=0x88 (L+TOR) 不阻止写 mireg(0x100) 地址代理。
+        let mut r_rlb = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gc_sspmp_smepmp");
+        r_rlb.apply_commits(&[
+            SpikeCommit::Csr("mseccfg".into(), 0x4),
+            SpikeCommit::Csr("miselect".into(), 0x101),
+            SpikeCommit::XReg(1, 0x88),
+        ]);
+        let lock_spmp1 = parse_spike_commit_line("core   0: 3 0x80000000 (0x35209073) c1_fflags 0x88").unwrap();
+        assert!(r_rlb.validate_commit_line(&lock_spmp1));
+        r_rlb.apply_line_commits(&lock_spmp1);
+        r_rlb.apply_commits(&[SpikeCommit::Csr("miselect".into(), 0x100), SpikeCommit::XReg(1, 0x100)]);
+        let wr_spmp0_addr =
+            parse_spike_commit_line("core   0: 3 0x80000004 (0x35109073) c16_unknown-csr 0x100").unwrap();
+        assert!(r_rlb.validate_commit_line(&wr_spmp0_addr), "RLB=1 时相邻 TOR 锁不阻止 Sspmp 地址代理写回");
+
+        // P1-2: 陷阱前已设置 siselect=0x100，陷阱后首条指令直接写 sireg2 应唯一消解 V=false 并放行。
+        let mut r_pretrap = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gch_sspmp");
+        r_pretrap.apply_commits(&[SpikeCommit::Csr("siselect".into(), 0x100)]);
+        r_pretrap.invalidate_trap_affected_csrs();
+        let post_trap_sireg2 =
+            parse_spike_commit_line("core   0: 1 0x80000028 (0x1520d073) c0_unknown-csr 0x1").unwrap();
+        assert!(
+            r_pretrap.validate_commit_line(&post_trap_sireg2),
+            "陷阱前已设 siselect=0x100 时首条 sireg2 代理必须放行"
+        );
+        r_pretrap.apply_line_commits(&post_trap_sireg2);
+        assert_eq!(r_pretrap.virtualized, Some(false), "唯一消解后须同步恢复 virtualized=Some(false)");
+
+        // P1-3 & P2-2: 仅启用 Ssccfg 时 siselect=0x40 读 sireg 放行；RV64 Smaia miselect=0x31 拒绝；
+        // Smcdeleg CDE=0 读 siselect=0x40 拒绝；保留槽位 0x41 拒绝。
+        let mut r_ssccfg = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gc_sscsrind_ssccfg_zicntr");
+        r_ssccfg.apply_commits(&[SpikeCommit::Csr("siselect".into(), 0x40)]);
+        let rd_sireg = parse_spike_commit_line("core   0: 3 0x80000000 (0x15102173) x2 0x7").unwrap();
+        assert!(r_ssccfg.validate_commit_line(&rd_sireg), "仅启用 Ssccfg+Zicntr 时 siselect=0x40 读 sireg 必须放行");
+        r_ssccfg.apply_commits(&[SpikeCommit::Csr("siselect".into(), 0x41)]);
+        assert!(!r_ssccfg.validate_commit_line(&rd_sireg), "保留槽位 siselect=0x41 读 sireg 必须拒绝");
+
+        let mut r_aia = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gc_smaia");
+        r_aia.apply_commits(&[SpikeCommit::Csr("miselect".into(), 0x31)]);
+        let rd_mireg = parse_spike_commit_line("core   0: 3 0x80000000 (0x35102173) x2 0x0").unwrap();
+        assert!(!r_aia.validate_commit_line(&rd_mireg), "RV64 Smaia 奇数 IPRIO miselect=0x31 必须拒绝");
+
+        let mut r_cde0 = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gc_smcdeleg_zicntr");
+        r_cde0.apply_commits(&[SpikeCommit::Csr("siselect".into(), 0x40)]);
+        assert!(!r_cde0.validate_commit_line(&rd_sireg), "Smcdeleg 下 menvcfg.CDE=0 读 siselect=0x40 必须拒绝");
+
+        // P2-1: CSRRWI mireg2, 1 伪造提交 0x80 必须拒绝。
+        let mut r_spval = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gc_sspmp");
+        r_spval.apply_commits(&[SpikeCommit::Csr("miselect".into(), 0x100)]);
+        let bad_spmp_val = parse_spike_commit_line("core   0: 3 0x80000000 (0x3520d073) c0_unknown-csr 0x80").unwrap();
+        assert!(!r_spval.validate_commit_line(&bad_spmp_val), "CSRRWI mireg2, 1 不得伪造提交 0x80");
+
+        // P2-3 & P2-4: 无 P 扩展拒绝 PADD.B；rv32ip 拒绝 RV64 专属 REV (0x6bf05113)；P+V 共存 VS=Off 拒绝 vxsat 提交。
+        let r_gc = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gc");
+        let padd_b = parse_spike_commit_line("core   0: 3 0x80000000 (0x8441033b) x6 0x2").unwrap();
+        assert!(!r_gc.validate_commit_line(&padd_b), "rv64gc 未启用 P 扩展时必须拒绝 PADD.B");
+        let r_p32 = SpikeRollingState::new_with_isa(32, BTreeMap::new(), "rv32ip");
+        let rev64 = parse_spike_commit_line("core   0: 3 0x80000004 (0x6bf05113) x2 0x0").unwrap();
+        assert!(!r_p32.validate_commit_line(&rev64), "rv32ip 必须拒绝 SHAMT=63 的 RV64 REV");
+        let r_pv_off = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64ip_zve32x");
+        let psaddu_off = parse_spike_commit_line("core   0: 3 0x80000008 (0xb42081bb) x3 0xff c9_vxsat 0x1").unwrap();
+        assert!(!r_pv_off.validate_commit_line(&psaddu_off), "P+V 共存复位态 VS=Off 时 vxsat 提交必须拒绝");
+
+        // P2-5 & P2-6: MSETMTYPEI 拒绝错误 LMUL(0xd0)、非零 TK(0x21)、复位态省略 vtype；MSETTN/MSETTK 拒绝矛盾写回。
+        let mut r_zvt = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64i_zvtfmm");
+        r_zvt.apply_commits(&[SpikeCommit::Csr("mstatus".into(), 0x0000_000a_0000_0200)]);
+        let bad_lmul = parse_spike_commit_line(
+            "core   0: 3 0x80000000 (0x8940f057) c8_vstart 0x0 c3104_vl 0x0 c3105_vtype 0xd0 c3107_mtype 0x1",
+        )
+        .unwrap();
+        assert!(!r_zvt.validate_commit_line(&bad_lmul), "MSETMTYPEI 错误 LMUL(0xd0) 必须拒绝");
+        let bad_tk = parse_spike_commit_line(
+            "core   0: 3 0x80000000 (0x8940f057) c8_vstart 0x0 c3104_vl 0x0 c3105_vtype 0xd2 c3107_mtype 0x21",
+        )
+        .unwrap();
+        assert!(!r_zvt.validate_commit_line(&bad_tk), "MSETMTYPEI 非零 TK(0x21) 必须拒绝");
+        let omit_vtype =
+            parse_spike_commit_line("core   0: 3 0x80000000 (0x8940f057) c8_vstart 0x0 c3104_vl 0x0 c3107_mtype 0x1")
+                .unwrap();
+        assert!(!r_zvt.validate_commit_line(&omit_vtype), "复位态 MSETMTYPEI 省略 vtype 提交必须拒绝");
+        let ok_mset = parse_spike_commit_line(
+            "core   0: 3 0x80000000 (0x8940f057) c8_vstart 0x0 c768_mstatus 0x8000000a00000600 c3104_vl 0x0 c3105_vtype 0xd2 c3107_mtype 0x1",
+        )
+        .unwrap();
+        assert!(r_zvt.validate_commit_line(&ok_mset));
+        r_zvt.apply_line_commits(&ok_mset);
+        let bad_msettn = parse_spike_commit_line(
+            "core   0: 3 0x80000004 (0x8800f157) x2 0x3 c8_vstart 0x0 c3104_vl 0x4 c3107_mtype 0x0",
+        )
+        .unwrap();
+        assert!(!r_zvt.validate_commit_line(&bad_msettn), "MSETTN rd!=vl 或 widen!=0 时额外清 mtype 必须拒绝");
+        let bad_msettk =
+            parse_spike_commit_line("core   0: 3 0x80000008 (0x8820f157) x2 0x1 c8_vstart 0x0 c3107_mtype 0x0")
+                .unwrap();
+        assert!(!r_zvt.validate_commit_line(&bad_msettk), "MSETTK 错误清除 widen 或 rd!=tk 必须拒绝");
+
+        // P2-7: 复位态 mcounteren=0 时写 scountinhibit 不得提交非零；RV32 仅写 menvcfg 低半部 0 仍须拒绝读 scountinhibit。
+        let mut r_sci64 = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gc_smcdeleg_zicntr");
+        r_sci64.apply_commits(&[SpikeCommit::Csr("menvcfg".into(), 1u64 << 60)]);
+        let bad_sci_mce0 = parse_spike_commit_line(
+            "core   0: 3 0x80000000 (0x1200d073) c800_mcountinhibit 0x1 c288_scountinhibit 0x1",
+        )
+        .unwrap();
+        assert!(!r_sci64.validate_commit_line(&bad_sci_mce0), "mcounteren 复位 0 时 scountinhibit=1 必须拒绝");
+
+        let mut r_sci32 = SpikeRollingState::new_with_isa(32, BTreeMap::new(), "rv32gc_smcdeleg_zicntr");
+        let wr_menvcfg_lo = parse_spike_commit_line("core   0: 3 0x80000000 (0x30a01073) c778_menvcfg 0x0").unwrap();
+        r_sci32.apply_line_commits(&wr_menvcfg_lo);
+        let rd_sci = parse_spike_commit_line("core   0: 3 0x80000004 (0x120020f3) x1 0x0").unwrap();
+        assert!(
+            !r_sci32.validate_commit_line(&rd_sci),
+            "RV32 仅写 menvcfg 低半部后高半部 CDE 仍为复位 0，读 scountinhibit 必须拒绝"
+        );
     }
 }
