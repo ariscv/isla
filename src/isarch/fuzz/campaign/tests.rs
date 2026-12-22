@@ -175,6 +175,17 @@ fn outcome_execution_low_rate_excludes_small_batches_and_exactly_ten_percent() {
 }
 
 #[test]
+fn 空路径停机也记录空的未决原因() {
+    let root = std::env::temp_dir().join(format!("isla-empty-reasons-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    finish_empty::<B64>(&test_options(&root), &Default::default(), &[], "no-paths", Duration::ZERO).unwrap();
+    let stop: Value = serde_json::from_reader(std::fs::File::open(root.join("campaign-stop.json")).unwrap()).unwrap();
+    assert_eq!(stop["deferred_smt"], 0);
+    assert_eq!(stop["deferred_smt_reasons"], json!({}));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn write_stop_persists_outcome_execution_summary() {
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let root = std::env::temp_dir().join(format!("isla-outcome-execution-{nonce}"));
@@ -901,11 +912,11 @@ fn 默认生产者不提交懒生成或原地变异的竞争候选() {
     let target = crate::isarch::target::RV64::default();
     let ctx = Context::new(Config::for_model());
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    for lazy in [true, false] {
-        let root = std::env::temp_dir().join(format!("isla-competition-{nonce}-{lazy}"));
+    for (lazy, source_matches) in [(true, false), (true, true), (false, true)] {
+        let root = std::env::temp_dir().join(format!("isla-competition-{nonce}-{lazy}-{source_matches}"));
         std::fs::create_dir(&root).unwrap();
         let mut options = test_options(&root);
-        options.fuzz_producers = Some(1);
+        options.fuzz_producers = Some(if source_matches { 1 } else { 2 });
         options.budget = Some(1);
         assert!(!options.certify_all);
         let mut solver = Solver::new(&ctx);
@@ -919,13 +930,16 @@ fn 默认生产者不提交懒生成或原地变异的竞争候选() {
             memory_guards: Default::default(),
             register_write_guards: Default::default(),
         };
+        // 配置哈希变化时，加载器会清除覆盖记录的来源匹配标记，单路径仍可生成见证。
+        let mut coverage = crate::isarch::resident::ClauseCoverage::complete(2);
+        coverage.source_matches = source_matches;
         // 原地变异的父本为假，唯一替代值为真，两条路径均接纳。懒生成时两条路径完全相同。
         let paths = [1, 2].map(|signature| {
             if !lazy && signature == 2 {
                 solver.assert(Exp::Var(x));
             }
             ResidentPath {
-                coverage: crate::isarch::resident::ClauseCoverage::complete(2),
+                coverage,
                 clause_id: "C".into(),
                 signature,
                 checkpoint: checkpoint(&mut solver),
@@ -977,6 +991,15 @@ fn 默认生产者不提交懒生成或原地变异的竞争候选() {
         assert_eq!(timing["stop_reason"], "candidates-exhausted");
         assert_eq!(timing["completed_samples"], 0);
         assert_eq!(timing["corpus_added"], 0);
+        let stop: Value =
+            serde_json::from_reader(std::fs::File::open(root.join("campaign-stop.json")).unwrap()).unwrap();
+        if source_matches {
+            assert_eq!(stop["deferred_smt_reasons"], json!({}));
+        } else {
+            assert_eq!(stop["stages"]["certify"]["count"], 2);
+            assert_eq!(stop["deferred_smt"], 2);
+            assert_eq!(stop["deferred_smt_reasons"], json!({"IncompleteCoverage": 2}));
+        }
         if lazy {
             assert_eq!(timing["lazy_prestate"]["attempts"], 2);
             assert_eq!(timing["lazy_prestate"]["succeeded"], 0);
