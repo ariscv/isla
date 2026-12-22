@@ -751,74 +751,577 @@ fn is_riscv_matrix_config(encoding: u32, width: u32) -> bool {
     classify_riscv_matrix_config(encoding, width).is_some()
 }
 
-/// Spike `riscv/encoding.h` 中所有调用 `P.set_vxsat()` 的 P 扩展饱和运算指令精确 `(mask, match)` 表（位于 opcode 0x1b/0x3b）。
-fn is_riscv_p_ext_vxsat_op(encoding: u32, width: u32) -> bool {
-    if width != 32 {
-        return false;
+/// P 扩展指令元数据位标志：bit0=RV32, bit1=RV64, bit2=RV32双寄存器对(WRITE_P_RD_PAIR), bit3=可置位vxsat。
+const P_FLAG_RV32: u8 = 1;
+const P_FLAG_RV64: u8 = 2;
+const P_FLAG_PAIR: u8 = 4;
+const P_FLAG_VXSAT: u8 = 8;
+
+/// 由 Spike `riscv/encoding.h` + `p_ext_macros.h` + `insns/*.h` 精确生成的全量 P 扩展指令表（含宏展开饱和与双寄存器对）。
+const P_EXT_OPS: &[(u32, u32, u8)] = &[
+    (0xfc00707f, 0xa400401b, 10),
+    (0xfc00707f, 0xd400401b, 2),
+    (0xfc00707f, 0xe400401b, 10),
+    (0xfc0070ff, 0x0400201b, 5),
+    (0xfc0070ff, 0x4400201b, 5),
+    (0xfc00f07f, 0x0400c01b, 1),
+    (0xfc00f07f, 0x2400c01b, 9),
+    (0xfc00f07f, 0x3400c01b, 9),
+    (0xfc00f07f, 0x4400c01b, 1),
+    (0xfc00f07f, 0x5400c01b, 1),
+    (0xfc00f07f, 0x6400c01b, 9),
+    (0xfc00f07f, 0x7400c01b, 9),
+    (0xfe00707f, 0x8000003b, 3),
+    (0xfe00707f, 0x8000203b, 10),
+    (0xfe00707f, 0x8000303b, 3),
+    (0xfe00707f, 0x8000403b, 3),
+    (0xfe00707f, 0x8000503b, 11),
+    (0xfe00707f, 0x8000603b, 3),
+    (0xfe00707f, 0x8000703b, 3),
+    (0xfe00707f, 0x8200003b, 2),
+    (0xfe00707f, 0x8200201b, 2),
+    (0xfe00707f, 0x8200203b, 10),
+    (0xfe00707f, 0x8200303b, 3),
+    (0xfe00707f, 0x8200401b, 2),
+    (0xfe00707f, 0x8200403b, 3),
+    (0xfe00707f, 0x8200503b, 10),
+    (0xfe00707f, 0x8200603b, 2),
+    (0xfe00707f, 0x8200703b, 2),
+    (0xfe00707f, 0x8400003b, 3),
+    (0xfe00707f, 0x8400503b, 11),
+    (0xfe00707f, 0x8400603b, 3),
+    (0xfe00707f, 0x8400703b, 3),
+    (0xfe00707f, 0x8600203b, 10),
+    (0xfe00707f, 0x8600303b, 2),
+    (0xfe00707f, 0x8600503b, 10),
+    (0xfe00707f, 0x8600603b, 2),
+    (0xfe00707f, 0x8600703b, 3),
+    (0xfe00707f, 0x8800201b, 3),
+    (0xfe00707f, 0x8800401b, 3),
+    (0xfe00707f, 0x8800503b, 11),
+    (0xfe00707f, 0x8800703b, 3),
+    (0xfe00707f, 0x8a00201b, 2),
+    (0xfe00707f, 0x8a00303b, 3),
+    (0xfe00707f, 0x8a00401b, 2),
+    (0xfe00707f, 0x8a00503b, 10),
+    (0xfe00707f, 0x8a00703b, 3),
+    (0xfe00707f, 0x8c00201b, 3),
+    (0xfe00707f, 0x8c00401b, 3),
+    (0xfe00707f, 0x8c00503b, 11),
+    (0xfe00707f, 0x8c00703b, 3),
+    (0xfe00707f, 0x8e00103b, 3),
+    (0xfe00707f, 0x8e00303b, 2),
+    (0xfe00707f, 0x8e00503b, 10),
+    (0xfe00707f, 0x8e00703b, 3),
+    (0xfe00707f, 0x9000003b, 11),
+    (0xfe00707f, 0x9000103b, 3),
+    (0xfe00707f, 0x9000303b, 3),
+    (0xfe00707f, 0x9000403b, 3),
+    (0xfe00707f, 0x9000503b, 11),
+    (0xfe00707f, 0x9000603b, 11),
+    (0xfe00707f, 0x9000703b, 3),
+    (0xfe00707f, 0x9200003b, 11),
+    (0xfe00707f, 0x9200103b, 3),
+    (0xfe00707f, 0x9200303b, 3),
+    (0xfe00707f, 0x9200403b, 3),
+    (0xfe00707f, 0x9200503b, 10),
+    (0xfe00707f, 0x9200603b, 10),
+    (0xfe00707f, 0x9200703b, 2),
+    (0xfe00707f, 0x9400003b, 11),
+    (0xfe00707f, 0x9400603b, 11),
+    (0xfe00707f, 0x9400703b, 3),
+    (0xfe00707f, 0x9600103b, 2),
+    (0xfe00707f, 0x9600303b, 2),
+    (0xfe00707f, 0x9600403b, 2),
+    (0xfe00707f, 0x9600603b, 10),
+    (0xfe00707f, 0x9600703b, 3),
+    (0xfe00707f, 0x9800003b, 3),
+    (0xfe00707f, 0x9800201b, 3),
+    (0xfe00707f, 0x9800401b, 3),
+    (0xfe00707f, 0x9800503b, 11),
+    (0xfe00707f, 0x9800603b, 3),
+    (0xfe00707f, 0x9800703b, 3),
+    (0xfe00707f, 0x9a00003b, 3),
+    (0xfe00707f, 0x9a00103b, 3),
+    (0xfe00707f, 0x9a00201b, 2),
+    (0xfe00707f, 0x9a00303b, 3),
+    (0xfe00707f, 0x9a00401b, 2),
+    (0xfe00707f, 0x9a00503b, 10),
+    (0xfe00707f, 0x9a00603b, 2),
+    (0xfe00707f, 0x9a00703b, 3),
+    (0xfe00707f, 0x9c00003b, 3),
+    (0xfe00707f, 0x9c00201b, 3),
+    (0xfe00707f, 0x9c00401b, 3),
+    (0xfe00707f, 0x9c00603b, 3),
+    (0xfe00707f, 0x9c00703b, 3),
+    (0xfe00707f, 0x9e00103b, 2),
+    (0xfe00707f, 0x9e00303b, 2),
+    (0xfe00707f, 0x9e00603b, 2),
+    (0xfe00707f, 0x9e00703b, 3),
+    (0xfe00707f, 0xa000203b, 3),
+    (0xfe00707f, 0xa000303b, 3),
+    (0xfe00707f, 0xa000403b, 3),
+    (0xfe00707f, 0xa000503b, 3),
+    (0xfe00707f, 0xa000703b, 3),
+    (0xfe00707f, 0xa200203b, 2),
+    (0xfe00707f, 0xa200303b, 3),
+    (0xfe00707f, 0xa200401b, 11),
+    (0xfe00707f, 0xa200403b, 3),
+    (0xfe00707f, 0xa200503b, 2),
+    (0xfe00707f, 0xa200703b, 3),
+    (0xfe00707f, 0xa400503b, 3),
+    (0xfe00707f, 0xa400703b, 3),
+    (0xfe00707f, 0xa600303b, 2),
+    (0xfe00707f, 0xa600403b, 2),
+    (0xfe00707f, 0xa600503b, 2),
+    (0xfe00707f, 0xa600703b, 3),
+    (0xfe00707f, 0xa800103b, 3),
+    (0xfe00707f, 0xa800201b, 11),
+    (0xfe00707f, 0xa800503b, 3),
+    (0xfe00707f, 0xa800703b, 3),
+    (0xfe00707f, 0xaa00103b, 3),
+    (0xfe00707f, 0xaa00201b, 11),
+    (0xfe00707f, 0xaa00303b, 3),
+    (0xfe00707f, 0xaa00503b, 2),
+    (0xfe00707f, 0xaa00703b, 3),
+    (0xfe00707f, 0xac00103b, 3),
+    (0xfe00707f, 0xac00503b, 3),
+    (0xfe00707f, 0xac00703b, 3),
+    (0xfe00707f, 0xae00103b, 3),
+    (0xfe00707f, 0xae00201b, 2),
+    (0xfe00707f, 0xae00303b, 2),
+    (0xfe00707f, 0xae00503b, 2),
+    (0xfe00707f, 0xae00703b, 3),
+    (0xfe00707f, 0xb000003b, 11),
+    (0xfe00707f, 0xb000103b, 3),
+    (0xfe00707f, 0xb000201b, 3),
+    (0xfe00707f, 0xb000203b, 11),
+    (0xfe00707f, 0xb000303b, 3),
+    (0xfe00707f, 0xb000403b, 3),
+    (0xfe00707f, 0xb000503b, 11),
+    (0xfe00707f, 0xb000703b, 3),
+    (0xfe00707f, 0xb200003b, 11),
+    (0xfe00707f, 0xb200103b, 3),
+    (0xfe00707f, 0xb200201b, 2),
+    (0xfe00707f, 0xb200203b, 11),
+    (0xfe00707f, 0xb200303b, 3),
+    (0xfe00707f, 0xb200403b, 3),
+    (0xfe00707f, 0xb200503b, 10),
+    (0xfe00707f, 0xb200703b, 3),
+    (0xfe00707f, 0xb400003b, 11),
+    (0xfe00707f, 0xb400103b, 3),
+    (0xfe00707f, 0xb400503b, 11),
+    (0xfe00707f, 0xb400703b, 3),
+    (0xfe00707f, 0xb600103b, 2),
+    (0xfe00707f, 0xb600303b, 2),
+    (0xfe00707f, 0xb600403b, 2),
+    (0xfe00707f, 0xb600503b, 10),
+    (0xfe00707f, 0xb600703b, 3),
+    (0xfe00707f, 0xb800003b, 3),
+    (0xfe00707f, 0xb800201b, 11),
+    (0xfe00707f, 0xb800401b, 3),
+    (0xfe00707f, 0xb800503b, 11),
+    (0xfe00707f, 0xb800703b, 3),
+    (0xfe00707f, 0xba00003b, 3),
+    (0xfe00707f, 0xba00103b, 3),
+    (0xfe00707f, 0xba00201b, 11),
+    (0xfe00707f, 0xba00303b, 3),
+    (0xfe00707f, 0xba00401b, 2),
+    (0xfe00707f, 0xba00503b, 10),
+    (0xfe00707f, 0xba00703b, 3),
+    (0xfe00707f, 0xbc00003b, 3),
+    (0xfe00707f, 0xbc00103b, 3),
+    (0xfe00707f, 0xbc00401b, 3),
+    (0xfe00707f, 0xbc00503b, 11),
+    (0xfe00707f, 0xbc00703b, 3),
+    (0xfe00707f, 0xbe00103b, 2),
+    (0xfe00707f, 0xbe00201b, 2),
+    (0xfe00707f, 0xbe00303b, 2),
+    (0xfe00707f, 0xbe00503b, 10),
+    (0xfe00707f, 0xbe00703b, 3),
+    (0xfe00707f, 0xc000003b, 3),
+    (0xfe00707f, 0xc000203b, 10),
+    (0xfe00707f, 0xc000503b, 11),
+    (0xfe00707f, 0xc000603b, 3),
+    (0xfe00707f, 0xc000703b, 3),
+    (0xfe00707f, 0xc200003b, 2),
+    (0xfe00707f, 0xc200203b, 10),
+    (0xfe00707f, 0xc200401b, 2),
+    (0xfe00707f, 0xc200503b, 10),
+    (0xfe00707f, 0xc200603b, 3),
+    (0xfe00707f, 0xc200703b, 2),
+    (0xfe00707f, 0xc400003b, 3),
+    (0xfe00707f, 0xc400503b, 11),
+    (0xfe00707f, 0xc400603b, 3),
+    (0xfe00707f, 0xc400703b, 3),
+    (0xfe00707f, 0xc600203b, 10),
+    (0xfe00707f, 0xc600703b, 3),
+    (0xfe00707f, 0xc800003b, 3),
+    (0xfe00707f, 0xc800401b, 3),
+    (0xfe00707f, 0xc800503b, 11),
+    (0xfe00707f, 0xc800703b, 3),
+    (0xfe00707f, 0xca00401b, 2),
+    (0xfe00707f, 0xca00503b, 10),
+    (0xfe00707f, 0xca00703b, 3),
+    (0xfe00707f, 0xcc00003b, 3),
+    (0xfe00707f, 0xcc00401b, 3),
+    (0xfe00707f, 0xcc00703b, 3),
+    (0xfe00707f, 0xce00703b, 3),
+    (0xfe00707f, 0xd000003b, 11),
+    (0xfe00707f, 0xd000503b, 11),
+    (0xfe00707f, 0xd000603b, 3),
+    (0xfe00707f, 0xd000703b, 11),
+    (0xfe00707f, 0xd200003b, 11),
+    (0xfe00707f, 0xd200201b, 11),
+    (0xfe00707f, 0xd200401b, 3),
+    (0xfe00707f, 0xd200503b, 10),
+    (0xfe00707f, 0xd200603b, 3),
+    (0xfe00707f, 0xd200703b, 11),
+    (0xfe00707f, 0xd400003b, 11),
+    (0xfe00707f, 0xd400503b, 11),
+    (0xfe00707f, 0xd400603b, 3),
+    (0xfe00707f, 0xd400703b, 11),
+    (0xfe00707f, 0xd600703b, 11),
+    (0xfe00707f, 0xd800003b, 3),
+    (0xfe00707f, 0xd800503b, 11),
+    (0xfe00707f, 0xd800603b, 3),
+    (0xfe00707f, 0xda00003b, 3),
+    (0xfe00707f, 0xda00503b, 10),
+    (0xfe00707f, 0xda00603b, 3),
+    (0xfe00707f, 0xdc00003b, 3),
+    (0xfe00707f, 0xdc00603b, 3),
+    (0xfe00707f, 0xe000203b, 2),
+    (0xfe00707f, 0xe000303b, 3),
+    (0xfe00707f, 0xe000503b, 11),
+    (0xfe00707f, 0xe000603b, 3),
+    (0xfe00707f, 0xe200203b, 2),
+    (0xfe00707f, 0xe200303b, 3),
+    (0xfe00707f, 0xe200401b, 11),
+    (0xfe00707f, 0xe200503b, 10),
+    (0xfe00707f, 0xe200603b, 2),
+    (0xfe00707f, 0xe400203b, 2),
+    (0xfe00707f, 0xe400503b, 11),
+    (0xfe00707f, 0xe400603b, 3),
+    (0xfe00707f, 0xe600203b, 2),
+    (0xfe00707f, 0xe600303b, 2),
+    (0xfe00707f, 0xe600503b, 10),
+    (0xfe00707f, 0xe800003b, 3),
+    (0xfe00707f, 0xe800201b, 11),
+    (0xfe00707f, 0xe800503b, 11),
+    (0xfe00707f, 0xe800603b, 3),
+    (0xfe00707f, 0xe800703b, 3),
+    (0xfe00707f, 0xea00201b, 11),
+    (0xfe00707f, 0xea00303b, 3),
+    (0xfe00707f, 0xea00503b, 10),
+    (0xfe00707f, 0xea00603b, 2),
+    (0xfe00707f, 0xea00703b, 2),
+    (0xfe00707f, 0xec00003b, 3),
+    (0xfe00707f, 0xec00503b, 11),
+    (0xfe00707f, 0xec00603b, 3),
+    (0xfe00707f, 0xec00703b, 3),
+    (0xfe00707f, 0xee00201b, 2),
+    (0xfe00707f, 0xee00303b, 2),
+    (0xfe00707f, 0xee00503b, 10),
+    (0xfe00707f, 0xee00703b, 2),
+    (0xfe00707f, 0xf000003b, 11),
+    (0xfe00707f, 0xf000201b, 3),
+    (0xfe00707f, 0xf000203b, 2),
+    (0xfe00707f, 0xf000303b, 3),
+    (0xfe00707f, 0xf000603b, 3),
+    (0xfe00707f, 0xf200003b, 11),
+    (0xfe00707f, 0xf200201b, 2),
+    (0xfe00707f, 0xf200203b, 2),
+    (0xfe00707f, 0xf200303b, 3),
+    (0xfe00707f, 0xf200603b, 2),
+    (0xfe00707f, 0xf400003b, 11),
+    (0xfe00707f, 0xf400203b, 2),
+    (0xfe00707f, 0xf400603b, 3),
+    (0xfe00707f, 0xf600203b, 2),
+    (0xfe00707f, 0xf600303b, 2),
+    (0xfe00707f, 0xf800003b, 3),
+    (0xfe00707f, 0xf800201b, 11),
+    (0xfe00707f, 0xf800503b, 3),
+    (0xfe00707f, 0xf800603b, 3),
+    (0xfe00707f, 0xf800703b, 3),
+    (0xfe00707f, 0xfa00003b, 3),
+    (0xfe00707f, 0xfa00201b, 11),
+    (0xfe00707f, 0xfa00303b, 3),
+    (0xfe00707f, 0xfa00503b, 2),
+    (0xfe00707f, 0xfa00603b, 2),
+    (0xfe00707f, 0xfa00703b, 2),
+    (0xfe00707f, 0xfc00003b, 3),
+    (0xfe00707f, 0xfc00503b, 3),
+    (0xfe00707f, 0xfc00603b, 3),
+    (0xfe00707f, 0xfc00703b, 3),
+    (0xfe00707f, 0xfe00201b, 2),
+    (0xfe00707f, 0xfe00303b, 2),
+    (0xfe00707f, 0xfe00503b, 2),
+    (0xfe00707f, 0xfe00703b, 2),
+    (0xfe0070ff, 0x0000209b, 5),
+    (0xfe0070ff, 0x0200201b, 5),
+    (0xfe0070ff, 0x0200209b, 5),
+    (0xfe0070ff, 0x0400209b, 5),
+    (0xfe0070ff, 0x0600209b, 13),
+    (0xfe0070ff, 0x0800201b, 5),
+    (0xfe0070ff, 0x0800209b, 5),
+    (0xfe0070ff, 0x0a00201b, 5),
+    (0xfe0070ff, 0x0a00209b, 5),
+    (0xfe0070ff, 0x0c00209b, 5),
+    (0xfe0070ff, 0x0e00201b, 5),
+    (0xfe0070ff, 0x0e00209b, 13),
+    (0xfe0070ff, 0x1000209b, 5),
+    (0xfe0070ff, 0x1200209b, 5),
+    (0xfe0070ff, 0x1400209b, 5),
+    (0xfe0070ff, 0x1600209b, 13),
+    (0xfe0070ff, 0x1800209b, 5),
+    (0xfe0070ff, 0x1a00209b, 5),
+    (0xfe0070ff, 0x1c00209b, 5),
+    (0xfe0070ff, 0x1e00209b, 13),
+    (0xfe0070ff, 0x2000209b, 5),
+    (0xfe0070ff, 0x2200209b, 5),
+    (0xfe0070ff, 0x2400209b, 5),
+    (0xfe0070ff, 0x2600209b, 13),
+    (0xfe0070ff, 0x2800209b, 5),
+    (0xfe0070ff, 0x2a00209b, 5),
+    (0xfe0070ff, 0x2e00209b, 13),
+    (0xfe0070ff, 0x3000201b, 5),
+    (0xfe0070ff, 0x3000209b, 5),
+    (0xfe0070ff, 0x3200209b, 5),
+    (0xfe0070ff, 0x3400209b, 5),
+    (0xfe0070ff, 0x3800209b, 5),
+    (0xfe0070ff, 0x3a00209b, 5),
+    (0xfe0070ff, 0x4000209b, 5),
+    (0xfe0070ff, 0x4200201b, 5),
+    (0xfe0070ff, 0x4200209b, 5),
+    (0xfe0070ff, 0x4400209b, 5),
+    (0xfe0070ff, 0x4600209b, 13),
+    (0xfe0070ff, 0x4800201b, 5),
+    (0xfe0070ff, 0x4800209b, 5),
+    (0xfe0070ff, 0x4a00201b, 5),
+    (0xfe0070ff, 0x4a00209b, 5),
+    (0xfe0070ff, 0x4c00209b, 5),
+    (0xfe0070ff, 0x4e00201b, 5),
+    (0xfe0070ff, 0x4e00209b, 13),
+    (0xfe0070ff, 0x5000209b, 5),
+    (0xfe0070ff, 0x5200209b, 5),
+    (0xfe0070ff, 0x5400209b, 5),
+    (0xfe0070ff, 0x5600209b, 13),
+    (0xfe0070ff, 0x5800209b, 5),
+    (0xfe0070ff, 0x5a00209b, 5),
+    (0xfe0070ff, 0x5c00209b, 5),
+    (0xfe0070ff, 0x5e00209b, 13),
+    (0xfe0070ff, 0x6000209b, 5),
+    (0xfe0070ff, 0x6200209b, 5),
+    (0xfe0070ff, 0x6400209b, 5),
+    (0xfe0070ff, 0x6600209b, 13),
+    (0xfe0070ff, 0x6800209b, 5),
+    (0xfe0070ff, 0x6a00209b, 5),
+    (0xfe0070ff, 0x6e00209b, 13),
+    (0xfe0070ff, 0x7000201b, 5),
+    (0xfe0070ff, 0x7800201b, 5),
+    (0xfe0070ff, 0x7800209b, 5),
+    (0xfe0070ff, 0x7a00201b, 5),
+    (0xfe0070ff, 0x7a00209b, 5),
+    (0xfe0070ff, 0x7c00209b, 5),
+    (0xfe0070ff, 0x7e00209b, 5),
+    (0xfe00f07f, 0x0200c01b, 1),
+    (0xfe00f07f, 0x0800c01b, 1),
+    (0xfe00f07f, 0x0a00c01b, 1),
+    (0xfe00f07f, 0x0e00c01b, 1),
+    (0xfe00f07f, 0x1800401b, 1),
+    (0xfe00f07f, 0x1c00401b, 1),
+    (0xfe00f07f, 0x2200c01b, 9),
+    (0xfe00f07f, 0x2800c01b, 9),
+    (0xfe00f07f, 0x2a00c01b, 9),
+    (0xfe00f07f, 0x2e00c01b, 9),
+    (0xfe00f07f, 0x3200c01b, 9),
+    (0xfe00f07f, 0x3800401b, 1),
+    (0xfe00f07f, 0x3800c01b, 9),
+    (0xfe00f07f, 0x3a00c01b, 9),
+    (0xfe00f07f, 0x3c00401b, 1),
+    (0xfe00f07f, 0x3e00c01b, 9),
+    (0xfe00f07f, 0x4200c01b, 1),
+    (0xfe00f07f, 0x4800c01b, 1),
+    (0xfe00f07f, 0x4a00c01b, 1),
+    (0xfe00f07f, 0x4e00c01b, 1),
+    (0xfe00f07f, 0x5200c01b, 1),
+    (0xfe00f07f, 0x5800c01b, 1),
+    (0xfe00f07f, 0x5a00c01b, 1),
+    (0xfe00f07f, 0x5e00c01b, 1),
+    (0xfe00f07f, 0x6200c01b, 9),
+    (0xfe00f07f, 0x6800c01b, 9),
+    (0xfe00f07f, 0x6a00c01b, 9),
+    (0xfe00f07f, 0x6e00c01b, 9),
+    (0xfe00f07f, 0x7200c01b, 9),
+    (0xfe00f07f, 0x7800c01b, 9),
+    (0xfe00f07f, 0x7a00c01b, 9),
+    (0xfe00f07f, 0x7e00c01b, 9),
+    (0xfe00f0ff, 0x0200601b, 5),
+    (0xfe00f0ff, 0x0200e01b, 5),
+    (0xfe00f0ff, 0x0800601b, 5),
+    (0xfe00f0ff, 0x0800e01b, 5),
+    (0xfe00f0ff, 0x0a00601b, 5),
+    (0xfe00f0ff, 0x0a00e01b, 5),
+    (0xfe00f0ff, 0x0c00601b, 5),
+    (0xfe00f0ff, 0x0c00e01b, 5),
+    (0xfe00f0ff, 0x1800601b, 5),
+    (0xfe00f0ff, 0x1a00601b, 5),
+    (0xfe00f0ff, 0x1c00601b, 5),
+    (0xfe00f0ff, 0x2200e01b, 13),
+    (0xfe00f0ff, 0x2800601b, 13),
+    (0xfe00f0ff, 0x2a00601b, 13),
+    (0xfe00f0ff, 0x3800601b, 13),
+    (0xfe00f0ff, 0x3a00601b, 13),
+    (0xfe00f0ff, 0x4200e01b, 5),
+    (0xfe00f0ff, 0x4800e01b, 5),
+    (0xfe00f0ff, 0x4a00e01b, 5),
+    (0xfe00f0ff, 0x4c00e01b, 5),
+    (0xfe00f0ff, 0x5200601b, 13),
+    (0xfe00f0ff, 0x5200e01b, 5),
+    (0xfe00f0ff, 0x6200e01b, 13),
+    (0xfe00f0ff, 0x6800601b, 13),
+    (0xfe00f0ff, 0x6a00601b, 13),
+    (0xfe00f0ff, 0x7800601b, 13),
+    (0xfe00f0ff, 0x7a00601b, 13),
+    (0xfe10f0ff, 0x8000601b, 5),
+    (0xfe10f0ff, 0x8000e01b, 5),
+    (0xfe10f0ff, 0x8010e01b, 5),
+    (0xfe10f0ff, 0x8200601b, 5),
+    (0xfe10f0ff, 0x8200e01b, 5),
+    (0xfe10f0ff, 0x8400601b, 5),
+    (0xfe10f0ff, 0x8410e01b, 5),
+    (0xfe10f0ff, 0x8600601b, 5),
+    (0xfe10f0ff, 0x9000601b, 13),
+    (0xfe10f0ff, 0x9000e01b, 5),
+    (0xfe10f0ff, 0x9010e01b, 13),
+    (0xfe10f0ff, 0x9200601b, 13),
+    (0xfe10f0ff, 0x9200e01b, 5),
+    (0xfe10f0ff, 0x9400601b, 13),
+    (0xfe10f0ff, 0x9410e01b, 13),
+    (0xfe10f0ff, 0x9800601b, 5),
+    (0xfe10f0ff, 0x9810e01b, 5),
+    (0xfe10f0ff, 0x9a00601b, 5),
+    (0xfe10f0ff, 0x9c00601b, 5),
+    (0xfe10f0ff, 0x9c10e01b, 5),
+    (0xfe10f0ff, 0xa000e01b, 5),
+    (0xfe10f0ff, 0xa010601b, 5),
+    (0xfe10f0ff, 0xa200e01b, 5),
+    (0xfe10f0ff, 0xa210601b, 5),
+    (0xfe10f0ff, 0xb000601b, 13),
+    (0xfe10f0ff, 0xb000e01b, 5),
+    (0xfe10f0ff, 0xb010601b, 13),
+    (0xfe10f0ff, 0xb200601b, 13),
+    (0xfe10f0ff, 0xb200e01b, 5),
+    (0xfe10f0ff, 0xb210601b, 13),
+    (0xfe10f0ff, 0xb400601b, 13),
+    (0xfe10f0ff, 0xb800601b, 5),
+    (0xfe10f0ff, 0xba00601b, 5),
+    (0xfe10f0ff, 0xbc00601b, 5),
+    (0xfe10f0ff, 0xc000601b, 5),
+    (0xfe10f0ff, 0xc010e01b, 5),
+    (0xfe10f0ff, 0xc200601b, 5),
+    (0xfe10f0ff, 0xc210e01b, 5),
+    (0xfe10f0ff, 0xc400601b, 5),
+    (0xfe10f0ff, 0xc410e01b, 5),
+    (0xfe10f0ff, 0xc600601b, 5),
+    (0xfe10f0ff, 0xc800601b, 5),
+    (0xfe10f0ff, 0xcc00601b, 5),
+    (0xfe10f0ff, 0xd000601b, 13),
+    (0xfe10f0ff, 0xd010e01b, 5),
+    (0xfe10f0ff, 0xd200601b, 13),
+    (0xfe10f0ff, 0xd210e01b, 5),
+    (0xfe10f0ff, 0xd400601b, 13),
+    (0xfe10f0ff, 0xd410e01b, 5),
+    (0xfe10f0ff, 0xd800601b, 5),
+    (0xfe10f0ff, 0xd810e01b, 5),
+    (0xfe10f0ff, 0xda00601b, 5),
+    (0xfe10f0ff, 0xda10e01b, 5),
+    (0xfe10f0ff, 0xdc00601b, 5),
+    (0xfe10f0ff, 0xdc10e01b, 5),
+    (0xfe10f0ff, 0xe010e01b, 5),
+    (0xfe10f0ff, 0xe210e01b, 5),
+    (0xfe10f0ff, 0xe410e01b, 5),
+    (0xfe10f0ff, 0xe800601b, 5),
+    (0xfe10f0ff, 0xe810e01b, 5),
+    (0xfe10f0ff, 0xea10e01b, 5),
+    (0xfe10f0ff, 0xec00601b, 5),
+    (0xfe10f0ff, 0xec10e01b, 5),
+    (0xfe10f0ff, 0xf000601b, 13),
+    (0xfe10f0ff, 0xf010e01b, 5),
+    (0xfe10f0ff, 0xf200601b, 13),
+    (0xfe10f0ff, 0xf210e01b, 5),
+    (0xfe10f0ff, 0xf400601b, 13),
+    (0xfe10f0ff, 0xf410e01b, 5),
+    (0xfe10f0ff, 0xf800601b, 5),
+    (0xfe10f0ff, 0xf810e01b, 5),
+    (0xfe10f0ff, 0xfa00601b, 5),
+    (0xfe10f0ff, 0xfa10e01b, 5),
+    (0xfe10f0ff, 0xfc00601b, 5),
+    (0xfe10f0ff, 0xfc10e01b, 5),
+    (0xff00707f, 0x8100201b, 3),
+    (0xff00707f, 0x8100401b, 3),
+    (0xff00707f, 0xa100401b, 11),
+    (0xff00707f, 0xc100401b, 3),
+    (0xff00707f, 0xd100201b, 11),
+    (0xff00707f, 0xd100401b, 3),
+    (0xff00707f, 0xe100401b, 11),
+    (0xff0070ff, 0x0100201b, 5),
+    (0xff0070ff, 0x4100201b, 5),
+    (0xff00f07f, 0x0100c01b, 1),
+    (0xff00f07f, 0x2100c01b, 9),
+    (0xff00f07f, 0x3100c01b, 9),
+    (0xff00f07f, 0x4100c01b, 1),
+    (0xff00f07f, 0x5100c01b, 1),
+    (0xff00f07f, 0x6100c01b, 9),
+    (0xff00f07f, 0x7100c01b, 9),
+    (0xff00f07f, 0xb400201b, 3),
+    (0xff00f0ff, 0x0100601b, 5),
+    (0xff00f0ff, 0x0100e01b, 5),
+    (0xff00f0ff, 0x2100e01b, 13),
+    (0xff00f0ff, 0x3400201b, 5),
+    (0xff00f0ff, 0x4100e01b, 5),
+    (0xff00f0ff, 0x5100601b, 13),
+    (0xff00f0ff, 0x5100e01b, 5),
+    (0xff00f0ff, 0x6100e01b, 13),
+    (0xff80707f, 0x8080201b, 3),
+    (0xff80707f, 0x8080401b, 3),
+    (0xff80707f, 0xc080401b, 3),
+    (0xff80f0ff, 0x0080601b, 5),
+    (0xff80f0ff, 0x0080e01b, 5),
+    (0xff80f0ff, 0x4080e01b, 5),
+    (0xfff0707f, 0x60301013, 3),
+    (0xfff0707f, 0x6030101b, 2),
+    (0xfff0707f, 0x60701013, 3),
+    (0xfff0707f, 0x6070101b, 2),
+    (0xfff0707f, 0x69f05013, 3),
+    (0xfff0707f, 0x6b005013, 2),
+    (0xfff0707f, 0x6bf05013, 3),
+    (0xfff0707f, 0xe040201b, 3),
+    (0xfff0707f, 0xe070201b, 11),
+    (0xfff0707f, 0xe240201b, 2),
+    (0xfff0707f, 0xe250201b, 2),
+    (0xfff0707f, 0xe470201b, 11),
+    (0xfff0f0ff, 0x6040601b, 5),
+    (0xfff0f0ff, 0x6070601b, 13),
+    (0xfff0f0ff, 0x6240601b, 5),
+    (0xfff0f0ff, 0x6250601b, 5),
+    (0xfff0f0ff, 0x6470601b, 13),
+];
+
+/// 查询 32 位指令编码是否为 Spike P 扩展指令，返回元数据标志位（RV32/RV64/PAIR/VXSAT）。
+fn lookup_riscv_p_ext_op(encoding: u32) -> Option<u8> {
+    if !matches!(encoding & 0x7f, 0x13 | 0x1b | 0x3b) {
+        return None;
     }
-    const PATTERNS: &[(u32, u32)] = &[
-        (0xfc00_f07f, 0x2400_c01b),
-        (0xfc00_f07f, 0x3400_c01b),
-        (0xfe00_707f, 0x9000_003b),
-        (0xfe00_707f, 0x9000_603b),
-        (0xfe00_707f, 0x9200_003b),
-        (0xfe00_707f, 0x9200_603b),
-        (0xfe00_707f, 0x9400_003b),
-        (0xfe00_707f, 0x9400_603b),
-        (0xfe00_707f, 0x9600_603b),
-        (0xfe00_707f, 0xa800_201b),
-        (0xfe00_707f, 0xaa00_201b),
-        (0xfe00_707f, 0xb000_003b),
-        (0xfe00_707f, 0xb200_003b),
-        (0xfe00_707f, 0xb400_003b),
-        (0xfe00_707f, 0xb800_201b),
-        (0xfe00_707f, 0xba00_201b),
-        (0xfe00_707f, 0xd000_003b),
-        (0xfe00_707f, 0xd000_703b),
-        (0xfe00_707f, 0xd200_003b),
-        (0xfe00_707f, 0xd200_703b),
-        (0xfe00_707f, 0xd400_003b),
-        (0xfe00_707f, 0xd400_703b),
-        (0xfe00_707f, 0xd600_703b),
-        (0xfe00_707f, 0xe800_201b),
-        (0xfe00_707f, 0xea00_201b),
-        (0xfe00_707f, 0xf000_003b),
-        (0xfe00_707f, 0xf200_003b),
-        (0xfe00_707f, 0xf400_003b),
-        (0xfe00_707f, 0xf800_201b),
-        (0xfe00_707f, 0xfa00_201b),
-        (0xfe00_f07f, 0x2e00_c01b),
-        (0xfe00_f07f, 0x3e00_c01b),
-        (0xfe00_f0ff, 0x2200_e01b),
-        (0xfe00_f0ff, 0x2800_601b),
-        (0xfe00_f0ff, 0x2a00_601b),
-        (0xfe00_f0ff, 0x3800_601b),
-        (0xfe00_f0ff, 0x3a00_601b),
-        (0xfe00_f0ff, 0x6800_601b),
-        (0xfe00_f0ff, 0x6a00_601b),
-        (0xfe00_f0ff, 0x7800_601b),
-        (0xfe00_f0ff, 0x7a00_601b),
-        (0xfe10_f0ff, 0x9000_601b),
-        (0xfe10_f0ff, 0x9010_e01b),
-        (0xfe10_f0ff, 0x9200_601b),
-        (0xfe10_f0ff, 0x9400_601b),
-        (0xfe10_f0ff, 0x9410_e01b),
-        (0xfe10_f0ff, 0xb000_601b),
-        (0xfe10_f0ff, 0xb200_601b),
-        (0xfe10_f0ff, 0xb400_601b),
-        (0xfe10_f0ff, 0xd000_601b),
-        (0xfe10_f0ff, 0xd200_601b),
-        (0xfe10_f0ff, 0xd400_601b),
-        (0xfe10_f0ff, 0xf000_601b),
-        (0xfe10_f0ff, 0xf200_601b),
-        (0xfe10_f0ff, 0xf400_601b),
-        (0xff00_f0ff, 0x2100_e01b),
-        (0xfff0_707f, 0xe070_201b),
-        (0xfff0_707f, 0xe470_201b),
-        (0xfff0_f0ff, 0x6070_601b),
-        (0xfff0_f0ff, 0x6470_601b),
-    ];
-    PATTERNS.iter().any(|&(mask, mv)| (encoding & mask) == mv)
+    P_EXT_OPS.iter().find_map(|&(mask, match_val, flags)| ((encoding & mask) == match_val).then_some(flags))
+}
+
+fn is_riscv_p_ext_vxsat_op(encoding: u32, width: u32) -> bool {
+    width == 32 && lookup_riscv_p_ext_op(encoding).is_some_and(|f| (f & P_FLAG_VXSAT) != 0)
+}
+
+fn is_riscv_p_ext_pair_op(encoding: u32, width: u32) -> bool {
+    width == 32 && lookup_riscv_p_ext_op(encoding).is_some_and(|f| (f & P_FLAG_PAIR) != 0)
 }
 
 /// 从 `SpikeCommit::Csr` 保存的规范名或自定义名（如 `__custom_csr_0x0_unknown-csr`）恢复原始 CSR 编号（用于 Sspmp 内部代理编号 0..63）。
@@ -936,6 +1439,7 @@ fn is_riscv_guaranteed_no_reg_write(encoding: u32, width: u32) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExpectedRegWrite {
     XReg(usize),
+    XRegPair(usize),
     FReg(usize),
 }
 
@@ -995,6 +1499,10 @@ fn expected_riscv_guaranteed_dest(encoding: u32, width: u32) -> Option<ExpectedR
         let opcode = encoding & 0x7f;
         let funct3 = (encoding >> 12) & 0x7;
         let rd = ((encoding >> 7) & 0x1f) as usize;
+        // RV32 P 扩展双寄存器对指令（WRITE_P_RD_PAIR）：rd_p = rd & !1；rd_p == 0 不写，否则写 (rd_p, rd_p + 1)。
+        if is_riscv_p_ext_pair_op(encoding, 32) {
+            return Some(ExpectedRegWrite::XRegPair(rd & !1));
+        }
         // 标量整数 / 访存 / 原子 / CSR / 向量配置 / MSETTK|TM|TN（写非零 x<rd>）
         let guaranteed_xreg = matches!(opcode, 0x37 | 0x17 | 0x6f | 0x67 | 0x03 | 0x13 | 0x33 | 0x1b | 0x3b | 0x2f)
             || (opcode == 0x73 && funct3 != 0)
@@ -1170,7 +1678,8 @@ fn validate_commit_line_for_xlen(line: &SpikeCommitLine, xlen: u32) -> bool {
         if line.width == 32 {
             let opcode = line.encoding & 0x7f;
             let funct3 = (line.encoding >> 12) & 0x7;
-            if (matches!(opcode, 0x1b | 0x3b) && !is_riscv_p_ext_vxsat_op(line.encoding, 32))
+            if (matches!(opcode, 0x1b | 0x3b)
+                && !lookup_riscv_p_ext_op(line.encoding).is_some_and(|f| (f & P_FLAG_RV32) != 0))
                 || (opcode == 0x03 && matches!(funct3, 3 | 6))
                 || (opcode == 0x23 && funct3 == 3)
                 || (opcode == 0x2f && funct3 == 3)
@@ -1187,6 +1696,11 @@ fn validate_commit_line_for_xlen(line: &SpikeCommitLine, xlen: u32) -> bool {
                     return false;
                 }
             }
+        }
+    } else if xlen == 64 && line.width == 32 {
+        // RV64 拒绝仅存在于 RV32 的 P 扩展指令（如双寄存器对 PSADDU.DB）。
+        if lookup_riscv_p_ext_op(line.encoding).is_some_and(|f| (f & P_FLAG_RV64) == 0) {
+            return false;
         }
     }
     if line.width == 16 {
@@ -1608,6 +2122,13 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
             let f_count = seen_fregs.iter().filter(|&&b| b).count();
             let ok = match expected {
                 ExpectedRegWrite::XReg(rd) => seen_xregs[rd] && x_count == 1 && f_count == 0,
+                ExpectedRegWrite::XRegPair(rd_p) => {
+                    if rd_p == 0 {
+                        x_count == 0 && f_count == 0
+                    } else {
+                        rd_p + 1 < 32 && seen_xregs[rd_p] && seen_xregs[rd_p + 1] && x_count == 2 && f_count == 0
+                    }
+                }
                 ExpectedRegWrite::FReg(rd) => seen_fregs[rd] && f_count == 1 && x_count == 0,
             };
             if !ok {
@@ -1690,8 +2211,10 @@ fn parse_spike_commit_after_colon(after_colon: &str) -> Option<SpikeCommitLine> 
                 if matches!(opcode, 0x37 | 0x17 | 0x6f | 0x67 | 0x63 | 0x03 | 0x23 | 0x13 | 0x33 | 0x0f | 0x2f) {
                     csr_conflict = true;
                 } else if matches!(opcode, 0x1b | 0x3b) {
-                    // 仅 Spike 精确 P 扩展饱和运算允许携带 vxsat(0x009) 提交（在 validate_commit_line 按 p_ext_enabled 复核）。
-                    if !is_riscv_p_ext_vxsat_op(encoding, 32) || written_csr_commits.iter().any(|&(n, _)| n != 0x009) {
+                    // 仅 Spike 精确 P 扩展饱和运算允许携带 vxsat(0x009) 以及（当启用向量扩展时）状态置脏 CSR 提交。
+                    if !is_riscv_p_ext_vxsat_op(encoding, 32)
+                        || written_csr_commits.iter().any(|&(n, _)| !matches!(n, 0x009 | 0x100 | 0x200 | 0x300))
+                    {
                         csr_conflict = true;
                     }
                 } else if opcode == 0x73 {
@@ -2046,7 +2569,7 @@ fn strip_isa_version_suffix(tok: &str) -> &str {
     &tok[..end]
 }
 
-/// 扫描单字母扩展段（跳过每个扩展字母后紧跟的可选版本号如 `2p0`），绝不将版本号分隔符 `p` 误判为 P 扩展。
+/// 扫描单字母扩展段（对齐 Spike `disasm/isa_parser.cc:424-427`，跳过 `<digits>[p][<digits>]` 版本号，绝不将 `2p0` 或尾随 `2p` 误判为 P 扩展）。
 fn push_single_letter_exts(part: &str, singles: &mut String) {
     let bytes = part.as_bytes();
     let mut i = 0;
@@ -2055,16 +2578,10 @@ fn push_single_letter_exts(part: &str, singles: &mut String) {
         if b.is_ascii_alphabetic() {
             singles.push(b as char);
             i += 1;
-            // 跳过紧跟在单字母后的 `<digits>[p<digits>]` 版本号。
-            if i < bytes.len() && bytes[i].is_ascii_digit() {
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'p' {
                     i += 1;
-                }
-                if i + 1 < bytes.len() && bytes[i] == b'p' && bytes[i + 1].is_ascii_digit() {
-                    i += 1;
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
                 }
             }
         } else {
@@ -2195,29 +2712,11 @@ fn expand_spike_isa_closure(isa: &str) -> (HashSet<char>, HashSet<String>) {
                 "sstc" => {
                     changed |= multis.insert("zicntr".into());
                 }
-                "smcdeleg" => {
-                    changed |= multis.insert("ssccfg".into());
-                }
                 "zvtbase" => {
                     changed |= multis.insert("zve32x".into());
                 }
                 "zvt8t" | "zvt8e" | "zvt16e" => {
                     changed |= multis.insert("zvtbase".into());
-                }
-                "zvt16t" => {
-                    changed |= multis.insert("zvt8t".into());
-                }
-                "zvt32t" => {
-                    changed |= multis.insert("zvt16t".into());
-                }
-                "zvt64t" => {
-                    changed |= multis.insert("zvt32t".into());
-                }
-                "zvt128t" => {
-                    changed |= multis.insert("zvt64t".into());
-                }
-                "zvt256t" => {
-                    changed |= multis.insert("zvt128t".into());
                 }
                 "zvt64e" => {
                     changed |= multis.insert("zvtbase".into());
@@ -2241,6 +2740,21 @@ fn expand_spike_isa_closure(isa: &str) -> (HashSet<char>, HashSet<String>) {
                 "zvtdmm" => {
                     changed |= multis.insert("zvt64e".into());
                     changed |= multis.insert("zve64d".into());
+                }
+                "zvt16t" => {
+                    changed |= multis.insert("zvt8t".into());
+                }
+                "zvt32t" => {
+                    changed |= multis.insert("zvt16t".into());
+                }
+                "zvt64t" => {
+                    changed |= multis.insert("zvt32t".into());
+                }
+                "zvt128t" => {
+                    changed |= multis.insert("zvt64t".into());
+                }
+                "zvt256t" => {
+                    changed |= multis.insert("zvt128t".into());
                 }
                 _ => {}
             }
@@ -2340,6 +2854,8 @@ pub struct SpikeRollingState {
     pub pmp_regions: usize,
     /// `mpmpdeleg` 缩减 PMP 项数时被 Spike 从 `csrmap` 删除而不可访问的 `pmpaddr` 索引标记。
     pub pmp_unmapped: [bool; 64],
+    /// 逐项跟踪 PMP/SPMP 配置字节（含 L/A/R/W/X），在 `pmpcfg*`/`mireg2`/`sireg2`/`mpmpdeleg` 间保持同步。
+    pub pmp_cfg_bytes: [Option<u8>; 64],
     /// 是否经由 `new_with_isa` 显式配置了 Spike ISA（用于区分复位态 VS=Off 与无 ISA 信息的通用单测）。
     pub isa_configured: bool,
     /// 是否启用向量扩展（`V`/`Zve*`/`Zvf*`/`Zvt*`）。
@@ -2358,14 +2874,27 @@ pub struct SpikeRollingState {
     pub h_ext_enabled: bool,
     /// 是否启用 `Zicntr`（控制 `mcountinhibit`/`scountinhibit` 的 CY/IR 位可写性）。
     pub zicntr_enabled: bool,
-    /// 是否启用 `Smcdeleg` + `Ssccfg`（控制 `scountinhibit(0x120)` 访问能力）。
+    /// 是否启用 `Smcdeleg` 或 `Ssccfg`（控制 `scountinhibit(0x120)` 注册能力，对齐 Spike `csr_init.cc:451`）。
     pub scountinhibit_enabled: bool,
+    /// 是否启用 `Smcdeleg`（控制 `sireg*` 的 0x40..=0x5f 间接代理）。
+    pub smcdeleg_enabled: bool,
     /// 当前 Spike `--isa` 是否启用了 `Zihpm`（未启用时 `mhpmcounter3..31[h]` 为只读常量 0，写入被合法忽略）。
     pub zihpm_enabled: bool,
+    /// 当前 Spike `--isa` 是否启用了 `Smaia`（控制 `mireg` 的 AIA 间接代理）。
+    pub smaia_enabled: bool,
     /// 当前 Spike `--isa` 是否启用了 `Ssaia`/`Smaia`（未启用时 `hgeie` 写入可能无提交）。
     pub ssaia_enabled: bool,
     /// 当前 Spike `--isa` 是否启用了 `Zvtbase`（启用时向量配置指令会合法清零并记录 `mtype(0xc23)`，且支持 `sstatus.MS`）。
     pub zvtbase_enabled: bool,
+    /// Zvt 矩阵子扩展与 TE（对齐 Spike `vector_unit.cc:55-64`、`isa_parser.cc:525-531`）。
+    pub zvt8e_enabled: bool,
+    pub zvt16e_enabled: bool,
+    pub zvt64e_enabled: bool,
+    pub zvtfp16fmm_enabled: bool,
+    pub zvtbf16fmm_enabled: bool,
+    pub zvti8i32mm_enabled: bool,
+    pub zvtofp8fmm_enabled: bool,
+    pub zvt_te: u32,
     /// `menvcfg.DTE` / `henvcfg.DTE` 关闭后底层 `SDT` 可能被隐藏为 1（使 `CSRRWI sstatus, 2` 合法清零 SIE）。
     pub hidden_sdt_possible: bool,
     pub hidden_vsdt_possible: bool,
@@ -2393,6 +2922,7 @@ impl SpikeRollingState {
             vlen: None,
             pmp_regions: 16,
             pmp_unmapped: [false; 64],
+            pmp_cfg_bytes: [None; 64],
             isa_configured: false,
             vector_enabled: true,
             p_ext_enabled: false,
@@ -2403,9 +2933,19 @@ impl SpikeRollingState {
             h_ext_enabled: true,
             zicntr_enabled: true,
             scountinhibit_enabled: true,
+            smcdeleg_enabled: true,
             zihpm_enabled: true,
+            smaia_enabled: true,
             ssaia_enabled: true,
             zvtbase_enabled: false,
+            zvt8e_enabled: false,
+            zvt16e_enabled: false,
+            zvt64e_enabled: false,
+            zvtfp16fmm_enabled: false,
+            zvtbf16fmm_enabled: false,
+            zvti8i32mm_enabled: false,
+            zvtofp8fmm_enabled: false,
+            zvt_te: 0,
             hidden_sdt_possible: false,
             hidden_vsdt_possible: false,
             isa_misa_known_mask: 0,
@@ -2425,6 +2965,7 @@ impl SpikeRollingState {
         let mut state = Self::new(xlen, initial_memory);
         let (singles, multis) = expand_spike_isa_closure(spike_isa);
         state.isa_configured = true;
+        state.pmp_cfg_bytes = [Some(0); 64];
         state.vector_enabled = singles.contains(&'v') || multis.contains("zve32x") || multis.contains("zve64x");
         state.p_ext_enabled = singles.contains(&'p');
         state.smpmpdeleg_enabled = multis.contains("smpmpdeleg");
@@ -2436,10 +2977,36 @@ impl SpikeRollingState {
         state.zfinx = spike_isa_enables_zfinx(spike_isa);
         state.h_ext_enabled = spike_isa_enables_h(spike_isa);
         state.zicntr_enabled = multis.contains("zicntr");
-        state.scountinhibit_enabled = multis.contains("smcdeleg") && multis.contains("ssccfg");
+        state.smcdeleg_enabled = multis.contains("smcdeleg");
+        state.scountinhibit_enabled = multis.contains("smcdeleg") || multis.contains("ssccfg");
         state.zihpm_enabled = multis.contains("zihpm");
+        state.smaia_enabled = multis.contains("smaia");
         state.ssaia_enabled = multis.contains("ssaia");
         state.zvtbase_enabled = multis.contains("zvtbase");
+        state.zvt8e_enabled = multis.contains("zvt8e");
+        state.zvt16e_enabled = multis.contains("zvt16e");
+        state.zvt64e_enabled = multis.contains("zvt64e");
+        state.zvtfp16fmm_enabled = multis.contains("zvtfp16fmm");
+        state.zvtbf16fmm_enabled = multis.contains("zvtbf16fmm");
+        state.zvti8i32mm_enabled = multis.contains("zvti8i32mm");
+        state.zvtofp8fmm_enabled = multis.contains("zvtofp8fmm");
+        state.zvt_te = if multis.contains("zvt256t") {
+            256
+        } else if multis.contains("zvt128t") {
+            128
+        } else if multis.contains("zvt64t") {
+            64
+        } else if multis.contains("zvt32t") {
+            32
+        } else if multis.contains("zvt16t") {
+            16
+        } else if multis.contains("zvt8t") {
+            8
+        } else if state.zvtbase_enabled {
+            4
+        } else {
+            0
+        };
         let c_en = spike_isa_enables_c(spike_isa);
         state.isa_misa_known_mask = (1u64 << 7) | (1u64 << 2);
         state.isa_misa_known_val =
@@ -2697,6 +3264,14 @@ impl SpikeRollingState {
                         if name == "pmpcfg_n" {
                             continue;
                         }
+                        if let Ok(cfg_idx) = name["pmpcfg".len()..].parse::<usize>() {
+                            let (base, count) = if self.xlen == 64 { ((cfg_idx / 2) * 8, 8) } else { (cfg_idx * 4, 4) };
+                            for i in 0..count {
+                                if base + i < 64 {
+                                    self.pmp_cfg_bytes[base + i] = Some(((*val >> (i * 8)) & 0xff) as u8);
+                                }
+                            }
+                        }
                     }
                     if name == "pmpaddr_n" || name.starts_with("pmpaddr") {
                         self.csrs.remove("pmpaddr_n");
@@ -2854,6 +3429,7 @@ impl SpikeRollingState {
                             self.pmp_unmapped[idx] = false;
                         }
                         self.pmp_regions = new_n;
+                        self.pmp_cfg_bytes = [Some(0); 64];
                         for idx in 0..16 {
                             let cfg = format!("pmpcfg{idx}");
                             if !committed_csrs.contains(cfg.as_str())
@@ -3253,6 +3829,9 @@ impl SpikeRollingState {
                 return false;
             }
             let pmpcfg_byte = |idx: usize| -> Option<u8> {
+                if let Some(b) = self.pmp_cfg_bytes.get(idx).copied().flatten() {
+                    return Some(b);
+                }
                 let (csr_name, shift) = if self.xlen == 64 {
                     (format!("pmpcfg{}", (idx / 8) * 2), (idx % 8) * 8)
                 } else {
@@ -3314,35 +3893,94 @@ impl SpikeRollingState {
         Some((raw & 0x7f).min(64) as usize)
     }
 
-    /// 依据指令目标与前态（绝不依赖日志内容）判断是否走 Sspmp 间接代理（对齐 Spike `csr_init.cc:633-642`、`processor.cc:231-240`）：
-    /// - `None`：非 Sspmp 代理，走普通间接 CSR；
-    /// - `Some(Some(raw_num))`：Sspmp 代理写入，唯一合法提交的原始 CSR 编号为 `raw_num`（0..63），禁止同时提交外层 `mireg*`/`sireg*`；
-    /// - `Some(None)`：Sspmp 代理命中 `const_csr_t`（无提交）。
-    fn sspmp_proxy_target(&self, target_csr: u16, eff_v: Option<bool>) -> Option<Option<u16>> {
+    /// 查询间接 CSR 选择器（`miselect`/`siselect`/`vsiselect`）的已知前态（含复位态 0）。
+    fn indirect_selector_val(&self, target_csr: u16, eff_v: Option<bool>) -> Option<u64> {
+        let sel_name = match target_csr {
+            0x351 | 0x352 => "miselect",
+            0x151 | 0x152 if eff_v == Some(false) => "siselect",
+            0x151 | 0x152 if eff_v == Some(true) => "vsiselect",
+            _ => return None,
+        };
+        if let Some(&v) = self.csrs.get(sel_name) {
+            Some(v)
+        } else if self.isa_configured && !self.invalidated_csrs.contains(sel_name) {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// 判断间接 CSR 访问在已知选择器前态下是否必然命中未映射槽位（Spike `csrs.cc:2170-2182` 必触发非法/虚拟指令异常）。
+    fn indirect_csr_selector_is_unmapped(&self, target_csr: u16, eff_v: Option<bool>) -> bool {
+        let Some(sel) = self.indirect_selector_val(target_csr, eff_v) else {
+            return false;
+        };
+        let mapped_sspmp = self.sspmp_enabled
+            && (0x100..=0x13f).contains(&sel)
+            && (matches!(target_csr, 0x351 | 0x352) || (matches!(target_csr, 0x151 | 0x152) && eff_v == Some(false)));
+        let mapped_aia = matches!(target_csr, 0x351 | 0x151)
+            && ((target_csr == 0x351 && self.smaia_enabled) || (target_csr == 0x151 && self.ssaia_enabled))
+            && ((0x30..=0x3f).contains(&sel) || (0x70..=0xff).contains(&sel));
+        let mapped_smcdeleg = self.smcdeleg_enabled
+            && matches!(target_csr, 0x151 | 0x152)
+            && eff_v == Some(false)
+            && (0x40..=0x5f).contains(&sel);
+        !(mapped_sspmp || mapped_aia || mapped_smcdeleg)
+    }
+
+    /// 依据指令目标与前态（绝不依赖日志内容）判断是否走 Sspmp 间接代理（对齐 Spike `csr_init.cc:633-642`、`processor.cc:231-240`、`csrs.cc:351-420`）：
+    /// 返回 `Some((is_cfg, off, outcome))`：
+    /// - `outcome = (None, false)`：确定无 CSR 提交（越界、命中 `const_csr_t`、已锁定或 `next_locked_and_tor()`）；
+    /// - `outcome = (Some(raw_num), true)`：确定必须提交唯一底层编号 `raw_num`；
+    /// - `outcome = (Some(raw_num), false)`：锁定状态未知，允许提交 `raw_num` 或空提交（均禁止外层 `mireg*`/`sireg*`）。
+    fn sspmp_proxy_target(
+        &self,
+        target_csr: u16,
+        privilege: u8,
+        eff_v: Option<bool>,
+    ) -> Option<(bool, usize, Option<u16>, bool)> {
         if !self.sspmp_enabled {
             return None;
         }
-        let (is_cfg, sel_name) = match target_csr {
-            0x351 => (false, "miselect"),
-            0x352 => (true, "miselect"),
-            0x151 if eff_v == Some(false) => (false, "siselect"),
-            0x152 if eff_v == Some(false) => (true, "siselect"),
+        let is_cfg = match target_csr {
+            0x351 => false,
+            0x352 => true,
+            0x151 if eff_v == Some(false) => false,
+            0x152 if eff_v == Some(false) => true,
             _ => return None,
         };
-        let sel = self.csrs.get(sel_name).copied()?;
+        let sel = self.indirect_selector_val(target_csr, eff_v)?;
         if !(0x100..=0x13f).contains(&sel) {
             return None;
         }
         let off = (sel - 0x100) as usize;
+        const MAX_PMP: usize = 64;
+        let idx = self.pmp_regions + off;
+        if idx >= MAX_PMP {
+            return Some((is_cfg, off, None, false));
+        }
         if is_cfg {
-            Some(Some(off as u16))
+            // Spike `csrs.cc:406-419`: idx >= 64 或 locked 时返回 false（无提交）。
+            match self.pmp_cfg_bytes[idx] {
+                Some(cfg) if (cfg & 0x80) != 0 => Some((true, off, None, false)),
+                Some(_) => Some((true, off, Some(off as u16), true)),
+                None => Some((true, off, Some(off as u16), false)),
+            }
         } else {
-            // Spike `processor.cc:231-240`: off < (max_pmp - n_pmp) 映射到 spmpaddr(n_pmp + off)，否则 const_csr_t(无提交)。
-            let max_pmp = 16usize.max(self.pmp_regions);
-            if off < max_pmp.saturating_sub(self.pmp_regions) {
-                Some(Some((self.pmp_regions + off) as u16))
+            // Spike `csrs.cc:351-358`: (prv != PRV_M && locked) || next_locked_and_tor() 时返回 false（无提交）。
+            let self_locked =
+                if privilege != 3 { self.pmp_cfg_bytes[idx].map(|cfg| (cfg & 0x80) != 0) } else { Some(false) };
+            let next_locked_tor = if idx + 1 < MAX_PMP {
+                self.pmp_cfg_bytes[idx + 1].map(|cfg| (cfg & 0x80) != 0 && ((cfg >> 3) & 0x3) == 1)
             } else {
-                Some(None)
+                Some(false)
+            };
+            if self_locked == Some(true) || next_locked_tor == Some(true) {
+                Some((false, off, None, false))
+            } else if self_locked == Some(false) && next_locked_tor == Some(false) {
+                Some((false, off, Some(idx as u16), true))
+            } else {
+                Some((false, off, Some(idx as u16), false))
             }
         }
     }
@@ -3528,12 +4166,15 @@ impl SpikeRollingState {
                 }
             }
             if target_csr == 0x120 {
-                if !self.scountinhibit_enabled {
+                // Spike `csr_init.cc:451-452`、`csrs.cc:2363-2371`：注册需 Smcdeleg || Ssccfg，访问在所有特权级（含 M 态）均须 menvcfg.CDE == 1。
+                if !self.scountinhibit_enabled || self.csr_bits_known_zero_or_reset("menvcfg", 1u64 << 60) {
                     return false;
                 }
-                if line.privilege < 3 && self.csr_bits_known_zero_or_reset("menvcfg", 1u64 << 60) {
-                    return false;
-                }
+            }
+            if matches!(target_csr, 0x151 | 0x152 | 0x351 | 0x352)
+                && self.indirect_csr_selector_is_unmapped(target_csr, eff_virtualized)
+            {
+                return false;
             }
             if !self.zfinx && matches!(target_csr, 0x001 | 0x002 | 0x003) && status_off_for_fp() {
                 return false;
@@ -3560,7 +4201,7 @@ impl SpikeRollingState {
             let target_csr = ((line.encoding >> 20) & 0xfff) as u16;
             // 虚拟化状态下的 S 态 CSR 写目标与允许列表复核（V=true -> VS 态 CSR；V=false -> S 态 CSR）。
             // Sspmp 代理写入由下方 `sspmp_proxy_target` 独立校验（提交底层 spmp 编号或空提交）。
-            if line.privilege == 1 && self.sspmp_proxy_target(target_csr, eff_virtualized).is_none() {
+            if line.privilege == 1 && self.sspmp_proxy_target(target_csr, line.privilege, eff_virtualized).is_none() {
                 if let Some(vs_csr) = virtualized_s_to_vs_csr(target_csr) {
                     let effective_target = match eff_virtualized {
                         Some(true) => Some(vs_csr),
@@ -3664,13 +4305,17 @@ impl SpikeRollingState {
                         _ => None,
                     })
                     .collect();
-                match self.sspmp_proxy_target(target_csr, eff_virtualized) {
-                    Some(Some(exp_raw_num)) => {
-                        if csr_names.len() != 1 || spike_csr_name_to_low_num(csr_names[0]) != Some(exp_raw_num) {
+                match self.sspmp_proxy_target(target_csr, line.privilege, eff_virtualized) {
+                    Some((_, _, Some(exp_raw_num), must_commit)) => {
+                        if csr_names.is_empty() {
+                            if must_commit {
+                                return false;
+                            }
+                        } else if csr_names.len() != 1 || spike_csr_name_to_low_num(csr_names[0]) != Some(exp_raw_num) {
                             return false;
                         }
                     }
-                    Some(None) => {
+                    Some((_, _, None, _)) => {
                         if !csr_names.is_empty() {
                             return false;
                         }
@@ -3774,6 +4419,10 @@ impl SpikeRollingState {
                     if (raw >> 32) != 0 || (raw & !writable_inhibit_mask) != 0 {
                         return false;
                     }
+                }
+                if target_csr == 0x120 && (mci_raw.is_none() || sci_raw.is_none()) {
+                    // Spike `scntinhibit_csr_t::unlogged_write` 必然先写 mcountinhibit 再返回 true 提交 scountinhibit。
+                    return false;
                 }
                 if let (Some(m), Some(s)) = (mci_raw, sci_raw) {
                     if target_csr == 0x120 && s != m {
@@ -4117,14 +4766,30 @@ impl SpikeRollingState {
                 if status_off_for_fp() {
                     return false;
                 }
-            } else if is_riscv_p_ext_vxsat_op(line.encoding, 32) {
-                // RV32 上 opcode 0x1b/0x3b 仅在启用 P 扩展时合法；任意 XLEN 携带 vxsat 提交须启用 P 且值必须为 1。
-                if self.xlen == 32 && !self.p_ext_enabled {
+            } else if let Some(p_flags) = lookup_riscv_p_ext_op(line.encoding) {
+                // P 扩展指令按 XLEN 与扩展开关校验；饱和指令携带 vxsat=1，启用向量扩展时同步允许状态 CSR 置脏 VS。
+                let xlen_bit = if self.xlen == 32 { P_FLAG_RV32 } else { P_FLAG_RV64 };
+                if (p_flags & xlen_bit) == 0
+                    || (self.xlen == 32 && matches!(opcode, 0x1b | 0x3b) && !self.p_ext_enabled)
+                {
                     return false;
                 }
+                let has_vxsat = line.commits.iter().any(|c| matches!(c, SpikeCommit::Csr(n, _) if n == "vxsat"));
                 for c in &line.commits {
                     if let SpikeCommit::Csr(name, val) = c {
-                        if !self.p_ext_enabled || name != "vxsat" || *val != 1 {
+                        if name == "vxsat" {
+                            if !self.p_ext_enabled || (p_flags & P_FLAG_VXSAT) == 0 || *val != 1 {
+                                return false;
+                            }
+                        } else if matches!(name.as_str(), "mstatus" | "sstatus" | "vsstatus") {
+                            if !self.p_ext_enabled
+                                || !self.vector_enabled
+                                || !has_vxsat
+                                || !check_dirty_status_commit(name, *val, 9)
+                            {
+                                return false;
+                            }
+                        } else {
                             return false;
                         }
                     }
@@ -4282,18 +4947,76 @@ impl SpikeRollingState {
                 if !self.zvtbase_enabled || status_off_or_reset_for_context(9) {
                     return false;
                 }
-                // 已知 widen == 0 时 MSETTK/MSETTM 不得正常退休。
-                if matches!(mkind, MatrixConfigKind::MsetTk | MatrixConfigKind::MsetTm)
-                    && self.csrs.get("mtype").is_some_and(|&mt| (mt & 0x3) == 0)
+                // 复位态或已知 widen == 0 时 MSETTK/MSETTM 不得正常退休（对齐 Spike `insns/msettk.h`、`msettm.h`）。
+                let mtype_widen_zero = match self.csrs.get("mtype").copied() {
+                    Some(mt) => (mt & 0x3) == 0,
+                    None => self.isa_configured && !self.invalidated_csrs.contains("mtype"),
+                };
+                if matches!(mkind, MatrixConfigKind::MsetTk | MatrixConfigKind::MsetTm) && mtype_widen_zero {
+                    return false;
+                }
+                // 按子类型核验必需提交：MSETTK/MSETTM/MSETMTYPE[I] 必提交 mtype；MSETTN/MSETMTYPE[I] 必提交 vl。
+                let has_mtype = line.commits.iter().any(|c| matches!(c, SpikeCommit::Csr(n, _) if n == "mtype"));
+                let has_vl = line.commits.iter().any(|c| matches!(c, SpikeCommit::Csr(n, _) if n == "vl"));
+                if matches!(
+                    mkind,
+                    MatrixConfigKind::MsetTk
+                        | MatrixConfigKind::MsetTm
+                        | MatrixConfigKind::MsetMtype
+                        | MatrixConfigKind::MsetMtypei
+                ) && !has_mtype
+                {
+                    return false;
+                }
+                if matches!(
+                    mkind,
+                    MatrixConfigKind::MsetTn | MatrixConfigKind::MsetMtype | MatrixConfigKind::MsetMtypei
+                ) && !has_vl
                 {
                     return false;
                 }
                 // Spike `vector_unit.cc:71-77`：read_mtype() 有效位仅为 widen[1:0] | tk[7:5] | tm[23:10] (0x00ff_fce3)。
                 const MTYPE_VALID_MASK: u64 = 0x00ff_fce3;
-                let msetmtypei_req = (mkind == MatrixConfigKind::MsetMtypei).then(|| {
+                // 依据 Spike `vector_unit.cc:35-69` 推导 MSETMTYPEI 请求配置是否受当前 ISA 支持。
+                let msetmtypei_info = (mkind == MatrixConfigKind::MsetMtypei).then(|| {
                     let req_mtype = u64::from((line.encoding >> 15) & 0x3);
                     let req_vtype = u64::from((line.encoding >> 20) & 0x118);
-                    (req_mtype, req_vtype)
+                    let twiden = (1u64 << req_mtype) >> 1; // 0, 1, 2, 4
+                    let sew_enc = (req_vtype >> 3) & 0x7;
+                    let altfmt = (req_vtype >> 8) & 1;
+                    let vsew = if sew_enc <= 3 { 8u32 << sew_enc } else { 0 };
+                    let vsew_ok = vsew != 0 && vsew <= self.elen;
+                    let altfmt_ok = altfmt == 0 || (sew_enc <= 1 && (self.altfmt_sew_mask & (1 << sew_enc)) != 0);
+                    let matrix_ok = match twiden {
+                        0 => true,
+                        1 => {
+                            (vsew == 8 && self.zvt8e_enabled)
+                                || (vsew == 16 && self.zvt16e_enabled)
+                                || vsew == 32
+                                || (vsew == 64 && self.zvt64e_enabled)
+                        }
+                        2 => vsew == 16 && (self.zvtfp16fmm_enabled || self.zvtbf16fmm_enabled),
+                        4 => vsew == 8 && (self.zvti8i32mm_enabled || self.zvtofp8fmm_enabled),
+                        _ => false,
+                    };
+                    let is_legal = !self.isa_configured || (vsew_ok && altfmt_ok && matrix_ok);
+                    let max_vlmul = if twiden == 0 {
+                        0u64
+                    } else {
+                        let kmax = (32 / vsew.max(1)).max(1) as u64;
+                        let bound = (8 / kmax).min(8 / twiden).max(1);
+                        let cap = bound.trailing_zeros() as u64;
+                        if let (Some(vlen), true) = (self.vlen, self.zvt_te > 0) {
+                            let tew = u64::from(vsew) * twiden;
+                            let ete = u64::from(if tew == 64 { self.zvt_te / 2 } else { self.zvt_te });
+                            let eve = u64::from((vlen / vsew.max(1)).max(1));
+                            let ratio = (ete / eve).max(1);
+                            bound.min(ratio).max(1).trailing_zeros() as u64
+                        } else {
+                            cap
+                        }
+                    };
+                    (req_mtype, req_vtype, twiden, is_legal, max_vlmul)
                 });
                 let vill_bit = if self.xlen == 64 { 1u64 << 63 } else { 1u64 << 31 };
                 for c in &line.commits {
@@ -4302,22 +5025,32 @@ impl SpikeRollingState {
                             if (*val & !MTYPE_VALID_MASK) != 0 {
                                 return false;
                             }
-                            if let Some((req_mt, _)) = msetmtypei_req {
-                                if (*val & 0x3) != req_mt {
+                            if let Some((req_mt, _, _, is_legal, _)) = msetmtypei_info {
+                                if is_legal {
+                                    if (*val & 0x3) != req_mt {
+                                        return false;
+                                    }
+                                } else if *val != 0 {
                                     return false;
                                 }
                             }
                         } else if name == "vstart" && *val != 0 {
                             return false;
-                        } else if name == "vl" && msetmtypei_req.is_some() && *val != 0 {
+                        } else if name == "vl" && msetmtypei_info.is_some() && *val != 0 {
                             return false;
                         } else if name == "vtype" {
-                            if let Some((req_mt, req_vt)) = msetmtypei_req {
-                                if (*val & vill_bit) == 0 {
-                                    let expected_hi = if req_mt != 0 { req_vt | 0xc0 } else { req_vt };
-                                    if (*val & 0x1f8) != expected_hi {
+                            if let Some((_, req_vt, twiden, is_legal, max_vlmul)) = msetmtypei_info {
+                                if is_legal {
+                                    if (*val & vill_bit) != 0 {
                                         return false;
                                     }
+                                    let expected_hi = if twiden != 0 { req_vt | 0xc0 } else { req_vt };
+                                    let vlmul = *val & 0x7;
+                                    if (*val & !0x1ff) != 0 || (*val & 0x1f8) != expected_hi || vlmul > max_vlmul {
+                                        return false;
+                                    }
+                                } else if *val != vill_bit {
+                                    return false;
                                 }
                             }
                         } else if matches!(name.as_str(), "mstatus" | "sstatus" | "vsstatus")
@@ -4483,17 +5216,65 @@ impl SpikeRollingState {
         if line.privilege == 3 || self.h_ext_disabled() {
             self.virtualized = Some(false);
         }
-        // Sspmp 间接代理写入（mireg/mireg2/sireg/sireg2）：依据指令与前态先判定代理身份，禁止将其内部偏移提交污染真实 fflags/fcsr 等 CSR。
-        let is_sspmp_proxy_write = is_riscv_guaranteed_csr_write(line.encoding, line.width)
-            && self.sspmp_proxy_target(((line.encoding >> 20) & 0xfff) as u16, eff_v).is_some();
-        if is_sspmp_proxy_write {
+        // Sspmp 间接代理写入（mireg/mireg2/sireg/sireg2）：依据指令与前态先判定代理身份，禁止将其内部偏移提交污染真实 fflags/fcsr 等 CSR，
+        // 同时将 spmpcfg 写入同步到 `pmp_cfg_bytes` 与关联 `pmpcfg*` 视图。
+        let sspmp_proxy = if is_riscv_guaranteed_csr_write(line.encoding, line.width) {
+            self.sspmp_proxy_target(((line.encoding >> 20) & 0xfff) as u16, line.privilege, eff_v)
+        } else {
+            None
+        };
+        if let Some((is_cfg, off, _, _)) = sspmp_proxy {
             let non_csr: Vec<SpikeCommit> =
                 line.commits.iter().filter(|c| !matches!(c, SpikeCommit::Csr(..))).cloned().collect();
             self.apply_commits_inner(&non_csr, true);
+            if is_cfg {
+                if let Some(val) = line.commits.iter().find_map(|c| match c {
+                    SpikeCommit::Csr(_, v) => Some(*v),
+                    _ => None,
+                }) {
+                    let idx = self.pmp_regions + off;
+                    if idx < 64 {
+                        let byte = (val & 0xff) as u8;
+                        self.pmp_cfg_bytes[idx] = Some(byte);
+                        let (csr_name, shift) = if self.xlen == 64 {
+                            (format!("pmpcfg{}", (idx / 8) * 2), (idx % 8) * 8)
+                        } else {
+                            (format!("pmpcfg{}", idx / 4), (idx % 4) * 8)
+                        };
+                        let byte_mask = 0xffu64 << shift;
+                        let byte_val = u64::from(byte) << shift;
+                        if let Some(cur) = self.csrs.get_mut(&csr_name) {
+                            *cur = (*cur & !byte_mask) | byte_val;
+                        } else if let Some((pm, pv)) = self.partial_csrs.get_mut(&csr_name) {
+                            *pm |= byte_mask;
+                            *pv = (*pv & !byte_mask) | byte_val;
+                        } else {
+                            self.partial_csrs.insert(csr_name, (byte_mask, byte_val));
+                        }
+                    }
+                }
+            }
         } else {
             self.apply_commits_inner(&line.commits, true);
         }
         let has_csr = |target: &str| line.commits.iter().any(|c| matches!(c, SpikeCommit::Csr(n, _) if n == target));
+        // H 扩展下陷阱将 virtualized 置为 None 后，若后续已验证的 S 态 CSR 写回显式落到非虚拟化 S CSR 或 VS CSR，则恢复可证明的 V 状态。
+        if line.privilege == 1
+            && !self.h_ext_disabled()
+            && self.virtualized.is_none()
+            && is_riscv_guaranteed_csr_write(line.encoding, line.width)
+        {
+            let target_csr = ((line.encoding >> 20) & 0xfff) as u16;
+            if let Some(vs_csr) = virtualized_s_to_vs_csr(target_csr) {
+                let s_hit = canonical_standard_csr_name(target_csr).as_deref().is_some_and(&has_csr);
+                let vs_hit = canonical_standard_csr_name(vs_csr).as_deref().is_some_and(&has_csr);
+                if s_hit && !vs_hit {
+                    self.virtualized = Some(false);
+                } else if vs_hit && !s_hit {
+                    self.virtualized = Some(true);
+                }
+            }
+        }
         if is_riscv_guaranteed_csr_write(line.encoding, line.width) {
             let target_csr = ((line.encoding >> 20) & 0xfff) as u16;
             if !self.zfinx && matches!(target_csr, 0x001 | 0x002 | 0x003) {
@@ -4721,6 +5502,12 @@ impl SpikeRollingState {
                 });
             if fp_load || fp_op_dirty {
                 self.mark_status_dirty(13, eff_v, &has_csr);
+            } else if self.p_ext_enabled
+                && self.vector_enabled
+                && is_riscv_p_ext_vxsat_op(line.encoding, 32)
+                && has_csr("vxsat")
+            {
+                self.mark_status_dirty(9, eff_v, &has_csr);
             } else {
                 match line.encoding {
                     0x3020_0073 => {
@@ -15937,5 +16724,120 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         // P2-6: 显式配置 rv64gc 复位态（FS=Off）读取 fflags 必须拒绝。
         let rd_fflags = parse_spike_commit_line("core   0: 3 0x80000000 (0x001020f3) x1 0x0").unwrap();
         assert!(!r_nop.validate_commit_line(&rd_fflags), "rv64gc 复位态 FS=Off 读取 fflags 必须拒绝");
+    }
+
+    #[test]
+    fn r61_fixes_sspmp_64_lock_trap_p_ext_table_pair_vs_mset_vill_scountinhibit_and_trailing_p() {
+        let nop = parse_spike_commit_line("core   0: 3 0x80000000 (0x00000013)").unwrap();
+
+        // P1-1 & P2-1: Sspmp 地址代理使用固定上限 64（默认 n_pmp=16, miselect=0x100 -> c16_unknown-csr 放行）；
+        // 复位态 miselect=0 未映射时写 mireg/伪造 c849_mireg 必须拒绝。
+        let mut r_sp = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gc_sspmp");
+        let mireg_unmapped = parse_spike_commit_line("core   0: 3 0x80000000 (0x3510d073) c849_mireg 0x1").unwrap();
+        assert!(!r_sp.validate_commit_line(&mireg_unmapped), "复位态 miselect=0 未映射 mireg 必须拒绝");
+        r_sp.apply_commits(&[SpikeCommit::Csr("miselect".into(), 0x100), SpikeCommit::Csr("siselect".into(), 0x100)]);
+        let mireg_c16 = parse_spike_commit_line("core   0: 3 0x80000004 (0x3510d073) c16_unknown-csr 0x1").unwrap();
+        assert!(r_sp.validate_commit_line(&mireg_c16), "默认 n_pmp=16 下 mireg(0x100) 映射到 spmpaddr16 必须放行");
+        let sireg_c16 = parse_spike_commit_line("core   0: 1 0x80000008 (0x1510d073) c16_unknown-csr 0x1").unwrap();
+        assert!(r_sp.validate_commit_line(&sireg_c16), "默认 n_pmp=16 下 sireg(0x100) 映射到 spmpaddr16 必须放行");
+
+        // P1-2: 越界 miselect=0x130 写 mireg2 合法无提交；锁定项再写合法无提交；mpmpdeleg=7 后 mireg2 写入同步更新 pmpcfg0。
+        r_sp.apply_commits(&[SpikeCommit::Csr("miselect".into(), 0x130)]);
+        let mireg2_oob = parse_spike_commit_line("core   0: 3 0x8000000c (0x3520d073)").unwrap();
+        assert!(r_sp.validate_commit_line(&mireg2_oob), "n_pmp=16, off=48 (idx=64) 越界写 mireg2 合法无提交");
+        r_sp.apply_commits(&[SpikeCommit::Csr("miselect".into(), 0x100)]);
+        let mireg2_lock = parse_spike_commit_line("core   0: 3 0x80000010 (0x3520d073) c0_unknown-csr 0x80").unwrap();
+        assert!(r_sp.validate_commit_line(&mireg2_lock));
+        r_sp.apply_line_commits(&mireg2_lock);
+        let mireg2_locked_noop = parse_spike_commit_line("core   0: 3 0x80000014 (0x3520d073)").unwrap();
+        assert!(r_sp.validate_commit_line(&mireg2_locked_noop), "锁定 spmpcfg 后再写合法无提交");
+        let mpmp7 = parse_spike_commit_line("core   0: 3 0x80000018 (0x3163d073) c790_mpmpdeleg 0x7").unwrap();
+        assert!(r_sp.validate_commit_line(&mpmp7));
+        r_sp.apply_line_commits(&mpmp7);
+        r_sp.apply_commits(&[SpikeCommit::Csr("pmpcfg0".into(), 0x0), SpikeCommit::Csr("miselect".into(), 0x100)]);
+        let mireg2_cfg1 = parse_spike_commit_line("core   0: 3 0x8000001c (0x3520d073) c0_unknown-csr 0x1").unwrap();
+        assert!(r_sp.validate_commit_line(&mireg2_cfg1));
+        r_sp.apply_line_commits(&mireg2_cfg1);
+        assert_eq!(
+            r_sp.prestate_for_line(&nop).registers.get("pmpcfg0"),
+            Some(&ConcreteInputVal::Bits { value: 0x0100_0000_0000_0000, width: 64 }),
+            "mpmpdeleg=7 下 mireg2(off=0)=1 必须同步更新 pmpcfg0 第 7 字节"
+        );
+
+        // P1-3: H 扩展下陷阱后通过已验证的 siselect 写回恢复 V=false，随后 sireg2 Sspmp 代理放行。
+        let mut r_hsp = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gch_sspmp");
+        r_hsp.invalidate_trap_affected_csrs();
+        let s_siselect = parse_spike_commit_line("core   0: 1 0x80000000 (0x15009073) c336_siselect 0x100").unwrap();
+        assert!(r_hsp.validate_commit_line(&s_siselect));
+        r_hsp.apply_line_commits(&s_siselect);
+        let s_sireg2 = parse_spike_commit_line("core   0: 1 0x80000004 (0x1520d073) c0_unknown-csr 0x1").unwrap();
+        assert!(r_hsp.validate_commit_line(&s_sireg2), "H 扩展陷阱后经 siselect 恢复 V=false，sireg2 代理必须放行");
+
+        // P1-4, P1-5, P1-6, P2-2: 宏饱和 PSATI.H、RV32 双寄存器对 PSADDU.DB（RV64 拒）、RV32 非饱和 PADD.B、P+V 共存 VS 置脏。
+        let psati_h = parse_spike_commit_line("core   0: 3 0x80000000 (0xe100c11b) x2 0x0 c9_vxsat 0x1").unwrap();
+        let r_p64 = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64ip");
+        assert!(r_p64.validate_commit_line(&psati_h), "PSATI.H 宏饱和写 vxsat=1 必须放行");
+
+        let psaddu_db = parse_spike_commit_line(
+            "core   0: 3 0x80000004 (0xb441631b) x6 0x000000ff x7 0x00000000 c9_vxsat 0x00000001",
+        )
+        .unwrap();
+        assert_eq!(psaddu_db.unparsed_commits, 0, "RV32 PSADDU.DB 双寄存器对写回不得被解析层拒绝");
+        let r_p32 = SpikeRollingState::new_with_isa(32, BTreeMap::new(), "rv32ip");
+        assert!(r_p32.validate_commit_line(&psaddu_db), "rv32ip 下 PSADDU.DB 双寄存器对+vxsat=1 必须放行");
+        assert!(!r_p64.validate_commit_line(&psaddu_db), "RV64 下 RV32 专属 PSADDU.DB 必须拒绝");
+
+        let padd_b = parse_spike_commit_line("core   0: 3 0x80000008 (0x8441033b) x6 0x00000002").unwrap();
+        assert!(r_p32.validate_commit_line(&padd_b), "rv32ip 下非饱和 PADD.B 必须放行");
+
+        let mut r_pv = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64ip_zve32x");
+        r_pv.apply_commits(&[SpikeCommit::Csr("mstatus".into(), 0x0000_000a_0000_0200)]);
+        let psaddu_b_pv = parse_spike_commit_line(
+            "core   0: 3 0x8000000c (0xb42081bb) x3 0xff c9_vxsat 0x1 c768_mstatus 0x8000000a00000600",
+        )
+        .unwrap();
+        assert_eq!(psaddu_b_pv.unparsed_commits, 0);
+        assert!(r_pv.validate_commit_line(&psaddu_b_pv), "P 与向量共存时 vxsat 置脏 mstatus.VS 必须放行");
+
+        // P1-7 & P2-3: MSETMTYPEI 不支持配置合法退休为 vill=1/mtype=0；复位态 MSETTK 拒绝；缺 mtype/vl 拒绝。
+        let mut r_zvt = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64i_zvtfmm");
+        r_zvt.apply_commits(&[SpikeCommit::Csr("mstatus".into(), 0x0000_000a_0000_0200)]);
+        let mset_vill = parse_spike_commit_line(
+            "core   0: 3 0x80000000 (0x8840f057) c8_vstart 0x0 c768_mstatus 0x8000000a00000600 c3104_vl 0x0 c3105_vtype 0x8000000000000000 c3107_mtype 0x0",
+        )
+        .unwrap();
+        assert!(
+            r_zvt.validate_commit_line(&mset_vill),
+            "不受支持的 MSETMTYPEI(sew=8 无 zvt8e) 退休为 vill=1/mtype=0 必须放行"
+        );
+        let msettk_reset =
+            parse_spike_commit_line("core   0: 3 0x80000004 (0x8820f057) c8_vstart 0x0 c3107_mtype 0x0").unwrap();
+        assert!(!r_zvt.validate_commit_line(&msettk_reset), "复位态 widen=0 时 MSETTK 必须拒绝");
+        let mset_no_mtype =
+            parse_spike_commit_line("core   0: 3 0x80000008 (0x8940f057) c8_vstart 0x0 c3104_vl 0x0 c3105_vtype 0xd2")
+                .unwrap();
+        assert!(!r_zvt.validate_commit_line(&mset_no_mtype), "缺失必需 mtype 提交的 MSETMTYPEI 必须拒绝");
+
+        // P2-4: rv64gc_smcdeleg 复位态 menvcfg.CDE=0 时 M 态读 scountinhibit 必须拒绝；开启 CDE 后双提交放行、单提交拒绝。
+        let mut r_scd = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gc_smcdeleg_zicntr");
+        let rd_sci = parse_spike_commit_line("core   0: 3 0x80000000 (0x120020f3) x1 0x0").unwrap();
+        assert!(!r_scd.validate_commit_line(&rd_sci), "menvcfg.CDE=0 时 M 态读 scountinhibit 必须拒绝");
+        r_scd.apply_commits(&[
+            SpikeCommit::Csr("menvcfg".into(), 1u64 << 60),
+            SpikeCommit::Csr("mcounteren".into(), 0x1),
+        ]);
+        assert!(r_scd.validate_commit_line(&rd_sci), "menvcfg.CDE=1 时 M 态读 scountinhibit 必须放行");
+        let wr_sci_single =
+            parse_spike_commit_line("core   0: 3 0x80000004 (0x1200d073) c288_scountinhibit 0x1").unwrap();
+        assert!(!r_scd.validate_commit_line(&wr_sci_single), "写 scountinhibit 缺少 mcountinhibit 双提交必须拒绝");
+        let wr_sci_dual = parse_spike_commit_line(
+            "core   0: 3 0x80000008 (0x1200d073) c800_mcountinhibit 0x1 c288_scountinhibit 0x1",
+        )
+        .unwrap();
+        assert!(r_scd.validate_commit_line(&wr_sci_dual), "menvcfg.CDE=1 下合法双提交 scountinhibit 必须放行");
+
+        // P2-5: 尾随 p 版本号 rv64im2p 不得误判为 P 扩展。
+        let r_im2p = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64im2p");
+        assert!(!r_im2p.p_ext_enabled, "rv64im2p 尾随 p 不得误判为 P 扩展");
     }
 }
