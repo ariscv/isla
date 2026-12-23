@@ -1269,6 +1269,7 @@ impl<'a> CampaignOutput<'a> {
                 "total_discovered_semantic_classes": state.classes.len(),
                 "dynamically_registered_classes": state.classes.len().saturating_sub(state.initial_classes_len),
                 "dynamically_admitted_classes": state.dynamic_classes_admitted.len(),
+                "within_class_dispatches": state.within_class_dispatches,
                 "near_jump_dispatches": state.near_jump_dispatches,
                 "far_jump_dispatches": state.far_jump_dispatches,
                 "hscheduler_throttled_pulls": state.hscheduler_throttled_pulls,

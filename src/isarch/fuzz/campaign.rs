@@ -812,6 +812,7 @@ struct Schedule {
     all_near_exhausted: BTreeSet<(usize, String)>,
     all_far_exhausted: BTreeSet<(usize, String)>,
     dag_guided_sched: bool,
+    within_class_dispatches: usize,
     near_jump_dispatches: usize,
     far_jump_dispatches: usize,
     hscheduler_throttled_pulls: usize,
@@ -894,6 +895,7 @@ impl Schedule {
             all_near_exhausted: BTreeSet::new(),
             all_far_exhausted: BTreeSet::new(),
             dag_guided_sched: false,
+            within_class_dispatches: 0,
             near_jump_dispatches: 0,
             far_jump_dispatches: 0,
             hscheduler_throttled_pulls: 0,
@@ -1089,6 +1091,44 @@ impl Schedule {
         }
         let class = self.classes.get(parent).expect("调度父类索引必须存在于类表中");
         model.context_rarity_boost(class.path_key(), entry_ctx)
+    }
+
+    fn schedule_mutation(
+        &mut self,
+        key: MutationKey,
+        attempt: u64,
+        rng: &rand_chacha::ChaCha8Rng,
+        #[cfg(feature = "fuzz-mab")] mab_arm: Option<super::mab::MutationArm>,
+    ) -> (Scheduled, Option<usize>, Option<MutationKey>) {
+        let (parent, entry, target, operator) = key;
+        let base = &self.classes[parent];
+        let target_identity = self.classes[target].clone();
+        let item = &mut self.entries[parent][entry];
+        item.selections += 1;
+        let sample = &item.sample;
+        let (op, form) = if target == parent { ("A", "within_class") } else { ("B", "neighbor") };
+        #[allow(unused_mut)]
+        let mut record = json!({
+            "sample_id": attempt, "operator": op, "form": form,
+            "parent_sample_id": sample.sample_id, "parent_clause_id": base.clause_id,
+            "parent_path_signature": base.path_signature, "parent_class_id": sample.class_id,
+            "parent_corpus_entry": {"identity": base, "input_id": item.input_id},
+            "target_identity": target_identity,
+        });
+        #[cfg(feature = "fuzz-mab")]
+        if let Some(arm) = mab_arm {
+            record["mab_arm"] = json!(arm.as_str());
+        }
+        let scheduled = Scheduled::Mutation {
+            job: Job { parent: sample.clone(), record, rng: rng.clone() },
+            parent_entry: (parent, entry),
+            target_index: target,
+            target_identity,
+            operator,
+            #[cfg(feature = "fuzz-mab")]
+            mab_arm,
+        };
+        (scheduled, Some(parent), Some(key))
     }
 
     fn select_path_jump_entry(&self, parent: usize, feedback_none: bool, dag_available: bool) -> Option<usize> {
@@ -2734,14 +2774,10 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                             };
                                             let base = state.classes[parent].clone();
                                             let can_shadow = state.shadow_eligible(parent, entry, shadow_enabled);
+                                            let within_key = (parent, entry, parent, MutationOperator::Smt);
                                             let within_avail =
                                                 state.eligible(parent, entry, parent, MutationOperator::Smt, quota)
-                                                    && !state.generating.contains(&(
-                                                        parent,
-                                                        entry,
-                                                        parent,
-                                                        MutationOperator::Smt,
-                                                    ));
+                                                    && !state.generating.contains(&within_key);
                                             let has_path_move = dag_avail || within_avail;
                                             if !can_shadow && !has_path_move {
                                                 continue;
@@ -2778,6 +2814,24 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                         mab_arm: None,
                                                     },
                                                     Some(parent),
+                                                    None,
+                                                ));
+                                                break;
+                                            }
+                                            // 无普通冲刷槽位的单指令父本在剩余调度中留出 1/4 做类内变异。
+                                            // 仅能追加链时也可命中；已有阴影仍由跳转分支在认证后检查继承。
+                                            let item = &state.entries[parent][entry];
+                                            if within_avail
+                                                && item.sample.shadow.is_none()
+                                                && !item.shadow_choices().0
+                                                && (!dag_avail || rng.next_u64() % 4 == 0)
+                                            {
+                                                state.within_class_dispatches += 1;
+                                                selected = Some(state.schedule_mutation(
+                                                    within_key,
+                                                    attempt,
+                                                    &rng,
+                                                    #[cfg(feature = "fuzz-mab")]
                                                     None,
                                                 ));
                                                 break;
@@ -2831,7 +2885,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 continue;
                                             }
                                             let mutation_reservation =
-                                                within_avail.then_some((parent, entry, parent, MutationOperator::Smt));
+                                                within_avail.then_some(within_key);
                                             if is_near {
                                                 state.near_jump_dispatches += 1;
                                             } else {
@@ -3218,38 +3272,12 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                         }
                                                     }
                                                 };
-                                                let target_id = state.classes[target].clone();
-                                                let item = &mut state.entries[parent][entry];
-                                                item.selections += 1;
-                                                let sample = &item.sample;
-                                                let mutation = if target == parent {
-                                                    ("A", "within_class")
-                                                } else {
-                                                    ("B", "neighbor")
-                                                };
-                                                #[allow(unused_mut)]
-                                                let mut record = json!({"sample_id":attempt,"operator":mutation.0,"form":mutation.1,
-                                            "parent_sample_id":sample.sample_id,"parent_clause_id":base.clause_id,
-                                            "parent_path_signature":base.path_signature,"parent_class_id":sample.class_id,
-                                            "parent_corpus_entry":{"identity":base,"input_id":item.input_id},
-                                            "target_identity":target_id});
-                                                #[cfg(feature = "fuzz-mab")]
-                                                if let Some(arm) = mab_chosen {
-                                                    record["mab_arm"] = json!(arm.as_str());
-                                                }
-                                                let job = Job { parent: sample.clone(), record, rng: rng.clone() };
-                                                selected = Some((
-                                                    Scheduled::Mutation {
-                                                        job,
-                                                        parent_entry: (parent, entry),
-                                                        target_index: target,
-                                                        target_identity: target_id,
-                                                        operator,
-                                                        #[cfg(feature = "fuzz-mab")]
-                                                        mab_arm: mab_chosen,
-                                                    },
-                                                    Some(parent),
-                                                    Some((parent, entry, target, operator)),
+                                                selected = Some(state.schedule_mutation(
+                                                    (parent, entry, target, operator),
+                                                    attempt,
+                                                    &rng,
+                                                    #[cfg(feature = "fuzz-mab")]
+                                                    mab_chosen,
                                                 ));
                                                 break;
                                             }
