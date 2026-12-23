@@ -786,6 +786,36 @@ fn campaign_mutators_and_classifiers_keep_three_clauses_with_one_signature() {
 }
 
 #[test]
+fn lazy_prestate_首轮竞争认证软超时将原路径入队() {
+    let schedule = test_schedule(0);
+    let mut preparation = Preparation::default();
+    preparation.defer_certification(UnknownReason::SoftTimeout, &schedule, Some((7, false)));
+
+    assert_eq!(preparation.deferred_smt, 1);
+    assert_eq!(preparation.deferred_smt_reasons[&UnknownReason::SoftTimeout], 1);
+    assert_eq!(preparation.lazy_prestate.deferred, 1);
+    assert_eq!(preparation.lazy_prestate.retry_deferred, 0);
+    let state = schedule.state.lock().unwrap();
+    assert_eq!(state.lazy_retry_queue, [7]);
+    assert_eq!(state.lazy_retry_enqueued, BTreeSet::from([7]));
+}
+
+#[test]
+fn lazy_prestate_重试竞争认证软超时不再入队() {
+    let schedule = test_schedule(0);
+    let mut preparation = Preparation::default();
+    preparation.defer_certification(UnknownReason::SoftTimeout, &schedule, Some((7, false)));
+    assert_eq!(schedule.state.lock().unwrap().pop_lazy_retry(), Some(7));
+    preparation.defer_certification(UnknownReason::SoftTimeout, &schedule, Some((7, true)));
+
+    assert_eq!(preparation.deferred_smt, 2);
+    assert_eq!(preparation.deferred_smt_reasons[&UnknownReason::SoftTimeout], 2);
+    assert_eq!(preparation.lazy_prestate.deferred, 2);
+    assert_eq!(preparation.lazy_prestate.retry_deferred, 1);
+    assert!(schedule.state.lock().unwrap().lazy_retry_queue.is_empty());
+}
+
+#[test]
 fn 竞争认证局部软超时不打开求解器且不签发证书() {
     use super::super::classifier::{live_clauses, ResidentView, TEST_SCAN};
     let (paths, facts) = super::super::tests::two_bit_input_path();
@@ -1053,6 +1083,10 @@ fn 默认生产者不提交懒生成或原地变异的竞争候选() {
         // 配置哈希变化时，加载器会清除覆盖记录的来源匹配标记，单路径仍可生成见证。
         let mut coverage = crate::isarch::resident::ClauseCoverage::complete(2);
         coverage.source_matches = source_matches;
+        if !source_matches {
+            // 固定见证，重试时由候选去重拦截，避免认证次数依赖随机种子。
+            solver.assert(Exp::Var(x));
+        }
         // 原地变异的父本为假，唯一替代值为真，两条路径均接纳。懒生成时两条路径完全相同。
         let paths = [1, 2].map(|signature| {
             if !lazy && signature == 2 {
@@ -1121,7 +1155,9 @@ fn 默认生产者不提交懒生成或原地变异的竞争候选() {
             assert_eq!(stop["deferred_smt_reasons"], json!({"IncompleteCoverage": 2}));
         }
         if lazy {
-            assert_eq!(timing["lazy_prestate"]["attempts"], 2);
+            assert_eq!(timing["lazy_prestate"]["attempts"], if source_matches { 2 } else { 4 });
+            assert_eq!(timing["lazy_prestate"]["deferred"], if source_matches { 0 } else { 2 });
+            assert_eq!(timing["lazy_prestate"]["retried"], if source_matches { 0 } else { 2 });
             assert_eq!(timing["lazy_prestate"]["succeeded"], 0);
         } else {
             assert_eq!(timing["solver_attempts"], 2);
