@@ -18,12 +18,14 @@ use super::{
 };
 use crate::isarch::{resident::ResidentPath, target::Target};
 use crossbeam::channel::{Receiver, Select, Sender, TryRecvError};
+#[cfg(feature = "fuzz-shadow")]
+use isla_lib::executor::samples::CertifyFatal;
 use isla_lib::{
     bitvector::BV,
     error::{ExecError, SmtError},
     executor::{
         program_control,
-        samples::{fast::FastFacts, mutation::ExhaustionReason, CertifyFatal, CertifyOutcome, Sample, UnknownReason},
+        samples::{fast::FastFacts, mutation::ExhaustionReason, CertifyOutcome, Sample, UnknownReason},
     },
     ir::SharedState,
     log,
@@ -36,11 +38,13 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+mod certify;
 mod lazy;
 mod output;
 mod timing;
 #[cfg(test)]
 use super::Executor;
+use certify::CandidateCertifier;
 pub(super) use output::recover_history;
 use output::CampaignOutput;
 use timing::Stage;
@@ -1806,50 +1810,6 @@ fn solve_jump_target<T, E>(
     })
 }
 
-/// 单路径求解只提供见证。正式签发前对同一安装入口执行完整竞争认证。
-fn certify_candidate<B: BV>(
-    sample: &Sample,
-    record: &mut Value,
-    view: super::classifier::ResidentView<'_, B>,
-    solvers: Solvers<'_, '_, B>,
-    shared: &SharedState<B>,
-    target: &dyn Target<B>,
-    replay: Option<&dyn crate::isarch::isa::Isa>,
-    smt_timeout: Duration,
-) -> Result<CertifyOutcome<(Value, Sample)>, ExecError> {
-    use super::classifier::{certify_input, Classification};
-    record["actual_certified"] = json!(false);
-    let checked = isla_lib::smt::with_interruptible_query(smt_timeout, || {
-        match certify_input(
-            sample,
-            Classification::Certified,
-            view,
-            solvers,
-            shared,
-            target,
-            replay,
-            true,
-            None,
-            |row, _, value| (value, row.sample),
-        ) {
-            Ok(outcome) => {
-                isla_lib::smt::check_interruptible_query()?;
-                Ok(Some(outcome))
-            }
-            Err(CertifyFatal::Stopped) => Err(ExecError::ProgramStopped),
-            Err(CertifyFatal::Internal(error)) => Err(error),
-            Err(CertifyFatal::InvalidCorpus(_)) => unreachable!("内部候选不导入语料"),
-        }
-    })?;
-    // 局部原生中断可能以 ProgramStopped 返回，整场停止由 with_interruptible_query 单独传播。
-    let outcome = match checked {
-        Some(outcome) => outcome,
-        None => CertifyOutcome::Unknown(UnknownReason::SoftTimeout),
-    };
-    record["actual_certified"] = json!(matches!(outcome, CertifyOutcome::Accepted(_)));
-    Ok(outcome)
-}
-
 fn until_program_stop<T>(result: Result<T, ExecError>, operation: &str) -> Option<T> {
     match result {
         Ok(value) => Some(value),
@@ -2483,6 +2443,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
         .zip(facts)
         .map(|(path, fact)| ((path.clause_id.as_str(), path.signature), fact))
         .collect::<BTreeMap<_, _>>();
+    let certifier = &CandidateCertifier::new(view, shared, target, replay_isa);
     let (preparation, hardware_seconds, panic, fatal_error) = std::thread::scope(|scope| {
         let classes = &classes;
         let dag_catalog = &dag_catalog;
@@ -3639,14 +3600,10 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 };
                                 // 更换阴影窗口后也核对实际安装入口，不能从父本手工拼出证书。
                                 let started = Instant::now();
-                                let checked = certify_candidate(
+                                let checked = certifier.certify_candidate(
                                     &candidate,
                                     &mut job.record,
-                                    view,
                                     Solvers::Cached(ctx, &mut certification),
-                                    shared,
-                                    target,
-                                    replay_isa,
                                     smt_timeout,
                                 );
                                 preparation.certify.record(started.elapsed());
@@ -4518,14 +4475,10 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             || in_place_judged.is_some()
                         {
                             let started = Instant::now();
-                            let result = certify_candidate(
+                            let result = certifier.certify_candidate(
                                 &sample,
                                 &mut record,
-                                view,
                                 Solvers::Cached(ctx, &mut certification),
-                                shared,
-                                target,
-                                replay_isa,
                                 smt_timeout,
                             );
                             preparation.certify.record(started.elapsed());

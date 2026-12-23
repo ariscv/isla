@@ -1563,7 +1563,7 @@ impl<T> CertifyOutcome<T> {
 pub type CertifyResult<T> = Result<CertifyOutcome<T>, CertifyFatal>;
 
 /// 每个（输入样本，接纳路径）一行；类号由使用方按规范守卫向量反查。
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct JudgedSample {
     pub schema_version: u32,
     pub sample_id: u64,
