@@ -816,6 +816,162 @@ fn lazy_prestate_重试竞争认证软超时不再入队() {
 }
 
 #[test]
+fn 竞争证明复用保留本次阴影窗口与样本编号() {
+    use super::super::classifier::{live_clauses, ResidentView, TEST_CLASSIFY_PATHS};
+    use isla_lib::executor::samples::ShadowSpec;
+    let (paths, facts) = super::super::tests::two_bit_input_path();
+    let shared = SharedState::empty(Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let clauses = live_clauses(&paths, &shared, &target);
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let certifier = CandidateCertifier::new(view, &shared, &target, None);
+    let ctx = Context::new(Config::for_model());
+    let mut cache = SolverCache::for_scan();
+    let mut input = super::super::tests::example_sample();
+    input.pre_memory.clear();
+    input.pre_registers.insert("x".into(), json!({"bits":"01"}));
+    TEST_CLASSIFY_PATHS.set(0);
+    for id in [1, 2, 3] {
+        input.sample_id = id;
+        input.class_id = Some(id as usize);
+        input.shadow = (id != 3).then(|| ShadowSpec {
+            topology: "independent".into(),
+            fallthrough: vec![vec![id as u8]],
+            untaken_target: vec![vec![10 + id as u8]],
+            ..Default::default()
+        });
+        let mut record = json!({"rematerialized_dst": id == 2});
+        let outcome = certifier
+            .certify_candidate(&input, &mut record, Solvers::Cached(&ctx, &mut cache), Duration::from_secs(3))
+            .unwrap();
+        let CertifyOutcome::Accepted((row, actual)) = outcome else { panic!("相同入口应通过认证") };
+        assert_eq!(record["actual_certified"], true);
+        assert_eq!(row["sample_id"], id);
+        assert_eq!(actual.sample_id, id);
+        assert_eq!(actual.shadow, input.shadow);
+        assert_eq!(row["sample"], json!(actual));
+        assert_eq!(row["guard_vector"], "");
+        assert_eq!(row["guard_unique"], true);
+        assert_eq!(row["post_unique"], true);
+        assert_eq!(actual.post_registers["high"], json!({"bits":"0"}));
+        assert_eq!(TEST_CLASSIFY_PATHS.get(), 1);
+    }
+    // 无效的前导或链式序列不得借用主指令证明。
+    for spec in [
+        ShadowSpec { prelude: vec![vec![]], ..Default::default() },
+        ShadowSpec { chained_suffix: vec![vec![1]; 6], ..Default::default() },
+    ] {
+        input.shadow = Some(spec);
+        let mut record = json!({"actual_certified":true});
+        let outcome = certifier
+            .certify_candidate(&input, &mut record, Solvers::Cached(&ctx, &mut cache), Duration::from_secs(3))
+            .unwrap();
+        assert!(matches!(outcome, CertifyOutcome::Rejected(_)));
+        assert_eq!(record["actual_certified"], false);
+    }
+}
+
+#[test]
+fn 竞争证明复用区分安装输入与入口配置() {
+    use super::super::classifier::{live_clauses, ResidentView, TEST_CLASSIFY_PATHS};
+    use crate::isarch::{isa::riscv::EntryMode, target::RV64};
+    use isla_lib::executor::samples::{MemoryCell, Terminal};
+    let (mut paths, facts) = super::super::tests::two_bit_input_path();
+    paths[0].path.pre.insert("$encoding".into(), Val::Bits(B64::new(5, 8)));
+    paths[0].path.memory.push(isla_lib::smt::Event::ReadMem {
+        value: Val::Bits(B64::new(7, 8)),
+        read_kind: Val::Unit,
+        address: Val::Bits(B64::new(42, 64)),
+        bytes: 1,
+        tag_value: None,
+        opts: Default::default(),
+        region: "ram",
+    });
+    let shared = SharedState::empty(Symtab::new());
+    let target = RV64::default();
+    let clauses = live_clauses(&paths, &shared, &target);
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let ctx = Context::new(Config::for_model());
+    let mut base = super::super::tests::example_sample();
+    base.pre_memory.clear();
+    base.pre_registers.insert("x".into(), json!({"bits":"01"}));
+    base.pre_registers.insert("$encoding".into(), json!({"bits":"00000101"}));
+    base.pre_memory.push(MemoryCell { address: 42, bytes: 1, value: Some(7) });
+    base.post_memory.clone_from(&base.pre_memory);
+    let other = RV64 { entry_mode: EntryMode::S, ..Default::default() };
+    for field in ["寄存器", "编码", "初值", "写入字节", "写集合", "标签", "终态", "子句", "entry_mode"]
+    {
+        let mut changed = base.clone();
+        match field {
+            "寄存器" => changed.pre_registers.get_mut("x").unwrap()["bits"] = json!("10"),
+            "编码" => changed.pre_registers.get_mut("$encoding").unwrap()["bits"] = json!("00000110"),
+            "初值" => changed.pre_memory[0].value = Some(9),
+            "写入字节" => changed.post_memory[0].value = Some(8),
+            "写集合" => {
+                changed.checks.written_memory.insert(42);
+            }
+            "标签" => {
+                changed.pre_tags.insert(42, false);
+            }
+            "终态" => changed.terminal = Terminal::SailException { throw_location: "hardware_only".into() },
+            "子句" => changed.clause_id = "other".into(),
+            "entry_mode" => (),
+            _ => unreachable!(),
+        }
+        let mut cache = SolverCache::for_scan();
+        TEST_CLASSIFY_PATHS.set(0);
+        let certifier = CandidateCertifier::new(view, &shared, &target, None);
+        let other_certifier = CandidateCertifier::new(view, &shared, &other, None);
+        let mut run = |input: &Sample, config: &CandidateCertifier<B64>| {
+            config
+                .certify_candidate(input, &mut json!({}), Solvers::Cached(&ctx, &mut cache), Duration::from_secs(3))
+                .unwrap()
+        };
+        assert!(matches!(run(&base, &certifier), CertifyOutcome::Accepted(_)));
+        let outcome = run(&changed, if field == "entry_mode" { &other_certifier } else { &certifier });
+        if matches!(field, "编码" | "初值") {
+            assert!(matches!(outcome, CertifyOutcome::Rejected(_)));
+        }
+        assert_eq!(TEST_CLASSIFY_PATHS.get(), 2, "{field}");
+    }
+}
+
+#[test]
+fn 竞争证明复用不保留未决和拒绝() {
+    use super::super::classifier::{live_clauses, ResidentView, TEST_CLASSIFY_PATHS};
+    use isla_lib::executor::samples::JudgeReject;
+    let (paths, facts) = super::super::tests::two_bit_input_path();
+    let shared = SharedState::empty(Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let clauses = live_clauses(&paths, &shared, &target);
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let certifier = CandidateCertifier::new(view, &shared, &target, None);
+    let ctx = Context::new(Config::for_model());
+    let mut cache = SolverCache::for_scan();
+    let mut input = super::super::tests::example_sample();
+    input.pre_memory.clear();
+    for missing in [true, false] {
+        if !missing {
+            input.pre_registers.insert("$encoding".into(), json!({"bits":"00000101"}));
+        }
+        TEST_CLASSIFY_PATHS.set(0);
+        for _ in 0..2 {
+            let mut record = json!({"actual_certified":true});
+            let outcome = certifier
+                .certify_candidate(&input, &mut record, Solvers::Cached(&ctx, &mut cache), Duration::from_secs(3))
+                .unwrap();
+            if missing {
+                assert!(matches!(outcome, CertifyOutcome::Unknown(UnknownReason::MissingInput)));
+            } else {
+                assert!(matches!(outcome, CertifyOutcome::Rejected(JudgeReject::NoMatch)));
+            }
+            assert_eq!(record["actual_certified"], false);
+        }
+        assert_eq!(TEST_CLASSIFY_PATHS.get(), 2);
+    }
+}
+
+#[test]
 fn 竞争认证局部软超时不打开求解器且不签发证书() {
     use super::super::classifier::{live_clauses, ResidentView, TEST_SCAN};
     let (paths, facts) = super::super::tests::two_bit_input_path();
@@ -824,6 +980,7 @@ fn 竞争认证局部软超时不打开求解器且不签发证书() {
     let ctx = Context::new(Config::for_model());
     let clauses = live_clauses(&paths, &shared, &target);
     let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let certifier = CandidateCertifier::new(view, &shared, &target, None);
     let mut cache = SolverCache::for_scan();
     let mut sample = super::super::tests::example_sample();
     sample.pre_memory.clear();
@@ -831,17 +988,8 @@ fn 竞争认证局部软超时不打开求解器且不签发证书() {
     let mut record = json!({"actual_certified":true});
     TEST_SCAN.set((0, 0, 0));
     let mut run = |limit| {
-        let outcome = certify_candidate(
-            &sample,
-            &mut record,
-            view,
-            Solvers::Cached(&ctx, &mut cache),
-            &shared,
-            &target,
-            None,
-            limit,
-        )
-        .unwrap();
+        let outcome =
+            certifier.certify_candidate(&sample, &mut record, Solvers::Cached(&ctx, &mut cache), limit).unwrap();
         (outcome, record["actual_certified"].clone())
     };
     let (expired, certified) = run(Duration::ZERO);
@@ -862,7 +1010,7 @@ fn 竞争认证局部软超时不打开求解器且不签发证书() {
 
 #[test]
 fn 末条路径证伪期间软超时不得签发先前见证() {
-    use super::super::classifier::{live_clauses, ResidentView, TEST_ON_BIND, TEST_SCAN};
+    use super::super::classifier::{live_clauses, ResidentView, TEST_CLASSIFY_PATHS, TEST_ON_BIND, TEST_SCAN};
     use isla_lib::smt::smtlib::{bits64, Exp};
     let ([first], [fact]) = super::super::tests::two_bit_input_path();
     let mut last = first.clone();
@@ -876,6 +1024,7 @@ fn 末条路径证伪期间软超时不得签发先前见证() {
     let target = crate::isarch::input_plan_tests::TestTarget::default();
     let clauses = live_clauses(&paths, &shared, &target);
     let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let certifier = CandidateCertifier::new(view, &shared, &target, None);
     let ctx = Context::new(Config::for_model());
     let mut cache = SolverCache::for_scan();
     let mut input = super::super::tests::example_sample();
@@ -883,21 +1032,11 @@ fn 末条路径证伪期间软超时不得签发先前见证() {
     input.pre_registers.insert("x".into(), json!({"bits":"01"}));
     let mut record = json!({});
     TEST_SCAN.set((0, 0, 0));
-    let mut run = |limit| {
-        let result = certify_candidate(
-            &input,
-            &mut record,
-            view,
-            Solvers::Cached(&ctx, &mut cache),
-            &shared,
-            &target,
-            None,
-            limit,
-        )
-        .unwrap();
+    let mut run = |input: &Sample, limit| {
+        let result = certifier.certify_candidate(input, &mut record, Solvers::Cached(&ctx, &mut cache), limit).unwrap();
         (result, record["actual_certified"].clone())
     };
-    let (normal, signed) = run(Duration::from_secs(3));
+    let (normal, signed) = run(&input, Duration::from_secs(3));
     assert!(matches!(normal, CertifyOutcome::Accepted(_)));
     assert_eq!(signed, true);
     assert_eq!(TEST_SCAN.get(), (1, 1, 1));
@@ -911,11 +1050,18 @@ fn 末条路径证伪期间软超时不得签发先前见证() {
             ));
         }))
     }));
-    let (expired, signed) = run(Duration::from_millis(200));
+    // 换一个尚未认证的入口，使末条路径仍须证伪。
+    input.pre_registers.insert("x".into(), json!({"bits":"00"}));
+    TEST_CLASSIFY_PATHS.set(0);
+    let (expired, signed) = run(&input, Duration::from_millis(200));
     assert!(TEST_ON_BIND.take().is_none());
     assert!(matches!(expired, CertifyOutcome::Unknown(UnknownReason::SoftTimeout)));
     assert_eq!(signed, false);
     assert_eq!(TEST_SCAN.get(), (1, 1, 1));
+    let (retried, signed) = run(&input, Duration::from_secs(3));
+    assert!(matches!(retried, CertifyOutcome::Accepted(_)));
+    assert_eq!(signed, true);
+    assert_eq!(TEST_CLASSIFY_PATHS.get(), 2);
 }
 
 #[test]
@@ -952,6 +1098,7 @@ fn 默认调度拒绝懒生成和原地变异的双路径见证() {
     let facts = [fact.clone(), fact.clone()];
     let clauses = super::super::classifier::live_clauses(&paths, &shared, &target);
     let view = super::super::classifier::ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let certifier = CandidateCertifier::new(view, &shared, &target, None);
     let mut cache = SolverCache::for_scan();
     for lazy in [true, false] {
         assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat);
@@ -989,17 +1136,9 @@ fn 默认调度拒绝懒生成和原地变异的双路径见证() {
             single.get_mut("C").unwrap().coverage.filtered = filtered;
             let pool =
                 super::super::classifier::ResidentView { paths: &paths[..1], facts: &facts[..1], clauses: &single };
-            let proof = certify_candidate(
-                &sample,
-                &mut record,
-                pool,
-                Solvers::Cached(&ctx, &mut cache),
-                &shared,
-                &target,
-                None,
-                Duration::from_secs(3),
-            )
-            .unwrap();
+            let proof = CandidateCertifier::new(pool, &shared, &target, None)
+                .certify_candidate(&sample, &mut record, Solvers::Cached(&ctx, &mut cache), Duration::from_secs(3))
+                .unwrap();
             if filtered {
                 assert!(matches!(
                     proof,
@@ -1010,17 +1149,9 @@ fn 默认调度拒绝懒生成和原地变异的双路径见证() {
             }
             assert_eq!(record["actual_certified"], !filtered);
         }
-        let certified = certify_candidate(
-            &sample,
-            &mut record,
-            view,
-            Solvers::Cached(&ctx, &mut cache),
-            &shared,
-            &target,
-            None,
-            Duration::from_secs(3),
-        )
-        .unwrap();
+        let certified = certifier
+            .certify_candidate(&sample, &mut record, Solvers::Cached(&ctx, &mut cache), Duration::from_secs(3))
+            .unwrap();
         assert!(matches!(
             certified,
             CertifyOutcome::Rejected(isla_lib::executor::samples::JudgeReject::AmbiguousCrossPath)
@@ -1031,17 +1162,9 @@ fn 默认调度拒绝懒生成和原地变异的双路径见证() {
             fallthrough: vec![vec![0x13, 0, 0, 0]],
             ..Default::default()
         });
-        let inherited = certify_candidate(
-            &sample,
-            &mut record,
-            view,
-            Solvers::Cached(&ctx, &mut cache),
-            &shared,
-            &target,
-            None,
-            Duration::from_secs(3),
-        )
-        .unwrap();
+        let inherited = certifier
+            .certify_candidate(&sample, &mut record, Solvers::Cached(&ctx, &mut cache), Duration::from_secs(3))
+            .unwrap();
         assert!(matches!(
             inherited,
             CertifyOutcome::Rejected(isla_lib::executor::samples::JudgeReject::AmbiguousCrossPath)

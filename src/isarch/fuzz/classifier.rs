@@ -324,6 +324,8 @@ impl Classification {
 
 #[cfg(test)]
 thread_local! {
+    // 直接统计分类次数，不受求解器复用和静态剪枝影响。
+    pub(super) static TEST_CLASSIFY_PATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     // 分类的当前求解器数、峰值和尝试恢复检查点的次数。
     pub(super) static TEST_SCAN: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
     pub(super) static TEST_ON_BIND: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
@@ -762,6 +764,8 @@ fn classify_paths<B: BV>(
     target: &dyn Target<B>,
     replay: Option<&dyn Isa>,
 ) -> Result<CertifyOutcome<(JudgedSample, String, Vec<super::DagClassKey>)>, ExecError> {
+    #[cfg(test)]
+    TEST_CLASSIFY_PATHS.set(TEST_CLASSIFY_PATHS.get() + 1);
     let chained = input.shadow.as_ref().is_some_and(|s| s.is_chained());
     let isa = replay.or_else(|| target.sample_isa());
     if chained {
