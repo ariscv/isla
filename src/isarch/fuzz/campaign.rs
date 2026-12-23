@@ -1225,7 +1225,7 @@ impl Schedule {
             }
         });
         let frontier = (unhit_siblings + unexplored_guards).min(16);
-        let h_dep = (frontier as f64) / 8.0;
+        let h_dep = (frontier as f64) / 8.0 / (1.0 + path_hits);
         1.0 + 1.5 * h_freq + h_dep
     }
 
@@ -2785,13 +2785,13 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 ));
                                                 break;
                                             }
-                                            // 无普通冲刷槽位的单指令父本在剩余调度中留出 1/4 做类内变异。
+                                            // 无普通冲刷槽位的单指令父本在剩余调度中留出 1/2 做类内变异。
                                             // 仅能追加链时也可命中；已有阴影仍由跳转分支在认证后检查继承。
                                             let item = &state.entries[parent][entry];
                                             if within_avail
                                                 && item.sample.shadow.is_none()
                                                 && !item.shadow_choices().0
-                                                && (!dag_avail || rng.next_u64() % 4 == 0)
+                                                && (!dag_avail || rng.next_u64() % 2 == 0)
                                             {
                                                 state.within_class_dispatches += 1;
                                                 selected = Some(state.schedule_mutation(
