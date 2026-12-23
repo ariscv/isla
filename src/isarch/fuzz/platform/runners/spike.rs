@@ -1133,7 +1133,7 @@ pub(super) enum Failure {
 }
 
 impl Failure {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Cancelled => "cancelled",
             Self::Timeout => "timeout",
