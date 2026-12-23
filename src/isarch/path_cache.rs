@@ -787,6 +787,8 @@ mod tests {
             entry_mode = "mret"
             [platform.runner_config]
             entry_mode = "mprv"
+            [platform.rules]
+            known_bugs = "configs/rules/known-bugs.json"
             [[pma_regions]]
             name = "ram"
             base = 16384
@@ -823,6 +825,7 @@ mod tests {
         assert!(source_matches(&legacy, &mask_only), "旧缓存必须匹配仅改回放掩码的配置");
         assert!(source_matches(&source, &mask_only));
         for (before, after, expected) in [
+            ("configs/rules/known-bugs.json", "remote/rules/known-bugs.json", true),
             ("25000", "50000", true),
             ("300", "600", true),
             ("mret", "s", true),
@@ -2572,8 +2575,9 @@ fn 活前导缓存要求完整来源和全部子句路径() {
 
 fn dag_config_hash(mut config: toml::Value) -> String {
     use sha2::{Digest, Sha256};
-    // 只排除 platform.harness 中的回放参数。reserved 注入禁探区间，disabled_extensions 和 profile 会改写模型。
+    // 只排除回放与报告分类参数。reserved 注入禁探区间，disabled_extensions 和 profile 会改写模型。
     if let Some(platform) = config.get_mut("platform").and_then(toml::Value::as_table_mut) {
+        platform.remove("rules");
         if let Some(harness) = platform.get_mut("harness").and_then(toml::Value::as_table_mut) {
             for key in [
                 "mstatus_clear_mask",
