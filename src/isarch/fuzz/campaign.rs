@@ -683,6 +683,13 @@ fn targets_by_path(classes: &[ClassIdentity]) -> BTreeMap<(&str, u64), Vec<usize
     targets
 }
 
+struct RoundEligibility<'a> {
+    options: &'a Options,
+    control_classes: &'a BTreeSet<usize>,
+    quota: Option<usize>,
+    enabled_ops: &'a [MutationOperator],
+}
+
 struct RoundProgress {
     active: Vec<bool>,
     in_flight: Vec<usize>,
@@ -816,6 +823,7 @@ struct Schedule {
     all_near_exhausted: BTreeSet<(usize, String)>,
     all_far_exhausted: BTreeSet<(usize, String)>,
     dag_guided_sched: bool,
+    within_class_dispatches: usize,
     near_jump_dispatches: usize,
     far_jump_dispatches: usize,
     hscheduler_throttled_pulls: usize,
@@ -898,6 +906,7 @@ impl Schedule {
             all_near_exhausted: BTreeSet::new(),
             all_far_exhausted: BTreeSet::new(),
             dag_guided_sched: false,
+            within_class_dispatches: 0,
             near_jump_dispatches: 0,
             far_jump_dispatches: 0,
             hscheduler_throttled_pulls: 0,
@@ -1093,6 +1102,44 @@ impl Schedule {
         }
         let class = self.classes.get(parent).expect("调度父类索引必须存在于类表中");
         model.context_rarity_boost(class.path_key(), entry_ctx)
+    }
+
+    fn schedule_mutation(
+        &mut self,
+        key: MutationKey,
+        attempt: u64,
+        rng: &rand_chacha::ChaCha8Rng,
+        #[cfg(feature = "fuzz-mab")] mab_arm: Option<super::mab::MutationArm>,
+    ) -> (Scheduled, Option<usize>, Option<MutationKey>) {
+        let (parent, entry, target, operator) = key;
+        let base = &self.classes[parent];
+        let target_identity = self.classes[target].clone();
+        let item = &mut self.entries[parent][entry];
+        item.selections += 1;
+        let sample = &item.sample;
+        let (op, form) = if target == parent { ("A", "within_class") } else { ("B", "neighbor") };
+        #[allow(unused_mut)]
+        let mut record = json!({
+            "sample_id": attempt, "operator": op, "form": form,
+            "parent_sample_id": sample.sample_id, "parent_clause_id": base.clause_id,
+            "parent_path_signature": base.path_signature, "parent_class_id": sample.class_id,
+            "parent_corpus_entry": {"identity": base, "input_id": item.input_id},
+            "target_identity": target_identity,
+        });
+        #[cfg(feature = "fuzz-mab")]
+        if let Some(arm) = mab_arm {
+            record["mab_arm"] = json!(arm.as_str());
+        }
+        let scheduled = Scheduled::Mutation {
+            job: Job { parent: sample.clone(), record, rng: rng.clone() },
+            parent_entry: (parent, entry),
+            target_index: target,
+            target_identity,
+            operator,
+            #[cfg(feature = "fuzz-mab")]
+            mab_arm,
+        };
+        (scheduled, Some(parent), Some(key))
     }
 
     fn select_path_jump_entry(&self, parent: usize, feedback_none: bool, dag_available: bool) -> Option<usize> {
@@ -1415,20 +1462,26 @@ impl Schedule {
         }
     }
 
-    fn has_eligible(
-        &self,
-        parent: usize,
-        targets: &[usize],
-        quota: Option<usize>,
-        shadow_enabled: bool,
-        enabled_ops: &[MutationOperator],
-    ) -> bool {
-        (0..self.entries[parent].len()).any(|entry| {
-            let smt_ok = self.entries[parent][entry].smt_parent_eligible;
-            self.shadow_eligible(parent, entry, shadow_enabled)
-                || enabled_ops.iter().copied().any(|op| {
-                    (!op.requires_smt_parent() || smt_ok)
-                        && targets.iter().any(|&target| self.eligible(parent, entry, target, op, quota))
+    fn class_active(&self, parent: usize, eligibility: &RoundEligibility) -> bool {
+        if eligibility.control_classes.contains(&parent) {
+            return true;
+        }
+        if eligibility.options.control_percent >= 100 {
+            return false;
+        }
+        // 类内或阴影变异耗尽后，父本仍可通过 DAG 跳转探索其他守卫向量和路径。
+        if eligibility.options.effective_path_jump_mode().is_enabled()
+            && self.unexhausted_paths_count > 0
+            && self.entries[parent].iter().any(|entry| entry.smt_parent_eligible)
+        {
+            return true;
+        }
+        let targets = self.targets_for_class(parent);
+        self.entries[parent].iter().enumerate().any(|(entry, item)| {
+            self.shadow_eligible(parent, entry, self.shadow_enabled)
+                || eligibility.enabled_ops.iter().copied().any(|op| {
+                    (!op.requires_smt_parent() || item.smt_parent_eligible)
+                        && targets.iter().any(|&target| self.eligible(parent, entry, target, op, eligibility.quota))
                 })
         })
     }
@@ -1603,16 +1656,14 @@ struct Reservation {
 }
 
 impl Reservation {
-    fn generated(&mut self, exhausted: Option<(Option<usize>, bool, bool, &[MutationOperator])>) {
+    fn generated(&mut self, exhausted: Option<&RoundEligibility>) {
         if let Some(key) = self.mutation.take() {
             let mut state = self.schedule.state.lock().unwrap_or_else(|poison| poison.into_inner());
             assert!(state.generating.remove(&key));
-            if let Some((quota, has_control, shadow_enabled, enabled_ops)) = exhausted {
+            if let Some(eligibility) = exhausted {
                 assert!(state.exhausted.insert(key));
                 let parent = key.0;
-                let targets = state.targets_for_class(parent);
-                state.rounds.active[parent] =
-                    has_control || state.has_eligible(parent, &targets, quota, shadow_enabled, enabled_ops);
+                state.rounds.active[parent] = state.class_active(parent, eligibility);
                 state.rounds.advance();
             }
             self.schedule.changed.notify_all();
@@ -2362,16 +2413,11 @@ pub(super) fn run_with_chain_classes<B: BV>(
         .budget
         .filter(|_| selection == FeedbackSelection::None && !external_only && !path_jump_active && !classes.is_empty())
         .map(|budget| budget.div_ceil(classes.len()));
+    let eligibility = RoundEligibility { options, control_classes: &control_classes, quota, enabled_ops };
     let refresh_round = |state: &mut Schedule| {
         if state.rounds.needs_refresh {
-            let dag_open = path_jump_active && state.unexhausted_paths_count > 0;
             for parent in 0..state.classes.len() {
-                let targets = state.targets_for_class(parent);
-                let has_path_parent = dag_open && state.entries[parent].iter().any(|e| e.smt_parent_eligible);
-                state.rounds.active[parent] = control_classes.contains(&parent)
-                    || (options.control_percent < 100
-                        && (has_path_parent
-                            || state.has_eligible(parent, &targets, quota, shadow_enabled, enabled_ops)));
+                state.rounds.active[parent] = state.class_active(parent, &eligibility);
             }
             state.rounds.needs_refresh = false;
             state.rounds.advance();
@@ -2457,7 +2503,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
         let controls = &controls;
         let control_records = &control_records;
         let control_parents = &control_parents;
-        let control_classes = &control_classes;
+        let eligibility = &eligibility;
         let refresh_round = &refresh_round;
         let writer = &mut writer;
         let auto_balancer = auto_balancer.as_deref();
@@ -2695,14 +2741,10 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                             };
                                             let base = state.classes[parent].clone();
                                             let can_shadow = state.shadow_eligible(parent, entry, shadow_enabled);
+                                            let within_key = (parent, entry, parent, MutationOperator::Smt);
                                             let within_avail =
                                                 state.eligible(parent, entry, parent, MutationOperator::Smt, quota)
-                                                    && !state.generating.contains(&(
-                                                        parent,
-                                                        entry,
-                                                        parent,
-                                                        MutationOperator::Smt,
-                                                    ));
+                                                    && !state.generating.contains(&within_key);
                                             let has_path_move = dag_avail || within_avail;
                                             if !can_shadow && !has_path_move {
                                                 continue;
@@ -2739,6 +2781,24 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                         mab_arm: None,
                                                     },
                                                     Some(parent),
+                                                    None,
+                                                ));
+                                                break;
+                                            }
+                                            // 无普通冲刷槽位的单指令父本在剩余调度中留出 1/4 做类内变异。
+                                            // 仅能追加链时也可命中；已有阴影仍由跳转分支在认证后检查继承。
+                                            let item = &state.entries[parent][entry];
+                                            if within_avail
+                                                && item.sample.shadow.is_none()
+                                                && !item.shadow_choices().0
+                                                && (!dag_avail || rng.next_u64() % 4 == 0)
+                                            {
+                                                state.within_class_dispatches += 1;
+                                                selected = Some(state.schedule_mutation(
+                                                    within_key,
+                                                    attempt,
+                                                    &rng,
+                                                    #[cfg(feature = "fuzz-mab")]
                                                     None,
                                                 ));
                                                 break;
@@ -2792,7 +2852,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 continue;
                                             }
                                             let mutation_reservation =
-                                                within_avail.then_some((parent, entry, parent, MutationOperator::Smt));
+                                                within_avail.then_some(within_key);
                                             if is_near {
                                                 state.near_jump_dispatches += 1;
                                             } else {
@@ -3179,38 +3239,12 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                         }
                                                     }
                                                 };
-                                                let target_id = state.classes[target].clone();
-                                                let item = &mut state.entries[parent][entry];
-                                                item.selections += 1;
-                                                let sample = &item.sample;
-                                                let mutation = if target == parent {
-                                                    ("A", "within_class")
-                                                } else {
-                                                    ("B", "neighbor")
-                                                };
-                                                #[allow(unused_mut)]
-                                                let mut record = json!({"sample_id":attempt,"operator":mutation.0,"form":mutation.1,
-                                            "parent_sample_id":sample.sample_id,"parent_clause_id":base.clause_id,
-                                            "parent_path_signature":base.path_signature,"parent_class_id":sample.class_id,
-                                            "parent_corpus_entry":{"identity":base,"input_id":item.input_id},
-                                            "target_identity":target_id});
-                                                #[cfg(feature = "fuzz-mab")]
-                                                if let Some(arm) = mab_chosen {
-                                                    record["mab_arm"] = json!(arm.as_str());
-                                                }
-                                                let job = Job { parent: sample.clone(), record, rng: rng.clone() };
-                                                selected = Some((
-                                                    Scheduled::Mutation {
-                                                        job,
-                                                        parent_entry: (parent, entry),
-                                                        target_index: target,
-                                                        target_identity: target_id,
-                                                        operator,
-                                                        #[cfg(feature = "fuzz-mab")]
-                                                        mab_arm: mab_chosen,
-                                                    },
-                                                    Some(parent),
-                                                    Some((parent, entry, target, operator)),
+                                                selected = Some(state.schedule_mutation(
+                                                    (parent, entry, target, operator),
+                                                    attempt,
+                                                    &rng,
+                                                    #[cfg(feature = "fuzz-mab")]
+                                                    mab_chosen,
                                                 ));
                                                 break;
                                             }
@@ -3680,9 +3714,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     let (p_idx, e_idx) = parent_entry;
                                     *state.entries[p_idx][e_idx].failures(slots) += 1;
                                     if *state.entries[p_idx][e_idx].failures(slots) >= SHADOW_EXHAUST_LIMIT {
-                                        let targets = state.targets_for_class(p_idx);
-                                        state.rounds.active[p_idx] = control_classes.contains(&p_idx)
-                                            || state.has_eligible(p_idx, &targets, quota, shadow_enabled, enabled_ops);
+                                        state.rounds.active[p_idx] = state.class_active(p_idx, eligibility);
                                         state.rounds.advance();
                                     }
                                 }
@@ -3745,7 +3777,6 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     mab_arm: _,
                             } = scheduled
                             {
-                                let has_control = control_classes.contains(&parent_entry.0);
                                 let generate_started = Instant::now();
                                 let outcome = super::generic_mut::mutate_generic_concrete(
                                     &job.parent,
@@ -3756,7 +3787,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 let (mut candidate, changes) = match outcome {
                                     super::generic_mut::GenericMutationResult::Mutated(c, ops) => (c, ops),
                                     super::generic_mut::GenericMutationResult::Unmutable => {
-                                        reservation.generated(Some((quota, has_control, shadow_enabled, enabled_ops)));
+                                        reservation.generated(Some(eligibility));
                                         preparation.exhausted += 1;
                                         continue;
                                     }
@@ -3769,12 +3800,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         *count += 1;
                                         *count >= HW_MUTATION_DUPLICATE_LIMIT
                                     };
-                                    reservation.generated(exhausted_now.then_some((
-                                        quota,
-                                        has_control,
-                                        shadow_enabled,
-                                        enabled_ops,
-                                    )));
+                                    reservation.generated(exhausted_now.then_some(eligibility));
                                     preparation.duplicates += 1;
                                     continue;
                                 }
@@ -3823,7 +3849,6 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 mab_arm,
                             } = scheduled
                             {
-                                let has_control = control_classes.contains(&parent_entry.0);
                                 let generate_started = Instant::now();
                                 let mut claimed = None;
                                 let mut unmutable = true;
@@ -3852,12 +3877,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         *count += 1;
                                         *count >= HW_MUTATION_DUPLICATE_LIMIT
                                     };
-                                    reservation.generated(exhausted_now.then_some((
-                                        quota,
-                                        has_control,
-                                        shadow_enabled,
-                                        enabled_ops,
-                                    )));
+                                    reservation.generated(exhausted_now.then_some(eligibility));
                                     if unmutable {
                                         preparation.exhausted += 1;
                                     } else {
@@ -3913,7 +3933,6 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             } = scheduled
                             {
                                 let isa = isa.expect("SimFuzz 需要 ISA 能力实现");
-                                let has_control = control_classes.contains(&parent_entry.0);
                                 let generate_started = Instant::now();
                                 let mut claimed = None;
                                 let mut unmutable = true;
@@ -3949,12 +3968,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         *count += 1;
                                         *count >= HW_MUTATION_DUPLICATE_LIMIT
                                     };
-                                    reservation.generated(exhausted_now.then_some((
-                                        quota,
-                                        has_control,
-                                        shadow_enabled,
-                                        enabled_ops,
-                                    )));
+                                    reservation.generated(exhausted_now.then_some(eligibility));
                                     if unmutable {
                                         preparation.exhausted += 1;
                                     } else {
@@ -4309,12 +4323,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         _ => (),
                                     }
                                     let exhausted = matches!(candidate, Attempt::ProvenExhausted(_));
-                                    reservation.generated(exhausted.then_some((
-                                        quota,
-                                        control_classes.contains(&parent_entry.0),
-                                        shadow_enabled,
-                                        enabled_ops,
-                                    )));
+                                    reservation.generated(exhausted.then_some(eligibility));
                                     if let Attempt::Generated((sample, judged, changes)) = candidate {
                                         if job.parent.shadow.is_some() {
                                             shadow_parent = Some(job.parent);
@@ -4398,10 +4407,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     Attempt::Generated(generated) => Ok(generated),
                                     Attempt::ProvenExhausted(reason) => Err(reason),
                                 };
-                                let exhausted = candidate.is_err().then(|| {
-                                    (quota, control_classes.contains(&parent_entry.0), shadow_enabled, enabled_ops)
-                                });
-                                reservation.generated(exhausted);
+                                reservation.generated(candidate.is_err().then_some(eligibility));
                                 #[allow(unused_mut)]
                                 match candidate {
                                     Ok((mut sample, mut judged, changes)) => {

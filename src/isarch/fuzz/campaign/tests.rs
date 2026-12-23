@@ -2918,9 +2918,16 @@ fn sdmodel_hardware_only_entries_are_excluded_from_smt_parent_selection() {
     // falling back to the SDModel entry (preventing sample_mutation.rs invariant panics).
     state.exhausted.insert((0, 0, 0, MutationOperator::Smt));
     assert_eq!(state.select_parent_entry(0, &targets, MutationOperator::Smt, None, true, false), None);
-    assert!(!state.has_eligible(0, &targets, None, true, &[MutationOperator::Smt]));
+    state.shadow_enabled = true;
+    let eligibility = RoundEligibility {
+        options: &test_options(Path::new(".")),
+        control_classes: &BTreeSet::new(),
+        quota: None,
+        enabled_ops: &[MutationOperator::Smt],
+    };
+    assert!(!state.class_active(0, &eligibility));
     #[cfg(feature = "fuzz-drvfuzz")]
-    assert!(state.has_eligible(0, &targets, None, false, &[MutationOperator::DrvFuzz]));
+    assert!(state.class_active(0, &RoundEligibility { enabled_ops: &[MutationOperator::DrvFuzz], ..eligibility }));
 }
 
 #[test]
@@ -3097,28 +3104,14 @@ fn path_jump_cli_options_parse_and_validate() {
     assert!(Options::parse(&opts.parse(bad_to).unwrap()).is_err());
 }
 
-#[test]
-fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_and_75_25_ratio() {
-    if !run_in_program_control_process(concat!(
-        module_path!(),
-        "::campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_and_75_25_ratio"
-    )) {
-        return;
-    }
-    use crate::isarch::fuzz::PathJumpMode;
+fn jump_guard(record_id: usize, condition: Sym) -> isla_lib::executor::RegionMergeRecord<B64> {
     use isla_lib::{
-        executor::{
-            samples::{fast::FastFacts, ShadowSpec},
-            RegionMergeRecord, RegionRecordOutcome,
-        },
+        executor::{RegionMergeRecord, RegionRecordOutcome},
         ir::{regions::RegionPoint, Name},
-        smt::smtlib::{bits64, Exp},
     };
     use std::collections::HashSet;
 
-    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-
-    let mk_record = |record_id: usize, condition: Sym| RegionMergeRecord::<B64> {
+    RegionMergeRecord {
         record_id,
         parent_record: None,
         arm: "root",
@@ -3133,7 +3126,190 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
         input_symbols: Arc::new(HashSet::new()),
         single_arm_reads: Arc::from([]),
         memory_reads: Arc::from([]),
+    }
+}
+
+#[test]
+fn campaign_类内耗尽后仍可翻转守卫的父类不得提前结束首轮() {
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_类内耗尽后仍可翻转守卫的父类不得提前结束首轮"
+    )) {
+        return;
+    }
+    use isla_lib::smt::smtlib::{bits64, Exp};
+
+    // A 可在类内变异。B 的守卫为 x != 00，守卫为 0 时只有种子本身可满足。
+    let ([mut a], [a_facts]) = super::super::tests::two_bit_input_path();
+    a.clause_id = "A".into();
+    let mut b = a.clone();
+    b.clause_id = "B".into();
+    b.signature = 124;
+    let context = Context::new(Config::new());
+    let mut solver = Solver::from_checkpoint(&context, b.checkpoint.clone());
+    let Val::Symbolic(x) = b.path.pre["x"] else { unreachable!() };
+    let guard = solver
+        .define_const(Exp::Not(Box::new(Exp::Eq(Box::new(Exp::Var(x)), Box::new(bits64(0, 2))))), SourceLoc::unknown());
+    b.records = vec![jump_guard(0, guard)].into();
+    let b_facts = FastFacts::analyze(&b.path, &mut solver, &b.records).unwrap();
+    b.checkpoint = checkpoint(&mut solver);
+
+    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/round-within-exhausted");
+    std::fs::create_dir_all(&output).unwrap();
+    let mut options = test_options(&output);
+    options.path_jump_mode = super::super::PathJumpMode::Near75Far25;
+    options.max_rounds = Some(1);
+    // 单生产者先后选择 A、B、A 的类内变异，随后从 B 近跳。
+    options.random_seed = 11;
+    options.budget = Some(3);
+    let paths = [a, b];
+    let mut directory = Directory { classes: BTreeMap::new(), entries: BTreeMap::new() };
+    let corpus = [0, 1].map(|i| {
+        let mut seed = super::super::tests::example_sample();
+        seed.sample_id = i as u64;
+        seed.clause_id.clone_from(&paths[i].clause_id);
+        seed.path_signature = paths[i].signature;
+        seed.pre_memory.clear();
+        seed.pre_registers.insert("x".into(), json!({"bits":"00"}));
+        let identity = ClassIdentity {
+            scenario_config_id: options.scenario.clone(),
+            clause_id: seed.clause_id.clone(),
+            path_signature: seed.path_signature,
+            guard_vector: ["", "0"][i].into(),
+        };
+        directory.entries.insert(seed.sample_id, identity.clone());
+        directory.classes.insert(identity, (0, seed.sample_id));
+        seed
+    });
+    let timing = run(
+        &options,
+        (None, false),
+        &corpus,
+        &corpus,
+        &directory,
+        &paths,
+        &[a_facts, b_facts],
+        &SharedState::empty(Symtab::new()),
+        &crate::isarch::target::RV64::default(),
+        &[],
+        &mut NoModel,
+        1,
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(timing["exhausted_requests"], 1);
+    assert_eq!(timing["stop_reason"], "budget-exhausted");
+    assert_eq!(timing["completed_samples"], 3);
+    let summary: Value =
+        serde_json::from_reader(std::fs::File::open(output.join("feedback-summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["path_jump"]["within_class_dispatches"], 3);
+    assert_eq!(summary["path_jump"]["near_jump_dispatches"], 1);
+    let rows = lines(&output.join("mutations.jsonl"));
+    for row in &rows[..2] {
+        assert_eq!(row["parent_sample_id"], 0);
+        assert_eq!(row["form"], "within_class");
+    }
+    assert_eq!(rows[2]["parent_sample_id"], 1);
+    assert_eq!(rows[2]["parent_corpus_entry"]["identity"]["guard_vector"], "0");
+    assert_eq!(rows[2]["jump_kind"], "same_path_guard_flip_1_2_new");
+    assert_eq!(rows[2]["actual_identity"]["guard_vector"], "1");
+    assert_eq!(rows[2]["actual_certified"], true);
+}
+
+#[test]
+fn campaign_path_jump_无阴影槽位时直接调度类内变异并竞争认证() {
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_path_jump_无阴影槽位时直接调度类内变异并竞争认证"
+    )) {
+        return;
+    }
+    use isla_lib::smt::smtlib::{bits64, Exp};
+
+    // 高位是可翻转的守卫，低位是类内唯一的自由位。首次调度就应从 00 变为 01。
+    let ([mut path], _) = super::super::tests::two_bit_input_path();
+    let context = Context::new(Config::new());
+    let mut solver = Solver::from_checkpoint(&context, path.checkpoint.clone());
+    let Val::Symbolic(high) = path.path.result else { unreachable!() };
+    let guard = solver.define_const(Exp::Eq(Box::new(Exp::Var(high)), Box::new(bits64(1, 1))), SourceLoc::unknown());
+    path.records = vec![jump_guard(0, guard)].into();
+    let facts = FastFacts::analyze(&path.path, &mut solver, &path.records).unwrap();
+    path.checkpoint = checkpoint(&mut solver);
+
+    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/path-jump-within");
+    std::fs::create_dir_all(&output).unwrap();
+    let mut options = test_options(&output);
+    options.path_jump_mode = super::super::PathJumpMode::Near75Far25Guided;
+    options.random_seed = 3;
+    options.budget = Some(1);
+    let mut seed = super::super::tests::example_sample();
+    seed.pre_memory.clear();
+    seed.pre_registers.insert("x".into(), json!({"bits":"00"}));
+    let identity = ClassIdentity {
+        scenario_config_id: options.scenario.clone(),
+        clause_id: seed.clause_id.clone(),
+        path_signature: seed.path_signature,
+        guard_vector: "0".into(),
     };
+    let directory = Directory {
+        entries: BTreeMap::from([(seed.sample_id, identity.clone())]),
+        classes: BTreeMap::from([(identity.clone(), (0, seed.sample_id))]),
+    };
+    let timing = run(
+        &options,
+        (None, false),
+        std::slice::from_ref(&seed),
+        std::slice::from_ref(&seed),
+        &directory,
+        &[path],
+        &[facts],
+        &SharedState::empty(Symtab::new()),
+        &crate::isarch::target::RV64::default(),
+        &[],
+        &mut NoModel,
+        1,
+        Duration::ZERO,
+    )
+    .unwrap();
+    let summary: Value =
+        serde_json::from_reader(std::fs::File::open(output.join("feedback-summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["path_jump"]["near_jump_dispatches"], 0);
+    assert_eq!(summary["path_jump"]["far_jump_dispatches"], 0);
+    assert_eq!(summary["path_jump"]["within_class_dispatches"], 1);
+    assert_eq!(timing["stages"]["mutate"]["count"], 1);
+    assert_eq!(timing["stages"]["certify"]["count"], 1);
+    let mutations = lines(&output.join("mutations.jsonl"));
+    assert_eq!(mutations.len(), 1);
+    let row = &mutations[0];
+    assert_eq!(row["operator"], "A");
+    assert_eq!(row["form"], "within_class");
+    assert_eq!(row["target_identity"], json!(identity));
+    assert_eq!(row["actual_identity"], row["target_identity"]);
+    assert_eq!(row["actual_certified"], true);
+    let certs = lines(&output.join("certified.jsonl"));
+    assert_eq!(certs.len(), 1);
+    assert_eq!(certs[0]["sample"]["sample_id"], row["sample_id"]);
+    assert_eq!(certs[0]["guard_vector"], "0");
+    assert_eq!(certs[0]["guard_unique"], true);
+    assert_eq!(certs[0]["post_unique"], true);
+    assert_eq!(certs[0]["sample"]["pre_registers"]["x"]["bits"], "01");
+}
+
+#[test]
+fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_and_75_25_ratio() {
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_and_75_25_ratio"
+    )) {
+        return;
+    }
+    use crate::isarch::fuzz::PathJumpMode;
+    use isla_lib::{
+        executor::samples::{fast::FastFacts, ShadowSpec},
+        smt::smtlib::{bits64, Exp},
+    };
+
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
 
     let run_fixture = |mode: PathJumpMode, case_dir: &str| -> (Value, Value, Vec<Value>) {
         let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit").join(case_dir);
@@ -3163,7 +3339,7 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
                     ),
                     SourceLoc::unknown(),
                 );
-                recs.push(mk_record(b, g));
+                recs.push(jump_guard(b, g));
             }
             let path = SamplePath {
                 terminal: Default::default(),
@@ -3688,7 +3864,12 @@ fn 类内耗尽只关闭任务且软超时释放预约() {
         state.generating.insert(key);
     }
     let mut second = request();
-    second.generated(Some((None, false, false, &[MutationOperator::Smt])));
+    second.generated(Some(&RoundEligibility {
+        options: &test_options(Path::new(".")),
+        control_classes: &BTreeSet::new(),
+        quota: None,
+        enabled_ops: &[MutationOperator::Smt],
+    }));
     drop(second);
     let state = schedule.state.lock().unwrap();
     assert_eq!(state.exhausted, BTreeSet::from([key]));
