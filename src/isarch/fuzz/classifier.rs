@@ -326,7 +326,7 @@ impl Classification {
 thread_local! {
     // 分类的当前求解器数、峰值和尝试恢复检查点的次数。
     pub(super) static TEST_SCAN: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
-    static TEST_ON_BIND: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_ON_BIND: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) struct ScanSolver<'ctx, B: BV>(Solver<'ctx, B>);
@@ -1088,6 +1088,8 @@ pub(super) fn classify_step<B: BV>(
             Rejected(reason) => rejection = Some(reason),
         }
     }
+    // 最后一条路径也可能在证伪输入时耗尽预算，此后不会再进入循环头。
+    isla_lib::smt::check_interruptible_query()?;
     if let Some(reason) = unknown {
         return Ok(Unknown(reason));
     }

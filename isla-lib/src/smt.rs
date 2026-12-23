@@ -369,7 +369,9 @@ pub(crate) use timeout_report::set_smt_timeout_trace_path;
 pub(crate) use timeout_report::silent_smt_timeout_enabled;
 pub use timeout_report::{SmtTimeoutAction, SmtTimeoutDumpConfig, SMT_TIMEOUT_PANIC_PREFIX};
 mod z3_timeout;
-pub use z3_timeout::{check_interruptible_query, with_interruptible_query, with_interruptible_timeout};
+pub use z3_timeout::{
+    check_interruptible_query, with_interruptible_query, with_interruptible_query_until, with_interruptible_timeout,
+};
 mod z3_version;
 use dump::{timeout_dump_from_checkpoint, SmtDumpRequest, Z3SymbolNamer};
 use smtlib::*;
@@ -1325,7 +1327,7 @@ impl<B: BV> Trace<B> {
         Checkpoint { num: self.checkpoints, trace: tail, next_var, cycles: 0, witnesses: WitnessPool::default() }
     }
 
-    fn events_rev(&self) -> impl Iterator<Item = &Event<B>> {
+    pub(crate) fn events_rev(&self) -> impl Iterator<Item = &Event<B>> {
         std::iter::successors(Some(self), |trace| trace.tail.as_ref().as_ref())
             .flat_map(|trace| trace.head_events().rev())
     }

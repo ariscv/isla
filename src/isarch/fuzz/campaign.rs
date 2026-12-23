@@ -1775,11 +1775,13 @@ fn solve_jump_target<T, E>(
     now: Instant,
     solve: impl FnOnce() -> Result<Result<T, MutationMiss<E>>, ExecError>,
 ) -> Attempt<T, E> {
-    let remaining = deadline.saturating_duration_since(now);
-    if remaining.is_zero() {
+    if now >= deadline {
         return Attempt::Deferred;
     }
-    solve_mutation(remaining, solve)
+    solve_mutation(deadline, || {
+        isla_lib::smt::check_interruptible_query()?;
+        solve()
+    })
 }
 
 /// 单路径求解只提供见证。正式签发前对同一安装入口执行完整竞争认证。
@@ -1808,7 +1810,10 @@ fn certify_candidate<B: BV>(
             None,
             |row, _, value| (value, row.sample),
         ) {
-            Ok(outcome) => Ok(Some(outcome)),
+            Ok(outcome) => {
+                isla_lib::smt::check_interruptible_query()?;
+                Ok(Some(outcome))
+            }
             Err(CertifyFatal::Stopped) => Err(ExecError::ProgramStopped),
             Err(CertifyFatal::Internal(error)) => Err(error),
             Err(CertifyFatal::InvalidCorpus(_)) => unreachable!("内部候选不导入语料"),
@@ -4398,7 +4403,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     !is_hardware_only_sample(&job.parent),
                                     "非 SMT 认证样本不得进入 Isla SMT 路径变异"
                                 );
-                                let attempt = solve_mutation(smt_timeout, || {
+                                let attempt = solve_mutation(Instant::now() + smt_timeout, || {
                                     let mutator = mutators.for_path(
                                         resident,
                                         facts_by_key.get(&key).copied(),

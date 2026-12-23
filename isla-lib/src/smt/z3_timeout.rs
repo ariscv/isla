@@ -508,7 +508,10 @@ thread_local! {
 /// When the deadline expires, active solver checks return `Z3_L_UNDEF` (`SmtResult::Unproven`)
 /// and context cancellation is cleared automatically.
 pub fn with_interruptible_timeout<T>(limit: Duration, f: impl FnOnce() -> T) -> T {
-    let deadline = QueryDeadline::new(Instant::now(), limit, SourceLoc::unknown());
+    with_soft_deadline(QueryDeadline::new(Instant::now(), limit, SourceLoc::unknown()), f)
+}
+
+fn with_soft_deadline<T>(deadline: QueryDeadline, f: impl FnOnce() -> T) -> T {
     let prev = SOFT_QUERY_DEADLINE.get();
     SOFT_QUERY_DEADLINE.set(Some(prev.filter(|outer| outer.until <= deadline.until).unwrap_or(deadline)));
     struct Reset(Option<QueryDeadline>);
@@ -527,9 +530,33 @@ pub fn with_interruptible_query<T>(
     limit: Duration,
     f: impl FnOnce() -> Result<Option<T>, crate::error::ExecError>,
 ) -> Result<Option<T>, crate::error::ExecError> {
+    let deadline = QueryDeadline::new(Instant::now(), limit, SourceLoc::unknown());
+    interruptible_query(deadline, f)
+}
+
+/// 保留调用方给出的绝对截止时间，调度延迟也计入同一预算。
+pub fn with_interruptible_query_until<T>(
+    until: Instant,
+    f: impl FnOnce() -> Result<Option<T>, crate::error::ExecError>,
+) -> Result<Option<T>, crate::error::ExecError> {
+    let started = Instant::now();
+    let deadline = QueryDeadline {
+        started,
+        until,
+        limit: until.saturating_duration_since(started),
+        source: SourceLoc::unknown(),
+        optional_bool: false,
+    };
+    interruptible_query(deadline, f)
+}
+
+fn interruptible_query<T>(
+    deadline: QueryDeadline,
+    f: impl FnOnce() -> Result<Option<T>, crate::error::ExecError>,
+) -> Result<Option<T>, crate::error::ExecError> {
     use crate::error::{ExecError, Z3Timeout};
     use crate::executor::program_control;
-    with_interruptible_timeout(limit, || match f() {
+    with_soft_deadline(deadline, || match f() {
         Ok(_) if program_control::stopping() => Err(ExecError::ProgramStopped),
         Ok(v) => Ok(v),
         Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {

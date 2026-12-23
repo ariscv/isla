@@ -18,9 +18,11 @@ use rand_chacha::ChaCha8Rng;
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, OnceLock};
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     cell::{Cell, RefCell},
-    time::Duration,
+    time::Instant,
 };
 
 /// 只有完整目标的不可满足证明允许调度器关闭任务。
@@ -32,10 +34,10 @@ pub(super) enum Attempt<T, E> {
 }
 
 pub(super) fn solve_attempt<T, E>(
-    limit: Duration,
+    deadline: Instant,
     solve: impl FnOnce() -> Result<Result<T, E>, ExecError>,
 ) -> Attempt<T, E> {
-    match isla_lib::smt::with_interruptible_query(limit, || solve().map(Some)) {
+    match isla_lib::smt::with_interruptible_query_until(deadline, || solve().map(Some)) {
         Ok(Some(Ok(value))) => Attempt::Generated(value),
         Ok(Some(Err(reason))) => Attempt::ProvenExhausted(reason),
         Ok(None) => Attempt::Deferred,
@@ -52,10 +54,10 @@ pub(super) enum MutationMiss<E> {
 
 /// 拒绝一个见证或求解未决都不能关闭整个变异目标。
 pub(super) fn solve_mutation<T, E>(
-    limit: Duration,
+    deadline: Instant,
     solve: impl FnOnce() -> Result<Result<T, MutationMiss<E>>, ExecError>,
 ) -> Attempt<T, E> {
-    match solve_attempt(limit, solve) {
+    match solve_attempt(deadline, solve) {
         Attempt::Generated(value) => Attempt::Generated(value),
         Attempt::Stopped => Attempt::Stopped,
         Attempt::Deferred => Attempt::Deferred,
@@ -139,15 +141,15 @@ impl<'a, 'ctx, 'ir, B: BV> HotMutators<'a, 'ctx, 'ir, B> {
             }
             self.order.push_back(key);
         } else {
-            if self.mutators.len() == self.capacity {
-                let lru = self.order.pop_front().unwrap();
-                self.mutators.remove(&lru).unwrap();
-            }
             let history = self.histories[&key].clone();
             let schema_slot = &self.schemas[&key];
             let mut mutator = create(history, schema_slot)?;
             if self.isa.is_some() {
                 mutator.isa = self.isa;
+            }
+            if self.mutators.len() == self.capacity {
+                let lru = self.order.pop_front().unwrap();
+                self.mutators.remove(&lru).unwrap();
             }
             self.mutators.insert(key, mutator);
             self.order.push_back(key);
@@ -224,7 +226,15 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         crate::isarch::samples::bind_payload(&path.path, target, &mut solver);
         let replay = target.bind_replay(&[&path.path], Default::default(), shared, &mut solver)?;
         isla_lib::smt::check_interruptible_query()?;
-        let schema = schema_slot.get_or_init(|| Arc::new(PathMutationSchema::new(&path.path, &solver, &path.records)));
+        // 各生产者独立遵守自己的预算，只有完整的骨架才能参与发布。
+        let schema = match schema_slot.get() {
+            Some(schema) => schema,
+            None => {
+                let built = Arc::new(PathMutationSchema::new(&path.path, &solver, &path.records)?);
+                isla_lib::smt::check_interruptible_query()?;
+                schema_slot.get_or_init(|| built)
+            }
+        };
         let mut mutator = PathMutator::from_schema(Arc::clone(schema), &solver, history);
         mutator.witness_preference = crate::isarch::samples::idle_preference(&path.path, target, shared, &solver);
         isla_lib::smt::check_interruptible_query()?;
@@ -429,7 +439,7 @@ fn idle_mutation_does_not_defer_unproven_preference() {
     let context = Context::new(Config::for_model());
     let mut solver = Solver::<B64>::new(&context);
     let flag = solver.declare_const(Ty::Bool, SourceLoc::unknown());
-    let _: Attempt<bool, ()> = solve_mutation(Duration::from_secs(60), || {
+    let _: Attempt<bool, ()> = solve_mutation(Instant::now() + Duration::from_secs(60), || {
         solver.with_deferred_region_queries(|solver| solver.check_sat_for_witness(Some(Exp::Var(flag))).map(Ok))
     });
 }
@@ -460,6 +470,33 @@ fn 冷构建超时不写热槽且恢复预算后只打开一次() {
         assert!(matches!(result, Ok(Some(CertifyOutcome::Accepted(())))));
         assert_eq!((cache.opens, cache.mutators.len(), cache.order.len()), (1, 1, 1));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn 满槽冷构建失败保留原有求解器和驱逐顺序() {
+    let ([path], [fact]) = super::tests::two_bit_input_path();
+    let shared = SharedState::empty(isla_lib::ir::Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let ctx = Context::new(isla_lib::smt::Config::for_model());
+    let paths = [123, 124, 125].map(|signature| ResidentPath { signature, ..path.clone() });
+    let histories = paths.iter().map(|p| (("", p.signature), MutationHistory::default())).collect();
+    let schemas = paths.iter().map(|p| (("", p.signature), SchemaSlot::new())).collect();
+    let mut cache = HotMutators::with_capacity(&histories, &schemas, 2);
+    for resident in &paths[..2] {
+        cache.for_path(resident, Some(&fact), &ctx, &shared, &target).unwrap();
+    }
+    let failed = isla_lib::smt::with_interruptible_timeout(Duration::ZERO, || {
+        cache.for_path(&paths[2], Some(&fact), &ctx, &shared, &target)
+    });
+    assert!(matches!(failed, Err(ExecError::Smt(SmtError::DeferredQuery { purpose: "interruptible_timeout", .. }))));
+    assert_eq!(cache.order, [("", 123), ("", 124)]);
+    assert_eq!(cache.mutators.len(), 2);
+    assert!(schemas[&("", 125)].get().is_none());
+    cache.get_or_insert_with(("", 123), |_, _| panic!("原热槽不应重建")).unwrap();
+    cache.for_path(&paths[2], Some(&fact), &ctx, &shared, &target).unwrap();
+    assert_eq!(cache.order, [("", 123), ("", 125)]);
+    assert_eq!(cache.opens, 3);
 }
 
 #[cfg(test)]
@@ -601,7 +638,7 @@ fn 热槽按lru驱逐保留后态并复用骨架() {
                     })
                     .unwrap();
                 let timeout = if step == 0 { Duration::ZERO } else { Duration::from_secs(3) };
-                let outcome = solve_mutation(timeout, || {
+                let outcome = solve_mutation(Instant::now() + timeout, || {
                     slot.generate_cross_path(&parent, "测试", 2, GuardTarget::Any { avoid: &[] }, &mut rng)
                 });
                 match (step, outcome) {

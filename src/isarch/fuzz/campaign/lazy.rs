@@ -11,7 +11,7 @@ use isla_lib::{
     ir::SharedState,
     smt::{smtlib::Exp, Context, Model, Solver, Sym},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) struct LazySolver<'ctx, B: BV> {
     solver: Solver<'ctx, B>,
@@ -30,7 +30,7 @@ pub(super) fn lazy_prestate<'ctx, B: BV>(
     timeout: Duration,
 ) -> Attempt<Sample, ()> {
     let path = &resident.path;
-    solve_mutation(timeout, || {
+    solve_mutation(Instant::now() + timeout, || {
         cache.with(
             (&resident.clause_id, resident.signature),
             || {
