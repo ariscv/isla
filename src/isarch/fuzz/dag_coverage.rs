@@ -178,6 +178,14 @@ pub struct DagCoverageReport {
     percentage_formatted: String,
     covered_paths: usize,
     total_paths: usize,
+    #[serde(default)]
+    covered_guard_arms: usize,
+    #[serde(default)]
+    total_guard_arms: usize,
+    #[serde(default)]
+    guard_arm_percentage: f64,
+    #[serde(default)]
+    guard_arm_percentage_formatted: String,
     rejected_observations: usize,
 }
 
@@ -214,6 +222,22 @@ impl DagCoverageReport {
         self.rejected_observations
     }
 
+    pub fn covered_guard_arms(&self) -> usize {
+        self.covered_guard_arms
+    }
+
+    pub fn total_guard_arms(&self) -> usize {
+        self.total_guard_arms
+    }
+
+    pub fn guard_arm_percentage(&self) -> f64 {
+        self.guard_arm_percentage
+    }
+
+    pub fn guard_arm_percentage_formatted(&self) -> &str {
+        &self.guard_arm_percentage_formatted
+    }
+
     pub fn to_json(&self) -> Value {
         serde_json::to_value(self).expect("DagCoverageReport 必须可序列化为 JSON")
     }
@@ -226,6 +250,8 @@ struct PathDagModel {
     /// 因前序遍历保证父节点必在子节点之前，对任意 `coord`，`parent_coord < coord`。
     parent_by_coord: Vec<Option<(usize, GuardArm)>>,
     dead_by_coord: Vec<bool>,
+    reachable_by_coord: Vec<bool>,
+    total_guard_arms: usize,
     total_classes: u128,
 }
 
@@ -233,7 +259,13 @@ impl PathDagModel {
     fn build(spec: &DagPathSpec) -> Result<Self, String> {
         let n = spec.guards.len();
         if n == 0 {
-            return Ok(Self { parent_by_coord: Vec::new(), dead_by_coord: Vec::new(), total_classes: 1 });
+            return Ok(Self {
+                parent_by_coord: Vec::new(),
+                dead_by_coord: Vec::new(),
+                reachable_by_coord: Vec::new(),
+                total_guard_arms: 0,
+                total_classes: 1,
+            });
         }
 
         // 1. 映射 record_id -> 输入切片索引，检测重复 record_id。
@@ -349,25 +381,39 @@ impl PathDagModel {
         let total_classes =
             roots.iter().filter(|&&r| !spec.guards[r].dead).fold(1u128, |acc, &r| acc.saturating_mul(dp[r]));
 
-        Ok(Self { parent_by_coord, dead_by_coord, total_classes })
+        let mut reachable_by_coord = Vec::with_capacity(n);
+        let mut total_guard_arms = 0usize;
+        for coord in 0..n {
+            let parent_reachable = match parent_by_coord[coord] {
+                None => true,
+                Some((parent_coord, _)) => reachable_by_coord[parent_coord],
+            };
+            let reachable = parent_reachable && !dead_by_coord[coord];
+            reachable_by_coord.push(reachable);
+            if reachable {
+                total_guard_arms += 2;
+            }
+        }
+        Ok(Self { parent_by_coord, dead_by_coord, reachable_by_coord, total_guard_arms, total_classes })
     }
 
-    /// 校验 `guard_vector` 是否符合路径守卫树规范：
+    /// 校验 `guard_vector` 是否符合路径守卫树规范，并可选地记录命中的激活 guard 臂（bit 0=false/'0', bit 1=true/'1'）。
     /// - 长度等于守卫数，字符仅含 `'0'`/`'1'`；
     /// - 非激活节点（祖先未走向其所在臂）与 `dead` 节点的位必须为 `'0'`。
-    fn is_valid_guard_vector(&self, guard_vector: &str) -> bool {
+    fn validate_and_collect_arms(&self, guard_vector: &str, mut arms_out: Option<&mut Vec<u8>>) -> Option<usize> {
         let n = self.parent_by_coord.len();
         if guard_vector.len() != n {
-            return false;
+            return None;
         }
         let bytes = guard_vector.as_bytes();
         let mut active_nodes = vec![false; n];
         let mut values = vec![false; n];
+        let mut pending = if arms_out.is_some() { Vec::new() } else { Vec::new() };
         for coord in 0..n {
             let val = match bytes[coord] {
                 b'0' => false,
                 b'1' => true,
-                _ => return false,
+                _ => return None,
             };
             let parent_active = match self.parent_by_coord[coord] {
                 None => true,
@@ -381,16 +427,33 @@ impl PathDagModel {
             };
             if self.dead_by_coord[coord] || !parent_active {
                 if val {
-                    return false;
+                    return None;
                 }
                 active_nodes[coord] = false;
                 values[coord] = false;
             } else {
                 active_nodes[coord] = true;
                 values[coord] = val;
+                if arms_out.is_some() && self.reachable_by_coord[coord] {
+                    pending.push((coord, if val { 2u8 } else { 1u8 }));
+                }
             }
         }
-        true
+        let mut newly_hit = 0usize;
+        if let Some(arms) = arms_out.as_deref_mut() {
+            for (coord, bit) in pending {
+                if arms[coord] & bit == 0 {
+                    arms[coord] |= bit;
+                    newly_hit += 1;
+                }
+            }
+        }
+        Some(newly_hit)
+    }
+
+    #[cfg(test)]
+    fn is_valid_guard_vector(&self, guard_vector: &str) -> bool {
+        self.validate_and_collect_arms(guard_vector, None).is_some()
     }
 }
 
@@ -399,6 +462,9 @@ impl PathDagModel {
 pub struct DagCoverageTracker {
     paths: BTreeMap<(String, u64), PathDagModel>,
     total_classes: u128,
+    total_guard_arms: usize,
+    covered_guard_arms: BTreeMap<(String, u64), Vec<u8>>,
+    covered_guard_arms_count: usize,
     covered: BTreeSet<DagClassKey>,
     covered_paths: BTreeSet<(String, u64)>,
     rejected_observations: usize,
@@ -409,6 +475,8 @@ impl DagCoverageTracker {
     pub fn new(specs: impl IntoIterator<Item = DagPathSpec>) -> Result<Self, String> {
         let mut paths = BTreeMap::new();
         let mut total_classes = 0u128;
+        let mut total_guard_arms = 0usize;
+        let mut covered_guard_arms = BTreeMap::new();
         for spec in specs {
             let key = (spec.clause_id.clone(), spec.path_signature);
             if paths.contains_key(&key) {
@@ -416,11 +484,16 @@ impl DagCoverageTracker {
             }
             let model = PathDagModel::build(&spec)?;
             total_classes = total_classes.saturating_add(model.total_classes);
+            total_guard_arms += model.total_guard_arms;
+            covered_guard_arms.insert(key.clone(), vec![0u8; model.parent_by_coord.len()]);
             paths.insert(key, model);
         }
         Ok(Self {
             paths,
             total_classes,
+            total_guard_arms,
+            covered_guard_arms,
+            covered_guard_arms_count: 0,
             covered: BTreeSet::new(),
             covered_paths: BTreeSet::new(),
             rejected_observations: 0,
@@ -457,10 +530,12 @@ impl DagCoverageTracker {
             self.rejected_observations += 1;
             return false;
         };
-        if !model.is_valid_guard_vector(&class.guard_vector) {
+        let arms = self.covered_guard_arms.get_mut(&path_key).expect("路径臂位图必须已初始化");
+        let Some(new_arms) = model.validate_and_collect_arms(&class.guard_vector, Some(arms)) else {
             self.rejected_observations += 1;
             return false;
-        }
+        };
+        self.covered_guard_arms_count += new_arms;
         let newly_covered = self.covered.insert(class.clone());
         if newly_covered {
             self.covered_paths.insert(path_key);
@@ -491,6 +566,15 @@ impl DagCoverageTracker {
         } else {
             ((covered as f64) * 100.0 / (total as f64)).clamp(0.0, 100.0)
         };
+        let covered_guard_arms = self.covered_guard_arms_count;
+        let total_guard_arms = self.total_guard_arms;
+        let guard_arm_percentage = if total_guard_arms == 0 {
+            0.0
+        } else if covered_guard_arms >= total_guard_arms {
+            100.0
+        } else {
+            ((covered_guard_arms as f64) * 100.0 / (total_guard_arms as f64)).clamp(0.0, 100.0)
+        };
         DagCoverageReport {
             covered,
             total,
@@ -499,6 +583,10 @@ impl DagCoverageTracker {
             percentage_formatted: format!("{percentage:.2}%"),
             covered_paths: self.covered_paths.len(),
             total_paths: self.paths.len(),
+            covered_guard_arms,
+            total_guard_arms,
+            guard_arm_percentage,
+            guard_arm_percentage_formatted: format!("{guard_arm_percentage:.2}%"),
             rejected_observations: self.rejected_observations,
         }
     }
@@ -612,5 +700,39 @@ mod tests {
         // root=1 激活 then (coord 2)，禁用 else (coord 1) => "101" 合法，"110" 非法。
         assert!(model.is_valid_guard_vector("101"));
         assert!(!model.is_valid_guard_vector("110"));
+    }
+
+    #[test]
+    fn guard_arm_coverage_counts_active_arms_and_excludes_dead_subtrees() {
+        let mut dead_child = DagGuardNode::child(2, 1, GuardArm::Then);
+        dead_child.dead = true;
+        let guards = vec![
+            DagGuardNode::root(0),
+            DagGuardNode::child(1, 0, GuardArm::Then),
+            dead_child,
+            DagGuardNode::child(3, 2, GuardArm::Else),
+        ];
+        // 可达非 dead 节点只有 coord 0 和 coord 1，共 4 条臂。
+        let mut tracker = DagCoverageTracker::new([DagPathSpec::new("ARM", 7, guards)]).unwrap();
+        let initial = tracker.report();
+        assert_eq!(initial.covered_guard_arms(), 0);
+        assert_eq!(initial.total_guard_arms(), 4);
+        assert_eq!(initial.guard_arm_percentage_formatted(), "0.00%");
+
+        // "0000" 仅激活 root=0（1 条臂）。
+        assert!(tracker.record_class(&DagClassKey::new("ARM", 7, "0000")));
+        assert!(!tracker.record_class(&DagClassKey::new("ARM", 7, "0000")));
+        assert_eq!(tracker.report().covered_guard_arms(), 1);
+        assert_eq!(tracker.report().guard_arm_percentage_formatted(), "25.00%");
+
+        // "1000" 激活 root=1 和 child=0（新增 2 条臂 -> 3/4）。
+        assert!(tracker.record_class(&DagClassKey::new("ARM", 7, "1000")));
+        assert_eq!(tracker.report().covered_guard_arms(), 3);
+        assert_eq!(tracker.report().guard_arm_percentage_formatted(), "75.00%");
+
+        // "1100" 激活 child=1（新增 1 条臂 -> 4/4 = 100.00%）。
+        assert!(tracker.record_class(&DagClassKey::new("ARM", 7, "1100")));
+        assert_eq!(tracker.report().covered_guard_arms(), 4);
+        assert_eq!(tracker.report().guard_arm_percentage_formatted(), "100.00%");
     }
 }
