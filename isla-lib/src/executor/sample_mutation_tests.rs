@@ -42,7 +42,7 @@ fn mutation_enum_keeps_allowed_domain_and_selects_deterministically() {
             assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
             let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, Some(0)).unwrap();
             parent.pre_registers.insert("cur_privilege".into(), json!({"enum":"User"}));
-            let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+            let mut mutator = mutation::PathMutator::new(&path, &solver, &records).unwrap();
             let target = if neighbor { "0" } else { "1" };
             let changed = mutator
                 .generate(&path, &mut solver, &shared, &parent, target, neighbor, &mut || 1)
@@ -100,7 +100,7 @@ fn mutation_a_blocks_previous_values_and_keeps_the_class() {
         .pre_registers
         .insert("unused".into(), json!({"bits":"0000000000000000000000000000000000000000000000000000000000000000"}));
     let records = vec![super::tests::judge_record(4, g)];
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records).unwrap();
     let mut random = || 0x34567890abcdef12;
     let changed = mutator.generate(&path, &mut solver, &shared, &parent, "1", false, &mut random).unwrap().unwrap();
     assert_eq!(changed.sample.pre_registers["x"], json!({"bits":"00000011"}));
@@ -142,7 +142,7 @@ fn mutation_历史增量阻断不污染父本与其他目标类() {
     assert!(sat(&mut solver).unwrap());
     let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
     parent.pre_registers.insert("data".into(), json!({"bits":"000"}));
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records).unwrap();
     let mut seen = BTreeSet::new();
     for round in 0..8 {
         for target in ["0", "1"] {
@@ -187,7 +187,7 @@ fn mutation_异宽守卫分支按位宽分别阻断() {
     assert!(sat(&mut solver).unwrap());
     let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
     parent.pre_registers.insert("data".into(), json!({"bits":"00000001"}));
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]).unwrap();
     for expected in ["0001", "00000001"] {
         let changed = mutator.generate(&path, &mut solver, &shared, &parent, "", false, &mut || 1).unwrap().unwrap();
         assert_eq!(changed.sample.pre_registers["data"], json!({"bits":expected}));
@@ -217,7 +217,7 @@ fn mutation_未证明和超时后重试保留历史且不跳过候选() {
     assert!(sat(&mut solver).unwrap());
     let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
     parent.pre_registers.insert("x".into(), json!({"bits":"00"}));
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]).unwrap();
     let mut generate =
         |solver: &mut Solver<B64>| mutator.generate(&path, solver, &shared, &parent, "", false, &mut || 1);
     assert_eq!(generate(&mut solver).unwrap().unwrap().sample.pre_registers["x"], json!({"bits":"01"}));
@@ -255,7 +255,7 @@ fn reject_different_solver(rebuild_context: bool) {
     };
     assert!(sat(&mut solver).unwrap());
     let parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]).unwrap();
     let mut moved = solver;
     mutator.generate(&path, &mut moved, &shared, &parent, "", false, &mut || 1).unwrap().unwrap();
     let point = crate::smt::checkpoint(&mut moved);
@@ -298,7 +298,7 @@ fn mutation_a_mutates_an_active_boolean_field() {
     assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
     let parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, Some(0)).unwrap();
     solver.rollback_transaction(transaction);
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records).unwrap();
     let mut calls = 0;
 
     let changed = mutator
@@ -354,7 +354,7 @@ fn mutation_recurses_through_symbolic_ctor_and_guarded_pre_state() {
     };
     assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
     let parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, Some(0)).unwrap();
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]).unwrap();
 
     let mut constructor_random = [2, 0].into_iter();
     let constructor = mutator
@@ -406,7 +406,7 @@ fn mutation_a_allows_new_input_with_a_historical_field_value() {
         solver.rollback_transaction(transaction);
         sample
     };
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]).unwrap();
     let mut random = || u64::MAX;
     let first_parent = parent(0, 0, &mut solver);
     let first = mutator
@@ -459,7 +459,7 @@ fn mutation_a_releases_unseen_when_fixed_bits_leave_no_unseen_value() {
         sample
     };
     let records = vec![super::tests::judge_record(4, guard)];
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records).unwrap();
     let first_parent = parent(1, 0, &mut solver);
     let mut first_random = [2, 1, 1].into_iter();
     let first = mutator
@@ -521,7 +521,7 @@ fn mutation_b_switches_symbolic_ctor_without_fixing_inactive_parent_payload() {
     let parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, Some(0)).unwrap();
     solver.rollback_transaction(transaction);
     let records = vec![super::tests::judge_record(4, guard)];
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records).unwrap();
     let changed = mutator
         .generate(&path, &mut solver, &shared, &parent, "1", true, &mut || 0)
         .unwrap()
@@ -562,7 +562,7 @@ fn mutation_a_deduplicates_guarded_equal_output_values() {
         solver.rollback_transaction(transaction);
         sample
     };
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]).unwrap();
     let false_parent = parent(false, &mut solver);
     let mut first_random = [2, 1, 0].into_iter();
     mutator
@@ -604,7 +604,7 @@ fn mutation_b_opens_only_bits_related_to_different_guards() {
     let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, Some(0)).unwrap();
     parent.pre_registers.insert("x".into(), json!({"bits":"10100101"}));
     let records = vec![super::tests::judge_record(4, g)];
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records).unwrap();
     let changed = mutator.generate(&path, &mut solver, &shared, &parent, "0", true, &mut || u64::MAX).unwrap().unwrap();
     assert_eq!(mutator.profile.fixed_buckets, 1, "邻类变异固定的桶数");
     assert_eq!(changed.sample.pre_registers["x"]["bits"], "10100100");
@@ -643,7 +643,7 @@ fn mutation_b_preserves_a_coupled_unchanged_guard() {
         parent.pre_registers.insert(name.into(), json!({"bits":"00000001"}));
     }
     let records = vec![super::tests::judge_record(4, first), super::tests::judge_record(5, second)];
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records).unwrap();
     // 11 -> 01 只改变第一个守卫，但保持 x == y 也要求放开 y。
     let changed = mutator
         .generate(&path, &mut solver, &shared, &parent, "01", true, &mut || 0)
@@ -712,7 +712,7 @@ fn mutation_prefers_same_width_cross_field_aliasing() {
     parent.pre_registers.insert("a".into(), json!({"bits": format!("{:064b}", 0x0000_0000_0000_0001u64)}));
     parent.pre_registers.insert("b".into(), json!({"bits": format!("{:064b}", 0x1234_5678_9abc_def0u64)}));
     let records = vec![super::tests::judge_record(4, g)];
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records).unwrap();
     let mut state = 1u64;
     let mut saw_alias = false;
     for _ in 0..80 {
@@ -754,7 +754,7 @@ fn mutation_prefers_structural_boundary_bitvectors() {
     let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, Some(0)).unwrap();
     parent.pre_registers.insert("x".into(), json!({"bits": format!("{:064b}", 0x1122_3344_5566_7788u64)}));
     let records = vec![super::tests::judge_record(4, g)];
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records).unwrap();
     let mut state = 7u64;
     let boundaries = [
         format!("{:064b}", 0u64),
@@ -806,7 +806,7 @@ fn mutation_without_structured_mut_restores_byte_window_only_path() {
     let base_val = 0x1122_3344_5566_7788u64;
     parent.pre_registers.insert("x".into(), json!({"bits": format!("{base_val:064b}")}));
     let records = vec![super::tests::judge_record(4, g)];
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records).unwrap();
     #[cfg(feature = "fuzz-ablation")]
     {
         mutator.structured_bitvec = false;
@@ -858,7 +858,7 @@ fn mutation_idle_preference_never_excludes_remaining_values() {
     let (path, shared, parent, checkpoint) = two_bit_fixture::<B64>();
     let context = Context::new(Config::new());
     let mut solver = Solver::from_checkpoint(&context, checkpoint);
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]).unwrap();
     let Val::Symbolic(x) = path.pre["x"] else { unreachable!() };
     mutator.witness_preference = Some(Exp::Eq(Box::new(Exp::Var(x)), Box::new(bits64(2, 2))));
     for expected in [Some("10"), Some("01"), None] {
@@ -876,7 +876,8 @@ fn two_bit_replay<B: BV>() {
     let mut history = mutation::MutationHistory::default();
     for expected in [Some("01"), Some("10"), None] {
         managed.with_solver(&point, |solver| {
-            let mut mutator = mutation::PathMutator::from_history(&path, solver, &[], std::mem::take(&mut history));
+            let mut mutator =
+                mutation::PathMutator::from_history(&path, solver, &[], std::mem::take(&mut history)).unwrap();
             let outcome = mutator.generate_with_reason(&path, solver, &shared, &parent, "", false, &mut || 1).unwrap();
             history = mutator.into_history();
             match outcome {
@@ -918,7 +919,8 @@ fn mutation_run_scopes_热求解器生成两解后轮换仍保持耗尽() {
         let result = managed.run_scopes(|ctx, budget| {
             rounds += 1;
             let mut solver = Solver::from_checkpoint(ctx, point.clone());
-            let mut mutator = mutation::PathMutator::from_history(&path, &solver, &[], std::mem::take(&mut history));
+            let mut mutator =
+                mutation::PathMutator::from_history(&path, &solver, &[], std::mem::take(&mut history)).unwrap();
             loop {
                 let outcome =
                     mutator.generate_with_reason(&path, &mut solver, &shared, &parent, "", false, &mut || 1).unwrap();
@@ -982,7 +984,7 @@ fn mutation_coupled_fields_not_misclassified_as_zero_dof() {
         solver.rollback_transaction(tx);
         sample
     };
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]).unwrap();
     let outcome = mutator.generate_with_reason(&path, &mut solver, &shared, &parent, "", false, &mut || 1).unwrap();
     match outcome {
         mutation::MutationOutcome::Exhausted(reason) => {
@@ -1012,7 +1014,7 @@ fn mutation_coupled_fields_not_misclassified_as_zero_dof() {
         memory: vec![],
         memory_guards: Default::default(),
     };
-    let mut mutator2 = mutation::PathMutator::new(&path2, &solver2, &[]);
+    let mut mutator2 = mutation::PathMutator::new(&path2, &solver2, &[]).unwrap();
     let outcome2 = mutator2.generate_with_reason(&path2, &mut solver2, &shared, &parent, "", false, &mut || 1).unwrap();
     assert!(matches!(outcome2, mutation::MutationOutcome::Exhausted(mutation::ExhaustionReason::ZeroDegreesOfFreedom)));
 }
@@ -1051,7 +1053,8 @@ fn guarded_replay<B: BV>(width: u32) {
     let mut history = mutation::MutationHistory::default();
     for expected in [Some("0001"), Some(long_bits.as_str()), None] {
         let changed = managed.with_solver(&point, |solver| {
-            let mut mutator = mutation::PathMutator::from_history(&path, solver, &[], std::mem::take(&mut history));
+            let mut mutator =
+                mutation::PathMutator::from_history(&path, solver, &[], std::mem::take(&mut history)).unwrap();
             let result = mutator.generate(&path, solver, &shared, &parent, "", false, &mut || 1).unwrap();
             history = mutator.into_history();
             result
@@ -1114,7 +1117,7 @@ fn mutation_重建后按守卫隔离历史并优先未见字段取值() {
         parent.pre_registers.insert("b".into(), json!({"bits":b}));
         managed.with_isolated_solver(&point, |solver| {
             let mut mutator =
-                mutation::PathMutator::from_history(&path, solver, &records, std::mem::take(&mut history));
+                mutation::PathMutator::from_history(&path, solver, &records, std::mem::take(&mut history)).unwrap();
             let changed =
                 mutator.generate(&path, solver, &shared, &parent, target, false, &mut || 17).unwrap().unwrap();
             history = mutator.into_history();
@@ -1209,7 +1212,7 @@ fn cross_path_soft_parent_inheritance_preserves_non_conflicting_state_and_dedupl
     assert!(!path_b.bind(&mut solver_b, &shared, &parent).unwrap());
     solver_b.rollback_transaction(tx);
 
-    let mut mutator_b = mutation::PathMutator::new(&path_b, &solver_b, &records_b);
+    let mut mutator_b = mutation::PathMutator::new(&path_b, &solver_b, &records_b).unwrap();
     let mut rng_state = 12345u64;
     let mut next_rand = || {
         rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -1324,7 +1327,7 @@ fn cross_path_hamming_range_discovers_unvisited_near_and_far_guard_vectors() {
     parent.pre_registers.insert("x".into(), json!({"bits": "0000"}));
     parent.pre_registers.insert("passive".into(), json!({"bits": format!("{:032b}", 0xdead_beefu32)}));
 
-    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records).unwrap();
     let mut rng_state = 99u64;
     let mut next_rand = || {
         rng_state = rng_state.wrapping_mul(2862933555777941757).wrapping_add(3037000493);
@@ -1417,7 +1420,7 @@ fn cross_path_hamming_range_discovers_unvisited_near_and_far_guard_vectors() {
         memory_guards: BTreeMap::new(),
         register_write_guards: BTreeMap::new(),
     };
-    let mut mutator2 = mutation::PathMutator::new(&path2, &solver2, &recs2);
+    let mut mutator2 = mutation::PathMutator::new(&path2, &solver2, &recs2).unwrap();
     let any_res = mutator2
         .generate_cross_path(
             &path2,
@@ -1479,7 +1482,7 @@ fn 托管跨驻留路径逐步释放上下文并重放投影() {
             let (next, sample) = cold.with_ephemeral_context(|isolated| {
                 let mut target = Solver::from_checkpoint(isolated, point.clone());
                 target.assert_eq(Exp::Var(x), bits64(1, 1));
-                let mut m = mutation::PathMutator::from_history(&path, &target, &[], history);
+                let mut m = mutation::PathMutator::from_history(&path, &target, &[], history).unwrap();
                 let generated = m
                     .generate_cross_path(
                         &path,
@@ -1513,7 +1516,7 @@ fn mutation_耦合字段需要同时改变且未知不能证明耗尽() {
     solver.assert_eq(Exp::Var(x), Exp::Var(y));
     path.pre.insert("y".into(), Val::Symbolic(y));
     parent.pre_registers.insert("y".into(), json!({"bits":"00"}));
-    let mut m = mutation::PathMutator::new(&path, &solver, &[]);
+    let mut m = mutation::PathMutator::new(&path, &solver, &[]).unwrap();
     let result = solver.with_deferred_region_queries(|solver| {
         m.generate_cross_path(&path, solver, &shared, &parent, mutation::GuardTarget::Any { avoid: &[] }, &mut || 0)
     });
@@ -1545,7 +1548,7 @@ fn cross_path_大守卫严格区分近跳远跳() {
                 super::tests::judge_record(i, guard)
             })
             .collect::<Vec<_>>();
-        let mut m = mutation::PathMutator::new(&path, &solver, &records);
+        let mut m = mutation::PathMutator::new(&path, &solver, &records).unwrap();
         let result = m
             .generate_cross_path(
                 &path,
@@ -1581,13 +1584,13 @@ fn cross_path_跨生产者重放且四次重试用尽只暂缓() {
         })
         .collect::<Vec<_>>();
     let history = mutation::MutationHistory::default();
-    let mut hot = mutation::PathMutator::from_history(&path, &solver, &records, history.clone());
+    let mut hot = mutation::PathMutator::from_history(&path, &solver, &records, history.clone()).unwrap();
     let point = crate::smt::checkpoint(&mut solver);
     let cold = crate::smt::ManagedContext::new(Config::for_model());
     for gv in ["00", "01", "10", "11"] {
         let exact = mutation::GuardTarget::Exact(gv);
         cold.with_isolated_solver(&point, |isolated| {
-            let mut m = mutation::PathMutator::from_history(&path, isolated, &records, history.clone());
+            let mut m = mutation::PathMutator::from_history(&path, isolated, &records, history.clone()).unwrap();
             let sample =
                 m.generate_cross_path(&path, isolated, &shared, &parent, exact.clone(), &mut || 0).unwrap().unwrap();
             assert_eq!(sample.guard_vector, gv);
@@ -1618,7 +1621,7 @@ fn cross_path_最终模型读取暂缓不阻断唯一候选() {
     let mut solver = Solver::from_checkpoint(&ctx, point);
     let Val::Symbolic(x) = path.pre["x"] else { unreachable!() };
     solver.assert_eq(Exp::Var(x), bits64(1, 2));
-    let mut m = mutation::PathMutator::new(&path, &solver, &[]);
+    let mut m = mutation::PathMutator::new(&path, &solver, &[]).unwrap();
     let target = mutation::GuardTarget::Any { avoid: &[] };
     let result = m.generate_cross_path_with_model(
         &path,
@@ -1639,11 +1642,32 @@ fn cross_path_最终模型读取暂缓不阻断唯一候选() {
 }
 
 #[test]
+fn 变异骨架按位分析期间响应停止且可重新构建() {
+    use crate::executor::program_control::stop_after_checks;
+    use crate::smt::with_interruptible_timeout;
+    use std::time::Duration;
+    let (mut path, _, _, point) = two_bit_fixture::<B64>();
+    let ctx = Context::new(Config::for_model());
+    let mut solver = Solver::from_checkpoint(&ctx, point);
+    let wide = solver.declare_bitvector(128, SourceLoc::unknown());
+    path.pre.insert("wide".into(), Val::Symbolic(wide));
+    let build = || mutation::PathMutationSchema::new(&path, &solver, &[]);
+    assert!(matches!(stop_after_checks(64, build), Err(ExecError::ProgramStopped)));
+    assert!(matches!(
+        with_interruptible_timeout(Duration::ZERO, build),
+        Err(ExecError::Smt(crate::error::SmtError::DeferredQuery { purpose: "interruptible_timeout", .. }))
+    ));
+    let schema = build().unwrap();
+    let mutator = mutation::PathMutator::from_schema(std::sync::Arc::new(schema), &solver, Default::default());
+    assert_eq!(mutator.num_guards(), 0);
+}
+
+#[test]
 fn mutation_history_求解与物化期间不持锁且骨架可共享() {
     let (path, shared, parent, point) = two_bit_fixture::<B64>();
     let ctx = Context::new(Config::for_model());
     let mut solver = Solver::from_checkpoint(&ctx, point.clone());
-    let schema = std::sync::Arc::new(mutation::PathMutationSchema::new(&path, &solver, &[]));
+    let schema = std::sync::Arc::new(mutation::PathMutationSchema::new(&path, &solver, &[]).unwrap());
     let history = mutation::MutationHistory::default();
     let mut mutator = mutation::PathMutator::from_schema(std::sync::Arc::clone(&schema), &solver, history.clone());
 
@@ -1689,7 +1713,7 @@ fn cross_path_无多余被动冻结与重复最终查询() {
     // 添加一个不参与输出的只读字段 passive，验证不触发额外冻结查询
     let passive = solver.declare_bitvector(4, SourceLoc::unknown());
     path.pre.insert("passive".into(), Val::Symbolic(passive));
-    let mut m = mutation::PathMutator::new(&path, &solver, &[]);
+    let mut m = mutation::PathMutator::new(&path, &solver, &[]).unwrap();
     let target = mutation::GuardTarget::Any { avoid: &[] };
     let res = m.generate_cross_path(&path, &mut solver, &shared, &parent, target, &mut || 0).unwrap().unwrap();
     assert_eq!(res.sample.pre_registers["x"]["bits"], "00");

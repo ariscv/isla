@@ -369,7 +369,9 @@ pub(crate) use timeout_report::set_smt_timeout_trace_path;
 pub(crate) use timeout_report::silent_smt_timeout_enabled;
 pub use timeout_report::{SmtTimeoutAction, SmtTimeoutDumpConfig, SMT_TIMEOUT_PANIC_PREFIX};
 mod z3_timeout;
-pub use z3_timeout::{check_interruptible_query, with_interruptible_query, with_interruptible_timeout};
+pub use z3_timeout::{
+    check_interruptible_query, with_interruptible_query, with_interruptible_query_until, with_interruptible_timeout,
+};
 mod z3_version;
 use dump::{timeout_dump_from_checkpoint, SmtDumpRequest, Z3SymbolNamer};
 use smtlib::*;
@@ -1325,7 +1327,7 @@ impl<B: BV> Trace<B> {
         Checkpoint { num: self.checkpoints, trace: tail, next_var, cycles: 0, witnesses: WitnessPool::default() }
     }
 
-    fn events_rev(&self) -> impl Iterator<Item = &Event<B>> {
+    pub(crate) fn events_rev(&self) -> impl Iterator<Item = &Event<B>> {
         std::iter::successors(Some(self), |trace| trace.tail.as_ref().as_ref())
             .flat_map(|trace| trace.head_events().rev())
     }
@@ -4894,8 +4896,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             match next {
                 None => break,
                 Some(tr) => {
-                    if interruptible && crate::executor::program_control::stopping() {
-                        return Err(SmtError::ProgramStopped);
+                    if interruptible {
+                        z3_timeout::check_build_budget()?;
                     }
                     checkpoints.push(tr);
                     next = &*tr.tail
@@ -4922,6 +4924,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     pub fn from_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
         Self::new(ctx).restore_checkpoint(point, ReplayMode::History, false).unwrap()
+    }
+
+    /// 可中断地按原始顺序重放变异历史，保留普通见证的求解器配置。
+    pub fn try_from_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Result<Self, ExecError> {
+        check_interruptible_query()?;
+        let solver = Self::new(ctx).restore_checkpoint(point, ReplayMode::History, true).map_err(ExecError::Smt)?;
+        check_interruptible_query()?;
+        Ok(solver)
     }
 
     /// 竞争认证只需判定给定输入，允许联合改写整个基础层。生成随机见证时仍逐条
