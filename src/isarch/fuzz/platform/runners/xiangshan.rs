@@ -848,6 +848,7 @@ pub(super) mod observe {
 
     const LEAF_PPN_PRIORITY: &str = "leaf_ppn_access_fault_before_permission";
     const FAULT_PRIORITY_RULE: &str = "misaligned_access_fault_priority";
+    const CONSERVATIVE_FS_DIRTY_RULE: &str = "conservative_fs_dirty";
 
     pub(super) fn predicates() -> Vec<super::MismatchPredicate> {
         let known: Vec<Value> =
@@ -863,6 +864,13 @@ pub(super) mod observe {
                 enabled_by_default: true,
             },
             super::MismatchPredicate {
+                category: MismatchCategory::AllowedMismatch,
+                definition: json!({"rule":CONSERVATIVE_FS_DIRTY_RULE,"rule_id":"R-DIFF-002","classification":"allowed-implementation-freedom",
+                    "reason":"RISC-V 特权规范允许硬件与 NEMU 保守地将 mstatus.FS 从 Clean 置为 Dirty（SD 同步置 1），即使本条浮点指令未改变 fflags"}),
+                matches: |case, observation| conservative_fs_dirty(case, observation),
+                enabled_by_default: true,
+            },
+            super::MismatchPredicate {
                 category: MismatchCategory::KnownBug,
                 definition: leaf,
                 matches: |case, observation| {
@@ -871,6 +879,35 @@ pub(super) mod observe {
                 enabled_by_default: false,
             },
         ]
+    }
+
+    fn conservative_fs_dirty(case: &GeneratedCase, observation: &DifftestObservation) -> bool {
+        const FS_MASK: u64 = 0b11 << 13;
+        const FS_CLEAN: u64 = 0b10 << 13;
+        const FS_DIRTY: u64 = 0b11 << 13;
+        const SD_BIT: u64 = 1u64 << 63;
+
+        if !matches!(case.expected, crate::isarch::isa::ExpectedOutcome::Retired { .. })
+            || !matches!(observation.dut.outcome, ObservedSideOutcome::Retired)
+            || !matches!(observation.reference.outcome, ObservedSideOutcome::Retired)
+            || observation.dut.failed_check.as_deref() != Some("csr")
+        {
+            return false;
+        }
+        let pre_status = case.riscv().status;
+        if (pre_status & FS_MASK) != FS_CLEAN || (pre_status & SD_BIT) != 0 {
+            return false;
+        }
+        let expected_dirty = pre_status | FS_DIRTY | SD_BIT;
+        let dut_status = observation.dut.evidence.get("registers").and_then(|r| r["mstatus"].as_u64());
+        if dut_status != Some(expected_dirty) {
+            return false;
+        }
+        let ref_status = observation.reference.evidence.get("registers").and_then(|r| r["mstatus"].as_u64());
+        match ref_status {
+            Some(status) => status == expected_dirty,
+            None => true,
+        }
     }
 
     fn leaf_ppn_access_fault_before_permission(case: &GeneratedCase, observation: &DifftestObservation) -> bool {

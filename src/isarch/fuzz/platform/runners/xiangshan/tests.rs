@@ -378,6 +378,39 @@ fn fault_rules_require_synchronous_exceptions_without_extra_check_failures() {
     let reference = sync(13, Some(access.va));
     let dut = sync(5, None);
     assert_eq!(comparison(&case, dut.clone(), reference.clone(), Some("cause")).as_deref(), Some("R-XS-001"));
+
+    // Conservative mstatus.FS Clean->Dirty (SD 0->1) allowed only when no other bit changes.
+    let pre_clean = 0x0000_000a_0000_4000u64;
+    let dirty_sd = 0x8000_000a_0000_6000u64;
+    case.expected = ExpectedOutcome::Retired {
+        next_pc: 0x8000_1004,
+        post_privilege: crate::isarch::isa::Privilege::Machine,
+        checks: Default::default(),
+    };
+    case.riscv_mut().status = pre_clean;
+    let fs_check = |dut_status: u64, ref_status: Option<u64>, failure: Option<&str>| {
+        let mut dut = SideObservation::new("香山", ObservedSideOutcome::Retired);
+        dut.failed_check = failure.map(str::to_owned);
+        dut.evidence.insert("registers".into(), json!({"mstatus": dut_status}));
+        let mut reference = SideObservation::new("NEMU", ObservedSideOutcome::Retired);
+        if let Some(status) = ref_status {
+            reference.evidence.insert("registers".into(), json!({"mstatus": status}));
+        }
+        let mut observation = DifftestObservation::from_sides(
+            0,
+            "dut!=expected".into(),
+            Some(&case.expected),
+            dut,
+            reference,
+            RunStatus::Completed,
+        );
+        rules.apply(&case, &mut observation);
+        observation.mismatch.rule_id
+    };
+    assert_eq!(fs_check(dirty_sd, Some(dirty_sd), Some("csr")).as_deref(), Some("R-DIFF-002"));
+    assert_eq!(fs_check(dirty_sd | 0x8, Some(dirty_sd | 0x8), Some("csr")), None);
+    assert_eq!(fs_check(dirty_sd, Some(pre_clean), Some("csr")), None);
+    assert_eq!(fs_check(dirty_sd, Some(dirty_sd), Some("gpr")), None);
     for pte in [bad_leaf & !1, bad_leaf | (1 << 54), RiscvPte::new(0x82400, 3).bits, bad_leaf | 0xc0] {
         set_leaf(&mut case, pte);
         assert_eq!(comparison(&case, dut.clone(), reference.clone(), None), None, "{pte:#x}");
