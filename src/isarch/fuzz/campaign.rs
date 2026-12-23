@@ -1666,9 +1666,31 @@ struct Preparation {
 }
 
 impl Preparation {
-    fn defer_certification(&mut self, reason: UnknownReason) {
+    fn defer_certification(
+        &mut self,
+        reason: UnknownReason,
+        schedule: &CampaignSchedule,
+        lazy_retry: Option<(usize, bool)>,
+    ) {
         self.deferred_smt += 1;
         *self.deferred_smt_reasons.entry(reason).or_default() += 1;
+        if let Some((path_index, is_retry)) = lazy_retry {
+            self.defer_lazy_prestate(schedule, path_index, is_retry);
+        }
+    }
+
+    fn defer_lazy_prestate(&mut self, schedule: &CampaignSchedule, path_index: usize, is_retry: bool) {
+        self.lazy_prestate.deferred += 1;
+        if is_retry {
+            self.lazy_prestate.retry_deferred += 1;
+            return;
+        }
+        // 生成和竞争认证共用每条路径唯一的一次后台重试。
+        let mut state = schedule.state.lock().unwrap();
+        if state.lazy_retry_enqueued.insert(path_index) {
+            state.lazy_retry_queue.push_back(path_index);
+            schedule.changed.notify_all();
+        }
     }
 }
 
@@ -3639,7 +3661,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         continue;
                                     }
                                     CertifyOutcome::Unknown(reason) => {
-                                        preparation.defer_certification(reason);
+                                        preparation.defer_certification(reason, schedule, None);
                                         synth_unknown = true;
                                         break;
                                     }
@@ -4023,7 +4045,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         let mut chosen_mab_arm: Option<super::mab::MutationArm> = None;
                         let mut shadow_parent = None;
                         let lazy_retry = match &scheduled {
-                            Scheduled::LazyPrestate { is_retry, .. } => Some(*is_retry),
+                            Scheduled::LazyPrestate { path_index, is_retry, .. } => Some((*path_index, *is_retry)),
                             _ => None,
                         };
                         let (mut sample, mut record, parent_entry, in_place_judged) = match scheduled {
@@ -4078,18 +4100,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 match attempt {
                                     Attempt::Stopped => break 'produce,
                                     Attempt::Deferred => {
-                                        preparation.lazy_prestate.deferred += 1;
-                                        if is_retry {
-                                            // 第 2 阶段仍超时/未知不再入队，每条路径最多重试 1 次，避免活锁。
-                                            preparation.lazy_prestate.retry_deferred += 1;
-                                        } else {
-                                            // 第 1 阶段快筛超时：入队后台重试队列（最多 1 次）。
-                                            let mut st = schedule.state.lock().unwrap();
-                                            if st.lazy_retry_enqueued.insert(path_index) {
-                                                st.lazy_retry_queue.push_back(path_index);
-                                                schedule.changed.notify_all();
-                                            }
-                                        }
+                                        preparation.defer_lazy_prestate(schedule, path_index, is_retry);
                                         continue;
                                     }
                                     Attempt::ProvenExhausted(()) => {
@@ -4523,12 +4534,12 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 CertifyOutcome::Accepted(proof) => proof,
                                 CertifyOutcome::Rejected(_) => continue,
                                 CertifyOutcome::Unknown(reason) => {
-                                    preparation.defer_certification(reason);
+                                    preparation.defer_certification(reason, schedule, lazy_retry);
                                     continue;
                                 }
                             };
                             // 单路径见证遭到竞争拒绝时，本轮没有进展，不再填充相同的懒生成队列。
-                            if let Some(is_retry) = lazy_retry {
+                            if let Some((_, is_retry)) = lazy_retry {
                                 schedule.state.lock().unwrap().lazy_round_progressed = true;
                                 preparation.lazy_prestate.succeeded += 1;
                                 if is_retry {
