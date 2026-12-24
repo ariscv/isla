@@ -95,7 +95,8 @@ sys_enable_experimental_extensions = false
 plat_enable_dirty_update = false
 plat_enable_misaligned_access = false
 plat_clint_base = "0x0000000010010000"
-plat_clint_size = "0x0000000000010000"
+# 与 clint_enabled = false 保持一致，彻底关闭 Sail within_clint。
+plat_clint_size = "0x0000000000000000"
 
 # TestBench 映射主 RAM 0x80000000 .. 0xFFFFFFFF（大小 0x80000000），首个 1 MiB 留给测试桩。
 [[memory_regions]]

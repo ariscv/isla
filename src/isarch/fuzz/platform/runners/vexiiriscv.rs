@@ -510,6 +510,8 @@ mod tests {
             Some("0xfffffffffffffddd")
         );
         assert_eq!(tb_cfg.architecture["symbolic_registers"]["mie"]["pin_mask"].as_str(), Some("0xfffffffffffff555"));
+        assert_eq!(tb_cfg.architecture["clint_enabled"].as_bool(), Some(false));
+        assert_eq!(tb_cfg.architecture["const_primops"]["plat_clint_size"].as_str(), Some("0x0000000000000000"));
 
         let mut symtab = isla_lib::ir::Symtab::new();
         let ir_source = r#"
