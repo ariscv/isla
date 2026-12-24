@@ -759,7 +759,10 @@ fn 非叶页表项高物理页号不视为保留位且按落点与载荷区分()
         (FetchOutcome::Fault(1), vec![l2_slot])
     );
     for stage in [FetchStage::Payload, FetchStage::Exit] {
-        assert!(validate_fetch(&cfg, &[], satp, 0, Privilege::Supervisor, PC, 4, &writes, stage).is_err());
+        assert_eq!(
+            validate_fetch(&cfg, &[], satp, 0, Privilege::Supervisor, 0x2000_3000, 4, &writes, stage),
+            Err(CaseGenerationError::UnobservableState("S 态测试桩取指映射".into()))
+        );
     }
 
     // 叶 PTE PPN = 0x10_0000 在 Landing 先检查权限/A 位再检查物理地址宽度。
