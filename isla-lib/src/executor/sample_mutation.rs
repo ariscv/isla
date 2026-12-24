@@ -213,22 +213,22 @@ fn collect_outcome_guards<B: BV>(
         condition_to_positions.entry(records[rec_idx].condition).or_default().push(pos);
     }
 
-    let mut control_syms = Vec::new();
-    let mut seen_control = HashSet::new();
+    let mut worklist = Vec::new();
+    let mut visited = HashSet::new();
     let mut stack = vec![result];
     while let Some(value) = stack.pop() {
         check_interruptible_query()?;
         match value {
             Val::Guarded(guard, values) => {
-                if seen_control.insert(*guard) {
-                    control_syms.push(*guard);
+                if visited.insert(*guard) {
+                    worklist.push(*guard);
                 }
                 stack.push(&values.0);
                 stack.push(&values.1);
             }
             Val::SymbolicCtor(tag, possibilities) => {
-                if seen_control.insert(*tag) {
-                    control_syms.push(*tag);
+                if visited.insert(*tag) {
+                    worklist.push(*tag);
                 }
                 for payload in possibilities.values() {
                     stack.push(payload);
@@ -253,16 +253,15 @@ fn collect_outcome_guards<B: BV>(
 
     let mut outcome_guards = Vec::new();
     let mut vars = HashSet::with_hasher(ahash::RandomState::new());
-    for sym in control_syms {
+    while let Some(sym) = worklist.pop() {
         check_interruptible_query()?;
         if let Some(positions) = condition_to_positions.get(&sym) {
             outcome_guards.extend_from_slice(positions);
         } else if let Some(exp) = definitions.get(&sym) {
-            vars.clear();
             exp.collect_variables(&mut vars);
-            for var in &vars {
-                if let Some(positions) = condition_to_positions.get(var) {
-                    outcome_guards.extend_from_slice(positions);
+            for var in vars.drain() {
+                if visited.insert(var) {
+                    worklist.push(var);
                 }
             }
         }
