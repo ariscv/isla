@@ -228,8 +228,8 @@ impl ChainMetrics {
     }
 }
 
-/// 倒接执行与回退策略：先尝试快速具体态倒接，仅在 `ProvenUnsat` 时回退到联合符号倒接（模式 B），
-/// 并分别精确记账 `prepend_concrete_attempts` / `prepend_symbolic_attempts`。
+/// 倒接执行与回退策略：先尝试快速具体态倒接，在 `ProvenUnsat` 或 `BudgetExhausted` 时回退到
+/// 联合符号倒接（模式 B），并分别精确记账 `prepend_concrete_attempts` / `prepend_symbolic_attempts`。
 pub(in crate::isarch::fuzz) fn try_prepend_with_fallback<C, T>(
     ctx: &mut C,
     metrics: &mut ChainMetrics,
@@ -238,7 +238,7 @@ pub(in crate::isarch::fuzz) fn try_prepend_with_fallback<C, T>(
 ) -> (BackwardChainOutcome<T>, bool) {
     metrics.prepend_concrete_attempts += 1;
     match concrete(ctx) {
-        BackwardChainOutcome::ProvenUnsat => {
+        BackwardChainOutcome::ProvenUnsat | BackwardChainOutcome::BudgetExhausted { .. } => {
             metrics.prepend_symbolic_attempts += 1;
             (symbolic(ctx), true)
         }
@@ -335,7 +335,7 @@ pub(in crate::isarch::fuzz) struct PrependLoopResult<T> {
 }
 
 /// 在排好序的前缀倒接候选队列上执行最多 `max_attempts` 次实际求解尝试：
-/// - 每次先试具体态，仅在 `ProvenUnsat` 时回退到符号联合倒接；
+/// - 每次先试具体态，在 `ProvenUnsat` 或 `BudgetExhausted` 时回退到符号联合倒接；
 /// - 跨候选累计当前线程真实 CPU 时间，仅在 `Unknown` 且累计 CPU 达到独立预算（或显式 `BudgetExhausted`
 ///   且未禁用降级）时置 `fast_only = true`；
 /// - 降级后跳过 `clause_cost_tier > 1` 的慢子句且不消耗求解配额，确保能扫描到队列中的 Fast/Medium 子句；
