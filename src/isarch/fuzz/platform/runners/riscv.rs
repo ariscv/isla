@@ -684,6 +684,13 @@ pub(in crate::isarch::fuzz) fn prepare(
     if has_s {
         init.push_str("    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n");
     }
+    let cbo_flush = sys.replay.harness.cbo_flush_initial_memory;
+    let cbo_flush_insn = if cbo_flush {
+        // M 态始终可执行 Zicbom cbo.flush；用机器码避免工具链 -march 未启用 _zicbom 时汇编报错。
+        "    fence iorw, iorw\n    .4byte 0x0023200f # cbo.flush 0(t1)\n"
+    } else {
+        ""
+    };
     writeln!(
         init,
         "    li t0, 0x20008
@@ -694,7 +701,7 @@ pub(in crate::isarch::fuzz) fn prepare(
     {load} t1, 0(t0)
     {load} t2, {slot}(t0)
     {store} t2, 0(t1)
-    addi t0, t0, {}
+{cbo_flush_insn}    addi t0, t0, {}
     j 1b
 2:",
         2 * slot
@@ -711,7 +718,11 @@ pub(in crate::isarch::fuzz) fn prepare(
         )
         .unwrap();
     }
-    init.push_str("    fence rw, rw\n    fence.i\n");
+    if cbo_flush {
+        init.push_str("    fence iorw, iorw\n    fence.i\n");
+    } else {
+        init.push_str("    fence rw, rw\n    fence.i\n");
+    }
 
     for (index, entry) in sys.pmp_entries.iter().enumerate() {
         writeln!(init, "    li t0, {:#x}\n    csrw pmpaddr{index}, t0", entry.address).unwrap();
@@ -1968,6 +1979,28 @@ mod tests {
             prepare(&lr_sc_case, EntryMode::Mprv, None, true).err(),
             Some(CaseGenerationError::UnloadableReservation)
         );
+    }
+
+    #[test]
+    fn cbo_flush_initial_memory_controls_cache_flush_in_program_init() {
+        let mut case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0x0000_0013u32.to_le_bytes());
+        let mut replay_false = (*case.riscv().replay).clone();
+        replay_false.harness.cbo_flush_initial_memory = false;
+        case.riscv_mut().replay = std::sync::Arc::new(replay_false);
+        let without_flush = prepare(&case, EntryMode::Mret, None, true).unwrap();
+        assert!(!without_flush.init.contains("0x0023200f"));
+        assert!(!without_flush.init.contains("fence iorw, iorw"));
+        assert!(without_flush.init.contains(
+            "1:  beq t0, t3, 2f\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    j 1b\n2:\n    fence rw, rw\n    fence.i\n"
+        ));
+
+        let mut replay_true = (*case.riscv().replay).clone();
+        replay_true.harness.cbo_flush_initial_memory = true;
+        case.riscv_mut().replay = std::sync::Arc::new(replay_true);
+        let with_flush = prepare(&case, EntryMode::Mret, None, true).unwrap();
+        assert!(with_flush.init.contains(
+            "1:  beq t0, t3, 2f\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    fence iorw, iorw\n    .4byte 0x0023200f # cbo.flush 0(t1)\n    addi t0, t0, 16\n    j 1b\n2:\n    fence iorw, iorw\n    fence.i\n"
+        ));
     }
 }
 

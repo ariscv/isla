@@ -36,6 +36,8 @@ vlen_bits = 128
 m_trap_mstatus_set_mask = "0x0000040000000000"
 max_cycles = 25000
 timeout_seconds = 120
+# M 态可缓存写入 initial_memory 后刷回缓存行，避免 Svpbmt PBMT=NC/IO 访存绕过缓存读到旧值。
+cbo_flush_initial_memory = true
 # rv64d-dedup.ir 中以下 Zvk / BF16 扩展的 hartSupports 已在 Sail 编译期折叠为布尔常量，
 # 通过此处在 hartSupports 入口关闭（与香山 MinimalConfig 及 NEMU 实际支持对齐，避免无效路径求解超时）。
 disabled_extensions = [

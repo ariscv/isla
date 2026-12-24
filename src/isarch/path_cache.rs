@@ -878,6 +878,36 @@ mod tests {
     }
 
     #[test]
+    fn cbo_flush_initial_memory_does_not_change_dag_config_hash() {
+        let base: toml::Value = r#"
+            [platform.harness]
+            reserved = [4096, 8192]
+            max_cycles = 25000
+        "#
+        .parse()
+        .unwrap();
+        let enabled: toml::Value = r#"
+            [platform.harness]
+            reserved = [4096, 8192]
+            max_cycles = 25000
+            cbo_flush_initial_memory = true
+        "#
+        .parse()
+        .unwrap();
+        let disabled: toml::Value = r#"
+            [platform.harness]
+            reserved = [4096, 8192]
+            max_cycles = 25000
+            cbo_flush_initial_memory = false
+        "#
+        .parse()
+        .unwrap();
+        let expected = dag_config_hash(base);
+        assert_eq!(dag_config_hash(enabled), expected);
+        assert_eq!(dag_config_hash(disabled), expected);
+    }
+
+    #[test]
     fn 缓存来源保留探索开始时加载的外部约束() {
         let root = TempDiscoveryDir::new("changed-include");
         let arch = root.join("ir");
@@ -2585,6 +2615,7 @@ fn dag_config_hash(mut config: toml::Value) -> String {
                 "medeleg_mask",
                 "mideleg_mask",
                 "mie_mask",
+                "cbo_flush_initial_memory",
                 "max_cycles",
                 "timeout_seconds",
                 "entry_mode",

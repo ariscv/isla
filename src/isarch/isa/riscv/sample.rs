@@ -98,6 +98,8 @@ pub struct Harness {
     pub mideleg_mask: Option<u64>,
     #[serde(default)]
     pub mie_mask: Option<u64>,
+    #[serde(default)]
+    pub cbo_flush_initial_memory: bool,
 }
 
 impl Harness {
@@ -1469,6 +1471,7 @@ fn vector_case_generation_allows_vstart_gt_vl_and_vill_on_sync_trap() {
             medeleg_mask: None,
             mideleg_mask: None,
             mie_mask: None,
+            cbo_flush_initial_memory: false,
         },
         pmp: None,
         paging: None,

@@ -501,6 +501,7 @@ mod tests {
         assert_eq!(replay.harness.medeleg_mask(), 0xb3fe);
         assert_eq!(replay.harness.mideleg_mask(), 0x222);
         assert_eq!(replay.harness.mie_mask(), 0xaaa);
+        assert!(!replay.harness.cbo_flush_initial_memory);
         assert_eq!(
             tb_cfg.architecture["symbolic_registers"]["medeleg"]["pin_mask"].as_str(),
             Some("0xffffffffffff4c01")
