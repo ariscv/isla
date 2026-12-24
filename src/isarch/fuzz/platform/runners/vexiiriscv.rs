@@ -429,8 +429,130 @@ mod tests {
                 .iter()
                 .map(|v| v.as_str().unwrap())
                 .collect::<Vec<_>>(),
-            vec!["Svrsw60t59b", "Svnapot", "Svpbmt"]
+            vec![
+                "Svrsw60t59b",
+                "Svnapot",
+                "Svpbmt",
+                "Sv48",
+                "Sv57",
+                "Svinval",
+                "Zicntr",
+                "Zihpm",
+                "Sscofpmf",
+                "Sstc",
+                "Smcntrpmf",
+                "Smstateen",
+                "Ssstateen",
+                "Ssqosid",
+                "Zicfilp",
+                "Zimop",
+                "Zcmop",
+                "Zicbom",
+                "Zicbop",
+                "Zicboz",
+                "Zic64b",
+                "Zabha",
+                "Zacas",
+                "Zawrs",
+                "B",
+                "Zba",
+                "Zbc",
+                "Zbkb",
+                "Zbkc",
+                "Zbkx",
+                "Zknd",
+                "Zkne",
+                "Zknh",
+                "Zkr",
+                "Zksed",
+                "Zksh",
+                "Zkt",
+                "Zicond",
+                "Zfa",
+                "Zfbfmin",
+                "Zfh",
+                "Zfhmin",
+                "Zcb",
+                "V",
+                "Zve32x",
+                "Zve32f",
+                "Zve64x",
+                "Zve64f",
+                "Zve64d",
+                "Zvl32b",
+                "Zvl64b",
+                "Zvl128b",
+                "Zvfbfmin",
+                "Zvfbfwma",
+                "Zvfh",
+                "Zvfhmin",
+                "Zvbb",
+                "Zvbc",
+                "Zvkg",
+                "Zvkned",
+                "Zvknha",
+                "Zvknhb",
+                "Zvksed",
+                "Zvksh",
+                "Zvkt",
+            ]
         );
+        let replay = Riscv64Isa::replay_config(&tb_cfg.architecture, &tb_cfg.harness).unwrap();
+        assert_eq!(replay.harness.medeleg_mask(), 0xb3fe);
+        assert_eq!(replay.harness.mideleg_mask(), 0x222);
+        assert_eq!(replay.harness.mie_mask(), 0xaaa);
+        assert_eq!(
+            tb_cfg.architecture["symbolic_registers"]["medeleg"]["pin_mask"].as_str(),
+            Some("0xffffffffffff4c01")
+        );
+        assert_eq!(
+            tb_cfg.architecture["symbolic_registers"]["mideleg"]["pin_mask"].as_str(),
+            Some("0xfffffffffffffddd")
+        );
+        assert_eq!(tb_cfg.architecture["symbolic_registers"]["mie"]["pin_mask"].as_str(), Some("0xfffffffffffff555"));
+
+        let mut symtab = isla_lib::ir::Symtab::new();
+        let ir_source = r#"
+enum zPrivilege { zMachine, zSupervisor, zUser }
+struct zMisa { zbits: %bv64 }
+struct zMstatus { zbits: %bv64 }
+struct zMedeleg { zbits: %bv64 }
+struct zMinterrupts { zbits: %bv64 }
+struct zMtvec { zbits: %bv64 }
+register zPC : %bv64
+register zpc_reset_address : %bv64
+register zmvendorid : %bv32
+register zmarchid : %bv64
+register zmimpid : %bv64
+register zmhartid : %bv64
+register zcur_privilege : %enum zPrivilege
+register zmisa : %struct zMisa
+register zmstatus : %struct zMstatus
+register zsatp : %bv64
+register zmedeleg : %struct zMedeleg
+register zmideleg : %struct zMinterrupts
+register zmie : %struct zMinterrupts
+register zmtvec : %struct zMtvec
+register zstvec : %struct zMtvec
+register zmepc : %bv64
+register zsepc : %bv64
+val zsail_barrier : (%unit) -> %unit
+"#;
+        let defs: Vec<isla_lib::ir::Def<isla_lib::ir::Name, isla_lib::bitvector::b64::B64>> =
+            isla_lib::ir_parser::IrParser::new()
+                .parse(&mut symtab, isla_lib::ir_lexer::new_ir_lexer(ir_source))
+                .unwrap();
+        let type_info = isla_lib::ir::IRTypeInfo::new(&defs);
+        let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+        let isa_cfg = isla_lib::config::ISAConfig::<isla_lib::bitvector::b64::B64>::from_file(
+            &mut hasher,
+            &tb_path,
+            None,
+            &symtab,
+            &type_info,
+        )
+        .unwrap();
+        assert_eq!(isa_cfg.initial_constraints.len(), 5);
         assert_eq!(tb_cfg.harness["paging"]["svrsw60t59b"].as_bool(), Some(false));
         assert_eq!(tb_cfg.harness["paging"]["svnapot"].as_bool(), Some(false));
         assert_eq!(tb_cfg.harness["paging"]["svpbmt"].as_bool(), Some(false));
