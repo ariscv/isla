@@ -1264,18 +1264,50 @@ pub(super) mod observe {
         const FS_DIRTY: u64 = 0b11 << 13;
         const SD_BIT: u64 = 1u64 << 63;
 
-        if !matches!(case.expected, crate::isarch::isa::ExpectedOutcome::Retired { .. })
-            || !matches!(observation.dut.outcome, ObservedSideOutcome::Retired)
+        let crate::isarch::isa::ExpectedOutcome::Retired { post_privilege, checks, .. } = &case.expected else {
+            return false;
+        };
+        if !matches!(observation.dut.outcome, ObservedSideOutcome::Retired)
             || !matches!(observation.reference.outcome, ObservedSideOutcome::Retired)
             || observation.dut.failed_check.as_deref() != Some("csr")
+            || checks.written_registers.contains("mstatus")
         {
             return false;
         }
-        let pre_status = case.riscv().status;
+        let sys = case.riscv();
+        let pre_status = sys.status;
         if (pre_status & FS_MASK) != FS_CLEAN || (pre_status & SD_BIT) != 0 {
             return false;
         }
-        let expected_dirty = pre_status | FS_DIRTY | SD_BIT;
+        if sys.privilege != Privilege::Machine
+            && crate::isarch::isa::riscv::replay::proxy_allowed(case)
+            && *post_privilege == sys.privilege
+        {
+            return false;
+        }
+        // S/U 态浮点指令走 mret 入口并以 s_return: ecall 陷入 trap_handler 取证，
+        // trap_handler 中的 ECFG3_REF/NEMU 观测点已带有 ecall（MPP/MPIE/MIE/MDT）与清零 MPRV 的效果。
+        let expected_dirty = if sys.privilege != Privilege::Machine {
+            let Ok(installed) = crate::isarch::isa::riscv::replay::entry_status(sys, sys.privilege) else {
+                return false;
+            };
+            super::riscv::mstatus_after_ecall(
+                super::riscv::mstatus_after_mret(installed) | FS_DIRTY | SD_BIT,
+                *post_privilege,
+                sys.replay.m_trap_mstatus_set_mask,
+            )
+        } else if (pre_status & super::riscv::MPRV) != 0
+            || *post_privilege != Privilege::Machine
+            || super::riscv::branch_target(case).is_some()
+        {
+            super::riscv::mstatus_after_ecall(
+                pre_status | FS_DIRTY | SD_BIT,
+                *post_privilege,
+                sys.replay.m_trap_mstatus_set_mask,
+            ) & !super::riscv::MPRV
+        } else {
+            pre_status | FS_DIRTY | SD_BIT
+        };
         let dut_status = observation.dut.evidence.get("registers").and_then(|r| r["mstatus"].as_u64());
         if dut_status != Some(expected_dirty) {
             return false;
