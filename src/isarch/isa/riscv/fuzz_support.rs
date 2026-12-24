@@ -406,13 +406,18 @@ pub(crate) fn transparent_prelude_candidates(
     }
     let mut out = Vec::new();
     let target_word = sample.pre_registers.get("$encoding").and_then(parse_register_u64).unwrap_or(0) as u32;
-    let target_opcode = target_word & 0x7f;
-    let misa = sample.pre_registers.get("misa").and_then(parse_register_u64);
-    let has_ext = |bit: u64| misa.is_some_and(|v| (v & (1 << bit)) != 0);
-    let has_m = has_ext(12); // M
-    let has_f = has_ext(5); // F
-    let has_d = has_ext(3); // D
-    let fs_on = sample.pre_registers.get("mstatus").and_then(parse_register_u64).is_some_and(|v| ((v >> 13) & 3) != 0);
+    let target_is_32bit = (target_word & 3) == 3;
+    let target_opcode = if target_is_32bit { target_word & 0x7f } else { 0 };
+    let target_funct3 = (target_word >> 12) & 0x7;
+    // 严格与平台 replay 能力（csr_init.misa / writable_misa_mask / mstatus_clear_mask）取交集，
+    // 避免在不支持 M/F/D 的平台产出非法指令，同时覆盖样本未显式读 misa 的常规整数路径。
+    let misa = shadow_misa(sample, replay);
+    let has_m = (misa & misa_extension(b'M')) != 0;
+    let has_f = (misa & misa_extension(b'F')) != 0;
+    let has_d = has_f && (misa & misa_extension(b'D')) != 0;
+    let mstatus = sample.pre_registers.get("mstatus").and_then(parse_register_u64).unwrap_or(0)
+        & !replay.map_or(0, |cfg| cfg.mstatus_clear_mask);
+    let fs_on = ((mstatus >> 13) & 3) != 0;
 
     let push_word = |buf: &mut Vec<Vec<u8>>, word: u32| {
         let bytes = word.to_le_bytes().to_vec();
@@ -423,8 +428,19 @@ pub(crate) fn transparent_prelude_candidates(
 
     // 1. 与目标指令语义相近、但对 prestate 严格无副作用的结构争用指令（优先放置）
     match target_opcode {
-        // 浮点算术/访存/转换：fclass/fmv.x.* 写 x0 且不修改 fflags，进入浮点流水线制造争用。
-        0x53 | 0x43 | 0x47 | 0x4b | 0x4f | 0x07 | 0x27 if fs_on && has_f => {
+        // 浮点算术/访存/转换（0x07/0x27 仅 funct3 in 1..=3 为浮点访存，排除 RVV 向量访存）：
+        // fclass/fmv.x.* 写 x0 且不修改 fflags，进入浮点流水线制造争用。
+        0x53 | 0x43 | 0x47 | 0x4b | 0x4f if fs_on && has_f => {
+            push_word(&mut out, 0xe000_1053); // fclass.s x0, f0
+            push_word(&mut out, 0xe000_0053); // fmv.x.w x0, f0
+            if has_d {
+                push_word(&mut out, 0xe200_1053); // fclass.d x0, f0
+                if xlen == 64 {
+                    push_word(&mut out, 0xe200_0053); // fmv.x.d x0, f0
+                }
+            }
+        }
+        0x07 | 0x27 if matches!(target_funct3, 1..=3) && fs_on && has_f => {
             push_word(&mut out, 0xe000_1053); // fclass.s x0, f0
             push_word(&mut out, 0xe000_0053); // fmv.x.w x0, f0
             if has_d {
@@ -498,7 +514,8 @@ pub(crate) fn validate_riscv_prelude_with_state(
     let zifencei = replay.is_none_or(|p| p.zifencei);
     let paging_enabled = replay.is_none_or(|p| p.paging.is_some());
     let cur_priv = sample.pre_registers.get("cur_privilege").and_then(|v| super::sample::privilege(v).ok());
-    let misa = sample.pre_registers.get("misa").and_then(parse_register_u64);
+    let misa = shadow_misa(sample, replay);
+    let mstatus_clear_mask = replay.map_or(0, |cfg| cfg.mstatus_clear_mask);
     let resolve_mstatus = || -> Result<u64, String> {
         match parsed_mstatus {
             Some(status) => Ok(status),
@@ -533,7 +550,7 @@ pub(crate) fn validate_riscv_prelude_with_state(
                 if needs_rv64 && xlen != 64 {
                     return Err(format!("前导指令 0x{word:08x} 仅支持 RV64"));
                 }
-                if needs_m && !misa.is_some_and(|v| (v & (1 << 12)) != 0) {
+                if needs_m && (misa & misa_extension(b'M')) == 0 {
                     return Err(format!("当前未启用 M 扩展，禁止使用前导指令 0x{word:08x}"));
                 }
             }
@@ -541,12 +558,14 @@ pub(crate) fn validate_riscv_prelude_with_state(
                 if needs_rv64 && xlen != 64 {
                     return Err(format!("前导指令 0x{word:08x} 仅支持 RV64"));
                 }
-                let fs_on = (resolve_mstatus()? >> 13) & 3 != 0;
+                let effective_mstatus = resolve_mstatus()? & !mstatus_clear_mask;
+                let fs_on = (effective_mstatus >> 13) & 3 != 0;
                 if !fs_on {
                     return Err(format!("mstatus.FS 为 Off，禁止使用浮点前导指令 0x{word:08x}"));
                 }
-                let ext_bit = if needs_d { 3 } else { 5 };
-                if !misa.is_some_and(|v| (v & (1 << ext_bit)) != 0) {
+                let has_f = (misa & misa_extension(b'F')) != 0;
+                let has_d = has_f && (misa & misa_extension(b'D')) != 0;
+                if !has_f || (needs_d && !has_d) {
                     return Err(format!("当前未启用对应浮点扩展，禁止使用前导指令 0x{word:08x}"));
                 }
             }

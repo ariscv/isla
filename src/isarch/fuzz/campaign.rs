@@ -3375,42 +3375,33 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     !leading_clauses.is_empty(),
                                     shadow_growth.prefix_chain_percent,
                                 );
-                            #[cfg(feature = "fuzz-shadow")]
-                            let prepend_strategy = if job.rng.next_u64() & 1 == 0 {
-                                super::shadow::WindowStrategy::SameClusterBurst
-                            } else {
-                                super::shadow::WindowStrategy::CrossClusterMix
-                            };
-                            #[cfg(feature = "fuzz-shadow")]
-                            let ranked_prepend = if prepend {
-                                shadow_catalog.ranked_leading_clauses(
-                                    &job.parent,
-                                    leading_clauses,
-                                    prepend_strategy,
-                                    isa.unwrap(),
-                                    &mut job.rng,
-                                )
-                            } else {
-                                Vec::new()
-                            };
-                            #[cfg(feature = "fuzz-shadow")]
-                            let mut prepend_fast_only = false;
-                            for attempt_idx in 0..4 {
+                            #[cfg(not(feature = "fuzz-shadow"))]
+                            let prepend = false;
+                            if prepend {
                                 #[cfg(feature = "fuzz-shadow")]
-                                if prepend {
-                                    use super::backward::BackwardChainOutcome::*;
-                                    let Some(&clause) = ranked_prepend.get(attempt_idx) else {
-                                        break;
+                                {
+                                    let prepend_strategy = if job.rng.next_u64() & 1 == 0 {
+                                        super::shadow::WindowStrategy::SameClusterBurst
+                                    } else {
+                                        super::shadow::WindowStrategy::CrossClusterMix
                                     };
-                                    if prepend_fast_only && shadow_catalog.clause_cost_tier(clause) > 1 {
-                                        continue;
-                                    }
-                                    preparation.chain_metrics.attempts += 1;
-                                    let cpu_start = super::shadow::thread_cpu_time();
-                                    let (outcome, used_symbolic) = super::shadow::try_prepend_with_fallback(
+                                    let ranked_prepend = shadow_catalog.ranked_leading_clauses(
+                                        &job.parent,
+                                        leading_clauses,
+                                        prepend_strategy,
+                                        isa.unwrap(),
+                                        &mut job.rng,
+                                    );
+                                    let uninstallable = &mut preparation.shadow_uninstallable;
+                                    let loop_res = super::shadow::execute_prepend_attempts(
+                                        &ranked_prepend,
+                                        4,
+                                        shadow_growth.effective_chain_fast_fallback_cpu(),
                                         &mut context,
                                         &mut preparation.chain_metrics,
-                                        |ctx| {
+                                        |clause| shadow_catalog.clause_cost_tier(clause),
+                                        super::shadow::thread_cpu_time,
+                                        |clause, ctx| {
                                             isla_lib::smt::with_interruptible_timeout(smt_timeout, || {
                                                 shadow_catalog.prepend(
                                                     clause,
@@ -3427,7 +3418,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 )
                                             })
                                         },
-                                        |ctx| {
+                                        |clause, ctx| {
                                             isla_lib::smt::with_interruptible_timeout(smt_timeout, || {
                                                 shadow_catalog.prepend_with_symbolic(
                                                     clause,
@@ -3443,76 +3434,54 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 )
                                             })
                                         },
-                                    );
-                                    let elapsed_cpu = cpu_start
-                                        .zip(super::shadow::thread_cpu_time())
-                                        .map_or(Duration::ZERO, |(start, end)| end.saturating_sub(start));
-                                    if super::shadow::should_downgrade_prepend_to_fast(
-                                        &outcome,
-                                        elapsed_cpu,
-                                        shadow_growth.effective_chain_fast_fallback_cpu(),
-                                    ) {
-                                        synth_unknown = true;
-                                        prepend_fast_only = true;
-                                        continue;
-                                    }
-                                    if matches!(outcome, Unknown(_)) {
-                                        // 墙钟未决但线程 CPU 时间未达预算（如未被调度），不误降级。
-                                        synth_unknown = true;
-                                        continue;
-                                    }
-                                    match outcome {
-                                        Sat(proof) => {
+                                        |proof| {
                                             let spec = proof.judged.sample.shadow.clone().unwrap();
                                             if isa.unwrap().generate_case(&proof.judged.sample).is_err() {
-                                                preparation.shadow_uninstallable += 1;
-                                                continue;
+                                                *uninstallable += 1;
+                                                return None;
                                             }
-                                            let Some(submission) = prepare_chain_submission(
+                                            let submission = prepare_chain_submission(
                                                 directory,
                                                 &options.scenario,
                                                 &proof.judged,
                                                 &proof.chain_step_classes,
                                                 |sample, sig| schedule.claim_candidate(sample, sig),
-                                            ) else {
-                                                continue;
-                                            };
-                                            preparation.chain_metrics.synthesized += 1;
-                                            *preparation
-                                                .chain_metrics
-                                                .length_hist
-                                                .entry(proof.steps.len())
-                                                .or_default() += 1;
-                                            job.record["target_identity"] = json!(&submission.identity);
-                                            job.record["form"] = json!(if used_symbolic {
-                                                "chain_prepend_symbolic"
-                                            } else {
-                                                "chain_prepend"
-                                            });
-                                            let window = json!({
-                                                "direction": "prepend",
-                                                "symbolic": used_symbolic,
-                                                "strategy": prepend_strategy,
-                                                "downgraded_fast_only": prepend_fast_only,
-                                                "chain_len": proof.steps.len(),
-                                                "steps": proof.chain_step_classes,
-                                            });
-                                            claimed = Some((submission, spec, false, window));
-                                            break;
-                                        }
-                                        Unknown(_) | BudgetExhausted { .. } => unreachable!("handled above"),
-                                        CancelledOrError(CertifyFatal::Stopped) => {
-                                            if program_control::stopping() {
-                                                synth_cancelled = true;
-                                            } else {
-                                                synth_unknown = true;
-                                            }
-                                            break;
-                                        }
-                                        CancelledOrError(error) => panic!("倒接求解失败 {error:?}"),
-                                        ProvenUnsat => continue,
+                                            )?;
+                                            Some((submission, spec, proof.steps.len(), proof.chain_step_classes))
+                                        },
+                                        program_control::stopping,
+                                    );
+                                    synth_cancelled = loop_res.cancelled;
+                                    if let Some((
+                                        (submission, spec, chain_len, chain_step_classes),
+                                        used_symbolic,
+                                        downgraded_fast_only,
+                                    )) = loop_res.accepted
+                                    {
+                                        preparation.chain_metrics.synthesized += 1;
+                                        *preparation.chain_metrics.length_hist.entry(chain_len).or_default() += 1;
+                                        job.record["target_identity"] = json!(&submission.identity);
+                                        job.record["form"] = json!(if used_symbolic {
+                                            "chain_prepend_symbolic"
+                                        } else {
+                                            "chain_prepend"
+                                        });
+                                        let window = json!({
+                                            "direction": "prepend",
+                                            "symbolic": used_symbolic,
+                                            "strategy": prepend_strategy,
+                                            "downgraded_fast_only": downgraded_fast_only,
+                                            "chain_len": chain_len,
+                                            "steps": chain_step_classes,
+                                        });
+                                        claimed = Some((submission, spec, false, window));
+                                        synth_unknown = false;
+                                    } else {
+                                        synth_unknown = loop_res.saw_unknown;
                                     }
                                 }
+                            } else {
+                                for _ in 0..4 {
                                 let synthesized = match slots {
                                     ShadowAttempt::Chained => {
                                         #[cfg(feature = "fuzz-shadow")]
@@ -3770,12 +3739,13 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 };
                                 claimed = Some((submission, spec, rematerialized, window));
                                 break;
+                                }
                             }
                             preparation.mutate.record(generate_started.elapsed());
                             if synth_cancelled {
                                 break 'produce;
                             }
-                            if synth_unknown {
+                            if claimed.is_none() && synth_unknown {
                                 // UNKNOWN 为暂时性求解未决，不计入确定耗尽或重复。
                                 preparation.shadow_unknown += 1;
                                 isla_lib::log!(

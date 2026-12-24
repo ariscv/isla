@@ -10,10 +10,11 @@ pub(super) use chain::prove_chain;
 #[cfg(test)]
 pub(super) use chain::prove_chain_with_context;
 pub(super) use chain::prove_chain_with_steps_and_context;
-pub use chain::{ChainMetrics, ChainQuery};
 pub(in crate::isarch::fuzz) use chain::{
-    choose_chain_is_prepend, should_downgrade_prepend_to_fast, thread_cpu_time, try_prepend_with_fallback,
+    choose_chain_is_prepend, execute_prepend_attempts, should_downgrade_prepend_to_fast, thread_cpu_time,
+    try_prepend_with_fallback,
 };
+pub use chain::{ChainMetrics, ChainQuery};
 use isla_lib::{
     bitvector::{b64::B64, BV},
     executor::samples::{Sample, SamplePath, ShadowSpec, Terminal},
@@ -164,7 +165,7 @@ pub struct ShadowGrowthConfig {
     pub max_prefix: usize,
     pub initial_chain_len: usize,
     pub max_chain_len: usize,
-    /// 前缀链占比（0..=100，默认 70，即 70% 拼在目标指令前、30% 拼在后）。
+    /// 前缀链占比（0..=100，默认 70，即 70% 拼在目标指令前、30% 拼在后；TOML 超过 100 时截断为 100）。
     pub prefix_chain_percent: u64,
     /// 多指令堆叠降级到 Fast/Medium 快指令前的线程 CPU 时间预算（毫秒，默认 5000ms）：
     /// `0` 表示禁用自动降级；`>0` 表示线程实际 CPU 时间达到该值后只挑 Fast/Medium 子句。

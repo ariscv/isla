@@ -426,7 +426,10 @@ pub(in crate::isarch::fuzz) fn prepare(
         5 * slot
     );
     let any_vector = case.all_instructions().any(uses_vector);
-    let any_float = case.all_instructions().any(|b| uses_float(b, instruction_csr(b), xlen));
+    let any_float = case
+        .all_instructions()
+        .chain(case.prelude.iter().map(Vec::as_slice))
+        .any(|b| uses_float(b, instruction_csr(b), xlen));
     let csrs: Vec<(u16, bool)> = case.all_instructions().filter_map(instruction_csr).collect();
     if rv32 && (sys.vector.is_some() || any_float) {
         return Err(unobservable("RV32IMC 测试桩无法装载该扩展"));
@@ -563,13 +566,19 @@ pub(in crate::isarch::fuzz) fn prepare(
     if !atomic_words.is_empty() {
         misa_mask |= misa_extension(b'A');
     }
-    for insn in case.all_instructions() {
+    for insn in case.all_instructions().chain(case.prelude.iter().map(Vec::as_slice)) {
         match insn {
             [_, _] => misa_mask |= misa_extension(b'C'),
             [a, b, _, d] => match a & 127 {
                 0x33 | 0x3b if d >> 1 == 1 => misa_mask |= misa_extension(b'M'),
                 0x63 | 0x67 | 0x6f => misa_mask |= misa_extension(b'C'),
                 0x07 | 0x27 if (b >> 4) & 7 == 3 => misa_mask |= misa_extension(b'D'),
+                0x53 => {
+                    misa_mask |= misa_extension(b'F');
+                    if (d >> 1) & 3 == 1 {
+                        misa_mask |= misa_extension(b'D');
+                    }
+                }
                 _ => (),
             },
             _ => unreachable!("机器码宽度必须已通过认证"),

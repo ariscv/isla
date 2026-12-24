@@ -279,17 +279,96 @@ pub(in crate::isarch::fuzz) fn choose_chain_is_prepend(
 
 /// 当倒接候选因线程实际 CPU 时间耗尽返回 `Unknown`，或明确返回 `BudgetExhausted` 时，
 /// 后续重试降级为仅尝试 Fast/Medium 子句（`clause_cost_tier <= 1`）。
-/// 若 `budget_cpu` 为 `None`（TOML 配置 `chain_cpu_downgrade_ms = 0`），则不因 `Unknown` 降级。
+/// 若 `budget_cpu` 为 `None`（TOML 配置 `chain_fast_fallback_cpu_ms = 0`），则禁用自动降级。
 pub(in crate::isarch::fuzz) fn should_downgrade_prepend_to_fast<T>(
     outcome: &BackwardChainOutcome<T>,
     elapsed_cpu: Duration,
     budget_cpu: Option<Duration>,
 ) -> bool {
+    let Some(budget) = budget_cpu else {
+        return false;
+    };
     match outcome {
         BackwardChainOutcome::BudgetExhausted { .. } => true,
-        BackwardChainOutcome::Unknown(_) => budget_cpu.is_some_and(|budget| elapsed_cpu >= budget),
+        BackwardChainOutcome::Unknown(_) => elapsed_cpu >= budget,
         _ => false,
     }
+}
+
+pub(in crate::isarch::fuzz) struct PrependLoopResult<T> {
+    pub accepted: Option<(T, bool, bool)>,
+    pub saw_unknown: bool,
+    pub cancelled: bool,
+}
+
+/// 在排好序的前缀倒接候选队列上执行最多 `max_attempts` 次实际求解尝试：
+/// - 每次先试具体态，仅在 `ProvenUnsat` 时回退到符号联合倒接；
+/// - 跨候选累计当前线程真实 CPU 时间，仅在 `Unknown` 且累计 CPU 达到独立预算（或显式 `BudgetExhausted`
+///   且未禁用降级）时置 `fast_only = true`；
+/// - 降级后跳过 `clause_cost_tier > 1` 的慢子句且不消耗求解配额，确保能扫描到队列中的 Fast/Medium 子句；
+/// - 一旦某个候选被 `try_accept` 接受，即使此前曾遇到 `Unknown`，也会返回 `accepted: Some(...)` 且清零 `saw_unknown`。
+#[allow(clippy::too_many_arguments)]
+pub(in crate::isarch::fuzz) fn execute_prepend_attempts<'a, C, P, T>(
+    ranked_clauses: &[&'a str],
+    max_attempts: usize,
+    fallback_cpu: Option<Duration>,
+    ctx: &mut C,
+    metrics: &mut ChainMetrics,
+    mut cost_tier: impl FnMut(&str) -> u8,
+    mut measure_cpu: impl FnMut() -> Option<Duration>,
+    mut try_concrete: impl FnMut(&str, &mut C) -> BackwardChainOutcome<P>,
+    mut try_symbolic: impl FnMut(&str, &mut C) -> BackwardChainOutcome<P>,
+    mut try_accept: impl FnMut(P) -> Option<T>,
+    is_stopping: impl Fn() -> bool,
+) -> PrependLoopResult<T> {
+    let mut attempts = 0usize;
+    let mut fast_only = false;
+    let mut accumulated_cpu = Duration::ZERO;
+    let mut saw_unknown = false;
+    for &clause in ranked_clauses {
+        if attempts >= max_attempts {
+            break;
+        }
+        if fast_only && cost_tier(clause) > 1 {
+            continue;
+        }
+        attempts += 1;
+        metrics.attempts += 1;
+        let cpu_start = measure_cpu();
+        let (outcome, used_symbolic) =
+            try_prepend_with_fallback(ctx, metrics, |c| try_concrete(clause, c), |c| try_symbolic(clause, c));
+        let step_cpu = cpu_start.zip(measure_cpu()).map_or(Duration::ZERO, |(start, end)| end.saturating_sub(start));
+        accumulated_cpu = accumulated_cpu.saturating_add(step_cpu);
+        if should_downgrade_prepend_to_fast(&outcome, accumulated_cpu, fallback_cpu) {
+            saw_unknown = true;
+            fast_only = true;
+            continue;
+        }
+        match outcome {
+            BackwardChainOutcome::Sat(proof) => {
+                if let Some(item) = try_accept(proof) {
+                    return PrependLoopResult {
+                        accepted: Some((item, used_symbolic, fast_only)),
+                        saw_unknown: false,
+                        cancelled: false,
+                    };
+                }
+            }
+            BackwardChainOutcome::Unknown(_) | BackwardChainOutcome::BudgetExhausted { .. } => {
+                saw_unknown = true;
+            }
+            BackwardChainOutcome::CancelledOrError(CertifyFatal::Stopped) => {
+                if is_stopping() {
+                    return PrependLoopResult { accepted: None, saw_unknown, cancelled: true };
+                }
+                saw_unknown = true;
+                break;
+            }
+            BackwardChainOutcome::CancelledOrError(error) => panic!("倒接求解失败 {error:?}"),
+            BackwardChainOutcome::ProvenUnsat => {}
+        }
+    }
+    PrependLoopResult { accepted: None, saw_unknown, cancelled: false }
 }
 
 /// 路径参与前向链式推进的静态摘要（完全模型无关）。
@@ -1399,7 +1478,13 @@ impl<B: BV> ShadowCatalog<B> {
         let mut terminated_reason: Option<&'static str> = None;
         let mut saw_unknown = false;
         let mut fast_only = false;
-        let chain_deadline = Instant::now() + smt_timeout.saturating_mul(2);
+        let mut accumulated_cpu = Duration::ZERO;
+        let base_wall = smt_timeout.saturating_mul(2);
+        let chain_wall = match config.effective_chain_fast_fallback_cpu() {
+            Some(cpu_budget) => base_wall.max(cpu_budget.min(smt_timeout.saturating_mul(4))),
+            None => base_wall,
+        };
+        let mut chain_deadline = Instant::now() + chain_wall;
         let strategy =
             if rng.next_u64() & 1 == 0 { WindowStrategy::SameClusterBurst } else { WindowStrategy::CrossClusterMix };
         let main_cluster = self.main_cluster(parent, isa);
@@ -1508,6 +1593,9 @@ impl<B: BV> ShadowCatalog<B> {
                     smt_timeout,
                     chain_deadline,
                 );
+                let step_cpu =
+                    cpu_start.zip(thread_cpu_time()).map_or(Duration::ZERO, |(start, end)| end.saturating_sub(start));
+                accumulated_cpu = accumulated_cpu.saturating_add(step_cpu);
                 match solved {
                     StepSolveOutcome::Solved { sample: step_sample, bytes, raw_hit, stl_hit, sts_hit } => {
                         let step_pc = state.current_pc;
@@ -1566,15 +1654,15 @@ impl<B: BV> ShadowCatalog<B> {
                         metrics.step_timeout_skips += 1;
                         step_unknown = true;
                         saw_unknown = true;
-                        let elapsed_cpu = cpu_start
-                            .zip(thread_cpu_time())
-                            .map_or(Duration::ZERO, |(start, end)| end.saturating_sub(start));
-                        // 与前缀对称：仅在线程实际 CPU 时间耗尽独立预算时降级为 Fast/Medium，避免 OS 调度抖动误触发。
-                        if config
-                            .effective_chain_fast_fallback_cpu()
-                            .is_some_and(|budget| elapsed_cpu >= budget)
+                        // 与前缀对称：仅在线程累计实际 CPU 时间耗尽独立预算时降级为 Fast/Medium，避免 OS 调度抖动误触发。
+                        if !fast_only
+                            && config
+                                .effective_chain_fast_fallback_cpu()
+                                .is_some_and(|budget| accumulated_cpu >= budget)
                         {
                             fast_only = true;
+                            // 刚触发降级时给予一次单步宽限窗口，确保队列中的 Fast/Medium 候选有机会被尝试。
+                            chain_deadline = chain_deadline.max(Instant::now() + smt_timeout);
                         }
                         if Instant::now() >= chain_deadline {
                             break;

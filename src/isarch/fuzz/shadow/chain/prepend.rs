@@ -216,6 +216,9 @@ impl<B: BV> ShadowCatalog<B> {
             if program_control::stopping() {
                 return CancelledOrError(CertifyFatal::Stopped);
             }
+            if isla_lib::smt::check_interruptible_query().is_err() {
+                return Unknown(UnknownReason::SoftTimeout);
+            }
             if !self.signatures[index].can_retire {
                 continue;
             }
@@ -269,6 +272,13 @@ impl<B: BV> ShadowCatalog<B> {
                     Ok(tail) => tail,
                     Err(error) => return CancelledOrError(error),
                 };
+                if isla_lib::smt::check_interruptible_query().is_err() {
+                    return if program_control::stopping() {
+                        CancelledOrError(CertifyFatal::Stopped)
+                    } else {
+                        Unknown(UnknownReason::SoftTimeout)
+                    };
+                }
                 let generated = if let Some((q, solver)) = &mut joint {
                     let tx = solver.start_transaction();
                     let result = symbolic::generate(candidate, q, &tail, view, solver);
@@ -280,6 +290,9 @@ impl<B: BV> ShadowCatalog<B> {
                 let (result, classes) = match generated {
                     Ok(CertifyOutcome::Rejected(_)) => continue,
                     Ok(CertifyOutcome::Unknown(reason)) => {
+                        if matches!(reason, UnknownReason::SoftTimeout) {
+                            return Unknown(reason);
+                        }
                         unknown = Some(reason);
                         continue;
                     }
@@ -325,7 +338,12 @@ impl<B: BV> ShadowCatalog<B> {
                         proof.judged.sample.class_id = directory.classes.get(&id).map(|pair| pair.0);
                         return Sat(proof);
                     }
-                    Ok(CertifyOutcome::Unknown(r)) => unknown = Some(r),
+                    Ok(CertifyOutcome::Unknown(r)) => {
+                        if matches!(r, UnknownReason::SoftTimeout) {
+                            return Unknown(r);
+                        }
+                        unknown = Some(r);
+                    }
                     Ok(CertifyOutcome::Rejected(JudgeReject::UninstallableLayout)) => {
                         unknown = Some(UnknownReason::AddressConflict)
                     }

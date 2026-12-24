@@ -765,7 +765,11 @@ fn prepend超时降级判断_按线程cpu时间而非墙钟决定是否切到fas
     let budget = Some(Duration::from_millis(500));
 
     // Sat / ProvenUnsat / CancelledOrError 均不降级
-    assert!(!super::should_downgrade_prepend_to_fast(&BackwardChainOutcome::Sat(1u8), Duration::from_millis(500), budget));
+    assert!(!super::should_downgrade_prepend_to_fast(
+        &BackwardChainOutcome::Sat(1u8),
+        Duration::from_millis(500),
+        budget
+    ));
     assert!(!super::should_downgrade_prepend_to_fast(
         &BackwardChainOutcome::<u8>::ProvenUnsat,
         Duration::from_millis(500),
@@ -791,19 +795,144 @@ fn prepend超时降级判断_按线程cpu时间而非墙钟决定是否切到fas
         budget,
     ));
 
-    // 配置禁用降级（None）时，Unknown 不降级
+    // 配置禁用降级（None）时，Unknown 与 BudgetExhausted 均不降级
     assert!(!super::should_downgrade_prepend_to_fast(
         &BackwardChainOutcome::<u8>::Unknown(UnknownReason::StateConflict),
         Duration::from_secs(10),
         None,
     ));
+    assert!(!super::should_downgrade_prepend_to_fast(
+        &BackwardChainOutcome::<u8>::BudgetExhausted { had_unknown: true },
+        Duration::from_secs(10),
+        None,
+    ));
 
-    // 显式 BudgetExhausted 始终降级
+    // 启用降级时，显式 BudgetExhausted 立即降级
     assert!(super::should_downgrade_prepend_to_fast(
         &BackwardChainOutcome::<u8>::BudgetExhausted { had_unknown: false },
         Duration::ZERO,
         budget,
     ));
+}
+
+#[test]
+fn prepend_loop_遇unknown后降级跳过剩余慢子句并接受快子句且不丢弃() {
+    use crate::isarch::fuzz::backward::BackwardChainOutcome;
+    use isla_lib::executor::samples::UnknownReason;
+    use std::cell::Cell;
+
+    // 慢簇 SameClusterBurst 场景：前 5 条全为慢子句，第 6 条为快子句。
+    let ranked = ["SLOW_0", "SLOW_1", "SLOW_2", "SLOW_3", "SLOW_4", "FAST_0"];
+    let mut metrics = ChainMetrics::default();
+    let mut dummy_ctx = ();
+    let mut visited = Vec::new();
+    // 模拟线程 CPU 时钟：SLOW_0 烧 3s CPU（< 5s 暂不降级），SLOW_1 烧 2.5s CPU（累计 5.5s >= 5s 触发降级）。
+    let cpu_now = Cell::new(Duration::ZERO);
+    let res = super::execute_prepend_attempts(
+        &ranked,
+        4,
+        Some(Duration::from_millis(5000)),
+        &mut dummy_ctx,
+        &mut metrics,
+        |clause| if clause.starts_with("SLOW_") { 2 } else { 0 },
+        || Some(cpu_now.get()),
+        |clause, _| {
+            visited.push(clause.to_owned());
+            match clause {
+                "SLOW_0" => {
+                    cpu_now.set(cpu_now.get() + Duration::from_millis(3000));
+                    BackwardChainOutcome::Unknown(UnknownReason::SoftTimeout)
+                }
+                "SLOW_1" => {
+                    cpu_now.set(cpu_now.get() + Duration::from_millis(2500));
+                    BackwardChainOutcome::Unknown(UnknownReason::SoftTimeout)
+                }
+                "FAST_0" => {
+                    cpu_now.set(cpu_now.get() + Duration::from_millis(10));
+                    BackwardChainOutcome::Sat("fast_proof")
+                }
+                other => panic!("降级后不应再尝试慢子句 {other}"),
+            }
+        },
+        |_, _| unreachable!("不应调用符号回退"),
+        Some,
+        || false,
+    );
+    // 必须保留后续 Fast 子句的 Sat，绝不可被先前的 Unknown 吞掉。
+    assert_eq!(res.accepted, Some(("fast_proof", false, true)));
+    assert!(!res.saw_unknown);
+    assert!(!res.cancelled);
+    assert_eq!(visited, vec!["SLOW_0", "SLOW_1", "FAST_0"]);
+    assert_eq!(metrics.attempts, 3);
+    assert_eq!(metrics.prepend_concrete_attempts, 3);
+    assert_eq!(metrics.prepend_symbolic_attempts, 0);
+}
+
+#[test]
+fn prepend_loop_os调度抖动未耗尽cpu时不误降级且禁用降级不跳过慢子句() {
+    use crate::isarch::fuzz::backward::BackwardChainOutcome;
+    use isla_lib::executor::samples::UnknownReason;
+    use std::cell::Cell;
+
+    // 1. OS 调度抖动：每步墙钟超时但线程 CPU 仅耗 100ms，累计 200ms < 5000ms，不误降级。
+    let ranked = ["SLOW_0", "SLOW_1", "FAST_0"];
+    let mut metrics = ChainMetrics::default();
+    let mut dummy_ctx = ();
+    let mut visited = Vec::new();
+    let cpu_now = Cell::new(Duration::ZERO);
+    let res = super::execute_prepend_attempts(
+        &ranked,
+        4,
+        Some(Duration::from_millis(5000)),
+        &mut dummy_ctx,
+        &mut metrics,
+        |clause| if clause.starts_with("SLOW_") { 2 } else { 0 },
+        || Some(cpu_now.get()),
+        |clause, _| {
+            visited.push(clause.to_owned());
+            cpu_now.set(cpu_now.get() + Duration::from_millis(100));
+            match clause {
+                "SLOW_0" => BackwardChainOutcome::Unknown(UnknownReason::SoftTimeout),
+                "SLOW_1" => BackwardChainOutcome::Sat("slow_ok"),
+                _ => unreachable!(),
+            }
+        },
+        |_, _| unreachable!(),
+        Some,
+        || false,
+    );
+    assert_eq!(res.accepted, Some(("slow_ok", false, false)));
+    assert!(!res.saw_unknown);
+    assert_eq!(visited, vec!["SLOW_0", "SLOW_1"]);
+
+    // 2. 禁用自动降级（fallback_cpu = None）：即使遇到 BudgetExhausted 与 Unknown，也不跳过后续慢子句。
+    let ranked2 = ["SLOW_0", "SLOW_1", "SLOW_2"];
+    let mut metrics2 = ChainMetrics::default();
+    let mut visited2 = Vec::new();
+    let res2 = super::execute_prepend_attempts(
+        &ranked2,
+        4,
+        None,
+        &mut dummy_ctx,
+        &mut metrics2,
+        |_| 2,
+        || Some(Duration::from_secs(100)),
+        |clause, _| {
+            visited2.push(clause.to_owned());
+            match clause {
+                "SLOW_0" => BackwardChainOutcome::BudgetExhausted { had_unknown: true },
+                "SLOW_1" => BackwardChainOutcome::Unknown(UnknownReason::SoftTimeout),
+                "SLOW_2" => BackwardChainOutcome::Sat("still_slow"),
+                _ => unreachable!(),
+            }
+        },
+        |_, _| unreachable!(),
+        Some,
+        || false,
+    );
+    assert_eq!(res2.accepted, Some(("still_slow", false, false)));
+    assert!(!res2.saw_unknown);
+    assert_eq!(visited2, vec!["SLOW_0", "SLOW_1", "SLOW_2"]);
 }
 
 #[test]
@@ -849,6 +978,9 @@ chain_fast_fallback_cpu_ms = 1200
     assert_eq!(cfg.prefix_chain_percent, 85);
     assert_eq!(cfg.chain_fast_fallback_cpu_ms, 1200);
     assert_eq!(cfg.effective_chain_fast_fallback_cpu(), Some(Duration::from_millis(1200)));
+    let frozen = cfg.frozen_initial();
+    assert_eq!(frozen.prefix_chain_percent, 85);
+    assert_eq!(frozen.chain_fast_fallback_cpu_ms, 1200);
 
     let disabled: toml::Value = toml::from_str(
         r#"
@@ -862,6 +994,133 @@ chain_fast_fallback_cpu_ms = 0
     assert_eq!(dis_cfg.prefix_chain_percent, 100);
     assert_eq!(dis_cfg.chain_fast_fallback_cpu_ms, 0);
     assert_eq!(dis_cfg.effective_chain_fast_fallback_cpu(), None);
+}
+
+#[test]
+#[should_panic(expected = "前缀链占比不能为负")]
+fn shadow_growth_config拒绝负数前缀链占比() {
+    let bad: toml::Value = toml::from_str("[shadow]\nprefix_chain_percent = -1\n").unwrap();
+    let _ = ShadowGrowthConfig::from_harness(&bad);
+}
+
+#[test]
+#[should_panic(expected = "快指令降级 CPU 预算不能为负")]
+fn shadow_growth_config拒绝负数快指令降级预算() {
+    let bad: toml::Value = toml::from_str("[shadow]\nchain_fast_fallback_cpu_ms = -5\n").unwrap();
+    let _ = ShadowGrowthConfig::from_harness(&bad);
+}
+
+#[test]
+fn 前向链式按策略区分同簇突发与跨簇混合并记录strategy() {
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let target = crate::isarch::target::riscv::RV64::<B64>::default();
+    let (shared, mut paths) = build_chain_raw_paths();
+    // 保留 zADD_X5 (父)、zADD_X6 (同簇异子句 GPR)、再构造一条跨簇的浮点寄存器写回路径 zFADD_F1。
+    paths.truncate(2);
+    let mut fp_path = paths[1].clone();
+    fp_path.clause_id = "zFADD_F1".into();
+    fp_path.signature = 109;
+    fp_path.path.pre.insert("$encoding".into(), Val::Bits(B64::new(0x0031_00d3, 32)));
+    fp_path.path.register_write_guards.clear();
+    fp_path.path.register_write_guards.insert("f1".into(), Exp::Bool(true));
+    // 让 zFADD_F1 的后态与 zADD_X6 保持合法顺序推进（不改变 x5/x6），确保两条候选都可解。
+    fp_path.path.pre.remove("x5");
+    fp_path.path.post.remove("x6");
+    paths.push(fp_path);
+
+    let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+    assert_eq!(
+        catalog.signature_for("zADD_X5", 101).unwrap().cluster_key(&isa),
+        catalog.signature_for("zADD_X6", 102).unwrap().cluster_key(&isa)
+    );
+    assert_ne!(
+        catalog.signature_for("zADD_X5", 101).unwrap().cluster_key(&isa),
+        catalog.signature_for("zFADD_F1", 109).unwrap().cluster_key(&isa)
+    );
+
+    let bits64 = |v: u64| json!({"bits": format!("{v:064b}")});
+    let parent = Sample {
+        terminal: Terminal::Normal,
+        schema_version: 1,
+        sample_id: 1,
+        mode: "fork".into(),
+        path_signature: 101,
+        clause_id: "zADD_X5".into(),
+        class_id: Some(0),
+        truncated: false,
+        pre_registers: BTreeMap::from([
+            ("$encoding".into(), json!({"bits": format!("{:032b}", 0x0100_8293u32)})),
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("mstatus".into(), bits64(0x2200)),
+            ("misa".into(), bits64(1u64 << 5)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x0)),
+            ("x6".into(), bits64(0x0)),
+        ]),
+        post_registers: BTreeMap::from([
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("mstatus".into(), bits64(0x2200)),
+            ("misa".into(), bits64(1u64 << 5)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x110)),
+            ("x6".into(), bits64(0x0)),
+        ]),
+        checks: isla_lib::executor::samples::ExpectedStateChecks {
+            written_registers: BTreeSet::from(["x5".into()]),
+            preserved_registers: BTreeSet::from(["x1".into(), "x6".into()]),
+            written_memory: BTreeSet::new(),
+            nondeterministic_registers: BTreeSet::new(),
+        },
+        isa_state: BTreeMap::new(),
+        pre_tags: Default::default(),
+        post_tags: Default::default(),
+        pre_memory: Vec::new(),
+        post_memory: Vec::new(),
+        result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+        ret_val: "Retire_Success(())".into(),
+        shadow: None,
+    };
+
+    let mut ctx = ManagedContext::new(Config::for_model());
+    let cfg = ShadowGrowthConfig { initial_chain_len: 2, max_chain_len: 2, ..Default::default() };
+    let mut saw_burst = false;
+    let mut saw_mix = false;
+    for seed in 0..16u64 {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut metrics = ChainMetrics::default();
+        let ShadowSynthesizeOutcome::Synthesized(_, spec, _, stats) = catalog.synthesize_chained_sequence(
+            &parent,
+            0,
+            cfg,
+            &target,
+            &shared,
+            &isa,
+            &mut rng,
+            &paths,
+            &mut ctx,
+            &mut metrics,
+            Duration::from_secs(5),
+        ) else {
+            panic!("应成功按策略合成前向链");
+        };
+        assert_eq!(stats["downgraded_fast_only"], false);
+        match stats["strategy"].as_str().unwrap() {
+            "SameClusterBurst" => {
+                // 同簇突发必须优先选同簇异子句 zADD_X6。
+                assert_eq!(spec.chained_suffix, vec![0x0202_8313u32.to_le_bytes().to_vec()]);
+                saw_burst = true;
+            }
+            "CrossClusterMix" => {
+                // 跨簇混合必须优先选跨簇子句 zFADD_F1。
+                assert_eq!(spec.chained_suffix, vec![0x0031_00d3u32.to_le_bytes().to_vec()]);
+                saw_mix = true;
+            }
+            other => panic!("未预期的 strategy 值：{other}"),
+        }
+    }
+    assert!(saw_burst && saw_mix, "应同时覆盖 SameClusterBurst 与 CrossClusterMix");
 }
 
 #[test]
@@ -1398,7 +1657,10 @@ fn 前向链式非零寄存器_raw_推进与增量生长及重认证() {
         ),
         ShadowSynthesizeOutcome::NoCandidate
     ));
-    let (mut grown, grown_spec, _, grown_stats) = match catalog.synthesize_chained_sequence(
+    // 第 2 轮：隔离 zADD_X7 作为增量后续（避免随机抽到 x5 再次拼接 zADD_X6），再对完整 3 路径池重认证。
+    let grow_paths = vec![paths[0].clone(), paths[2].clone()];
+    let grow_catalog = ShadowCatalog::from_paths(&grow_paths, &shared, 1, &isa);
+    let (mut grown, grown_spec, _, grown_stats) = match grow_catalog.synthesize_chained_sequence(
         &child,
         1,
         cfg,
@@ -1406,7 +1668,7 @@ fn 前向链式非零寄存器_raw_推进与增量生长及重认证() {
         &shared,
         &isa,
         &mut rng,
-        &paths,
+        &grow_paths,
         &mut ctx,
         &mut metrics,
         Duration::from_secs(5),

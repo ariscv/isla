@@ -33,6 +33,9 @@ pub fn attach_serialization_prelude(sample: &mut Sample, isa: &dyn Isa, rng: &mu
 /// 附着架构透明无副作用前导序列（1–3 条）：既可为单条序列化屏障，也可为不修改 `prestate` 的
 /// 纯 `x0` 整数/无标志同类语义结构争用序列（必要时混合屏障），用于给前端与发射队列施加背景压力。
 pub fn attach_transparent_prelude(sample: &mut Sample, isa: &dyn Isa, rng: &mut impl RngCore) {
+    if sample.shadow.as_ref().is_some_and(|spec| !spec.prelude.is_empty() || spec.is_chained()) {
+        return;
+    }
     if rng.next_u64() % 2 == 0 {
         attach_serialization_prelude(sample, isa, rng);
         return;
