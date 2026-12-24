@@ -144,7 +144,7 @@ fuzz-drvfuzz = []
 fuzz-divefuzz = []
 fuzz-mab = []
 fuzz-simfuzz = []
-default = []
+default = ["fuzz-full"]
 
 [profile.dev]
 opt-level = 0

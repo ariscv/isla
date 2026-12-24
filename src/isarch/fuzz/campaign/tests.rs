@@ -410,12 +410,12 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         mab_mode: Default::default(),
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
-        path_jump_mode: Default::default(),
+        path_jump_mode: crate::isarch::fuzz::PathJumpMode::Off,
         prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
-        feedback_mode: Default::default(),
+        feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -616,12 +616,12 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         mab_mode: Default::default(),
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
-        path_jump_mode: Default::default(),
+        path_jump_mode: crate::isarch::fuzz::PathJumpMode::Off,
         prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
-        feedback_mode: Default::default(),
+        feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
         max_rounds: round_limit.then_some(1),
         stop_on_bugs: None,
         stall_samples: None,
@@ -1401,12 +1401,12 @@ pub(super) fn test_options(output: &Path) -> Options {
         mab_mode: Default::default(),
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
-        path_jump_mode: Default::default(),
+        path_jump_mode: crate::isarch::fuzz::PathJumpMode::Off,
         prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: FeedbackSelection::None,
-        feedback_mode: Default::default(),
+        feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -1742,12 +1742,12 @@ sys.exit(7)
         mab_mode: Default::default(),
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
-        path_jump_mode: Default::default(),
+        path_jump_mode: crate::isarch::fuzz::PathJumpMode::Off,
         prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
-        feedback_mode: Default::default(),
+        feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -3061,7 +3061,7 @@ fn path_jump_cli_options_parse_and_validate() {
     let base_args = ["--fuzz-mode", "campaign", "--fuzz-scenario", "s", "--fuzz-output", "output/fuzz-unit/parse-only"];
     let default_matches = opts.parse(base_args).unwrap();
     let parsed_default = Options::parse(&default_matches).unwrap();
-    assert_eq!(parsed_default.path_jump_mode, PathJumpMode::Off);
+    assert_eq!(parsed_default.path_jump_mode, PathJumpMode::Near75Far25Guided);
     assert_eq!(parsed_default.shadow_prob, None);
 
     let mut args = base_args.to_vec();
@@ -4282,11 +4282,11 @@ fn leave_one_out_feedback_and_prior_cli_combinations_parse_cleanly() {
     }
     let base = ["--fuzz-mode", "campaign", "--fuzz-scenario", "s", "--fuzz-output", "output/fuzz-unit/loo-parse"];
 
-    // Legacy default keeps Scalar + PriorTableMode::Auto (effective_prior_table == false) for backwards compatibility.
+    // Default enables FcovData + PriorTableMode::Auto (effective_prior_table == true) matching the paper system.
     let default_opts = Options::parse(&opts.parse(base).unwrap()).unwrap();
-    assert_eq!(default_opts.feedback_mode, FeedbackMode::Scalar);
+    assert_eq!(default_opts.feedback_mode, FeedbackMode::FcovData);
     assert_eq!(default_opts.prior_table_mode, PriorTableMode::Auto);
-    assert!(!default_opts.effective_prior_table());
+    assert!(default_opts.effective_prior_table());
 
     // Arm 1: fcov_isa only
     let mut arm1 = base.to_vec();
@@ -4502,7 +4502,7 @@ fn campaign_lazy_prestate_zero_startup_smt_concurrent_producers_admit_corpus_and
         shadow_prob: None,
         mut_smt_timeout_secs: Some(5),
         feedback: FeedbackSelection::None,
-        feedback_mode: Default::default(),
+        feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -4702,7 +4702,7 @@ fn campaign_lazy_prestate_with_control_percent_terminates_without_deadlock() {
         shadow_prob: None,
         mut_smt_timeout_secs: Some(5),
         feedback: FeedbackSelection::None,
-        feedback_mode: Default::default(),
+        feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -4855,7 +4855,7 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
         shadow_prob: None,
         mut_smt_timeout_secs: Some(5),
         feedback: FeedbackSelection::None,
-        feedback_mode: Default::default(),
+        feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -5200,7 +5200,7 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
         shadow_prob: None,
         mut_smt_timeout_secs: Some(5),
         feedback: FeedbackSelection::None,
-        feedback_mode: Default::default(),
+        feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -5411,7 +5411,7 @@ fn campaign_lazy_prestate_retries_deferred_once_and_stops_without_loop() {
         shadow_prob: None,
         mut_smt_timeout_secs: Some(5),
         feedback: FeedbackSelection::None,
-        feedback_mode: Default::default(),
+        feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,

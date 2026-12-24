@@ -373,7 +373,8 @@ impl Options {
             .transpose()?;
         let fuzz_control_file = option("fuzz-control-file").map(PathBuf::from);
         let has_fuzz_control_file = fuzz_control_file.is_some();
-        let options = Self {
+        let explicit_path_jump_mode = option("fuzz-path-jump-mode").map(|mode| mode.parse()).transpose()?;
+        let mut options = Self {
             mode,
             scenario: required("fuzz-scenario")?,
             corpus: matches.opt_str("fuzz-corpus").map(Into::into),
@@ -449,7 +450,7 @@ impl Options {
                 None => super::simfuzz::SimFuzzMode::Off,
                 Some(value) => value.parse::<super::simfuzz::SimFuzzMode>()?,
             },
-            path_jump_mode: option("fuzz-path-jump-mode").map(|mode| mode.parse()).transpose()?.unwrap_or_default(),
+            path_jump_mode: explicit_path_jump_mode.unwrap_or_default(),
             prior_table_mode: option("fuzz-prior-table").map(|mode| mode.parse()).transpose()?.unwrap_or_default(),
             shadow_prob: match option("fuzz-shadow-prob") {
                 None => None,
@@ -472,7 +473,7 @@ impl Options {
                 }
             },
             feedback: option("fuzz-feedback").map_or(Ok(FeedbackSelection::All), |value| value.parse())?,
-            feedback_mode: option("fuzz-feedback-mode").map_or(Ok(FeedbackMode::Scalar), |value| value.parse())?,
+            feedback_mode: option("fuzz-feedback-mode").map_or(Ok(FeedbackMode::default()), |value| value.parse())?,
             max_rounds: threshold("fuzz-max-rounds")?,
             stop_on_bugs: threshold("fuzz-stop-on-bugs")?,
             stall_samples: threshold("fuzz-stall-samples")?,
@@ -549,8 +550,12 @@ impl Options {
                 _ => return Err("--executor 必须为 model 或 difftest".into()),
             },
         };
-        if options.path_jump_mode != options.effective_path_jump_mode() {
-            return Err("--fuzz-path-jump-mode 仅用于允许 SMT 变异的 campaign，不能与纯对照、通用具体变异或外部算子 only 模式同时启用".into());
+        if explicit_path_jump_mode.is_some() {
+            if options.path_jump_mode != options.effective_path_jump_mode() {
+                return Err("--fuzz-path-jump-mode 仅用于允许 SMT 变异的 campaign，不能与纯对照、通用具体变异或外部算子 only 模式同时启用".into());
+            }
+        } else {
+            options.path_jump_mode = options.effective_path_jump_mode();
         }
         // 直接求解的 campaign 要等探索结束后才能确定是否需要初始 corpus。
         if !matches!(options.mode, Mode::Campaign)
