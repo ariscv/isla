@@ -232,6 +232,41 @@ fn assert_symbolic_update_bounds<B: BV>(length: u32, index_width: u32) -> Result
 }
 
 #[test]
+fn update_subrange_preserves_correlated_symbolic_lengths() {
+    fn check<B: BV>() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B>::new(&ctx);
+        let wide = solver.declare_const(Ty::Bool, info);
+        let len = solver.define_const(choose(Exp::Var(wide), int(24), int(8)), info);
+        let data = solver.define_bitvector(choose(Exp::Var(wide), bits64(0xabcdef, 24), bits64(0xef, 24)), info);
+        let target = Val::<B>::SymBits { len, data, cap: 24 };
+        let size = solver.define_const(choose(Exp::Var(wide), int(16), int(8)), info);
+        let payload = solver.define_bitvector(choose(Exp::Var(wide), bits64(0x1234, 16), bits64(0x56, 16)), info);
+        let update = Val::SymBits { len: size, data: payload, cap: 16 };
+        let offset = solver.define_const(choose(Exp::Var(wide), int(8), int(0)), info);
+        for (index, expected) in [(Val::I128(0), 0xab1234), (Val::Symbolic(offset), 0x1234ef)] {
+            let args = [target.clone(), Val::I128(-99), index, update.clone()];
+            assert!(supports_variadic(vector_update_subrange, &args, &solver));
+            let before = CONCRETE_LENGTH_CALLS.get();
+            let result = write_subrange(&args, &mut solver, info).unwrap();
+            assert_eq!(CONCRETE_LENGTH_CALLS.get(), before);
+            let Val::SymBits { len: actual, data, cap } = result else { panic!() };
+            assert_eq!((actual, cap), (len, 24));
+            let expected = choose(Exp::Var(wide), bits64(expected, 24), bits64(0x56, 24));
+            assert_eq!(solver.check_sat_with(&binary(Exp::Neq, Exp::Var(data), expected), info), SmtResult::Unsat);
+        }
+        // 写入长度超过实际长度时必须报错，即使仍在承载容量内。
+        solver.assert(Exp::Not(Box::new(Exp::Var(wide))));
+        let invalid = [target, Val::I128(15), Val::I64(8), update];
+        assert!(matches!(write_subrange(&invalid, &mut solver, info), Err(ExecError::OutOfBounds("vector_update"))));
+    }
+    check::<B64>();
+    check::<B129>();
+}
+
+#[test]
 fn symbolic_update_subrange_b64() -> Result<(), ExecError> {
     assert_symbolic_update_equivalent::<B64>(64, 64)?;
     assert_symbolic_update_bounds::<B64>(64, 64)

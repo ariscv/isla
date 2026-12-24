@@ -1,4 +1,4 @@
-//! 通过命令行检查空编码域、无完成路径和无可满足守卫类的收尾。
+//! 通过命令行检查缓存来源以及空编码域、无完成路径和无可满足守卫类的收尾。
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -44,6 +44,20 @@ fn read(path: &Path) -> Value {
 fn cache(dir: &Path) -> Value {
     run(dir, &["solve-state", "--path-cache-only", "--path-cache-write=cache"], 0);
     read(&dir.join("cache/manifest.json"))
+}
+
+#[test]
+fn 命令行回放入口不改变缓存中的配置来源() {
+    let dir = fixture("entry-mode", IR);
+    let config = include_str!("../test/linearize/base.toml");
+    fs::write(dir.join("config.toml"), format!("{config}\n[platform.runner_config]\nentry_mode = \"mprv\"\n")).unwrap();
+    let original = cache(&dir);
+    run(&dir, &["solve-state", "--path-cache-only", "--path-cache-write=override", "--testcase-entry-mode=mret"], 0);
+    let overridden = read(&dir.join("override/manifest.json"));
+    fs::remove_dir_all(dir).unwrap();
+    let config_source = &original["source"]["inputs"]["-C"];
+    assert!(config_source["dag_sha256"].is_string());
+    assert_eq!(&overridden["source"]["inputs"]["-C"], config_source);
 }
 
 fn check_stop(dir: &Path, stderr: &str, reason: &str) {

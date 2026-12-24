@@ -25,7 +25,8 @@ fn export<B: BV>(
     stages: &Stages,
 ) {
     let uncertified = raw.1["certification"] == "uncertified";
-    let loaded = load_inner::<B>(cache, encoding, crosscheck, None, stages, true, raw);
+    let mut loaded = load_inner::<B>(cache, encoding, crosscheck, None, stages, true, raw);
+    loaded.validate_coverage_versions();
     let shared = loaded.manifest.names.restore::<B>();
     fs::create_dir(output).expect("DAG 输出必须是可创建的新目录");
     let started = Instant::now();

@@ -1,6 +1,7 @@
 //! 在规范守卫约束下生成输入；复用样本绑定、具体化及枚举器的按位依赖。
 use super::*;
 use crate::executor::merge_record::{context, guard_order, model_guards, Atoms, Support};
+use crate::smt::check_interruptible_query;
 use crate::smt::smtlib::{bits64, Def, Ty};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -195,13 +196,24 @@ pub struct PathMutationSchema<B: BV> {
 }
 
 impl<B: BV> PathMutationSchema<B> {
-    pub fn new(path: &SamplePath<B>, solver: &Solver<B>, records: &[super::super::RegionMergeRecord<B>]) -> Self {
+    pub fn new(
+        path: &SamplePath<B>,
+        solver: &Solver<B>,
+        records: &[super::super::RegionMergeRecord<B>],
+    ) -> Result<Self, ExecError> {
+        check_interruptible_query()?;
         let mut definitions = HashMap::new();
         let mut declared_types = HashMap::new();
         let mut type_context = HashMap::new();
         let mut functions = HashMap::new();
         let mut assertions = Vec::new();
-        for event in solver.trace().to_vec().into_iter().rev() {
+        let mut events = Vec::new();
+        for event in solver.trace().events_rev() {
+            check_interruptible_query()?;
+            events.push(event);
+        }
+        for event in events.into_iter().rev() {
+            check_interruptible_query()?;
             if let Event::Smt(def, ..) = event {
                 match def {
                     Def::DeclareConst(s, ty) => {
@@ -221,29 +233,39 @@ impl<B: BV> PathMutationSchema<B> {
             }
         }
         let mut support = Support::new(definitions, declared_types);
-        let by_id = records.iter().map(|r| (r.record_id, r)).collect();
+        let mut by_id = HashMap::new();
+        for record in records {
+            check_interruptible_query()?;
+            by_id.insert(record.record_id, record);
+        }
         let mut contexts = HashMap::new();
         let mut visiting = HashSet::new();
         let order = guard_order(records);
-        let guards = order
-            .iter()
-            .copied()
-            .map(|i| {
-                let record = &records[i];
-                conjunction([context(record, &by_id, &mut visiting, &mut contexts), Exp::Var(record.condition)])
-            })
-            .collect::<Vec<_>>();
-        let guard_atoms = guards.iter().map(|g| support.collect(g, None)).collect::<Vec<_>>();
-        let mut relevant = guard_atoms.iter().flatten().copied().collect::<Atoms>();
+        let mut guards = Vec::with_capacity(order.len());
+        let mut guard_atoms = Vec::with_capacity(order.len());
+        let mut relevant = Atoms::new();
+        for &i in &order {
+            check_interruptible_query()?;
+            let record = &records[i];
+            let guard =
+                conjunction([context(record, &by_id, &mut visiting, &mut contexts), Exp::Var(record.condition)]);
+            let atoms = support.collect(&guard, None);
+            relevant.extend(atoms.iter().copied());
+            guards.push(guard);
+            guard_atoms.push(atoms);
+        }
         // 同值传递的寄存器不构成被测行为；不靠改写未使用的寄存器制造多样性。
         let outputs = std::iter::once(&path.result)
             .chain(path.post.iter().filter_map(|(name, value)| (path.pre.get(name) != Some(value)).then_some(value)));
         for value in outputs {
+            check_interruptible_query()?;
             for symbol in value.symbolic_variables() {
+                check_interruptible_query()?;
                 relevant.extend(support.collect(&Exp::Var(symbol), None));
             }
         }
         for event in &path.memory {
+            check_interruptible_query()?;
             let values = match event {
                 Event::ReadMem { address, .. } => vec![address],
                 Event::WriteMem { address, data, .. } => vec![address, data],
@@ -251,13 +273,24 @@ impl<B: BV> PathMutationSchema<B> {
             };
             for value in values {
                 for symbol in value.symbolic_variables() {
+                    check_interruptible_query()?;
                     relevant.extend(support.collect(&Exp::Var(symbol), None));
                 }
             }
         }
-        let constraints: Vec<Atoms> =
-            assertions.iter().map(|e| support.collect(e, None)).filter(|s| !s.is_empty()).collect();
-        let constrained_atoms: Atoms = constraints.iter().chain(&guard_atoms).flatten().copied().collect();
+        let mut constraints = Vec::new();
+        let mut constrained_atoms = Atoms::new();
+        for assertion in &assertions {
+            check_interruptible_query()?;
+            let atoms = support.collect(assertion, None);
+            if !atoms.is_empty() {
+                constraints.push(atoms);
+            }
+        }
+        for atoms in constraints.iter().chain(&guard_atoms) {
+            check_interruptible_query()?;
+            constrained_atoms.extend(atoms.iter().copied());
+        }
         let mut values = Vec::new();
         fn leaves<B: BV>(
             name: String,
@@ -266,7 +299,8 @@ impl<B: BV> PathMutationSchema<B> {
             deduplicate: bool,
             out: &mut Vec<(String, Exp<Sym>, Exp<Sym>, bool)>,
             shared_name: impl Fn(crate::ir::Name) -> String + Copy,
-        ) {
+        ) -> Result<(), ExecError> {
+            check_interruptible_query()?;
             match value {
                 Val::Struct(fields) => {
                     let mut fields = fields.iter().collect::<Vec<_>>();
@@ -279,11 +313,11 @@ impl<B: BV> PathMutationSchema<B> {
                             deduplicate,
                             out,
                             shared_name,
-                        );
+                        )?;
                     }
                 }
                 Val::Ctor(n, value) => {
-                    leaves(format!("{name}.{}", shared_name(*n)), value, active, deduplicate, out, shared_name)
+                    leaves(format!("{name}.{}", shared_name(*n)), value, active, deduplicate, out, shared_name)?;
                 }
                 Val::SymbolicCtor(tag, possibilities) => {
                     out.push((format!("{name}.tag"), Exp::Var(*tag), active.clone(), deduplicate));
@@ -297,12 +331,12 @@ impl<B: BV> PathMutationSchema<B> {
                             deduplicate,
                             out,
                             shared_name,
-                        );
+                        )?;
                     }
                 }
                 Val::Vector(values) | Val::List(values) => {
                     for (i, value) in values.iter().enumerate() {
-                        leaves(format!("{name}[{i}]"), value, active.clone(), deduplicate, out, shared_name);
+                        leaves(format!("{name}[{i}]"), value, active.clone(), deduplicate, out, shared_name)?;
                     }
                 }
                 Val::Guarded(guard, values) => {
@@ -314,7 +348,7 @@ impl<B: BV> PathMutationSchema<B> {
                         true,
                         out,
                         shared_name,
-                    );
+                    )?;
                     leaves(
                         name,
                         &values.1,
@@ -322,7 +356,7 @@ impl<B: BV> PathMutationSchema<B> {
                         true,
                         out,
                         shared_name,
-                    );
+                    )?;
                 }
                 _ if !value.symbolic_variables().is_empty() => out.push((
                     name,
@@ -332,15 +366,17 @@ impl<B: BV> PathMutationSchema<B> {
                 )),
                 _ => (),
             }
+            Ok(())
         }
         // 结构字段使用 IR 名字编号；路径内稳定，JSON 同时保留完整寄存器字段。
         for (name, value) in &path.pre {
             if name == "$encoding" {
                 continue;
             }
-            leaves(format!("pre.{name}"), value, Exp::Bool(true), true, &mut values, |n| n.to_string());
+            leaves(format!("pre.{name}"), value, Exp::Bool(true), true, &mut values, |n| n.to_string())?;
         }
         for (i, event) in path.memory.iter().enumerate() {
+            check_interruptible_query()?;
             if let Event::ReadMem { value, .. } = event {
                 if !value.symbolic_variables().is_empty() {
                     values.push((
@@ -352,20 +388,27 @@ impl<B: BV> PathMutationSchema<B> {
                 }
             }
         }
-        let mut fields: Vec<_> = values
-            .into_iter()
-            .map(|(name, expression, active, deduplicate)| {
-                let ty = expression.infer(&type_context, &HashMap::new()).expect("变异字段必须有确定的 SMT 类型");
-                let atoms: Vec<_> = match ty {
-                    Ty::BitVec(w) => (0..w).map(|bit| support.collect(&expression, Some((bit, bit)))).collect(),
-                    _ => vec![support.collect(&expression, None)],
-                };
-                let mutable = name.starts_with("read.") || atoms.iter().any(|a| !a.is_disjoint(&relevant));
-                Field { name, expression, active, deduplicate, ty, atoms, mutable, projection_index: None }
-            })
-            .collect();
+        let mut fields = Vec::with_capacity(values.len());
+        for (name, expression, active, deduplicate) in values {
+            check_interruptible_query()?;
+            let ty = expression.infer(&type_context, &HashMap::new()).expect("变异字段必须有确定的 SMT 类型");
+            let atoms = match ty {
+                Ty::BitVec(w) => {
+                    let mut bits = Vec::new();
+                    for bit in 0..w {
+                        check_interruptible_query()?;
+                        bits.push(support.collect(&expression, Some((bit, bit))));
+                    }
+                    bits
+                }
+                _ => vec![support.collect(&expression, None)],
+            };
+            let mutable = name.starts_with("read.") || atoms.iter().any(|a| !a.is_disjoint(&relevant));
+            fields.push(Field { name, expression, active, deduplicate, ty, atoms, mutable, projection_index: None });
+        }
         let mut fields_by_name = BTreeMap::<&str, Vec<usize>>::new();
         for (index, field) in fields.iter().enumerate().filter(|(_, field)| field.deduplicate) {
+            check_interruptible_query()?;
             fields_by_name.entry(&field.name).or_default().push(index);
         }
         let fields_by_name: Vec<_> = fields_by_name.into_values().collect();
@@ -373,13 +416,15 @@ impl<B: BV> PathMutationSchema<B> {
         let mut projected: Vec<_> = fields.iter().map(|field| field.mutable).collect();
         for group in fields_by_name.iter().filter(|group| group.len() > 1) {
             for &index in group {
+                check_interruptible_query()?;
                 projected[index] = true;
             }
         }
         for (slot, (field, _)) in fields.iter_mut().zip(projected).filter(|(_, keep)| *keep).enumerate() {
+            check_interruptible_query()?;
             field.projection_index = Some(slot);
         }
-        Self {
+        let schema = Self {
             fields,
             guards,
             guard_atoms,
@@ -388,13 +433,17 @@ impl<B: BV> PathMutationSchema<B> {
             fields_by_name,
             records: records.to_vec(),
             order,
-        }
+        };
+        check_interruptible_query()?;
+        Ok(schema)
     }
 }
 
 /// 增量阻断历史中的符号只在创建变异器的求解器实例中有效。
 pub struct PathMutator<B: BV> {
     pub profile: MutationProfile,
+    /// 仅在候选已经可满足后参与选值，不用于判定目标耗尽。
+    pub witness_preference: Option<Exp<Sym>>,
     #[cfg(feature = "fuzz-ablation")]
     pub structured_bitvec: bool,
     solver_identity: Arc<()>,
@@ -557,7 +606,11 @@ fn structured_bitvec_preference(
 }
 
 impl<B: BV> PathMutator<B> {
-    pub fn new(path: &SamplePath<B>, solver: &Solver<B>, records: &[super::super::RegionMergeRecord<B>]) -> Self {
+    pub fn new(
+        path: &SamplePath<B>,
+        solver: &Solver<B>,
+        records: &[super::super::RegionMergeRecord<B>],
+    ) -> Result<Self, ExecError> {
         Self::from_history(path, solver, records, MutationHistory::default())
     }
 
@@ -571,8 +624,8 @@ impl<B: BV> PathMutator<B> {
         solver: &Solver<B>,
         records: &[super::super::RegionMergeRecord<B>],
         persistent: MutationHistory,
-    ) -> Self {
-        Self::from_schema(Arc::new(PathMutationSchema::new(path, solver, records)), solver, persistent)
+    ) -> Result<Self, ExecError> {
+        Ok(Self::from_schema(Arc::new(PathMutationSchema::new(path, solver, records)?), solver, persistent))
     }
 
     /// 复用已构建的静态路径变异骨架，跳过重复 trace 遍历与按位依赖分析。
@@ -580,6 +633,7 @@ impl<B: BV> PathMutator<B> {
         Self {
             persistent,
             profile: MutationProfile::default(),
+            witness_preference: None,
             #[cfg(feature = "fuzz-ablation")]
             structured_bitvec: true,
             solver_identity: Arc::clone(solver.identity()),
@@ -592,6 +646,20 @@ impl<B: BV> PathMutator<B> {
 
     pub fn num_guards(&self) -> usize {
         self.schema.guards.len()
+    }
+
+    /// 热求解器跨候选复用。只把命中的偏好带入当前候选，立即撤销临时断言。
+    fn prefer_witness(&self, solver: &mut Solver<B>, condition: &mut Exp<Sym>) -> Result<bool, ExecError> {
+        let Some(preference) = &self.witness_preference else { return Ok(false) };
+        let trial = conjunction([condition.clone(), preference.clone()]);
+        let Some(tx) =
+            solver.start_witness_preference(trial.clone(), |s| s.check_sat(SourceLoc::unknown()).is_sat())?
+        else {
+            return Ok(false);
+        };
+        solver.rollback_transaction(tx);
+        *condition = Exp::Var(solver.define_const(trial, SourceLoc::unknown()));
+        Ok(true)
     }
 
     fn structured_mut_enabled(&self) -> bool {
@@ -870,6 +938,7 @@ impl<B: BV> PathMutator<B> {
                 } else if !query(solver, &condition)? {
                     continue;
                 }
+                self.prefer_witness(solver, &mut condition)?;
                 // 固定全部活动输入的自由位，消除求解器模型偏好的不确定性。
                 for (i, field) in self.schema.fields.iter().enumerate() {
                     if complete {
@@ -1345,27 +1414,6 @@ impl<B: BV> PathMutator<B> {
         shared: &SharedState<B>,
         parent: &Sample,
     ) -> Vec<Option<Exp<Sym>>> {
-        fn leaf_json_to_exp<B: BV>(ty: &Ty, json_val: &Value, shared: &SharedState<B>) -> Option<Exp<Sym>> {
-            match ty {
-                Ty::BitVec(w) => {
-                    let bits_str = json_val.get("bits")?.as_str()?;
-                    if bits_str.len() != *w as usize || *w == 0 {
-                        return None;
-                    }
-                    crate::smt::smtlib::smt_bits_from_str(&format!("#b{bits_str}"))
-                }
-                Ty::Bool => Some(Exp::Bool(json_val.get("bool")?.as_bool()?)),
-                Ty::Enum(enum_id) => {
-                    let member_str = json_val.get("enum")?.as_str()?;
-                    let sym_name = shared.symtab.get(&zencode::encode(member_str))?;
-                    let &(member_idx, _, enum_name) = shared.type_info.enum_members.get(&sym_name)?;
-                    (enum_id.to_name() == enum_name)
-                        .then_some(Exp::Enum(crate::smt::EnumMember { enum_id: *enum_id, member: member_idx }))
-                }
-                _ => None,
-            }
-        }
-
         fn collect_leaves<B: BV>(
             value: &Val<B>,
             parent_json: Option<&Value>,
@@ -1521,7 +1569,7 @@ impl<B: BV> PathMutator<B> {
             };
             let mut condition = Exp::Var(remaining_sym);
             // `resolve_guard_target` 返回前最后一次查询已对 `remaining_sym` 返回 SAT。
-            let mut model_valid = true;
+            let mut model_valid = !self.prefer_witness(solver, &mut condition)?;
 
             let mut accepted_parent = vec![false; self.schema.fields.len()];
             let mut non_mutable_constrained = base_non_mutable_constrained.clone();

@@ -108,9 +108,9 @@ impl PmaAttributes {
         self.atomic_support >= required
     }
 
-    /// `forbidden`/`excluded`（以及 `backing = "denied"`）写入 `zpma_regions` 时使用的全放行属性：
-    /// 确保 Sail 的 `zpmaCheck` 不因权限、非对齐、AMO 或 `cbo.zero` 抢先 trap，让访存抵达
-    /// `SeqMemory` 时立即由 `Region::Excluded` 判死为 UNSAT。
+    /// `forbidden`/`excluded`（以及 `backing = "denied"`）写入 `zpma_regions` 时使用的全放行属性。
+    /// excluded 由 RISC-V target 配置期插入的物理访问守卫统一排除；PMA 地图不得再把它改写为
+    /// 权限、非对齐、AMO 或 `cbo.zero` 的 Access Fault。
     pub fn permissive_for_excluded() -> PmaAttributes {
         PmaAttributes {
             readable: true,
@@ -189,8 +189,7 @@ impl PmaAttributes {
                 include_in_device_tree: true,
             },
             // forbidden/excluded 语义为“在 SMT 求解空间直接排除（UNSAT），不产生任何行为（包括 Access Fault）”。
-            // 因为 Sail 的 zpmaCheck 先于内存访问（Region::Excluded）执行，这里在 zpma_regions 侧放行权限，
-            // 让访存抵达 SeqMemory 时立即由 Region::Excluded 判死为 UNSAT，避免 zpmaCheck 抢先产出 Access Fault 路径。
+            // 配置期守卫在 zpmaCheck 前统一执行；这里保持 PMA 权限全放行，避免 PMA 再定义第二套错误语义。
             "forbidden" | "excluded" => Self::permissive_for_excluded(),
             "hole" => PmaAttributes {
                 readable: false,

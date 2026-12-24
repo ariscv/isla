@@ -160,9 +160,9 @@ fn pma_regions_list_value<B: BV>(
                 }
             }
         }
-        // 凡 forbidden（含 attr="forbidden"/"excluded" 与 backing="denied"），在 zpma_regions 侧一律注入
-        // 全放行属性，确保 zpmaCheck 不抢先产生 Access/Alignment Fault，交由 SeqMemory 的 Region::Excluded
-        // 立即判死为 UNSAT。
+        // forbidden（含 attr="forbidden"/"excluded" 与 backing="denied"）不是硬件 PMA 权限策略：
+        // target 配置期的物理访问守卫会在进入 zpmaCheck 之前将其排除。这里保留全放行属性，
+        // 使 PMA 地图不再额外制造 Access/Alignment Fault，与该单一 excluded 语义一致。
         let attributes =
             if region.forbidden { PmaAttributes::permissive_for_excluded() } else { region.attributes.clone() };
         entries.push(PmaEntry {

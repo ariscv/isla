@@ -173,6 +173,9 @@ pub struct ShadowSpec {
     pub topology: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chained_suffix: Vec<Vec<u8>>,
+    /// 当前进程内逐步认证的提交字节。外部输入必须重新认证，不能自报中间状态。
+    #[serde(skip)]
+    pub step_writes: Vec<BTreeMap<u64, u8>>,
     #[serde(default, deserialize_with = "discard_certificate", skip_serializing_if = "std::ops::Not::not")]
     pub main_certified: bool,
     #[serde(default, deserialize_with = "discard_certificate", skip_serializing_if = "std::ops::Not::not")]
@@ -228,6 +231,11 @@ pub struct Sample {
     pub checks: ExpectedStateChecks,
     /// 与 isa-state 同源的展示值，检查使用上面的保类型值。
     pub isa_state: BTreeMap<String, String>,
+    /// 按起始地址记录已知的初始标签。未提供的标签不能推定为零。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pre_tags: BTreeMap<u64, bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_tags: BTreeMap<u64, bool>,
     pub pre_memory: Vec<MemoryCell>,
     pub post_memory: Vec<MemoryCell>,
     pub result: Value,
@@ -242,6 +250,16 @@ pub struct MemoryCell {
     pub address: u64,
     pub value: Option<u8>,
     pub bytes: u32,
+}
+
+impl Sample {
+    pub fn committed_bytes(&self) -> BTreeMap<u64, u8> {
+        self.post_memory
+            .iter()
+            .filter(|c| self.checks.written_memory.contains(&c.address))
+            .map(|c| (c.address, c.value.expect("已提交写必须有后态字节")))
+            .collect()
+    }
 }
 
 /// 每条访问拆成小端字节；前后内存与 isarch 既有重放规则一致。
@@ -281,6 +299,32 @@ fn conjunction(parts: impl IntoIterator<Item = Exp<Sym>>) -> Exp<Sym> {
         }
     }
     combine(&mut parts.into_iter().collect::<Vec<_>>()).eval()
+}
+
+pub fn leaf_json_to_exp<B: BV>(
+    ty: &crate::smt::smtlib::Ty,
+    json_val: &Value,
+    shared: &SharedState<B>,
+) -> Option<Exp<Sym>> {
+    use crate::smt::smtlib::Ty;
+    match ty {
+        Ty::BitVec(w) => {
+            let bits_str = json_val.get("bits")?.as_str()?;
+            if bits_str.len() != *w as usize || *w == 0 {
+                return None;
+            }
+            crate::smt::smtlib::smt_bits_from_str(&format!("#b{bits_str}"))
+        }
+        Ty::Bool => Some(Exp::Bool(json_val.get("bool")?.as_bool()?)),
+        Ty::Enum(enum_id) => {
+            let member_str = json_val.get("enum")?.as_str()?;
+            let sym_name = shared.symtab.get(&zencode::encode(member_str))?;
+            let &(member_idx, _, enum_name) = shared.type_info.enum_members.get(&sym_name)?;
+            (enum_id.to_name() == enum_name)
+                .then_some(Exp::Enum(crate::smt::EnumMember { enum_id: *enum_id, member: member_idx }))
+        }
+        _ => None,
+    }
 }
 
 pub fn equal<B: BV>(
@@ -387,7 +431,8 @@ pub fn equal<B: BV>(
     smt_value(&eq_anything(left.clone(), right, solver, SourceLoc::unknown())?, SourceLoc::unknown())
 }
 
-fn bytes<B: BV>(event: &Event<B>) -> Vec<(Exp<Sym>, Exp<Sym>, Exp<Sym>, bool)> {
+pub type MemoryAccess = (Exp<Sym>, Exp<Sym>, Exp<Sym>, bool);
+fn bytes<B: BV>(event: &Event<B>) -> Result<Vec<MemoryAccess>, ExecError> {
     let info = SourceLoc::unknown();
     let (address, value, count, commit, read) = match event {
         Event::ReadMem { address, value, bytes, .. } => (address, value, *bytes, Exp::Bool(true), true),
@@ -396,55 +441,141 @@ fn bytes<B: BV>(event: &Event<B>) -> Vec<(Exp<Sym>, Exp<Sym>, Exp<Sym>, bool)> {
         }
         _ => panic!("只允许访存事件"),
     };
-    let address = smt_value(address, info).unwrap();
-    let value = smt_value(value, info).unwrap();
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let address = smt_value(address, info)?;
+    let value = smt_value(value, info)?;
     (0..count)
         .map(|i| {
-            (
+            if i % 32 == 0 && super::program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
+            Ok((
                 Exp::Bvadd(Box::new(address.clone()), Box::new(Exp::Bits64(B64::new(i as u64, 64)))),
                 Exp::Extract(8 * i + 7, 8 * i, Box::new(value.clone())),
                 commit.clone(),
                 read,
-            )
+            ))
         })
         .collect()
 }
 
 impl<B: BV> SamplePath<B> {
-    /// 将已知字节内存约束进当前路径的活跃读事件（支持 Store-to-Load 前递与步内写覆盖），
-    /// 对未出现在 `known_mem` 中的新地址不施加限制以便后续回填到链初始内存。
-    pub fn bind_known_memory(&self, solver: &mut Solver<B>, known_mem: &BTreeMap<u64, u8>) {
-        if known_mem.is_empty() || self.memory.is_empty() {
-            return;
-        }
-        let accesses = self.accesses();
-        let mut writes = Vec::new();
-        for (address, value, commit, read) in &accesses {
-            if !read {
-                writes.push((address, value, commit));
-                continue;
-            }
-            let known_constraint = known_mem.iter().fold(Exp::Bool(true), |acc, (&a, &byte)| {
-                let hit = Exp::Eq(Box::new(address.clone()), Box::new(Exp::Bits64(B64::new(a, 64))));
-                let val_eq = Exp::Eq(Box::new(value.clone()), Box::new(Exp::Bits64(B64::new(u64::from(byte), 8))));
-                Exp::And(Box::new(acc), Box::new(Exp::Or(Box::new(Exp::Not(Box::new(hit))), Box::new(val_eq))))
-            });
-            let effective = writes.iter().copied().fold(known_constraint, |fallback, (w_addr, w_data, w_commit)| {
-                let hit = Exp::And(
-                    Box::new(w_commit.clone()),
-                    Box::new(Exp::Eq(Box::new(address.clone()), Box::new(w_addr.clone()))),
-                );
-                Exp::Ite(
-                    Box::new(hit),
-                    Box::new(Exp::Eq(Box::new(value.clone()), Box::new(w_data.clone()))),
-                    Box::new(fallback),
-                )
-            });
-            solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(effective)));
-        }
+    /// 在当前保存点导入一步。记录编号和访存下标仅在该步内有效。
+    pub fn import_step(
+        &self,
+        solver: &mut Solver<B>,
+        point: &crate::smt::Checkpoint<B>,
+        records: &[super::RegionMergeRecord<B>],
+    ) -> Result<(Self, Vec<super::RegionMergeRecord<B>>), ExecError> {
+        let map = solver.import_checkpoint(point)?;
+        let registers = |values: &BTreeMap<String, Val<B>>| {
+            values.iter().map(|(key, value)| (key.clone(), value.remap_symbols(&map))).collect()
+        };
+        let path = Self {
+            terminal: self.terminal.clone(),
+            pre: registers(&self.pre),
+            post: registers(&self.post),
+            result: self.result.remap_symbols(&map),
+            memory: self.memory.iter().map(|event| map.event(event)).collect(),
+            memory_guards: self.memory_guards.iter().map(|(&i, guard)| (i, map.exp(guard))).collect(),
+            register_write_guards: self
+                .register_write_guards
+                .iter()
+                .map(|(reg, guard)| (reg.clone(), map.exp(guard)))
+                .collect(),
+        };
+        Ok((path, records.iter().map(|record| record.remap_symbols(&map)).collect()))
     }
 
-    /// 返回当前路径每个非零宽度访存事件的 `(base_addr, commit_guard, bytes, is_write)`。
+    /// 合成阶段新地址的初值自由，重复读取同一地址必须一致。后继只约束已知的入口单元。
+    pub fn bind_step_memory(
+        &self,
+        solver: &mut Solver<B>,
+        data: &BTreeMap<u64, u8>,
+        tags: &BTreeMap<u64, bool>,
+        successor: Option<&Sample>,
+    ) -> Result<(), ExecError> {
+        Self::bind_chain_memory(&[self], solver, data, tags, successor)
+    }
+
+    /// 各步独立展开本步守卫，共用按执行顺序更新的数据与标签历史。
+    pub fn bind_chain_memory(
+        steps: &[&Self],
+        solver: &mut Solver<B>,
+        data: &BTreeMap<u64, u8>,
+        tags: &BTreeMap<u64, bool>,
+        successor: Option<&Sample>,
+    ) -> Result<(), ExecError> {
+        use crate::smt::smtlib::bits64;
+        let known_data = data.iter().map(|(&a, &v)| (a, u64::from(v))).collect::<Vec<_>>();
+        let known_tags = tags.iter().map(|(&a, &v)| (a, u64::from(v))).collect::<Vec<_>>();
+        let next_data = successor
+            .into_iter()
+            .flat_map(|s| &s.pre_memory)
+            .filter_map(|c| c.value.map(|b| (c.address, u64::from(b))))
+            .collect::<Vec<_>>();
+        let next_tags =
+            successor.into_iter().flat_map(|s| &s.pre_tags).map(|(&a, &v)| (a, u64::from(v))).collect::<Vec<_>>();
+        for (accesses, initial, next, width) in [
+            (Self::accesses as fn(&Self) -> _, known_data, next_data, 8),
+            (Self::tag_accesses, known_tags, next_tags, 1),
+        ] {
+            let mut history = initial
+                .into_iter()
+                .map(|(a, v)| (bits64(a, 64), bits64(v, width), Exp::Bool(true)))
+                .collect::<Vec<_>>();
+            let bind = |solver: &mut Solver<B>,
+                        addr: &Exp<Sym>,
+                        value: &Exp<Sym>,
+                        history: &[(Exp<Sym>, Exp<Sym>, Exp<Sym>)]|
+             -> Result<_, ExecError> {
+                let mut previous = Exp::Bool(true);
+                for chunk in history.chunks(32) {
+                    if super::program_control::stopping() {
+                        return Err(ExecError::ProgramStopped);
+                    }
+                    for (a, v, active) in chunk {
+                        let hit = conjunction([active.clone(), Exp::Eq(Box::new(addr.clone()), Box::new(a.clone()))]);
+                        previous = Exp::Ite(
+                            Box::new(hit),
+                            Box::new(Exp::Eq(Box::new(value.clone()), Box::new(v.clone()))),
+                            Box::new(previous),
+                        );
+                    }
+                    previous = previous.eval();
+                    if chunk.len() == 32 && !matches!(previous, Exp::Bool(_) | Exp::Var(_)) {
+                        previous = Exp::Var(solver.define_const(previous, SourceLoc::unknown()));
+                    }
+                }
+                Ok(previous)
+            };
+            for step in steps {
+                for (a, v, c, read) in accesses(step)? {
+                    if super::program_control::stopping() {
+                        return Err(ExecError::ProgramStopped);
+                    }
+                    if read {
+                        let valid = bind(solver, &a, &v, &history)?;
+                        solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(c.clone()))), Box::new(valid)).eval());
+                    }
+                    history.push((a, v, c));
+                }
+            }
+            for (a, v) in next {
+                let condition = bind(solver, &bits64(a, 64), &bits64(v, width), &history)?;
+                solver.assert(condition);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn bind_known_memory(&self, solver: &mut Solver<B>, known_mem: &BTreeMap<u64, u8>) -> Result<(), ExecError> {
+        self.bind_step_memory(solver, known_mem, &BTreeMap::new(), None)
+    }
+
+    /// 纯标签访问占用起始地址。返回每个有效访存事件的 `(base_addr, commit_guard, bytes, is_write)`。
     pub fn active_memory_events(&self) -> Vec<(Exp<Sym>, Exp<Sym>, u32, bool)> {
         let info = SourceLoc::unknown();
         let mut out = Vec::new();
@@ -456,6 +587,10 @@ impl<B: BV> SamplePath<B> {
                 }
                 _ => continue,
             };
+            let count = count.max(u32::from(matches!(
+                event,
+                Event::WriteMem { tag_value: Some(_), .. } | Event::ReadMem { tag_value: Some(_), .. }
+            )));
             if count == 0 {
                 continue;
             }
@@ -472,23 +607,64 @@ impl<B: BV> SamplePath<B> {
         out
     }
 
-    fn accesses(&self) -> Vec<(Exp<Sym>, Exp<Sym>, Exp<Sym>, bool)> {
+    /// 按执行顺序返回字节地址、值、提交守卫和读标记，供联合求解共享。
+    pub fn accesses(&self) -> Result<Vec<MemoryAccess>, ExecError> {
         for index in self.memory_guards.keys() {
             assert!(self.memory.get(*index).expect("访存条件的序号必须存在").is_memory_read_or_write());
         }
-        self.memory
-            .iter()
-            .enumerate()
-            .flat_map(|(index, event)| {
-                bytes(event).into_iter().map(move |(address, value, commit, read)| {
-                    let commit = match self.memory_guards.get(&index) {
-                        Some(guard) => Exp::And(Box::new(guard.clone()), Box::new(commit)),
-                        None => commit,
-                    };
-                    (address, value, commit, read)
-                })
-            })
-            .collect()
+        let mut accesses = Vec::new();
+        for (index, event) in self.memory.iter().enumerate() {
+            if index % 32 == 0 && super::program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
+            for (address, value, commit, read) in bytes(event)? {
+                let commit = match self.memory_guards.get(&index) {
+                    Some(guard) => Exp::And(Box::new(guard.clone()), Box::new(commit)),
+                    None => commit,
+                };
+                accesses.push((address, value, commit, read));
+            }
+        }
+        Ok(accesses)
+    }
+
+    fn tag_accesses(&self) -> Result<Vec<MemoryAccess>, ExecError> {
+        let mut tags = Vec::new();
+        for (index, event) in self.memory.iter().enumerate() {
+            if index % 32 == 0 && super::program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
+            let (address, tag, read, commit) = match event {
+                Event::ReadMem { address, tag_value: Some(tag), .. } => (address, tag, true, Exp::Bool(true)),
+                Event::WriteMem { address, tag_value: Some(tag), value, opts, .. } => {
+                    (address, tag, false, if opts.is_exclusive() { Exp::Var(*value) } else { Exp::Bool(true) })
+                }
+                _ => continue,
+            };
+            let guard = self.memory_guards.get(&index).cloned().unwrap_or(Exp::Bool(true));
+            let loc = SourceLoc::unknown();
+            tags.push((smt_value(address, loc)?, smt_value(tag, loc)?, conjunction([guard, commit]), read));
+        }
+        Ok(tags)
+    }
+
+    /// 以实际提交条件查询标签写。前后标签相同也要按写访问检查平台权限。
+    pub fn tag_writes_allowed(&self, model: &mut Model<B>, allowed: impl Fn(u64) -> bool) -> Result<bool, ExecError> {
+        for (address, _, commit, read) in self.tag_accesses()? {
+            if super::program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
+            if read || !model.concretize_guard(&commit)? {
+                continue;
+            }
+            let Exp::Bits64(address) = model.get_exp(&address)?.unwrap_exp() else {
+                panic!("标签写地址必须为 64 位位向量")
+            };
+            if !allowed(address.lower_u64()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn sample_result(&self, model: &mut Model<B>, shared: &SharedState<B>) -> Result<(Value, String), ExecError> {
@@ -538,12 +714,18 @@ impl<B: BV> SamplePath<B> {
             values.iter().map(|(name, value)| Ok((name.clone(), materialized(value, model, shared)?))).collect()
         };
         let pre_registers = registers(&self.pre)?;
-        // 绝大多数寄存器在路径上未被改写，复用同一模型的前态物化字节。
+        let mut checks = self.concretize_register_checks(model)?;
+        // 未提交的写保留前态，不能将未选中分支的值发布为后态。
         let post_registers = self
             .post
             .iter()
+            .filter(|(name, _)| {
+                !self.register_write_guards.contains_key(*name)
+                    || checks.written_registers.contains(*name)
+                    || checks.preserved_registers.contains(*name)
+            })
             .map(|(name, value)| {
-                let value = if self.pre.get(name) == Some(value) {
+                let value = if checks.preserved_registers.contains(name) || self.pre.get(name) == Some(value) {
                     pre_registers[name].clone()
                 } else {
                     materialized(value, model, shared)?
@@ -551,7 +733,8 @@ impl<B: BV> SamplePath<B> {
                 Ok((name.clone(), value))
             })
             .collect::<Result<BTreeMap<_, _>, ExecError>>()?;
-        let mut checks = self.concretize_register_checks(model)?;
+        let mut pre_tags = BTreeMap::new();
+        let mut post_tags = BTreeMap::new();
         let mut pre = BTreeMap::new();
         let mut post = BTreeMap::new();
         for index in self.memory_guards.keys() {
@@ -567,9 +750,7 @@ impl<B: BV> SamplePath<B> {
                 }
                 _ => panic!("只允许访存事件"),
             };
-            if count == 0 {
-                continue;
-            }
+
             if let Some(guard) = self.memory_guards.get(&index) {
                 commit = Exp::And(Box::new(guard.clone()), Box::new(commit));
             }
@@ -583,6 +764,20 @@ impl<B: BV> SamplePath<B> {
                 }
                 value => panic!("地址必须为64位：{value:?}"),
             };
+            if let Event::ReadMem { tag_value: Some(tag), .. } | Event::WriteMem { tag_value: Some(tag), .. } = event {
+                let Exp::Bits64(bit) = model.get_exp(&smt_value(tag, SourceLoc::unknown())?)?.unwrap_exp() else {
+                    panic!("标签必须为一位位向量")
+                };
+                assert_eq!(bit.len(), 1);
+                let bit = bit.lower_u64() != 0;
+                if read && !post_tags.contains_key(&address) {
+                    pre_tags.insert(address, bit);
+                }
+                post_tags.insert(address, bit);
+            }
+            if count == 0 {
+                continue;
+            }
             let data = model.get_exp(&smt_value(data, SourceLoc::unknown())?)?.unwrap_exp();
             for offset in 0..count {
                 let value = match &data {
@@ -621,6 +816,8 @@ impl<B: BV> SamplePath<B> {
             post_registers,
             checks,
             isa_state: BTreeMap::new(),
+            pre_tags,
+            post_tags,
             pre_memory: cells(pre),
             post_memory: cells(post),
             result,
@@ -640,54 +837,95 @@ impl<B: BV> SamplePath<B> {
         true
     }
 
-    fn bind_memory_reads(
+    /// 已知读值与未提供输入分别建模。只有最近的已提交写可以覆盖入口。
+    fn read_conditions(&self, solver: &mut Solver<B>, input: &Sample) -> Result<(Exp<Sym>, Exp<Sym>), ExecError> {
+        let mut constraints = Vec::new();
+        let mut covered = Vec::new();
+        let data = input
+            .pre_memory
+            .iter()
+            .filter_map(|cell| cell.value.map(|v| (cell.address, u64::from(v))))
+            .collect::<Vec<_>>();
+        let tags = input.pre_tags.iter().map(|(&a, &v)| (a, u64::from(v))).collect::<Vec<_>>();
+        for (events, initial, width) in [(self.accesses()?, data, 8), (self.tag_accesses()?, tags, 1)] {
+            let mut writes = Vec::new();
+            for (address, value, active, read) in events {
+                if super::program_control::stopping() {
+                    return Err(ExecError::ProgramStopped);
+                }
+                if !read {
+                    writes.push((address, value, active));
+                    continue;
+                }
+                let eq = |x: &Exp<Sym>, y| Exp::Eq(Box::new(x.clone()), Box::new(y)).eval();
+                let mut misses = Vec::new();
+                let mut matches = Vec::new();
+                for (index, &(a, b)) in initial.iter().enumerate() {
+                    if index % 32 == 0 && super::program_control::stopping() {
+                        return Err(ExecError::ProgramStopped);
+                    }
+                    let miss = Exp::Not(Box::new(eq(&address, crate::smt::smtlib::bits64(a, 64))));
+                    matches.push(Exp::Or(
+                        Box::new(miss.clone()),
+                        Box::new(eq(&value, crate::smt::smtlib::bits64(b, width))),
+                    ));
+                    misses.push(miss);
+                }
+                let mut valid = conjunction(matches);
+                // 写后读只在完整认证的事务中出现，分段命名避免反复展开历史。
+                for chunk in writes.chunks(32) {
+                    if super::program_control::stopping() {
+                        return Err(ExecError::ProgramStopped);
+                    }
+                    for (a, v, c) in chunk {
+                        let hit = conjunction([c.clone(), eq(&address, a.clone())]);
+                        misses.push(Exp::Not(Box::new(hit.clone())));
+                        valid = Exp::Ite(Box::new(hit), Box::new(eq(&value, v.clone())), Box::new(valid));
+                    }
+                    if chunk.len() == 32 {
+                        valid = Exp::Var(solver.define_const(valid, SourceLoc::unknown()));
+                    }
+                }
+                let inactive = Exp::Not(Box::new(active));
+                constraints.push(Exp::Or(Box::new(inactive.clone()), Box::new(valid)));
+                covered.push(Exp::Or(Box::new(inactive), Box::new(Exp::Not(Box::new(conjunction(misses))))));
+            }
+        }
+        Ok((conjunction(constraints), conjunction(covered)))
+    }
+
+    /// 在同一入口约束下检查是否可能发生跨步禁读，查询不污染随后进行的认证。
+    pub fn permits_read(
         &self,
         solver: &mut Solver<B>,
-        accesses: &[(Exp<Sym>, Exp<Sym>, Exp<Sym>, bool)],
-        pre_memory: &[MemoryCell],
-    ) {
-        let mut writes = Vec::new();
-        for (address, value, commit, read) in accesses {
-            if !read {
-                writes.push((address, value, commit));
-                continue;
-            }
-            let condition = pre_memory.iter().filter_map(|cell| cell.value.map(|byte| (cell, byte))).fold(
-                Exp::Bool(false),
-                |condition, (cell, byte)| {
-                    assert_eq!(cell.bytes, 1, "内部内存单元必须按字节规范化");
-                    Exp::Or(
-                        Box::new(condition),
-                        Box::new(Exp::And(
-                            Box::new(Exp::Eq(
-                                Box::new(address.clone()),
-                                Box::new(Exp::Bits64(B64::new(cell.address, 64))),
-                            )),
-                            Box::new(Exp::Eq(Box::new(value.clone()), Box::new(Exp::Bits64(B64::new(byte as u64, 8))))),
-                        )),
-                    )
-                },
-            );
-            // 较晚的已提交写覆盖较早的写。每个未覆盖的字节才绑定入口内存。
-            let condition = writes.iter().copied().fold(condition, |initial, (write_address, data, written)| {
-                let hit = Exp::And(
-                    Box::new(written.clone()),
-                    Box::new(Exp::Eq(Box::new(address.clone()), Box::new(write_address.clone()))),
-                );
-                Exp::Ite(
-                    Box::new(hit),
-                    Box::new(Exp::Eq(Box::new(value.clone()), Box::new(data.clone()))),
-                    Box::new(initial),
-                )
-            });
-            solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(condition)));
+        shared: &SharedState<B>,
+        input: &Sample,
+        read: Exp<Sym>,
+    ) -> Result<bool, ExecError> {
+        if read == Exp::Bool(false) {
+            return Ok(false);
         }
+        let tx = solver.start_transaction();
+        solver.assert(read);
+        let outcome = self.bind_input(solver, shared, input, true);
+        solver.rollback_transaction(tx);
+        Ok(outcome? != Some(false))
     }
 
     /// 在调用方的事务中绑定前态；与 J1 共用完全相同的读取绑定和可满足性检查。
     fn bind(&self, solver: &mut Solver<B>, shared: &SharedState<B>, sample: &Sample) -> Result<bool, ExecError> {
+        Ok(self.bind_input(solver, shared, sample, false)? == Some(true))
+    }
+
+    fn bind_input(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        sample: &Sample,
+        strict: bool,
+    ) -> Result<Option<bool>, ExecError> {
         if !self.accepts_encoding_input(sample) {
-            return Ok(false);
+            return Ok(Some(false));
         }
         for (name, value) in &sample.pre_registers {
             let Some(reg) = self.pre.get(name) else {
@@ -696,20 +934,28 @@ impl<B: BV> SamplePath<B> {
             let expr = equal(reg, value, shared, solver)?;
             match expr {
                 Exp::Bool(true) => (),
-                Exp::Bool(false) => return Ok(false),
+                Exp::Bool(false) => return Ok(Some(false)),
                 expr => solver.assert(expr),
             }
         }
-        let accesses = self.accesses();
-        self.bind_memory_reads(solver, &accesses, &sample.pre_memory);
+        let (valid, covered) = self.read_conditions(solver, sample)?;
+        if valid != Exp::Bool(true) {
+            solver.assert(valid);
+        }
+        if covered != Exp::Bool(true) {
+            if strict && solver.check_sat_with(&Exp::Not(Box::new(covered.clone())), SourceLoc::unknown()).is_sat()? {
+                return Ok(None);
+            }
+            solver.assert(covered);
+        }
         if !sat(solver)? {
-            return Ok(false);
+            return Ok(Some(false));
         }
         // 先证明具体输入能到达，再报告真实错误；不可达叶子不参与接纳计数。
         if let Terminal::ExecutionError { message, location } = &self.terminal {
             return Err(ExecError::ReachableExecutionError { message: message.clone(), location: location.clone() });
         }
-        Ok(true)
+        Ok(Some(true))
     }
 
     /// 在已绑定 `input` 的同一事务中补齐 `judged` 物化出的增量前态约束，不再重跑 `sat`。
@@ -733,17 +979,6 @@ impl<B: BV> SamplePath<B> {
                 expr => solver.assert(expr),
             }
         }
-        if self.memory.iter().any(Event::is_memory_read) {
-            let same_reads = input
-                .pre_memory
-                .iter()
-                .filter_map(|cell| cell.value.map(|byte| (cell.address, byte)))
-                .eq(judged.pre_memory.iter().filter_map(|cell| cell.value.map(|byte| (cell.address, byte))));
-            if !same_reads {
-                let accesses = self.accesses();
-                self.bind_memory_reads(solver, &accesses, &judged.pre_memory);
-            }
-        }
         Ok(())
     }
 
@@ -762,7 +997,23 @@ impl<B: BV> SamplePath<B> {
         let mode = if records.is_empty() { "fork" } else { "merge" };
         let mut sample = self.materialize(&mut model, shared, mode, signature, None)?;
         sample.sample_id = sample_id;
-        let guards = super::merge_record::model_guards(&mut model, records, &order)?;
+        let mut guards = super::merge_record::model_guards(&mut model, records, &order)?;
+        // 即使同值写没有改变最终标签，提交与否仍决定是否需要写权限。
+        for (address, _, commit, read) in self.tag_accesses()? {
+            if super::program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
+            if read {
+                continue;
+            }
+            let changed = if model.concretize_guard(&commit)? {
+                let actual = model.get_exp(&address)?.unwrap_exp();
+                Exp::Not(Box::new(conjunction([commit, Exp::Eq(Box::new(address), Box::new(actual))])))
+            } else {
+                commit
+            };
+            guards.different = Exp::Or(Box::new(guards.different), Box::new(changed)).eval();
+        }
         consume(&mut sample, &mut model)?;
         drop(model);
         drop(timing);
@@ -786,10 +1037,12 @@ impl<B: BV> SamplePath<B> {
         ))
     }
 
-    /// 对已在当前路径 `solver` 上具体化完成的样本直接做原地认证（零 checkpoint 重放、零兄弟路径扫描）。
-    /// 当 `facts.is_complete()` 且前态内存无地址冲突、路径无写后读时，零额外 SAT 查询直接返回 `JudgedSample`；
-    /// 否则在当前活跃 `solver` 上执行 `judge` 认证，语义与全量认证完全等价。
-    pub fn certify_materialized(
+    fn inputs_bound(&self, input: &Sample) -> bool {
+        self.pre.iter().all(|(name, value)| input.pre_registers.contains_key(name) || value.is_concrete())
+    }
+
+    /// 具体化时同址事件已折叠。有读取时必须在原始事件上重新建立逐字节绑定。
+    pub fn certify_materialized_typed(
         &self,
         solver: &mut Solver<B>,
         shared: &SharedState<B>,
@@ -797,32 +1050,20 @@ impl<B: BV> SamplePath<B> {
         guard_vector: String,
         records: &[super::RegionMergeRecord<B>],
         signature: u64,
-        facts: &fast::FastFacts,
+        facts: Option<&fast::FastFacts>,
         consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
-    ) -> Result<JudgedSample, ExecError> {
-        let mut memory = BTreeMap::new();
-        let mut functional = true;
-        for cell in &sample.pre_memory {
-            if let Some(byte) = cell.value {
-                assert_eq!(cell.bytes, 1, "内部内存单元必须按字节规范化");
-                if let Some(previous) = memory.insert(cell.address, byte) {
-                    functional &= previous == byte;
-                }
-            }
-        }
-        let mut writes = false;
-        let reads_after_writes = self.memory.iter().any(|event| {
-            writes |= event.is_memory_write();
-            writes && event.is_memory_read()
-        });
+    ) -> CertifyResult<JudgedSample> {
         if !matches!(self.terminal, Terminal::ExecutionError { .. })
-            && facts.is_complete()
-            && functional
-            && !reads_after_writes
+            && facts.is_some_and(fast::FastFacts::is_complete)
+            && self.inputs_bound(&sample)
+            && !self
+                .memory
+                .iter()
+                .any(|event| matches!(event, Event::ReadMem { .. } | Event::WriteMem { tag_value: Some(_), .. }))
         {
             let order = super::merge_record::guard_order(records);
             assert_eq!(guard_vector.len(), order.len(), "原地认证守卫向量长度与路径记录不匹配");
-            return Ok(JudgedSample {
+            return Ok(CertifyOutcome::Accepted(JudgedSample {
                 schema_version: 1,
                 sample_id: sample.sample_id,
                 path_signature: signature,
@@ -836,9 +1077,12 @@ impl<B: BV> SamplePath<B> {
                 guard_unique: true,
                 post_unique: true,
                 sample,
-            });
+            }));
         }
-        Ok(self.judge(solver, shared, &sample, records, signature, consume)?.expect("原地生成的样本必须被当前路径接纳"))
+        match self.judge_typed(solver, shared, &sample, records, signature, facts, consume) {
+            Ok(row) => Ok(row),
+            Err(error) => CertifyOutcome::from_error(error),
+        }
     }
 
     pub fn judge(
@@ -848,8 +1092,53 @@ impl<B: BV> SamplePath<B> {
         input: &Sample,
         records: &[super::RegionMergeRecord<B>],
         signature: u64,
-        mut consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+        consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
     ) -> Result<Option<JudgedSample>, ExecError> {
+        Self::legacy_row(self.judge_core(solver, shared, input, records, signature, false, consume)?)
+    }
+
+    fn legacy_row(outcome: CertifyOutcome<JudgedSample>) -> Result<Option<JudgedSample>, ExecError> {
+        match outcome {
+            CertifyOutcome::Accepted(row) => Ok(Some(row)),
+            CertifyOutcome::Rejected(JudgeReject::NonUniqueGuard) => {
+                Err(ExecError::Type("类不唯一：前态未确定活动守卫".into(), SourceLoc::unknown()))
+            }
+            CertifyOutcome::Rejected(JudgeReject::NonUniquePostState) => {
+                Err(ExecError::Type("后态不唯一：同一前态存在不同结果或后态".into(), SourceLoc::unknown()))
+            }
+            CertifyOutcome::Rejected(JudgeReject::NoMatch) | CertifyOutcome::Unknown(UnknownReason::MissingInput) => {
+                Ok(None)
+            }
+            _ => unreachable!("单路径判定结果无效"),
+        }
+    }
+
+    pub fn judge_typed(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        input: &Sample,
+        records: &[super::RegionMergeRecord<B>],
+        signature: u64,
+        facts: Option<&fast::FastFacts>,
+        consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+    ) -> Result<CertifyOutcome<JudgedSample>, ExecError> {
+        if let Some(facts) = facts {
+            return self.classify_core(solver, shared, input, records, signature, facts, true, consume);
+        }
+        self.judge_core(solver, shared, input, records, signature, true, consume)
+    }
+
+    fn judge_core(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        input: &Sample,
+        records: &[super::RegionMergeRecord<B>],
+        signature: u64,
+        strict: bool,
+        mut consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+    ) -> Result<CertifyOutcome<JudgedSample>, ExecError> {
         assert_eq!(solver.transaction_depth(), 0, "judge 必须在路径结束后运行");
         let timing = profile::Span::new("savepoint");
         let tx = solver.start_transaction();
@@ -857,32 +1146,50 @@ impl<B: BV> SamplePath<B> {
         let outcome = (|| {
             let accepted = {
                 let timing = profile::Span::new("bind");
-                let accepted = self.bind(solver, shared, input)?;
+                let accepted = self.bind_input(solver, shared, input, strict)?;
                 drop(timing);
                 accepted
             };
-            if !accepted {
-                return Ok(None);
+            if accepted != Some(true) {
+                return Ok(if accepted.is_none() {
+                    CertifyOutcome::Unknown(UnknownReason::MissingInput)
+                } else {
+                    CertifyOutcome::Rejected(JudgeReject::NoMatch)
+                });
             }
             let (mut judged, different) =
                 self.concretize_judged(solver, shared, input.sample_id, records, signature, &mut consume)?;
+            // 具体化得到的自由入口不能反过来证明自身唯一。先在原绑定下排除其他取值。
+            if strict && !self.inputs_bound(input) {
+                let mut missing = Vec::new();
+                for (name, reg) in &self.pre {
+                    if !input.pre_registers.contains_key(name) && !reg.is_concrete() {
+                        missing.push(equal(reg, &judged.sample.pre_registers[name], shared, solver)?);
+                    }
+                }
+                if solver.check_sat_with(&Exp::Not(Box::new(conjunction(missing))), SourceLoc::unknown()).is_sat()? {
+                    return Ok(CertifyOutcome::Unknown(UnknownReason::MissingInput));
+                }
+            }
             let timing = profile::Span::new("guard_unique");
             match solver.check_sat_with(&different, SourceLoc::unknown()) {
                 SmtResult::Unsat => (),
-                SmtResult::Sat => {
-                    return Err(ExecError::Type("类不唯一：前态未确定活动守卫".into(), SourceLoc::unknown()))
-                }
+                SmtResult::Sat => return Ok(CertifyOutcome::Rejected(JudgeReject::NonUniqueGuard)),
                 SmtResult::Unproven(error) => return Err(ExecError::Unproven(error)),
                 SmtResult::Error(error) => return Err(ExecError::Smt(error)),
             }
             drop(timing);
             self.bind_incremental(solver, shared, input, &judged.sample)?;
             let mut nondeterministic = BTreeSet::new();
-            if !self.check_post_bound(solver, shared, &judged.sample, &mut nondeterministic)? {
-                return Err(ExecError::Type("后态不唯一：同一前态存在不同结果或后态".into(), SourceLoc::unknown()));
+            if !self.check_post_bound(solver, shared, &judged.sample, &mut nondeterministic, &BTreeMap::new())? {
+                return Ok(CertifyOutcome::Rejected(JudgeReject::NonUniquePostState));
             }
             judged.sample.checks.nondeterministic_registers = nondeterministic;
-            Ok(Some(judged))
+            judged
+                .sample
+                .pre_tags
+                .extend(input.pre_tags.iter().filter(|(a, _)| judged.sample.post_tags.contains_key(a)));
+            Ok(CertifyOutcome::Accepted(judged))
         })();
         let timing = profile::Span::new("rollback");
         solver.rollback_transaction(tx);
@@ -896,8 +1203,18 @@ impl<B: BV> SamplePath<B> {
         shared: &SharedState<B>,
         sample: &Sample,
     ) -> Result<Option<bool>, ExecError> {
+        self.check_with_installation(solver, shared, sample, &BTreeMap::new())
+    }
+
+    fn check_with_installation(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        sample: &Sample,
+        installed: &BTreeMap<u64, u8>,
+    ) -> Result<Option<bool>, ExecError> {
         let mut nondeterministic = BTreeSet::new();
-        let checked = self.check_post(solver, shared, sample, &mut nondeterministic)?;
+        let checked = self.check_post(solver, shared, sample, &mut nondeterministic, installed)?;
         if checked != Some(true) {
             return Ok(checked);
         }
@@ -914,16 +1231,31 @@ impl<B: BV> SamplePath<B> {
         shared: &SharedState<B>,
         sample: &Sample,
     ) -> Result<bool, ExecError> {
-        if sample.checks.nondeterministic_registers.is_empty() {
+        let mut values = Vec::new();
+        for name in &sample.checks.nondeterministic_registers {
+            let (Some(reg), Some(value)) = (self.post.get(name), sample.post_registers.get(name)) else {
+                return Ok(false);
+            };
+            values.push((reg, value));
+        }
+        self.check_witness_values(solver, shared, sample, &values)
+    }
+
+    /// 同一步产生的寄存器和部分写入后仍保留的字段必须共享一个求解模型。
+    pub fn check_witness_values(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        sample: &Sample,
+        values: &[(&Val<B>, &Value)],
+    ) -> Result<bool, ExecError> {
+        if values.is_empty() {
             return Ok(true);
         }
         assert_eq!(solver.transaction_depth(), 0, "见证复核必须在路径结束后运行");
         let tx = solver.start_transaction();
         let outcome = (|| {
-            for name in &sample.checks.nondeterministic_registers {
-                let (Some(reg), Some(value)) = (self.post.get(name), sample.post_registers.get(name)) else {
-                    return Ok(false);
-                };
+            for &(reg, value) in values {
                 let condition = equal(reg, value, shared, solver)?;
                 solver.assert(condition);
             }
@@ -940,6 +1272,7 @@ impl<B: BV> SamplePath<B> {
         shared: &SharedState<B>,
         sample: &Sample,
         nondeterministic: &mut BTreeSet<String>,
+        installed: &BTreeMap<u64, u8>,
     ) -> Result<Option<bool>, ExecError> {
         assert_eq!(solver.transaction_depth(), 0, "成员检查必须在路径结束后运行");
         let timing = profile::Span::new("savepoint");
@@ -952,7 +1285,7 @@ impl<B: BV> SamplePath<B> {
             if !accepted {
                 return Ok(None);
             }
-            self.check_post_bound(solver, shared, sample, nondeterministic).map(Some)
+            self.check_post_bound(solver, shared, sample, nondeterministic, installed).map(Some)
         })();
         let timing = profile::Span::new("rollback");
         solver.rollback_transaction(tx);
@@ -966,9 +1299,10 @@ impl<B: BV> SamplePath<B> {
         shared: &SharedState<B>,
         sample: &Sample,
         nondeterministic: &mut BTreeSet<String>,
+        installed: &BTreeMap<u64, u8>,
     ) -> Result<bool, ExecError> {
         let timing = profile::Span::new("post_prepare");
-        let accesses = self.accesses();
+        let accesses = self.accesses()?;
         let mut checks = Vec::new();
         checks.push((None, Exp::Bool(self.terminal == sample.terminal)));
         checks.push((None, equal(&self.result, &sample.result, shared, solver)?));
@@ -988,6 +1322,12 @@ impl<B: BV> SamplePath<B> {
             checks.push((None, if written { guard.clone() } else { Exp::Not(Box::new(guard.clone())).eval() }));
         }
         for (name, value) in &sample.post_registers {
+            if self.register_write_guards.contains_key(name) && !written_registers.contains(name) {
+                if sample.pre_registers.get(name) != Some(value) {
+                    return Ok(false);
+                }
+                continue;
+            }
             if self.pre.get(name) == self.post.get(name) && sample.pre_registers.get(name) == Some(value) {
                 continue;
             }
@@ -999,9 +1339,15 @@ impl<B: BV> SamplePath<B> {
         for cell in &sample.post_memory {
             let byte = cell.value.expect("后置内存必须具体");
             let mut written = Exp::Bool(false);
-            let mut seen = Exp::Bool(false);
-            let mut final_value = Exp::Bits64(B64::new(0, 8));
-            for (address, value, commit, read) in &accesses {
+            // 目标已核对的辅助安装字节可保持原值。实际访问和提交写仍逐项验证。
+            let (mut seen, mut final_value) = match installed.get(&cell.address) {
+                Some(value) => (Exp::Bool(true), Exp::Bits64(B64::new(u64::from(*value), 8))),
+                None => (Exp::Bool(false), Exp::Bits64(B64::new(0, 8))),
+            };
+            for (index, (address, value, commit, read)) in accesses.iter().enumerate() {
+                if index % 32 == 0 && super::program_control::stopping() {
+                    return Err(ExecError::ProgramStopped);
+                }
                 let hit = Exp::And(
                     Box::new(commit.clone()),
                     Box::new(Exp::Eq(Box::new(address.clone()), Box::new(Exp::Bits64(B64::new(cell.address, 64))))),
@@ -1028,6 +1374,9 @@ impl<B: BV> SamplePath<B> {
         }
         // 后置足迹也必须相等；额外触碰样本之外的字节不能被漏报为一致。
         for (address, _, commit, _) in &accesses {
+            if super::program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
             let covered = sample.post_memory.iter().fold(Exp::Bool(false), |covered, cell| {
                 Exp::Or(
                     Box::new(covered),
@@ -1035,6 +1384,36 @@ impl<B: BV> SamplePath<B> {
                 )
             });
             checks.push((None, Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(covered))));
+        }
+        let tags = self.tag_accesses()?;
+        for (&a, &bit) in &sample.post_tags {
+            let mut seen = Exp::Bool(false);
+            let mut last = Exp::Bool(false);
+            for (index, (address, value, commit, _)) in tags.iter().enumerate() {
+                if index % 32 == 0 && super::program_control::stopping() {
+                    return Err(ExecError::ProgramStopped);
+                }
+                let hit = conjunction([
+                    commit.clone(),
+                    Exp::Eq(Box::new(address.clone()), Box::new(crate::smt::smtlib::bits64(a, 64))),
+                ]);
+                seen = Exp::Or(Box::new(seen), Box::new(hit.clone()));
+                last = Exp::Ite(
+                    Box::new(hit),
+                    Box::new(Exp::Eq(Box::new(value.clone()), Box::new(crate::smt::smtlib::bits64(u64::from(bit), 1)))),
+                    Box::new(last),
+                );
+            }
+            checks.push((None, conjunction([seen, last])));
+        }
+        for (address, _, commit, _) in tags {
+            if super::program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
+            let outside = conjunction(sample.post_tags.keys().map(|&a| {
+                Exp::Not(Box::new(Exp::Eq(Box::new(address.clone()), Box::new(crate::smt::smtlib::bits64(a, 64)))))
+            }));
+            checks.push((None, Exp::Not(Box::new(conjunction([commit, outside]))).eval()));
         }
         if checks.iter().any(|(_, condition)| matches!(condition, Exp::Bool(false))) {
             return Ok(false);
@@ -1082,7 +1461,7 @@ impl<B: BV> SamplePath<B> {
         let mut checks = self.concretize_register_checks(model)?;
         let mut pre = BTreeMap::new();
         let mut post = BTreeMap::new();
-        for (address, value, commit, read) in self.accesses() {
+        for (address, value, commit, read) in self.accesses()? {
             if !matches!(model.get_exp(&commit)?.unwrap_exp(), Exp::Bool(true)) {
                 continue;
             }
@@ -1117,6 +1496,8 @@ impl<B: BV> SamplePath<B> {
             post_registers,
             checks,
             isa_state: BTreeMap::new(),
+            pre_tags: Default::default(),
+            post_tags: Default::default(),
             pre_memory: cells(pre),
             post_memory: cells(post),
             result,
@@ -1126,8 +1507,63 @@ impl<B: BV> SamplePath<B> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum JudgeReject {
+    InvalidInput(String),
+    NoMatch,
+    NonUniquePostState,
+    NonUniqueGuard,
+    UninstallableLayout,
+    AmbiguousCrossPath,
+    PostStateMismatch,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum UnknownReason {
+    Relocation,
+    IncompleteCoverage,
+    AddressConflict,
+    StateConflict,
+    MissingInput,
+    SoftTimeout,
+}
+
+pub enum CertifyOutcome<T> {
+    Accepted(T),
+    Rejected(JudgeReject),
+    Unknown(UnknownReason),
+}
+
+#[derive(Debug)]
+pub enum CertifyFatal {
+    InvalidCorpus(String),
+    Stopped,
+    Internal(ExecError),
+}
+
+impl<T> CertifyOutcome<T> {
+    /// 区分求解未决、全局停止与内部错误。
+    pub fn from_error(error: ExecError) -> CertifyResult<T> {
+        match error {
+            ExecError::ProgramStopped | ExecError::Smt(crate::error::SmtError::ProgramStopped) => {
+                Err(CertifyFatal::Stopped)
+            }
+            ExecError::Unproven(_)
+            | ExecError::Smt(
+                crate::error::SmtError::Z3Timeout(_)
+                | crate::error::SmtError::DeferredQuery { .. }
+                | crate::error::SmtError::Z3ResourceExhausted(_)
+                | crate::error::SmtError::Z3Unknown(_),
+            ) => Ok(Self::Unknown(UnknownReason::SoftTimeout)),
+            error => Err(CertifyFatal::Internal(error)),
+        }
+    }
+}
+
+pub type CertifyResult<T> = Result<CertifyOutcome<T>, CertifyFatal>;
+
 /// 每个（输入样本，接纳路径）一行；类号由使用方按规范守卫向量反查。
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct JudgedSample {
     pub schema_version: u32,
     pub sample_id: u64,
@@ -1279,13 +1715,14 @@ impl SampleChecker {
         signature: u64,
         records: &[super::RegionMergeRecord<B>],
         consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+        restore: impl Fn(&Sample, &mut Sample),
     ) -> Result<Option<JudgedSample>, ExecError> {
-        let judged = self.record_execution_error(
+        let mut judged = self.record_execution_error(
             index,
             signature,
             path.judge(solver, shared, &self.samples[index], records, signature, consume),
         )?;
-        self.record_judged(index, judged.as_ref(), false)?;
+        self.record_judged(index, judged.as_mut(), false, restore)?;
         Ok(judged)
     }
 
@@ -1299,13 +1736,14 @@ impl SampleChecker {
         records: &[super::RegionMergeRecord<B>],
         facts: &fast::FastFacts,
         consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+        restore: impl Fn(&Sample, &mut Sample),
     ) -> Result<Option<JudgedSample>, ExecError> {
-        let judged = self.record_execution_error(
+        let mut judged = self.record_execution_error(
             index,
             signature,
             path.classify(solver, shared, &self.samples[index], records, signature, facts, consume),
         )?;
-        self.record_judged(index, judged.as_ref(), true)?;
+        self.record_judged(index, judged.as_mut(), true, restore)?;
         Ok(judged)
     }
 
@@ -1325,8 +1763,15 @@ impl SampleChecker {
         }
     }
 
-    fn record_judged(&self, index: usize, judged: Option<&JudgedSample>, buffered: bool) -> Result<(), ExecError> {
+    fn record_judged(
+        &self,
+        index: usize,
+        judged: Option<&mut JudgedSample>,
+        buffered: bool,
+        restore: impl Fn(&Sample, &mut Sample),
+    ) -> Result<(), ExecError> {
         if let Some(judged) = judged {
+            restore(&self.samples[index], &mut judged.sample);
             let timing = profile::Span::new("json_write");
             let line = (buffered && self.judge_output.is_some()).then(|| {
                 let mut line = serde_json::to_vec(judged).expect("judge 输出序列化失败");
@@ -1346,7 +1791,7 @@ impl SampleChecker {
                 if let Some(line) = &line {
                     output.write_all(line).expect("写入 judge 输出失败");
                 } else {
-                    serde_json::to_writer(&mut *output, judged).expect("judge 输出序列化失败");
+                    serde_json::to_writer(&mut *output, &*judged).expect("judge 输出序列化失败");
                     output.write_all(b"\n").expect("写入 judge 输出失败");
                 }
             }
@@ -1372,16 +1817,39 @@ impl SampleChecker {
         shared: &SharedState<B>,
         signature: u64,
         records: &[super::RegionMergeRecord<B>],
+        consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+    ) -> Result<(), ExecError> {
+        self.check_path_with_installation(path, solver, shared, signature, records, consume, |_, _| {})
+    }
+
+    pub fn check_path_with_installation<B: BV>(
+        &self,
+        path: &SamplePath<B>,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        signature: u64,
+        records: &[super::RegionMergeRecord<B>],
         mut consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
+        restore: impl Fn(&Sample, &mut Sample),
     ) -> Result<(), ExecError> {
         for (index, sample) in self.samples.iter().enumerate() {
-            if let Some(consistent) =
-                self.record_execution_error(index, signature, path.check(solver, shared, sample))?
-            {
+            let mut installed = BTreeMap::new();
+            if !sample.pre_memory.is_empty() {
+                let mut extra = sample.clone();
+                extra.pre_memory.clear();
+                restore(sample, &mut extra);
+                installed.extend(extra.pre_memory.iter().filter_map(|c| c.value.map(|b| (c.address, b))));
+            }
+            if let Some(consistent) = self.record_execution_error(
+                index,
+                signature,
+                path.check_with_installation(solver, shared, sample, &installed),
+            )? {
                 if let Some(output) = &self.judge_output {
-                    let judged = path
+                    let mut judged = path
                         .judge(solver, shared, sample, records, signature, &mut consume)?
                         .expect("J1 接纳的输入必须可被 judge 接纳");
+                    restore(sample, &mut judged.sample);
                     let mut output = output.lock().unwrap();
                     serde_json::to_writer(&mut *output, &judged).expect("judge 输出序列化失败");
                     output.write_all(b"\n").expect("写入 judge 输出失败");
@@ -1488,7 +1956,7 @@ mod tests {
             Terminal::ExecutionError { message: "臂内类型错误".into(), location: "test.sail:4".into() };
         solver.assert(Exp::Var(input));
         assert!(checker
-            .judge_only(0, &path, &mut solver, &shared, 1, &[], |_, _| panic!("失败叶子不得具体化"))
+            .judge_only(0, &path, &mut solver, &shared, 1, &[], |_, _| panic!("失败叶子不得具体化"), |_, _| {})
             .unwrap()
             .is_none());
         assert!(path.check(&mut solver, &shared, &checker.samples[0]).unwrap().is_none());
@@ -1503,7 +1971,7 @@ mod tests {
         reachable.sample_id = 7;
         let both = SampleChecker::new(vec![checker.samples[0].clone(), reachable.clone()]);
         assert!(both
-            .judge_only(1, &path, &mut solver, &shared, 17, &[], |_, _| panic!("失败叶子不得具体化"))
+            .judge_only(1, &path, &mut solver, &shared, 17, &[], |_, _| panic!("失败叶子不得具体化"), |_, _| {})
             .unwrap()
             .is_none());
         assert_eq!(both.report()["samples"][1]["accepted_paths"], 0);
@@ -1515,8 +1983,13 @@ mod tests {
         );
         assert_eq!(solver.transaction_depth(), 0);
         assert_eq!(checker.report()["samples"][0]["accepted_paths"], 0);
-        let facts: fast::FastFacts =
-            crate::executor::path_cache::Facts { guard_unique: true, post_unique: true, simple_pre: true }.into();
+        let facts: fast::FastFacts = crate::executor::path_cache::Facts {
+            proof_version: Some(2),
+            guard_unique: true,
+            post_unique: true,
+            simple_pre: true,
+        }
+        .into();
         assert!(path
             .classify(&mut solver, &shared, &checker.samples[0], &[], 1, &facts, |_, _| panic!("失败叶子不得具体化"))
             .unwrap()
@@ -1611,6 +2084,50 @@ mod tests {
             input_symbols: Default::default(),
             single_arm_reads: Vec::new().into(),
             memory_reads: Vec::new().into(),
+        }
+    }
+
+    #[test]
+    fn idle_preference_preserves_both_guard_classes() {
+        use crate::executor::{ExecutionOptions, MergeEnumeration, TaskState};
+        use crate::smt::smtlib::{bits64, Exp::*};
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let shared = SharedState::empty(crate::ir::Symtab::new());
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let loc = SourceLoc::unknown();
+        let r = solver.declare_bitvector(8, loc);
+        let guard = solver.define_const(Eq(Box::new(Extract(0, 0, Box::new(Var(r)))), Box::new(bits64(1, 1))), loc);
+        let preference = Eq(Box::new(Var(r)), Box::new(bits64(9, 8)));
+        let mut limits = ExecutionOptions::default();
+        limits.path_merge.merge_enumeration.enabled = true;
+        limits.path_merge.merge_enumeration.class_cap = Some(1);
+        limits.path_merge.merge_enumeration.enumeration_threads = 2;
+        let state = TaskState::new().with_execution_options(limits);
+        for seed in [None, Some(13)] {
+            let values = std::sync::Mutex::new(Vec::new());
+            MergeEnumeration { records: &[judge_record(0, guard)], pure_definitions: &[], signature: 1 }
+                .enumerate_merges_with_preference(
+                    &mut solver,
+                    &state,
+                    &shared,
+                    &Val::Unit,
+                    &|_, _, _, _, model| {
+                        let Bits64(value) = model.get_var(r)?.unwrap_exp() else { unreachable!() };
+                        values.lock().unwrap().push(value.lower_u64());
+                        Ok(())
+                    },
+                    None,
+                    false,
+                    seed,
+                    Some(&preference),
+                )
+                .unwrap()
+                .unwrap();
+            let values = values.into_inner().unwrap();
+            assert_eq!(values.len(), 2);
+            assert!(values.contains(&9));
+            assert!(values.iter().any(|v| v & 1 == 0));
         }
     }
 
@@ -1956,16 +2473,22 @@ mod tests {
         let restored_context = Context::new(Config::new());
         let mut restored = Solver::from_checkpoint(&restored_context, checkpoint);
         for (index, vector) in ["0", "1"].iter().enumerate() {
-            let judged =
-                checker.judge_only(index, &path, &mut restored, &shared, 9, &records, |_, _| Ok(())).unwrap().unwrap();
+            let judged = checker
+                .judge_only(index, &path, &mut restored, &shared, 9, &records, |_, _| Ok(()), |_, _| {})
+                .unwrap()
+                .unwrap();
             assert_eq!(&judged.guard_vector, vector);
             assert_eq!(judged.sample.result, json!({"bool":index == 1}));
         }
-        let error = checker.judge_only(0, &path, &mut restored, &shared, 10, &records, |_, _| Ok(())).err().unwrap();
+        let error =
+            checker.judge_only(0, &path, &mut restored, &shared, 10, &records, |_, _| Ok(()), |_, _| {}).err().unwrap();
         assert!(error.to_string().contains("多条路径接纳"));
         let rejected = SampleChecker::new(vec![checker.samples[0].clone()]);
         restored.assert(Exp::Var(input));
-        assert!(rejected.judge_only(0, &path, &mut restored, &shared, 9, &records, |_, _| Ok(())).unwrap().is_none());
+        assert!(rejected
+            .judge_only(0, &path, &mut restored, &shared, 9, &records, |_, _| Ok(()), |_, _| {})
+            .unwrap()
+            .is_none());
         assert_eq!(rejected.report()["samples"][0]["accepted_paths"], 0);
     }
 
@@ -2184,6 +2707,153 @@ mod tests {
     }
 
     #[test]
+    fn samples_未提交写只保留前态且不能篡改保留值() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let shared = SharedState::empty(crate::ir::Symtab::new());
+        let path = SamplePath {
+            terminal: Default::default(),
+            pre: BTreeMap::from([("r".into(), Val::Bool(false))]),
+            post: BTreeMap::from([("r".into(), Val::Bool(true))]),
+            register_write_guards: BTreeMap::from([("r".into(), Exp::Bool(false))]),
+            result: Val::Unit,
+            memory: vec![],
+            memory_guards: Default::default(),
+        };
+        assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat);
+        let mut sample = path.materialize(&mut Model::new(&solver), &shared, "fork", 1, None).unwrap();
+        assert_eq!(sample.post_registers["r"], json!({"bool":false}));
+        assert_eq!(path.check(&mut solver, &shared, &sample).unwrap(), Some(true));
+        sample.post_registers.insert("r".into(), json!({"bool":true}));
+        assert_eq!(path.check(&mut solver, &shared, &sample).unwrap(), Some(false));
+    }
+
+    #[test]
+    fn samples_静态分析传播标签表达式错误() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let path = SamplePath {
+            terminal: Default::default(),
+            pre: Default::default(),
+            post: Default::default(),
+            register_write_guards: Default::default(),
+            result: Val::Unit,
+            memory: vec![Event::ReadMem {
+                address: Val::Bits(B64::new(0, 64)),
+                value: Val::Unit,
+                read_kind: Val::Unit,
+                bytes: 0,
+                tag_value: Some(Val::Unit),
+                opts: Default::default(),
+                region: "mem",
+            }],
+            memory_guards: Default::default(),
+        };
+        assert!(matches!(fast::FastFacts::analyze(&path,&mut solver,&[]),
+            Err(ExecError::Type(message,_)) if message=="smt_value Unit"));
+        assert_eq!(solver.transaction_depth(), 0);
+    }
+
+    #[test]
+    fn samples_symbolic_alias_binding_is_interruptible() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let addr = solver.declare_bitvector(64, SourceLoc::unknown());
+        let path = SamplePath {
+            terminal: Default::default(),
+            pre: BTreeMap::new(),
+            post: BTreeMap::new(),
+            result: Val::Unit,
+            memory: vec![Event::ReadMem {
+                address: Val::Symbolic(addr),
+                value: Val::Bits(B64::new(1, 8)),
+                read_kind: Val::Unit,
+                bytes: 1,
+                tag_value: None,
+                opts: Default::default(),
+                region: "mem",
+            }],
+            memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
+        };
+        let bytes = (0..2048).map(|a| (a, 0)).collect();
+        let aborted =
+            crate::executor::program_control::stop_after_checks(4, || path.bind_known_memory(&mut solver, &bytes));
+        assert!(matches!(aborted, Err(ExecError::ProgramStopped)));
+        path.bind_known_memory(&mut solver, &bytes).unwrap();
+        solver.assert_eq(Exp::Var(addr), crate::smt::smtlib::bits64(2047, 64));
+        assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Unsat);
+    }
+
+    #[test]
+    fn samples_in_place_reads_share_one_initial_memory() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let shared = crate::ir::SharedState::empty(crate::ir::Symtab::new());
+        for (bytes, offset, symbolic, exclusive) in
+            [(1, 0, false, false), (2, 1, false, false), (1, 0, true, false), (1, 0, false, true)]
+        {
+            let mut solver = Solver::<B64>::new(&context);
+            let info = SourceLoc::unknown();
+            let addr = solver.declare_bitvector(64, info);
+            solver.assert_eq(Exp::Var(addr), crate::smt::smtlib::bits64(0x1000, 64));
+            let guard = solver.declare_const(crate::smt::smtlib::Ty::Bool, info);
+            let read = |address, bytes, data| Event::ReadMem {
+                value: Val::Bits(B64::new(data, bytes * 8)),
+                read_kind: Val::Unit,
+                address,
+                bytes,
+                tag_value: None,
+                opts: Default::default(),
+                region: "mem",
+            };
+            let path = SamplePath {
+                terminal: Default::default(),
+                pre: BTreeMap::from([("a".into(), Val::Symbolic(addr)), ("g".into(), Val::Symbolic(guard))]),
+                post: BTreeMap::new(),
+                result: Val::Unit,
+                memory: vec![
+                    read(Val::Bits(B64::new(0x1000, 64)), bytes, if bytes == 2 { 0x1111 } else { 0x11 }),
+                    read(
+                        if symbolic { Val::Symbolic(addr) } else { Val::Bits(B64::new(0x1000 + offset, 64)) },
+                        1,
+                        0x22,
+                    ),
+                ],
+                memory_guards: if exclusive {
+                    BTreeMap::from([(0, Exp::Var(guard)), (1, Exp::Not(Box::new(Exp::Var(guard))))])
+                } else {
+                    BTreeMap::new()
+                },
+                register_write_guards: BTreeMap::new(),
+            };
+            let facts = fast::FastFacts::analyze(&path, &mut solver, &[]).unwrap();
+            assert!(facts.is_complete());
+            assert!(sat(&mut solver).unwrap());
+            let input = path.materialize(&mut Model::new(&solver), &shared, "fork", 1, None).unwrap();
+            let result = path.certify_materialized_typed(
+                &mut solver,
+                &shared,
+                input,
+                String::new(),
+                &[],
+                1,
+                Some(&facts),
+                |_, _| Ok(()),
+            );
+            if exclusive {
+                assert!(matches!(result, Ok(CertifyOutcome::Accepted(_))));
+            } else {
+                assert!(matches!(result, Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch))));
+            }
+            assert_eq!(solver.transaction_depth(), 0);
+        }
+    }
+
+    #[test]
     fn samples_guarded_memory_reads_bind_only_active_arm() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());
@@ -2249,7 +2919,9 @@ mod tests {
             let y = solver.declare_bitvector(8, SourceLoc::unknown());
             let out =
                 solver.define_const(Exp::Bvadd(Box::new(Exp::Var(x)), Box::new(Exp::Var(y))), SourceLoc::unknown());
+            // 固定无关输出，唯一反例只能来自两个不同的读取结果。
             let nondet = solver.declare_bitvector(8, SourceLoc::unknown());
+            solver.assert_eq(Exp::Var(nondet), crate::smt::smtlib::bits64(0, 8));
             let addr = solver.declare_bitvector(64, SourceLoc::unknown());
             let mem_val = solver.declare_bitvector(8, SourceLoc::unknown());
             let guard = solver.declare_const(crate::smt::smtlib::Ty::Bool, SourceLoc::unknown());
@@ -2297,6 +2969,8 @@ mod tests {
                 post_registers: BTreeMap::new(),
                 checks: Default::default(),
                 isa_state: BTreeMap::new(),
+                pre_tags: Default::default(),
+                post_tags: Default::default(),
                 pre_memory: vec![
                     MemoryCell { address: 0x1000, value: Some(0x11), bytes: 1 },
                     MemoryCell { address: 0x2000, value: Some(0x22), bytes: 1 },
@@ -2308,25 +2982,27 @@ mod tests {
             };
             profile::reset();
             TEST_SAT_CALLS.with(|c| c.set(0));
-            let judged = path
-                .judge(&mut solver, &shared, &input, &[record], 11, |_, _| Ok(()))
-                .unwrap()
-                .expect("增量补齐 y 与收紧 pre_memory 后必须通过唯一性认证");
+            let result = path.judge_typed(&mut solver, &shared, &input, &[record], 11, None, |_, _| Ok(()));
+            assert!(matches!(result, Ok(CertifyOutcome::Unknown(UnknownReason::MissingInput))));
+            assert_eq!(solver.transaction_depth(), 0);
+            let timings = profile::take();
+            assert_eq!(timings["bind"].calls, 1);
+            assert_eq!(timings["rollback"].calls, 1);
+            assert!(!timings.contains_key("post_unique"));
+            // 在完整的两字节输入域内，返回值仍然不唯一。
+            TEST_SAT_CALLS.with(|c| c.set(0));
+            profile::reset();
+            let result = path.judge(&mut solver, &shared, &input, &[judge_record(1, guard)], 11, |_, _| Ok(()));
+            assert!(matches!(result,Err(ExecError::Type(msg,_)) if msg.contains("后态不唯一")));
             // judge 内 bind 阶段的 sat() 仅调用 1 次（消除双重 bind 后不再有第 2 次 sat()）。
             assert_eq!(TEST_SAT_CALLS.with(|c| c.get()), 1);
             let timings = profile::take();
             assert_eq!(timings["bind"].calls, 1);
             assert!(!timings.contains_key("recheck_bind"));
             assert_eq!(timings["guard_unique"].calls, 1);
-            assert_eq!(timings["post_unique"].calls, 2);
+            assert_eq!(timings["post_unique"].calls, 1);
             assert_eq!(timings["savepoint"].calls, 1);
             assert_eq!(timings["rollback"].calls, 1);
-            assert_eq!(judged.guard_vector, "1");
-            assert!(judged.sample.pre_registers.contains_key("y"));
-            assert_eq!(judged.sample.pre_memory.len(), 1);
-            assert_eq!(judged.sample.checks.nondeterministic_registers, ["nd".into()].into());
-            assert_eq!(solver.transaction_depth(), 0);
-            assert_eq!(path.check(&mut solver, &shared, &judged.sample).unwrap(), Some(true));
             assert_eq!(solver.transaction_depth(), 0);
         }
 
@@ -2358,6 +3034,8 @@ mod tests {
                 post_registers: BTreeMap::new(),
                 checks: Default::default(),
                 isa_state: BTreeMap::new(),
+                pre_tags: Default::default(),
+                post_tags: Default::default(),
                 pre_memory: Vec::new(),
                 post_memory: Vec::new(),
                 result: json!({"bool": true}),

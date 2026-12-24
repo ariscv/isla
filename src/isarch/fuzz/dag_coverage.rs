@@ -248,6 +248,22 @@ impl DagCoverageReport {
         self.rejected_observations
     }
 
+    pub fn covered_guard_arms(&self) -> usize {
+        self.covered_guards
+    }
+
+    pub fn total_guard_arms(&self) -> usize {
+        self.total_guards
+    }
+
+    pub fn guard_arm_percentage(&self) -> f64 {
+        self.percentage
+    }
+
+    pub fn guard_arm_percentage_formatted(&self) -> &str {
+        &self.percentage_formatted
+    }
+
     pub fn to_json(&self) -> Value {
         serde_json::to_value(self).expect("DagCoverageReport 必须可序列化为 JSON")
     }
@@ -1317,5 +1333,39 @@ mod tests {
         assert_eq!(lines2[0]["covered_guards"], 1);
         assert_eq!(lines2[1]["covered_guards"], 3);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guard_arm_coverage_counts_active_arms_and_excludes_dead_subtrees() {
+        let mut dead_child = DagGuardNode::child(2, 1, GuardArm::Then);
+        dead_child.dead = true;
+        let guards = vec![
+            DagGuardNode::root(0),
+            DagGuardNode::child(1, 0, GuardArm::Then),
+            dead_child,
+            DagGuardNode::child(3, 2, GuardArm::Else),
+        ];
+        // 可达非 dead 节点只有 coord 0 和 coord 1，共 4 条臂。
+        let mut tracker = DagCoverageTracker::new([DagPathSpec::new("ARM", 7, guards)]).unwrap();
+        let initial = tracker.report();
+        assert_eq!(initial.covered_guard_arms(), 0);
+        assert_eq!(initial.total_guard_arms(), 4);
+        assert_eq!(initial.guard_arm_percentage_formatted(), "0.00%");
+
+        // "0000" 仅激活 root=0（1 条臂）。
+        assert_eq!(tracker.record_class(&DagClassKey::new("ARM", 7, "0000")), Some(1));
+        assert_eq!(tracker.record_class(&DagClassKey::new("ARM", 7, "0000")), Some(0));
+        assert_eq!(tracker.report().covered_guard_arms(), 1);
+        assert_eq!(tracker.report().guard_arm_percentage_formatted(), "25.00%");
+
+        // "1000" 激活 root=1 和 child=0（新增 2 条臂 -> 3/4）。
+        assert_eq!(tracker.record_class(&DagClassKey::new("ARM", 7, "1000")), Some(2));
+        assert_eq!(tracker.report().covered_guard_arms(), 3);
+        assert_eq!(tracker.report().guard_arm_percentage_formatted(), "75.00%");
+
+        // "1100" 激活 child=1（新增 1 条臂 -> 4/4 = 100.00%）。
+        assert_eq!(tracker.record_class(&DagClassKey::new("ARM", 7, "1100")), Some(1));
+        assert_eq!(tracker.report().covered_guard_arms(), 4);
+        assert_eq!(tracker.report().guard_arm_percentage_formatted(), "100.00%");
     }
 }

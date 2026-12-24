@@ -773,6 +773,8 @@ mod tests {
             post_registers: Default::default(),
             checks: Default::default(),
             isa_state: Default::default(),
+            pre_tags: Default::default(),
+            post_tags: Default::default(),
             pre_memory: Vec::new(),
             post_memory: Vec::new(),
             result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),

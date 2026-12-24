@@ -66,6 +66,15 @@ pub struct RegionMergeRecord<B> {
 }
 
 impl<B> RegionMergeRecord<B> {
+    /// 从联合求解模型读取单步守卫，沿用独立认证的记录顺序和失活臂规则。
+    pub fn guard_vector(model: &mut crate::smt::Model<B>, records: &[Self]) -> Result<String, ExecError>
+    where
+        B: BV,
+    {
+        let guards = model_guards(model, records, &guard_order(records))?;
+        Ok(guards.values.iter().map(|v| if *v { '1' } else { '0' }).collect())
+    }
+
     pub(crate) fn remap_symbols(&self, remap: &crate::smt::SymRemap) -> Self
     where
         B: BV,

@@ -1660,7 +1660,7 @@ mod tests {
         unsafe {
             let z3 = ctx.z3_ctx;
             for (premise, accepted) in [(&keep, true), (&initial, false)] {
-                let query = solver.query_from_assertions(&[initial.z3_ast, keep.z3_ast]);
+                let query = solver.query_from_assertions(&[initial.z3_ast, keep.z3_ast]).unwrap();
                 assert_eq!(Z3_solver_check(z3, query.z3_solver), Z3_L_TRUE);
                 let source = query_model(&ctx, query.z3_solver);
                 let root = premise.mk_and(&target);
@@ -3813,7 +3813,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let fixed: Vec<_> = bindings.iter().map(|(word, value)| word.mk_eq(value)).collect();
         let mut roots: Vec<_> = fixed.iter().map(|term| term.z3_ast).collect();
         roots.push(reduced.z3_ast);
-        let query = self.query_from_assertions(&roots);
+        let query = match self.query_from_assertions(&roots) {
+            Ok(query) => query,
+            Err(error) => return Hit(Error(error)),
+        };
         match self.check_witness_query(&query, deadline, purpose, info) {
             Hit(Sat) => self.verify_witness_before_deadline(query.z3_solver, original, deadline),
             outcome => outcome,
@@ -3951,7 +3954,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 translated.push(owned_ast(&isolated, Z3_translate(source, term, z3)));
             }
             let assertions: Vec<_> = translated.iter().map(|term| term.z3_ast).collect();
-            self.query_from_assertions_in(&isolated, &assertions)
+            self.query_from_assertions_in(&isolated, &assertions).ok_or_else(z3_timeout::interrupted_build_error)?
         };
         query.set_timeout_ms(timeout_ms);
         let result = {
@@ -4071,7 +4074,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 pending.extend(term.rewrite_args());
             }
         };
-        let query = self.query_from_assertions(&small);
+        let query = match self.query_from_assertions(&small) {
+            Ok(query) => query,
+            Err(error) => return Hit(Error(error)),
+        };
         match self.check_witness_query(&query, deadline, "divisor_witness_small_premises", info) {
             Hit(Sat) => (),
             outcome => return outcome,

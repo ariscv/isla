@@ -280,14 +280,16 @@ pub(in crate::smt) fn lower_zero_remainders<'ctx>(
     roots: &[Z3_ast],
     prefix: impl IntoIterator<Item = Z3_ast>,
 ) -> Option<Vec<Ast<'ctx>>> {
-    lower_zero_remainders_in_batch(context, roots, &mut DivisorDomains::default(), |_| prefix)
+    lower_zero_remainders_in_batch(context, roots, &mut DivisorDomains::default(), |_| {
+        prefix.into_iter().chain(roots.iter().copied())
+    })
 }
 
 pub(in crate::smt) fn lower_zero_remainders_in_batch<'ctx, I: IntoIterator<Item = Z3_ast>>(
     context: &'ctx Context,
     roots: &[Z3_ast],
     state: &mut DivisorDomains,
-    prefix_from: impl FnOnce(usize) -> I,
+    facts_from: impl FnOnce(usize) -> I,
 ) -> Option<Vec<Ast<'ctx>>> {
     if roots.is_empty()
         || !context.has_unbounded_rewriting()
@@ -334,19 +336,20 @@ pub(in crate::smt) fn lower_zero_remainders_in_batch<'ctx, I: IntoIterator<Item 
         }
         // 首次遇到零余数测试才读前缀。随后只读上次扫描结束后新增的断言。
         let mut scanned = state.scanned;
-        let facts = prefix_from(scanned).into_iter().chain(roots.iter().copied()).inspect(|_| scanned += 1);
-        let scanned_all = query::visit_flattened_connective(ctx, facts, decl_kind::AND, &mut state.visited, |term| {
-            if let Some((app, kind)) = application(ctx, term).filter(|(_, kind)| matches!(*kind, EQ | OR)) {
-                let bound = domain(ctx, app, kind, false);
-                if stopping() {
-                    return None;
+        let facts = facts_from(scanned).into_iter().inspect(|_| scanned += 1);
+        let scanned_all =
+            query::visit_flattened_connective(ctx, facts, decl_kind::AND, &mut state.visited, stopping, |term| {
+                if let Some((app, kind)) = application(ctx, term).filter(|(_, kind)| matches!(*kind, EQ | OR)) {
+                    let bound = domain(ctx, app, kind, false);
+                    if stopping() {
+                        return None;
+                    }
+                    if let Some((symbol, bound)) = bound {
+                        state.contradictory = !intersect_domain(&mut state.bounds, symbol, bound)?;
+                    }
                 }
-                if let Some((symbol, bound)) = bound {
-                    state.contradictory = !intersect_domain(&mut state.bounds, symbol, bound)?;
-                }
-            }
-            (!state.contradictory).then_some(())
-        });
+                (!state.contradictory).then_some(())
+            });
         if stopping() {
             // 重试须重读已登记为访问过的合取，其中可能还有尚未处理的分量。
             *state = DivisorDomains::default();

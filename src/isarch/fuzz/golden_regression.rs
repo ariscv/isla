@@ -30,6 +30,18 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> T {
 }
 
 pub(super) fn certify_fixture(sample: &mut Sample, word: u32) {
+    complete_fixture(sample, word);
+    // 正向用例显式提供覆盖 DRAM 的 TOR 上下界，原始历史输入另行验证拒绝。
+    let mut addresses = vec![json!({"bits":"0".repeat(64)}); 64];
+    let mut configs = vec![json!({"struct":{"bits":{"bits":"00000000"}}}); 64];
+    addresses[0]["bits"] = json!(format!("{:064b}", 0x8000_0000u64 >> 2));
+    addresses[1]["bits"] = json!(format!("{:064b}", 0x800_0000_0000u64 >> 2));
+    configs[1]["struct"]["bits"]["bits"] = json!("00001111");
+    sample.pre_registers.insert("pmpaddr_n".into(), json!({"vector":addresses}));
+    sample.pre_registers.insert("pmpcfg_n".into(), json!({"vector":configs}));
+}
+
+fn complete_fixture(sample: &mut Sample, word: u32) {
     let bits = |value: u64| json!({"bits":format!("{value:064b}")});
     // 历史夹具记录了经核对的机器码及后态。按新版样本协议补齐边界和检查清单。
     sample.pre_registers.insert("$encoding".into(), json!({"bits":format!("{word:032b}")}));
@@ -59,6 +71,8 @@ fn golden_codegen_matches_all_20_fixtures() {
         let name = &fixture.name;
         let mut sample: Sample = read_json(&fixtures().join(name).join("sample.json"));
         let word = expected["instruction"]["word"].as_u64().unwrap() as u32;
+        complete_fixture(&mut sample, word);
+        assert_eq!(isa.generate_case(&sample).unwrap_err().to_string(), "pmpaddr0 超出 46 位");
         certify_fixture(&mut sample, word);
         if expected["expected"]["rd"].is_u64() {
             if expected["expected"]["cause"] == 0 {
@@ -278,9 +292,14 @@ fn golden_supervisor_entry_with_pmp_keeps_payload_and_exit_distinct() {
     let mut addresses = vec![json!({"bits":"0".repeat(64)}); slots];
     configs[0]["struct"]["bits"]["bits"] = json!("00011111");
     addresses[0]["bits"] = json!(format!("{:064b}", 0x3fff_ffff_ffffu64));
+    for (i, b) in 0x200000cbu64.to_le_bytes().into_iter().enumerate() {
+        let cell = isla_lib::executor::samples::MemoryCell { address: 0x80200010 + i as u64, value: Some(b), bytes: 1 };
+        sample.pre_memory.push(cell.clone());
+        sample.post_memory.push(cell);
+    }
     sample.pre_registers.insert("pmpcfg_n".into(), json!({"vector":configs}));
     sample.pre_registers.insert("pmpaddr_n".into(), json!({"vector":addresses}));
-    certify_fixture(&mut sample, 0x0000b103);
+    complete_fixture(&mut sample, 0x0000b103);
     sample.checks.written_registers.insert("x2".into());
     let isa = Riscv64Isa::with_replay(replay);
     let overrides = CliOverrides { runner_entry_mode: Some("s".into()), ..Default::default() };
@@ -312,8 +331,8 @@ fn golden_supervisor_entry_with_pmp_keeps_payload_and_exit_distinct() {
     assert_eq!(built.symbols["s_return"] - built.symbols["payload_ins"], 4);
     std::fs::remove_dir_all(directory).unwrap();
 
-    // 锁定执行专用条目允许取指，但会拦截测试桩的读写。
-    sample.pre_registers.get_mut("pmpcfg_n").unwrap()["vector"][0]["struct"]["bits"]["bits"] = json!("10011100");
+    // 锁定只读、可执行条目允许取指和载入，但会拦截测试桩写快照。
+    sample.pre_registers.get_mut("pmpcfg_n").unwrap()["vector"][0]["struct"]["bits"]["bits"] = json!("10011101");
     let locked = isa.generate_case(&sample).unwrap();
     assert_eq!(
         runner.emit_case(&locked).err(),

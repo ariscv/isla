@@ -14,11 +14,113 @@ use isla_lib::executor::samples::Sample;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     fs::File,
     path::Path,
     time::Instant,
 };
+
+pub(super) const RETIRE_UNOBSERVED_WARN_THRESHOLD: usize = 16;
+
+#[derive(Default)]
+struct OutcomeExecutionBucket {
+    can_retire: bool,
+    generated: usize,
+    hardware_executed: usize,
+    unobserved: usize,
+    rejection_reasons: BTreeMap<String, usize>,
+}
+
+impl OutcomeExecutionBucket {
+    fn top_rejection(&self) -> Option<(&str, usize)> {
+        // BTreeMap 按原因升序遍历，min_by_key 在计数相同时保留首项。
+        self.rejection_reasons
+            .iter()
+            .min_by_key(|&(_, count)| Reverse(*count))
+            .map(|(reason, &count)| (reason.as_str(), count))
+    }
+
+    fn summary_json(&self) -> Value {
+        let (reason, count) = self.top_rejection().map_or((None, 0), |(reason, count)| (Some(reason), count));
+        json!({
+            "generated":self.generated,"hardware_executed":self.hardware_executed,"unobserved":self.unobserved,
+            "top_rejection_reason":reason,"top_rejection_count":count
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct OutcomeExecutionStats {
+    by_ctor: BTreeMap<String, OutcomeExecutionBucket>,
+    warned_retire_unobserved: bool,
+}
+
+impl OutcomeExecutionStats {
+    fn retire_totals(&self) -> OutcomeExecutionBucket {
+        let mut totals = OutcomeExecutionBucket::default();
+        for bucket in self.by_ctor.values().filter(|bucket| bucket.can_retire) {
+            totals.generated += bucket.generated;
+            totals.hardware_executed += bucket.hardware_executed;
+            totals.unobserved += bucket.unobserved;
+            for (reason, count) in &bucket.rejection_reasons {
+                *totals.rejection_reasons.entry(reason.clone()).or_default() += count;
+            }
+        }
+        totals
+    }
+
+    pub(super) fn record(&mut self, ctor: &str, can_retire: bool, status: &RunStatus) -> Option<String> {
+        let bucket = self.by_ctor.entry(ctor.to_owned()).or_default();
+        bucket.can_retire |= can_retire;
+        bucket.generated += 1;
+        match status {
+            RunStatus::Completed => bucket.hardware_executed += 1,
+            RunStatus::Unreplayable(reason) => {
+                bucket.unobserved += 1;
+                let reason = if reason.is_empty() { "<empty>" } else { reason.as_str() };
+                *bucket.rejection_reasons.entry(reason.to_owned()).or_default() += 1;
+            }
+            RunStatus::Cancelled | RunStatus::InfraError(_) => (),
+        }
+
+        // 一旦有可退休结果完成执行，后续只需在停机时合并拦截原因。
+        if self.warned_retire_unobserved
+            || !bucket.can_retire
+            || self.by_ctor.values().any(|bucket| bucket.can_retire && bucket.hardware_executed > 0)
+        {
+            return None;
+        }
+        let retire = self.retire_totals();
+        if retire.generated < RETIRE_UNOBSERVED_WARN_THRESHOLD || retire.unobserved == 0 {
+            return None;
+        }
+        self.warned_retire_unobserved = true;
+        let ctors = self
+            .by_ctor
+            .iter()
+            .filter(|(_, bucket)| bucket.can_retire && bucket.generated > 0)
+            .map(|(ctor, _)| ctor.as_str())
+            .collect::<Vec<_>>()
+            .join("、");
+        let (top_reason, top_count) = retire.top_rejection().expect("未观测样本缺少拦截原因");
+        Some(format!(
+            "[FUZZ_WARNING] 警告：已生成 {} 条可退休结果样本（{ctors}），但实际进入硬件执行为 0 条（{} 条 unobserved/unreplayable）；\
+             Top 1 拦截原因：{top_reason}（{top_count} 条）。fuzz 可能未按预期在硬件上执行目标指令。",
+            retire.generated, retire.unobserved
+        ))
+    }
+
+    pub(super) fn summary_json(&self) -> Value {
+        let mut by_ctor = serde_json::Map::new();
+        for (ctor, bucket) in &self.by_ctor {
+            let mut summary = bucket.summary_json();
+            summary["can_retire"] = json!(bucket.can_retire);
+            by_ctor.insert(ctor.clone(), summary);
+        }
+        json!({"by_ctor":by_ctor,"retire":self.retire_totals().summary_json()})
+    }
+}
 
 #[derive(Default)]
 pub(super) struct DifftestResults {
@@ -221,12 +323,14 @@ pub(super) struct CampaignOutput<'a> {
     report: ReportWriter<'a>,
     journal: Journal,
     hardware: DifftestResults,
+    outcome_execution: OutcomeExecutionStats,
     pub(super) stages: super::timing::Stages,
     pub(super) campaign_started: Instant,
     pub(super) attempts: usize,
     pub(super) certified: usize,
     last_emitted_scores: Option<Vec<f64>>,
     dag_cov_live: Option<std::sync::Arc<std::sync::Mutex<(crate::isarch::fuzz::dag_coverage::DagCoverageReport, u64)>>>,
+    feedback_diagnostics: Option<Value>,
 }
 
 impl<'a> CampaignOutput<'a> {
@@ -302,21 +406,32 @@ impl<'a> CampaignOutput<'a> {
                 );
             }
         }
+        let journal_model_ids: BTreeSet<u64> = source_dir
+            .map(|source| {
+                read_lines::<FeedbackRecord>(&source.join(JOURNAL))
+                    .into_iter()
+                    .filter_map(|record| record.model.as_ref().and(record.sample_id))
+                    .collect()
+            })
+            .unwrap_or_default();
         let replay_isa = options.difftest.as_ref().map(|selection| selection.platform.isa());
         let mut entries = classes.iter().map(|_| Vec::new()).collect::<Vec<_>>();
         let mut initial_class_priors = vec![SemanticPriorClass::PlainAlu; classes.len()];
         for sample in corpus {
             let identity = directory.entry_identity(sample.sample_id);
             let index = classes.binary_search(identity).unwrap();
+            let replayed_model = journal_model_ids.contains(&sample.sample_id);
             let mut extracted_feat = None;
             if feedback.model.is_some() {
                 let feat = feedback::extract(sample, identity, isa.expect("模型覆盖需要指令集实现"));
-                if let Some(model) = feedback.model.as_mut() {
-                    use feedback::FeedbackSource;
-                    model.record(&feat);
-                }
-                if let Some(fcov) = feedback.fcov_isa.as_mut() {
-                    let _ = fcov.record_feature(&feat);
+                if !replayed_model {
+                    if let Some(model) = feedback.model.as_mut() {
+                        use feedback::FeedbackSource;
+                        model.record(&feat);
+                    }
+                    if let Some(fcov) = feedback.fcov_isa.as_mut() {
+                        let _ = fcov.record_feature(&feat);
+                    }
                 }
                 extracted_feat = Some(feat);
             }
@@ -334,11 +449,13 @@ impl<'a> CampaignOutput<'a> {
                 if shadow_enabled { ShadowSlots::inspect(sample, replay_isa) } else { ShadowSlots::Unreplayable };
             let smt_parent_eligible = !super::is_hardware_only_sample(sample);
             let mut entry = CorpusEntry::new(sample.clone(), input_id, origin, slots, smt_parent_eligible);
+            if let Some(feat) = &extracted_feat {
+                entry.context = feat.context.clone();
+            }
             if let Some(chain_steps) = initial_chain_classes.get(&sample.sample_id) {
                 entry.chain_step_classes = chain_steps.clone();
             }
-            let payload_classes =
-                crate::isarch::fuzz::dag_coverage::collect_payload_classes(Some(identity), &entry.chain_step_classes);
+            let payload_classes = entry.payload_classes(identity);
             dag_coverage.record_testcase(&payload_classes);
             if sample.shadow.as_ref().is_some_and(|spec| spec.chain_is_certified()) {
                 entry.chain_credit = credit;
@@ -405,12 +522,14 @@ impl<'a> CampaignOutput<'a> {
                     .collect(),
                 ..DifftestResults::default()
             },
+            outcome_execution: Default::default(),
             stages: Default::default(),
             campaign_started,
             attempts: 0,
             certified: 0,
             last_emitted_scores: None,
             dag_cov_live: None,
+            feedback_diagnostics: None,
         };
 
         let mut checkpoint = false;
@@ -426,13 +545,8 @@ impl<'a> CampaignOutput<'a> {
                 }
                 history_max = report::recorded_max_sample_id(source, &source.join("difftest"));
             }
-            let mut chain_entries: BTreeMap<_, _> = state
-                .entries
-                .iter_mut()
-                .flatten()
-                .filter(|entry| entry.sample.shadow.as_ref().is_some_and(|s| s.chain_is_certified()))
-                .map(|entry| (entry.sample.sample_id, entry))
-                .collect();
+            let mut journal_entries: BTreeMap<_, _> =
+                state.entries.iter_mut().flatten().map(|entry| (entry.sample.sample_id, entry)).collect();
             let mut table = PointTable::load(source);
             for mut record in read_lines::<FeedbackRecord>(&source.join(JOURNAL)) {
                 if record.is_checkpoint() {
@@ -442,8 +556,19 @@ impl<'a> CampaignOutput<'a> {
                 let points = table.decode(&mut record);
                 journal_max = journal_max.max(record.sample_id);
                 if let Some((id, gain)) = record.chain_gain {
-                    if let Some(entry) = chain_entries.get_mut(&id) {
-                        entry.chain_credit = entry.chain_credit.saturating_add(gain);
+                    if let Some(entry) = journal_entries.get_mut(&id) {
+                        if entry.sample.shadow.as_ref().is_some_and(|s| s.chain_is_certified()) {
+                            entry.chain_credit = entry.chain_credit.saturating_add(gain);
+                        }
+                    }
+                }
+                if let (Some(id), Some(model)) = (record.sample_id, record.model.as_mut()) {
+                    if let Some(entry) = journal_entries.get_mut(&id) {
+                        if !model.context.is_empty() {
+                            entry.context = model.context.clone();
+                        } else if !entry.context.is_empty() {
+                            model.context = entry.context.clone();
+                        }
                     }
                 }
                 let saved_path = record
@@ -845,16 +970,16 @@ impl<'a> CampaignOutput<'a> {
                             && (input.record["actual_certified"] == true
                                 || (input.record["operator"] == "S" && parent_smt_eligible))
                             && !super::is_hardware_only_sample(sample);
-                        let mut new_entry = CorpusEntry::new(
+                        let mut new_entry = CorpusEntry::admitted(
                             sample.clone(),
                             id.clone(),
                             origin,
-                            ShadowSlots::Unreplayable,
                             smt_parent_eligible,
+                            new_coverage,
+                            &input.payload_chain_classes,
                         );
-                        if sample.shadow.as_ref().is_some_and(|spec| spec.chain_is_certified()) {
-                            new_entry.chain_credit = new_coverage;
-                            new_entry.chain_step_classes = input.payload_chain_classes.clone();
+                        if let Some(feat) = &model {
+                            new_entry.context = feat.context.clone();
                         }
                         new_entry.configure_shadow(state.dead_enabled, state.chain_limit, self.replay_isa);
                         new_entry.born_from_near = input.record["operator"] == "near_jump";
@@ -898,7 +1023,8 @@ impl<'a> CampaignOutput<'a> {
                 || was_new_dynamic_class
                 || (effective && !state.feedback.mode.is_vector() && state.prior_tracker.is_enabled())
                 || (new_coverage != 0 && state.feedback.mode.is_vector())
-                || (new_coverage != 0 && state.feedback.model.is_some());
+                || (new_coverage != 0 && state.feedback.model.is_some())
+                || model.as_ref().is_some_and(|m| !m.context.is_empty());
             if global_score_changed {
                 state.update_scores(classes);
             } else {
@@ -1041,6 +1167,18 @@ impl<'a> CampaignOutput<'a> {
         let Some(mut result) = result else {
             return PreparedFields { model: input.feature.clone(), ..PreparedFields::default() };
         };
+        if let Some(isa) = self.replay_isa {
+            let ctor = input
+                .judged
+                .as_ref()
+                .and_then(|judged| judged["sample"]["result"]["ctor"].as_str())
+                .or_else(|| input.sample.result.get("ctor").and_then(Value::as_str))
+                .unwrap_or("unknown");
+            let can_retire = isa.outcome_ctor_can_retire(ctor);
+            if let Some(warning) = self.outcome_execution.record(ctor, can_retire, &result.observation.status) {
+                eprintln!("{warning}");
+            }
+        }
         let points = result.read_coverage();
         let cancelled = result.observation.status == RunStatus::Cancelled;
         let completed = result.observation.status == RunStatus::Completed;
@@ -1049,10 +1187,13 @@ impl<'a> CampaignOutput<'a> {
         assert!(input.judged.is_some() || input.hardware_only, "非硬件专用差分执行必须有模型认证结果");
         let (observed, finding, new_bug) =
             self.hardware.classify(&result.observation, &input.record["actual_identity"], result.submit_index);
-        let model = input.feature.clone().filter(|_| {
+        let mut model = input.feature.clone().filter(|_| {
             completed
                 && finding.as_ref().is_none_or(|finding| finding["filtered"] != true && finding["duplicate"] != true)
         });
+        if let (Some(feature), Some(entry_mode)) = (model.as_mut(), result.entry_mode) {
+            feature.context.entry_mode = Some(entry_mode);
+        }
         PreparedFields {
             model,
             points: points.filter(|_| completed),
@@ -1064,6 +1205,14 @@ impl<'a> CampaignOutput<'a> {
             dut_cpu_secs,
             dut_cpu_percent,
         }
+    }
+
+    pub(super) fn set_feedback_diagnostics(&mut self, diagnostics: Value) {
+        self.feedback_diagnostics = Some(diagnostics);
+    }
+
+    pub(super) fn outcome_execution_summary(&self) -> Value {
+        self.outcome_execution.summary_json()
     }
 
     pub(super) fn finish(
@@ -1088,6 +1237,9 @@ impl<'a> CampaignOutput<'a> {
             "corpus_added":state.admitted,"rounds":state.rounds.completed,
             "stages":stages,"attempts":self.attempts,"completed_samples":state.progress.completed,"stalled":state.progress.stalled,
         });
+        if let Some(diag) = &self.feedback_diagnostics {
+            feedback_summary["feedback_diagnostics"] = diag.clone();
+        }
         if state.prior_tracker.is_enabled() {
             feedback_summary["semantic_prior"] = state.prior_tracker.telemetry_json();
         }
@@ -1138,6 +1290,7 @@ impl<'a> CampaignOutput<'a> {
                 "total_discovered_semantic_classes": state.classes.len(),
                 "dynamically_registered_classes": state.classes.len().saturating_sub(state.initial_classes_len),
                 "dynamically_admitted_classes": state.dynamic_classes_admitted.len(),
+                "within_class_dispatches": state.within_class_dispatches,
                 "near_jump_dispatches": state.near_jump_dispatches,
                 "far_jump_dispatches": state.far_jump_dispatches,
                 "hscheduler_throttled_pulls": state.hscheduler_throttled_pulls,
@@ -1317,7 +1470,12 @@ fn dag_coverage_resume_and_import_never_lights_incomplete_difftest_and_restores_
         let legacy_model_only = FeedbackRecord {
             sample_id: Some(5),
             dag_payload_classes: None,
-            model: Some(Feature { identity: id_legacy_model.clone(), buckets: BTreeSet::new(), potential: 1 }),
+            model: Some(Feature {
+                identity: id_legacy_model.clone(),
+                buckets: BTreeSet::new(),
+                potential: 1,
+                context: Default::default(),
+            }),
             ..FeedbackRecord::default()
         };
         for rec in [new_incomplete, legacy_incomplete, legacy_completed, legacy_model_only] {
@@ -1477,26 +1635,23 @@ fn dag_coverage_incremental_chain_preserves_full_payload_classes_in_journal_and_
         installed: true,
         ..Default::default()
     });
-    let row = json!({
-        "sample_id": 2,
-        "sample": &grown,
-        "clause_id": "C0",
-        "path_signature": 10,
-        "guard_vector": "0",
-    });
-    // 通过生产继承拼接函数从父本 [B] + 新增步骤 [C] 构造完整后缀 [B, C]
-    let grown_window = json!({
-        "steps": [{
-            "clause_id": "C1",
-            "path_signature": 20,
-            "guard_vector": "1",
-        }]
-    });
-    let payload_chain_classes = crate::isarch::fuzz::dag_coverage::assemble_chained_payload_classes(
-        &state.entries[0][0].chain_step_classes,
-        &grown_window,
-        grown.shadow.as_ref().unwrap().chained_suffix.len(),
-    );
+    let judged = isla_lib::executor::samples::JudgedSample {
+        schema_version: 1,
+        sample_id: 2,
+        path_signature: 10,
+        guard_order: vec![0],
+        guard_vector: "0".into(),
+        guard_assignment: BTreeMap::from([("0".into(), false)]),
+        guard_unique: true,
+        post_unique: true,
+        sample: grown.clone(),
+    };
+    let submission =
+        super::prepare_chain_submission(&directory, "S", &judged, &[key_b.clone(), key_c.clone()], |_, sig| sig == 10)
+            .unwrap();
+    let row = submission.certificate;
+    let payload_chain_classes = crate::isarch::fuzz::dag_coverage::parse_chain_step_classes(&row);
+    assert_eq!(payload_chain_classes, submission.payload_chain_classes);
     assert_eq!(payload_chain_classes, vec![key_b.clone(), key_c.clone()]);
     let schedule = std::sync::Arc::new(CampaignSchedule {
         state: std::sync::Mutex::new(state),

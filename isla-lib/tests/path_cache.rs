@@ -152,7 +152,7 @@ fn 完整路径与非连续记录编号往返并重新导出() {
             single_arm_reads: vec![],
             memory_reads: vec![],
         }],
-        facts: Facts { guard_unique: true, post_unique: false, simple_pre: true },
+        facts: Facts { proof_version: Some(2), guard_unique: true, post_unique: false, simple_pre: true },
     };
     let json = serde_json::to_vec(&cached).unwrap();
     let bin = bincode::serialize(&cached).unwrap();
@@ -201,7 +201,7 @@ fn 定义中的悬空引用必须拒绝() {
             register_write_guards: Default::default(),
         },
         records: vec![],
-        facts: Facts { guard_unique: true, post_unique: true, simple_pre: true },
+        facts: Facts { proof_version: Some(2), guard_unique: true, post_unique: true, simple_pre: true },
     }];
     validate_cache(&segments, &paths, &names, &[]);
 }

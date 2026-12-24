@@ -70,6 +70,13 @@ impl RunnerRegistry {
         let mut registry = Self::default();
         registry.register::<runners::xiangshan::XiangShanRunner>();
         registry.register::<runners::ara::AraRunner>();
+        registry.register::<runners::vexiiriscv_testbench_server::VexiiRiscvTestBenchServerRunner>();
+        // 兼容历史配置 `runner = "testbench_server"`，复用同一实现且零重复逻辑。
+        registry.register_fn(runners::testbench_server::LEGACY_KEY, |config, overrides| {
+            Ok(Arc::new(runners::vexiiriscv_testbench_server::VexiiRiscvTestBenchServerRunner::from_config(
+                config, overrides,
+            )?))
+        });
         registry.register::<runners::vexiiriscv::VexiiRiscvRunner>();
         registry.register::<runners::chipyard::ChipyardRunner>();
         registry.register::<runners::cva6::Cva6Runner>();
@@ -266,6 +273,9 @@ impl Platform {
                                 &directory,
                                 ExecutionRequest { submit_index: index, stop, feedback },
                             );
+                            if result.entry_mode.is_none() {
+                                result.entry_mode = self.runner.entry_mode_label(&generated.case).map(str::to_owned);
+                            }
                             self.rules.apply(&generated.case, &mut result.observation);
                             Ok(result)
                         };

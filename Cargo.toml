@@ -82,6 +82,14 @@ path = "src/isarch_main.rs"
 doc = false
 
 [[test]]
+name = "backward_p1"
+required-features = ["fuzz-shadow"]
+
+[[test]]
+name = "backward_p1_interrupt"
+required-features = ["fuzz-shadow"]
+
+[[test]]
 name = "smt_contract"
 path = "test/smt/contract.rs"
 
@@ -136,7 +144,7 @@ fuzz-drvfuzz = []
 fuzz-divefuzz = []
 fuzz-mab = []
 fuzz-simfuzz = []
-default = []
+default = ["fuzz-full"]
 
 [profile.dev]
 opt-level = 0

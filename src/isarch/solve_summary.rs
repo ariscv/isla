@@ -130,11 +130,14 @@ pub(super) fn exploration_exit_code(code: i32, drops: &SolverPathDrops) -> i32 {
 
 /// 记录实际命令行及输入字节哈希；不把分支名称当成编译来源证明。
 pub(super) fn input_manifest() -> Value {
-    use sha2::{Digest, Sha256};
-    use std::collections::BTreeMap;
-    use std::io::Read;
     let args: Vec<String> = std::env::args().collect();
-    let mut inputs = BTreeMap::new();
+    json!({"command":args, "inputs":input_files(&args)})
+}
+
+pub(super) fn input_files(args: &[String]) -> serde_json::Map<String, Value> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut inputs = serde_json::Map::new();
     for (index, arg) in args.iter().enumerate() {
         let (name, path) = match arg.split_once('=') {
             Some((name @ ("--arch" | "--config" | "--execution-limits-config" | "--path-merge-config"), path)) => {
@@ -159,9 +162,9 @@ pub(super) fn input_manifest() -> Value {
             }
             hasher.input(&buffer[..count]);
         }
-        inputs.insert(name, json!({"path":path, "sha256":format!("{:x}", hasher.result())}));
+        inputs.insert(name.into(), json!({"path":path, "sha256":format!("{:x}", hasher.result())}));
     }
-    json!({"command":args, "inputs":inputs})
+    inputs
 }
 
 /// 与求解摘要一同收尾；保持默认日志不变，统计使用单行 JSON 便于机器读取。

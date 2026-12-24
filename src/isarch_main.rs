@@ -813,7 +813,7 @@ fn isla_main() -> i32 {
     opts.optopt("", "difftest-scheduler-cores", "每次 emu 声明的资源核数，默认 4", "<number>");
     opts.optopt("", "difftest-max-cycles", "原生 emu 周期上限，缺省值由平台决定", "<number>");
     opts.optopt("", "testcase-compiler", "本机 RISC-V GCC，缺省沿用配置的工具链", "<path>");
-    opts.optopt("", "testcase-entry-mode", "测试程序入口：mprv（默认）或 s", "<mode>");
+    opts.optopt("", "testcase-entry-mode", "测试程序入口：mprv（默认）、s 或 mret", "<mode>");
     opts.optopt("", "difftest-timeout", "单例 emu 超时秒数，缺省值由平台决定", "<seconds>");
     opts.optopt("", "difftest-allowed-mismatches", "外部规范允许差异 JSON 数组（规则或精确 key）", "<path>");
     opts.optopt("", "difftest-known-bugs", "外部已知硬件缺陷 JSON 数组（规则或精确 key）", "<path>");
@@ -1035,7 +1035,7 @@ fn isla_main() -> i32 {
     drop(timeout_dump);
 
     let arch = opts::architecture::<B129>(&mut hasher, &matches);
-    let CommonOpts { num_threads, mut arch, symtab, type_info, mut isa_config, merged_config, source_path } =
+    let CommonOpts { num_threads, mut arch, mut symtab, type_info, mut isa_config, mut merged_config, source_path } =
         opts::parse_with_arch(&mut hasher, &opts, &matches, &arch);
 
     if let Some(control) = &mut control {
@@ -1099,7 +1099,19 @@ fn isla_main() -> i32 {
     let assertion_mode = AssertionMode::Optimistic;
     let use_model_reg_init = !matches.opt_present("no-model-reg-init");
 
+    // 缓存校验保留配置文件中的 runner_config.entry_mode，命令行入口覆盖只用于回放。
+    let path_cache = matches!(subcommand, Subcommand::SolveState { .. } | Subcommand::Fuzz { .. })
+        .then(|| isarch::path_cache::Options::parse(&matches).with_merged_config(&merged_config));
+
     // RISC-V target 解释平台配置并准备具体默认值，CLI 不解释 PMA 字段。
+    if let (Some(mode), Some(platform)) = (matches.opt_str("testcase-entry-mode"), merged_config.get_mut("platform")) {
+        let runner = platform
+            .as_table_mut()
+            .expect("平台必须为表")
+            .entry("runner_config")
+            .or_insert_with(|| toml::Value::Table(Default::default()));
+        runner.as_table_mut().expect("运行器配置必须为表").insert("entry_mode".into(), mode.into());
+    }
     let mut model_target = RV64::default();
     if let Err(error) = model_target.validate_initial_state(&isa_config.initial_state) {
         eprintln!("{error}");
@@ -1113,6 +1125,13 @@ fn isla_main() -> i32 {
     }
 
     if let Err(error) = isarch::target::riscv::configure_disabled_extensions(&merged_config, &symtab, &mut arch) {
+        eprintln!("{error}");
+        return 1;
+    }
+
+    if let Err(error) =
+        isarch::target::riscv::configure_excluded_accesses(&merged_config, &isa_config, &mut symtab, &mut arch)
+    {
         eprintln!("{error}");
         return 1;
     }
@@ -1256,7 +1275,7 @@ fn isla_main() -> i32 {
                 } else {
                     isa_config.execution.execution_limits.filter_model_exceptions.clone()
                 },
-                path_cache: isarch::path_cache::Options::parse(&matches),
+                path_cache: path_cache.expect("solve-state 和 fuzz 必须已解析缓存选项"),
                 fuzz: fuzz_options,
                 check: matches.opt_str("check-samples").map(std::path::PathBuf::from),
                 limit: match matches.opt_str("check-samples-limit").map(|text| text.parse::<usize>()) {
@@ -1295,6 +1314,10 @@ fn isla_main() -> i32 {
                     let mut target = RV32::default();
                     target.pmp_symbolic = model_target.pmp_symbolic;
                     target.platform = model_target.platform;
+                    if let Err(error) = target.configure_replay(&merged_config) {
+                        eprintln!("{error}");
+                        return 1;
+                    }
                     target.initial_state = isa_config.initial_state.clone();
                     target.symbolic_csrs = isa_config.symbolic_registers.clone();
                     let initial_memory = Some(

@@ -508,7 +508,10 @@ thread_local! {
 /// When the deadline expires, active solver checks return `Z3_L_UNDEF` (`SmtResult::Unproven`)
 /// and context cancellation is cleared automatically.
 pub fn with_interruptible_timeout<T>(limit: Duration, f: impl FnOnce() -> T) -> T {
-    let deadline = QueryDeadline::new(Instant::now(), limit, SourceLoc::unknown());
+    with_soft_deadline(QueryDeadline::new(Instant::now(), limit, SourceLoc::unknown()), f)
+}
+
+fn with_soft_deadline<T>(deadline: QueryDeadline, f: impl FnOnce() -> T) -> T {
     let prev = SOFT_QUERY_DEADLINE.get();
     SOFT_QUERY_DEADLINE.set(Some(prev.filter(|outer| outer.until <= deadline.until).unwrap_or(deadline)));
     struct Reset(Option<QueryDeadline>);
@@ -521,31 +524,85 @@ pub fn with_interruptible_timeout<T>(limit: Duration, f: impl FnOnce() -> T) -> 
     f()
 }
 
-/// Same as `with_interruptible_timeout`, but converts soft-timeout interruptions
-/// (including `ProgramStopped` emitted by internal `program_call` helpers when
-/// `!program_control::stopping()`, `DeferredQuery`, `Unproven`, and `Z3Timeout`)
-/// into `Ok(None)` so callers never mistake a per-query soft timeout for a
-/// global campaign stop.
+/// 外层软时限到期才把未决或求解失败转成空结果。预算内的错误保留原始原因，
+/// 包括见证偏好事务回滚后返回的未决。内部 program_call 的局部停止仍按软中断处理。
 pub fn with_interruptible_query<T>(
     limit: Duration,
     f: impl FnOnce() -> Result<Option<T>, crate::error::ExecError>,
 ) -> Result<Option<T>, crate::error::ExecError> {
-    with_interruptible_timeout(limit, || match f() {
-        _ if crate::executor::program_control::stopping() => Err(crate::error::ExecError::ProgramStopped),
+    let deadline = QueryDeadline::new(Instant::now(), limit, SourceLoc::unknown());
+    interruptible_query(deadline, f)
+}
+
+/// 保留调用方给出的绝对截止时间，调度延迟也计入同一预算。
+pub fn with_interruptible_query_until<T>(
+    until: Instant,
+    f: impl FnOnce() -> Result<Option<T>, crate::error::ExecError>,
+) -> Result<Option<T>, crate::error::ExecError> {
+    let started = Instant::now();
+    let deadline = QueryDeadline {
+        started,
+        until,
+        limit: until.saturating_duration_since(started),
+        source: SourceLoc::unknown(),
+        optional_bool: false,
+    };
+    interruptible_query(deadline, f)
+}
+
+fn interruptible_query<T>(
+    deadline: QueryDeadline,
+    f: impl FnOnce() -> Result<Option<T>, crate::error::ExecError>,
+) -> Result<Option<T>, crate::error::ExecError> {
+    use crate::error::{ExecError, Z3Timeout};
+    use crate::executor::program_control;
+    with_soft_deadline(deadline, || match f() {
+        Ok(_) if program_control::stopping() => Err(ExecError::ProgramStopped),
         Ok(v) => Ok(v),
-        Err(crate::error::ExecError::ProgramStopped | crate::error::ExecError::Smt(SmtError::ProgramStopped)) => {
-            Ok(None)
+        Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
+            if program_control::stopping() {
+                Err(ExecError::ProgramStopped)
+            } else {
+                Ok(None)
+            }
         }
         Err(
-            crate::error::ExecError::Unproven(_)
-            | crate::error::ExecError::Smt(
+            ExecError::Unproven(_)
+            | ExecError::Smt(
                 SmtError::Z3Timeout(_)
                 | SmtError::DeferredQuery { .. }
                 | SmtError::Z3ResourceExhausted(_)
                 | SmtError::Z3Unknown(_),
             ),
-        ) => Ok(None),
+        ) if program_control::stopping() => Err(ExecError::ProgramStopped),
+        // 外层中断可令原生求解返回 UNDEF。独立的未决原因不能仅因返回时已到期就被覆盖。
+        Err(
+            ExecError::Unproven(SmtError::DeferredQuery { purpose: "interruptible_timeout", .. })
+            | ExecError::Smt(
+                SmtError::DeferredQuery { purpose: "interruptible_timeout", .. }
+                | SmtError::Z3Timeout(Z3Timeout::Native(_))
+                | SmtError::Z3Unknown(_),
+            ),
+        ) if soft_deadline_expired() => Ok(None),
         Err(e) => Err(e),
+    })
+}
+
+/// 构建阶段和原生查询共享外层软时限，整场停止优先于本次未决。
+pub(super) fn check_build_budget() -> Result<(), SmtError> {
+    if crate::executor::program_control::stopping() {
+        return Err(SmtError::ProgramStopped);
+    }
+    if soft_deadline_expired() {
+        return Err(SmtError::DeferredQuery { source_loc: SourceLoc::unknown(), purpose: "interruptible_timeout" });
+    }
+    Ok(())
+}
+
+pub fn check_interruptible_query() -> Result<(), crate::error::ExecError> {
+    check_build_budget().map_err(|error| match error {
+        SmtError::ProgramStopped => crate::error::ExecError::ProgramStopped,
+        error => crate::error::ExecError::Smt(error),
     })
 }
 
@@ -553,7 +610,14 @@ pub(super) fn soft_deadline_expired() -> bool {
     SOFT_QUERY_DEADLINE.get().is_some_and(|d| Instant::now() >= d.until)
 }
 
-fn effective_local_deadline() -> Option<QueryDeadline> {
+#[cfg(test)]
+pub(super) fn expire_soft_deadline_for_test() {
+    let mut deadline = SOFT_QUERY_DEADLINE.get().unwrap();
+    deadline.until = deadline.started;
+    SOFT_QUERY_DEADLINE.set(Some(deadline));
+}
+
+pub(super) fn effective_local_deadline() -> Option<QueryDeadline> {
     match (PROBE_DEADLINE.get(), SOFT_QUERY_DEADLINE.get()) {
         (Some(a), Some(b)) => Some(if a.until <= b.until { a } else { b }),
         (a, b) => a.or(b),
@@ -638,19 +702,24 @@ pub(super) fn continue_probe() -> Result<bool, SmtError> {
 
 fn continue_probe_at(now: impl FnOnce() -> Instant) -> Result<bool, SmtError> {
     check_query()?;
-    Ok(!probe_canceled() && PROBE_DEADLINE.get().is_none_or(|limit| now() < limit.until))
+    Ok(!probe_canceled() && effective_local_deadline().is_none_or(|limit| now() < limit.until))
 }
 
-// 逐节点改写以 None 表示中止，调用方在提交改写结果前区分整场停止与试探取消。
+// 逐节点改写与读取结果的试探共用截止时间，任一软时限到期都不能再消费改写结果。
 pub(super) fn rewrite_stopped() -> bool {
     !matches!(continue_probe(), Ok(true))
+}
+
+/// 完整查询不参与试探竞速，断言安装中断时必须有可交付的停止原因。
+pub(super) fn interrupted_build_error() -> SmtError {
+    check_query().and_then(|()| check_build_budget()).expect_err("完整查询不能被局部试探取消")
 }
 
 pub(super) fn partition_active() -> bool {
     PROBE_DEADLINE.get().is_some()
 }
 
-// 普通代入不受试探取消影响，可选证明仍需遵守子时限。
+// 普通代入不受试探取消影响，仍需遵守软时限和可选证明的子时限。
 pub(super) fn substitution_stopped() -> bool {
     #[cfg(test)]
     if let Some(run) = TEST_ON_SUBSTITUTION.take() {
@@ -659,7 +728,7 @@ pub(super) fn substitution_stopped() -> bool {
     if partition_active() {
         rewrite_stopped()
     } else {
-        check_query().is_err()
+        check_query().is_err() || soft_deadline_expired()
     }
 }
 

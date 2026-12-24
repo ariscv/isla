@@ -11,7 +11,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LegacyFacts {
+    pub guard_unique: bool,
+    pub post_unique: bool,
+    pub simple_pre: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Facts {
+    /// 旧版缓存没有证明语义版本，不能将其解释成新版证明。
+    #[serde(default)]
+    pub proof_version: Option<u32>,
     pub guard_unique: bool,
     pub post_unique: bool,
     pub simple_pre: bool,
@@ -203,13 +213,31 @@ impl<B> From<Record<B>> for crate::executor::RegionMergeRecord<B> {
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CachedPath<B, P = PathData<B>> {
+pub struct CachedPath<B, P = PathData<B>, F = Facts> {
     pub signature: u64,
     pub checkpoint: CheckpointData,
     pub path: P,
     pub records: Vec<Record<B>>,
-    pub facts: Facts,
+    pub facts: F,
     pub pure_definitions: Vec<(u32, u32)>,
+}
+
+impl<B, P> From<CachedPath<B, P, LegacyFacts>> for CachedPath<B, P> {
+    fn from(old: CachedPath<B, P, LegacyFacts>) -> Self {
+        Self {
+            signature: old.signature,
+            checkpoint: old.checkpoint,
+            path: old.path,
+            records: old.records,
+            facts: Facts {
+                proof_version: None,
+                guard_unique: old.facts.guard_unique,
+                post_unique: old.facts.post_unique,
+                simple_pre: old.facts.simple_pre,
+            },
+            pure_definitions: old.pure_definitions,
+        }
+    }
 }
 
 impl<B> From<CachedPath<B, LegacyPathData<B>>> for CachedPath<B> {

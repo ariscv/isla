@@ -181,7 +181,7 @@ impl ClassIdentity {
     }
 }
 
-pub(super) struct Directory {
+pub struct Directory {
     pub classes: BTreeMap<ClassIdentity, (usize, u64)>,
     pub entries: BTreeMap<u64, ClassIdentity>,
 }
@@ -229,6 +229,8 @@ impl Directory {
             "post_registers",
             "pre_memory",
             "post_memory",
+            "pre_tags",
+            "post_tags",
             "ret_val",
             "isa_state",
         ] {
@@ -323,7 +325,7 @@ impl Directory {
 }
 
 /// 已认证前态的轻量键。样本编号、类号和可重新判定的后态不参与去重。
-pub(super) fn input_key(sample: &Sample) -> u128 {
+pub fn input_key(sample: &Sample) -> u128 {
     input_key_on_path(sample, sample.path_signature)
 }
 
@@ -365,6 +367,7 @@ pub(super) fn input_key_on_path(sample: &Sample, signature: u64) -> u128 {
             name.hash(&mut hash);
             hash_value(value, &mut hash);
         }
+        sample.pre_tags.hash(&mut hash);
         for cell in &sample.pre_memory {
             (cell.address, cell.bytes, cell.value).hash(&mut hash);
         }
@@ -413,9 +416,7 @@ mod tests {
 
         // 3. 前态寄存器保持键集结构不变、仅修改已有值，必须改变输入键
         let mut pre_reg_changed = base.clone();
-        pre_reg_changed
-            .pre_registers
-            .insert("x1".into(), json!({"bits": format!("{:064b}", 0x1234_5678u64)}));
+        pre_reg_changed.pre_registers.insert("x1".into(), json!({"bits": format!("{:064b}", 0x1234_5678u64)}));
         assert_eq!(pre_reg_changed.pre_registers.len(), base.pre_registers.len());
         assert_ne!(input_key_on_path(&pre_reg_changed, 777), k_base);
 

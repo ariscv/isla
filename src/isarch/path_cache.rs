@@ -1,5 +1,6 @@
 //! isarch 缓存适配：来源、文件发布、Target 数据和常驻路径。
 mod dag_export;
+pub mod tiers;
 pub use dag_export::export_cache;
 #[cfg(test)]
 use isla_lib::smt::{Context, Solver};
@@ -9,6 +10,8 @@ mod memory_write_tests;
 #[cfg(test)]
 #[path = "path_cache/publish_tests.rs"]
 mod publish_tests;
+#[cfg(test)]
+mod tier_force_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,7 +51,14 @@ mod tests {
         ] {
             fs::write(directory.join("manifest.json"), serde_json::to_vec(&raw).unwrap()).unwrap();
             let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                load::<B64>(&directory, Encoding::Json, false, &shared, "generic", &Stages::new(None, Instant::now()))
+                load::<B64>(
+                    &directory,
+                    &Options::test_read(Encoding::Json, false),
+                    &shared,
+                    "generic",
+                    None,
+                    &Stages::new(None, Instant::now()),
+                )
             }));
             let Err(error) = error else {
                 panic!("已作废的缓存被接纳");
@@ -65,10 +75,10 @@ mod tests {
         let shared = SharedState::<B64>::empty(Symtab::new());
         load::<B64>(
             std::path::Path::new("output/path-cache/不存在的缓存"),
-            Encoding::Json,
-            false,
+            &Options::test_read(Encoding::Json, false),
             &shared,
             "generic",
+            None,
             &Stages::new(None, Instant::now()),
         );
     }
@@ -131,7 +141,7 @@ mod tests {
             register_write_guards: Default::default(),
         };
         let paths = vec![ResidentPath {
-            coverage: Default::default(),
+            coverage: ClauseCoverage::complete(1),
             clause_id: String::new(),
             signature: 42,
             checkpoint: checkpoint(&mut solver),
@@ -154,8 +164,9 @@ mod tests {
         save(
             &options,
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(paths.len()),
             &paths,
-            &[Facts { guard_unique: false, post_unique: false, simple_pre: false }.into()],
+            &[Facts { proof_version: Some(2), guard_unique: false, post_unique: false, simple_pre: false }.into()],
             &shared,
             &RV64::default(),
             None,
@@ -170,10 +181,10 @@ mod tests {
         assert_eq!(manifest["certification"] == "uncertified", uncertified);
         let restored = load_for_judge::<B64>(
             &directory,
-            Encoding::Bin,
-            uncertified,
+            &Options::test_read(Encoding::Bin, uncertified),
             &shared,
             "generic",
+            None,
             &Stages::new(None, Instant::now()),
         );
         assert_eq!(restored.manifest.errors.uncertified, uncertified);
@@ -209,7 +220,7 @@ mod tests {
             "异常终态字段不得丢失"
         );
         let paths = vec![ResidentPath {
-            coverage: Default::default(),
+            coverage: ClauseCoverage::complete(1),
             clause_id: String::new(),
             signature: 42,
             checkpoint: checkpoint(&mut solver),
@@ -227,22 +238,24 @@ mod tests {
         };
         let mut summary = super::super::solve_summary::SolveSummary::default().json();
         summary["model-exception-paths"] = json!(1);
+        let stages = Stages::new(None, Instant::now());
         save(
             &options,
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(paths.len()),
             &paths,
-            &[Facts { guard_unique: false, post_unique: false, simple_pre: false }.into()],
+            &[Facts { proof_version: Some(2), guard_unique: false, post_unique: false, simple_pre: false }.into()],
             &shared,
             &RV64::default(),
             None,
             &summary,
             &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
             &mut Timing::default(),
-            &Stages::new(None, Instant::now()),
+            &stages,
         );
         for encoding in [Encoding::Json, Encoding::Bin] {
             let loaded =
-                load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
+                load::<B64>(&directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
             assert_eq!(loaded.manifest.schema_version, CACHE_SCHEMA_VERSION);
             assert_eq!(loaded.manifest.normal_paths, 0);
             assert_eq!(loaded.manifest.model_exception_paths, 1);
@@ -272,15 +285,16 @@ mod tests {
         save(
             &candidate_options,
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(paths.len()),
             &paths,
-            &[Facts { guard_unique: false, post_unique: false, simple_pre: false }.into()],
+            &[Facts { proof_version: Some(2), guard_unique: false, post_unique: false, simple_pre: false }.into()],
             &shared,
             &RV64::default(),
             None,
             &candidate_summary,
             &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
             &mut Timing::default(),
-            &Stages::new(None, Instant::now()),
+            &stages,
         );
         let candidate: Value =
             serde_json::from_reader(File::open(candidate_dir.join("manifest.json")).unwrap()).unwrap();
@@ -289,11 +303,11 @@ mod tests {
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load::<B64>(
                 &candidate_dir,
-                Encoding::Bin,
-                false,
+                &Options::test_read(Encoding::Bin, false),
                 &shared,
                 "generic",
-                &Stages::new(None, Instant::now())
+                None,
+                &stages
             )))
             .is_err(),
             "未认证缓存不能直接送入样例认证"
@@ -305,7 +319,7 @@ mod tests {
             manifest["schema_version"] = json!(version);
             fs::write(directory.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
             let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                load::<B64>(&directory, Encoding::Json, false, &shared, "generic", &Stages::new(None, Instant::now()))
+                load::<B64>(&directory, &Options::test_read(Encoding::Json, false), &shared, "generic", None, &stages)
             }))
             .err()
             .expect("旧 schema 必须被拒绝");
@@ -335,7 +349,7 @@ mod tests {
         let mut solver = Solver::new(&context);
         let paths: Vec<_> = (0..4)
             .map(|index| ResidentPath {
-                coverage: Default::default(),
+                coverage: ClauseCoverage::complete(4),
                 clause_id: String::new(),
                 signature: index,
                 checkpoint: checkpoint(&mut solver),
@@ -363,7 +377,12 @@ mod tests {
             .join(format!("output/reapply-cache-filter-{}", std::process::id()));
         let directory = root.join("source");
         let facts: Vec<Facts> = (0..4)
-            .map(|index| Facts { guard_unique: index == 0, post_unique: index == 3, simple_pre: false })
+            .map(|index| Facts {
+                proof_version: Some(2),
+                guard_unique: index == 0,
+                post_unique: index == 3,
+                simple_pre: false,
+            })
             .collect();
         let stages = Stages::new(None, Instant::now());
         let source = json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}});
@@ -374,6 +393,7 @@ mod tests {
                 ..Default::default()
             },
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(paths.len()),
             &paths,
             &facts.iter().cloned().map(Into::into).collect::<Vec<FastFacts>>(),
             &shared,
@@ -385,12 +405,14 @@ mod tests {
             &stages,
         );
         for encoding in [Encoding::Json, Encoding::Bin] {
-            let mut loaded = load::<B64>(&directory, encoding, true, &shared, "generic", &stages);
+            let mut loaded =
+                load::<B64>(&directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
             let summary = loaded.filter_model_exceptions(&[], &shared);
             assert_eq!(summary.model_exception_paths, 3);
             assert_eq!(loaded.paths.len(), 4);
             assert_eq!(loaded.facts, facts);
-            let mut loaded = load::<B64>(&directory, encoding, true, &shared, "generic", &stages);
+            let mut loaded =
+                load::<B64>(&directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
             let summary = loaded.filter_model_exceptions(&["Error_internal_error".into()], &shared);
             assert_eq!(summary.model_exception_paths, 1);
             assert_eq!(loaded.path_signatures, vec![0, 3]);
@@ -405,6 +427,7 @@ mod tests {
                     ..Default::default()
                 },
                 "generic",
+                loaded.clauses["generic"].coverage,
                 &loaded.paths,
                 &loaded.facts.iter().cloned().map(Into::into).collect::<Vec<FastFacts>>(),
                 &shared,
@@ -415,7 +438,8 @@ mod tests {
                 &mut Timing::default(),
                 &stages,
             );
-            let mut roundtrip = load::<B64>(&new_directory, encoding, true, &shared, "generic", &stages);
+            let mut roundtrip =
+                load::<B64>(&new_directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
             assert_eq!(roundtrip.manifest.completeness, "complete");
             let restored = roundtrip.filter_model_exceptions(&["Error_internal_error".into()], &shared);
             assert_eq!(restored.json(), summary.json(), "重新读取应保留同一份求解摘要");
@@ -449,7 +473,7 @@ mod tests {
             isla_lib::source_loc::SourceLoc::unknown(),
         ));
         let paths = vec![ResidentPath {
-            coverage: Default::default(),
+            coverage: ClauseCoverage::complete(1),
             clause_id: String::new(),
             pure_definitions: vec![],
             signature: 42,
@@ -468,7 +492,8 @@ mod tests {
             },
             records: Vec::new().into(),
         }];
-        let facts = vec![Facts { guard_unique: true, post_unique: true, simple_pre: true }.into()];
+        let facts =
+            vec![Facts { proof_version: Some(2), guard_unique: true, post_unique: true, simple_pre: true }.into()];
         let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
             "output/path-cache/unit-{}-{}",
             std::process::id(),
@@ -479,9 +504,11 @@ mod tests {
             format: vec![Encoding::Json, Encoding::Bin],
             ..Default::default()
         };
+        let stages = Stages::new(None, Instant::now());
         save(
             &options,
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(paths.len()),
             &paths,
             &facts,
             &shared,
@@ -490,11 +517,11 @@ mod tests {
             &super::super::solve_summary::SolveSummary::default().json(),
             &json!({"command":[],"inputs":{},"binary":{"path":"synthetic","sha256":"synthetic"}}),
             &mut Timing::default(),
-            &Stages::new(None, Instant::now()),
+            &stages,
         );
         let json =
-            load::<B64>(&directory, Encoding::Json, true, &shared, "generic", &Stages::new(None, Instant::now()));
-        let bin = load::<B64>(&directory, Encoding::Bin, true, &shared, "generic", &Stages::new(None, Instant::now()));
+            load::<B64>(&directory, &Options::test_read(Encoding::Json, true), &shared, "generic", None, &stages);
+        let bin = load::<B64>(&directory, &Options::test_read(Encoding::Bin, true), &shared, "generic", None, &stages);
         let encoded_manifest = bincode::serialize(&json.manifest).unwrap();
         assert_eq!(json.manifest, bincode::deserialize(&encoded_manifest).unwrap());
         let mut a = TraceWriter::default();
@@ -510,11 +537,11 @@ mod tests {
         let reject = || {
             assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load::<B64>(
                 &directory,
-                Encoding::Json,
-                false,
+                &Options::test_read(Encoding::Json, false),
                 &shared,
                 "generic",
-                &Stages::new(None, Instant::now()),
+                None,
+                &stages,
             )))
             .is_err())
         };
@@ -536,20 +563,33 @@ mod tests {
 
         let current_json = fs::read(directory.join("segments.json")).unwrap();
         let current_bin = fs::read(directory.join("segments.bin")).unwrap();
+        let paths_json = fs::read(directory.join("paths.json")).unwrap();
+        let paths_bin = fs::read(directory.join("paths.bin")).unwrap();
+        let unversioned: Envelope<CachedPath<B64, dto::PathData<B64>, dto::LegacyFacts>> =
+            serde_json::from_slice(&paths_json).unwrap();
+        fs::write(directory.join("paths.json"), serde_json::to_vec(&unversioned).unwrap()).unwrap();
+        fs::write(directory.join("paths.bin"), bincode::serialize(&unversioned).unwrap()).unwrap();
         let mut previous = original.clone();
+        previous["encoding_schema_version"] = json!(2);
+        fs::write(directory.join("manifest.json"), serde_json::to_vec(&previous).unwrap()).unwrap();
+        for encoding in [Encoding::Json, Encoding::Bin] {
+            let loaded =
+                load::<B64>(&directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
+            assert_eq!(loaded.facts[0].proof_version, None);
+            assert!(loaded.facts[0].post_unique);
+        }
         previous["encoding_schema_version"] = json!(1);
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&previous).unwrap()).unwrap();
         for encoding in [Encoding::Json, Encoding::Bin] {
             let loaded =
-                load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
+                load::<B64>(&directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
             assert!(!loaded.facts[0].post_unique);
             assert_eq!(loaded.paths[0].path.register_write_guards.len(), 1);
         }
         // 写出两种真实旧版布局，验证按清单版本选择二进制解码。
         let legacy_segments: Envelope<LegacyLinkedSegment<B64>> = serde_json::from_slice(&current_json).unwrap();
-        let paths_json = fs::read(directory.join("paths.json")).unwrap();
-        let paths_bin = fs::read(directory.join("paths.bin")).unwrap();
-        let legacy_paths: Envelope<CachedPath<B64, LegacyPathData<B64>>> = serde_json::from_slice(&paths_json).unwrap();
+        let legacy_paths: Envelope<CachedPath<B64, LegacyPathData<B64>, dto::LegacyFacts>> =
+            serde_json::from_slice(&paths_json).unwrap();
         fs::write(directory.join("paths.json"), serde_json::to_vec(&legacy_paths).unwrap()).unwrap();
         fs::write(directory.join("paths.bin"), bincode::serialize(&legacy_paths).unwrap()).unwrap();
         let mut legacy = original;
@@ -560,7 +600,7 @@ mod tests {
             fs::write(directory.join("segments.bin"), &current_bin).unwrap();
             fs::write(directory.join("manifest.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
             let loaded =
-                load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
+                load::<B64>(&directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
             assert_eq!(loaded.manifest.encoding_schema_version, 0);
             assert!(loaded.paths[0].path.register_write_guards.is_empty());
             let resident = &loaded.paths[0];
@@ -593,7 +633,7 @@ mod tests {
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
         for encoding in [Encoding::Json, Encoding::Bin] {
             let loaded =
-                load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
+                load::<B64>(&directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
             assert_eq!(loaded.manifest.schema_version, 11);
             assert_eq!(loaded.manifest.model_bindings, json.manifest.model_bindings);
             assert_eq!(loaded.path_signatures, vec![42]);
@@ -605,14 +645,16 @@ mod tests {
         for encoding in [Encoding::Json, Encoding::Bin] {
             use super::super::target::{riscv::RiscvPlatformConfig, RV64};
             let loaded =
-                load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
+                load::<B64>(&directory, &Options::test_read(encoding, true), &shared, "generic", None, &stages);
             assert_eq!(loaded.manifest.schema_version, 10);
             assert_eq!(loaded.manifest.completeness, "complete");
             assert_eq!(loaded.manifest.model_bindings, vec![("pma_regions.ram.first.size".into(), symbol.as_u32())]);
             assert_eq!(loaded.paths.len(), 1);
             assert_eq!(loaded.paths[0].signature, 42);
             assert_eq!(loaded.paths[0].path.result, Val::Bits(B64::new(7, 8)));
-            assert_eq!(loaded.facts, json.facts);
+            let mut expected = json.facts.clone();
+            expected[0].proof_version = None;
+            assert_eq!(loaded.facts, expected);
             let mut rv = RV64::<B64>::default();
             rv.platform = RiscvPlatformConfig::from_merged_toml(
                 &"[[pma_regions]]\nname='ram.first'\nbase=0\nsize='symbolic'\nattr='ram'".parse().unwrap(),
@@ -677,6 +719,7 @@ mod tests {
                 ..Default::default()
             },
             "generic",
+            crate::isarch::resident::ClauseCoverage::complete(0),
             &[],
             &[],
             &shared,
@@ -687,18 +730,42 @@ mod tests {
             &mut Timing::default(),
             &stages,
         );
-        let loaded = load(&directory, Encoding::Bin, true, &shared, "generic", &stages);
+        let loaded = load(&directory, &Options::test_read(Encoding::Bin, true), &shared, "generic", None, &stages);
         assert!(loaded.manifest.model_bindings.is_empty());
         assert!(loaded.paths.is_empty());
+        assert_eq!(loaded.clauses["generic"].coverage.path_count, 0);
+        assert_eq!(
+            loaded.clauses["generic"].coverage.position,
+            super::super::resident::PathPositionSemantics::EntryOnly
+        );
         let mut restored = RV64::<B64>::default();
         restored.platform = target.platform;
         restore_target(&loaded.manifest, &mut restored);
         assert!(restored.model_bindings().is_empty());
         let mut corrupted: Value = serde_json::from_slice(&fs::read(directory.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(corrupted["position_coverage"]["proof_version"], 1);
+        corrupted["position_coverage"].as_object_mut().unwrap().remove("proof_version").unwrap();
+        fs::write(directory.join("manifest.json"), serde_json::to_vec(&corrupted).unwrap()).unwrap();
+        // 缺失位置证明的旧缓存只允许显式强载，仍须拒绝未声明的绑定。
+        let mut legacy_options =
+            Options { force_cache: vec![directory.clone()], ..Options::test_read(Encoding::Json, true) };
+        let unversioned = load(&directory, &legacy_options, &shared, "generic", None, &stages);
+        assert!(!unversioned.clauses["generic"].coverage.permits(0));
+        corrupted.as_object_mut().unwrap().remove("position_coverage").unwrap();
+        fs::write(directory.join("manifest.json"), serde_json::to_vec(&corrupted).unwrap()).unwrap();
+        legacy_options.encoding = Some(Encoding::Bin);
+        let legacy = load(&directory, &legacy_options, &shared, "generic", None, &stages);
+        assert!(legacy.manifest.position_coverage.is_none());
+        assert!(!legacy.clauses["generic"].coverage.complete);
+        assert_eq!(
+            legacy.clauses["generic"].coverage.position,
+            super::super::resident::PathPositionSemantics::EntryOnly
+        );
+        assert_eq!(legacy.clauses["generic"].coverage.path_count, 0);
         corrupted["model_bindings"] = json!([[key, 19]]);
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&corrupted).unwrap()).unwrap();
         let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            load(&directory, Encoding::Bin, true, &shared, "generic", &stages)
+            load(&directory, &legacy_options, &shared, "generic", None, &stages)
         }))
         .err()
         .expect("零路径缓存必须拒绝未声明的绑定");
@@ -706,19 +773,152 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    struct TempDiscoveryDir(PathBuf);
+    #[test]
+    fn 缓存来源只忽略回放参数变化() {
+        let root = TempDiscoveryDir::new("source");
+        let config = r#"
+            [platform.harness]
+            reserved = [4096, 8192]
+            disabled_extensions = ["Zvbb"]
+            profile = "cv64a6_imafdc_sv39"
+            mstatus_clear_mask = "0x0000040001000000"
+            max_cycles = 25000
+            timeout_seconds = 300
+            entry_mode = "mret"
+            [platform.runner_config]
+            entry_mode = "mprv"
+            [platform.rules]
+            known_bugs = "configs/rules/known-bugs.json"
+            [[pma_regions]]
+            name = "ram"
+            base = 16384
+            size = 4096
+            attr = "ram"
+            [[memory_regions]]
+            name = "hole"
+            base = 0
+            size = 1024
+            region_type = "excluded"
+            [constraints]
+            initial = ["= x #x00"]
+            [const_primops]
+            feature = true
+            [symbolic_registers]
+            x = "symbolic"
+        "#;
+        let arch = root.join("ir");
+        fs::write(&arch, "ir").unwrap();
+        let inputs = |name: &str, contents: &str, arch_key: &str, config_key: &str| {
+            let path = root.join(name);
+            fs::write(&path, contents).unwrap();
+            let args = [arch_key.into(), arch.display().to_string(), config_key.into(), path.display().to_string()];
+            Value::Object(dag_inputs(&args, &contents.parse().unwrap()))
+        };
+        let original = inputs("original.toml", config, "-A", "-C");
+        let mut manifest_source = json!({"command":[], "binary":{"path":"test","sha256":"binary"}, "inputs":original});
+        let source: SourceRecord = serde_json::from_value(manifest_source.clone()).unwrap();
+        manifest_source["inputs"]["-C"].as_object_mut().unwrap().remove("dag_sha256").unwrap();
+        let legacy: SourceRecord = serde_json::from_value(manifest_source).unwrap();
+        assert!(source_matches(&legacy, &original), "旧缓存必须匹配原配置");
+        let mask_only =
+            inputs("nompv.toml", &config.replace("0x0000040001000000", "0x000004c001000000"), "--arch", "--config");
+        assert!(source_matches(&legacy, &mask_only), "旧缓存必须匹配仅改回放掩码的配置");
+        assert!(source_matches(&source, &mask_only));
+        for (before, after, expected) in [
+            ("configs/rules/known-bugs.json", "remote/rules/known-bugs.json", true),
+            ("25000", "50000", true),
+            ("300", "600", true),
+            ("mret", "s", true),
+            ("mprv", "mret", false),
+            ("8192", "12288", false),
+            ("Zvbb", "Zvbc", false),
+            ("cv64a6_imafdc_sv39", "profile_rva20s64", false),
+            ("16384", "32768", false),
+            ("1024", "2048", false),
+            ("= x #x00", "= x #x01", false),
+            ("true", "false", false),
+            (r#"x = "symbolic""#, r#"y = "symbolic""#, false),
+        ] {
+            let changed = config.replace(before, after);
+            assert_ne!(changed, config);
+            let current = inputs("current.toml", &changed, "--arch", "--config");
+            assert_eq!(source_matches(&legacy, &current), expected, "旧缓存 {before} → {after}");
+            assert_eq!(source_matches(&source, &current), expected, "新缓存 {before} → {after}");
+        }
+        let changed = config.replace("8192", "12288");
+        let current = inputs("original.toml", &changed, "--arch", "--config");
+        assert!(!source_matches(&legacy, &current), "原路径已被覆盖，不能用新文件证明旧配置");
+        fs::remove_file(root.join("original.toml")).unwrap();
+        let mut inputs = inputs("current.toml", &config.replace("25000", "50000"), "--arch", "--config");
+        assert!(!source_matches(&legacy, &inputs));
+        assert!(source_matches(&source, &inputs));
+        inputs["--arch"]["sha256"] = json!("other-ir");
+        assert!(!source_matches(&source, &inputs));
+    }
+
+    #[test]
+    fn 缓存来源按合并后的配置判定() {
+        let root = TempDiscoveryDir::new("includes");
+        let base = root.join("base.toml");
+        let path = root.join("main.toml");
+        fs::write(&path, r#"includes = ["base.toml"]"#).unwrap();
+        let arch = root.join("ir");
+        fs::write(&arch, "ir").unwrap();
+        let args = ["-A".into(), arch.display().to_string(), "-C".into(), path.display().to_string()];
+        let inputs = |end, cycles| {
+            fs::write(&base, format!("[platform.harness]\nreserved = [4096, {end}]\nmax_cycles = {cycles}")).unwrap();
+            Value::Object(dag_inputs(&args, &isla_lib::config::read_merged_config(&path).unwrap()))
+        };
+        let source: SourceRecord = serde_json::from_value(json!({
+            "command":[], "binary":{"path":"test","sha256":"binary"}, "inputs":inputs(8192, 100)
+        }))
+        .unwrap();
+        assert!(source_matches(&source, &inputs(8192, 200)));
+        assert!(!source_matches(&source, &inputs(12288, 100)));
+    }
+
+    #[test]
+    fn 缓存来源保留探索开始时加载的外部约束() {
+        let root = TempDiscoveryDir::new("changed-include");
+        let arch = root.join("ir");
+        fs::write(&arch, "ir").unwrap();
+        let path = root.join("main.toml");
+        let base = root.join("base.toml");
+        let args = ["-A".into(), arch.display().to_string(), "-C".into(), path.display().to_string()];
+        fs::write(&path, r#"includes = ["base.toml"]"#).unwrap();
+        fs::write(&base, "[constraints]\ninitial = ['= x #x00']").unwrap();
+        let loaded = isla_lib::config::read_merged_config(&path).unwrap();
+        let original = Value::Object(dag_inputs(&args, &loaded));
+        // 即使外部文件在记录来源前就发生变化，也只能使用本次探索已加载的约束。
+        fs::write(&base, "[constraints]\ninitial = ['= x #x01']").unwrap();
+        let options = Options { source_inputs: dag_inputs(&args, &loaded), ..Default::default() };
+        let changed = Value::Object(dag_inputs(&args, &isla_lib::config::read_merged_config(&path).unwrap()));
+        fs::remove_file(&base).unwrap();
+        let saved: SourceRecord = serde_json::from_value(current_source(&options)).unwrap();
+        assert_eq!(
+            saved.inputs["-C"].dag_sha256.as_deref(),
+            Some("83822473f69c317b846b335690d4d80474c4b82ccbf515f624cb5daa66369370")
+        );
+        assert!(!source_matches(&saved, &changed), "探索期间改写的约束不能匹配已生成的路径");
+        assert!(source_matches(&saved, &original));
+        let mut legacy = saved;
+        legacy.inputs.get_mut("-C").unwrap().dag_sha256 = None;
+        assert!(!source_matches(&legacy, &original), "旧清单未记录外部约束");
+    }
+
+    pub(super) struct TempDiscoveryDir(PathBuf);
     impl TempDiscoveryDir {
-        fn new(label: &str) -> Self {
+        pub(super) fn new(label: &str) -> Self {
             let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
             let root =
                 std::env::temp_dir().join(format!("isla-path-cache-discover-{label}-{}-{nanos}", std::process::id()));
             fs::create_dir_all(&root).unwrap();
             Self(root)
         }
-        fn to_path_buf(&self) -> PathBuf {
+        pub(super) fn to_path_buf(&self) -> PathBuf {
             self.0.clone()
         }
-        fn join(&self, path: impl AsRef<Path>) -> PathBuf {
+        pub(super) fn join(&self, path: impl AsRef<Path>) -> PathBuf {
             self.0.join(path)
         }
     }
@@ -962,6 +1162,118 @@ mod tests {
     }
 
     #[test]
+    fn 原入口不可达时具体化跳过并保留驻留路径() {
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        use isla_lib::{
+            bitvector::BV,
+            executor::samples::{SamplePath, Terminal},
+            ir::Val,
+            smt::{
+                checkpoint,
+                smtlib::{bits64, Exp},
+                SmtResult,
+            },
+            source_loc::SourceLoc,
+        };
+        let shared = SharedState::<B64>::empty(Symtab::new());
+        let context = Context::new(Config::for_model());
+        let mut solver = Solver::<B64>::new(&context);
+        let pc = solver.declare_bitvector(64, SourceLoc::unknown());
+        solver.assert_eq(Exp::Var(pc), bits64(0x1004, 64));
+        let point = checkpoint(&mut solver);
+        let path = SamplePath {
+            pre: std::collections::BTreeMap::from([("PC".into(), Val::Symbolic(pc))]),
+            post: Default::default(),
+            memory: vec![],
+            memory_guards: Default::default(),
+            register_write_guards: Default::default(),
+            result: Val::Bits(B64::new(1, 1)),
+            terminal: Terminal::Normal,
+        };
+        let target = AdaptTestTarget { payload_addr: Some(0x1000), csrs: vec![], pre: Default::default() };
+        assert!(crate::isarch::samples::bind_export(&path, &target, &shared, &mut solver).unwrap().is_none());
+        for seed in [None, Some(17)] {
+            assert!(crate::isarch::samples::concretize_path_sample(
+                &path,
+                &mut solver,
+                &shared,
+                &target,
+                "fork",
+                1,
+                seed,
+                &Default::default()
+            )
+            .unwrap()
+            .is_none());
+        }
+        let mut restored = Solver::from_checkpoint(&context, point);
+        assert_eq!(restored.check_sat(SourceLoc::unknown()), SmtResult::Sat);
+    }
+
+    #[test]
+    fn 旧空子句只接受缓存保存的具体入口且合并顺序无关() {
+        use crate::isarch::{resident::PathPositionSemantics, target::RV64};
+        use isla_lib::{bitvector::BV, ir::Val};
+        let temp = TempDiscoveryDir::new("原入口");
+        let mut symtab = Symtab::new();
+        let pc = symtab.intern("zPC");
+        let shared = SharedState::<B64>::empty(symtab);
+        let stages = Stages::new(None, Instant::now());
+        let build = |name: &str, saved: bool, legacy: bool| {
+            let dir = temp.join(name);
+            let mut target = RV64::<B64>::default();
+            if saved {
+                target.pre_state_mut().insert(pc, Val::Bits(B64::new(0x1000, 64)));
+            }
+            let mut coverage = ClauseCoverage::complete(0);
+            coverage.position = PathPositionSemantics::Independent;
+            save(
+                &Options {
+                    write: Some(dir.clone()),
+                    format: vec![Encoding::Bin, Encoding::Json],
+                    ..Default::default()
+                },
+                name,
+                coverage,
+                &[],
+                &[],
+                &shared,
+                &target,
+                None,
+                &crate::isarch::solve_summary::SolveSummary::default().json(),
+                &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
+                &mut Timing::default(),
+                &stages,
+            );
+            let mut options = Options::test_read(Encoding::Bin, true);
+            if legacy {
+                let file = dir.join("manifest.json");
+                let mut json: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                json.as_object_mut().unwrap().remove("position_coverage").unwrap();
+                fs::write(file, serde_json::to_vec(&json).unwrap()).unwrap();
+                // 旧空子句显式强载后仍只能使用保存的入口。
+                options.force_cache.push(dir.clone());
+            }
+            let loaded = load(&dir, &options, &shared, name, None, &stages);
+            ResidentCache { paths: loaded.paths, facts: loaded.facts, clauses: loaded.clauses }
+        };
+        let new = build("new", true, false);
+        let old = build("old", true, true);
+        let missing = build("missing", false, true);
+        for order in [[new.clone(), old.clone(), missing.clone()], [missing, old, new]] {
+            let merged = ResidentCache::merge(order, &RV64::default());
+            let at = |id: &str, pc| {
+                let c = &merged.clauses[id];
+                c.position_matches(c.coverage.position, pc, "PC")
+            };
+            assert_eq!(
+                (at("new", 0x1004), at("old", 0x1000), at("old", 0x1004), at("missing", 0x1000)),
+                (true, true, false, false)
+            );
+        }
+    }
+
+    #[test]
     fn adapt_paths_relocates_independent_concrete_pc_and_keeps_pc_dependent_paths() {
         use isla_lib::{
             executor::samples::{SamplePath, Terminal},
@@ -1007,11 +1319,9 @@ mod tests {
             records: Default::default(),
             pure_definitions: Vec::new(),
             coverage: super::super::resident::ClauseCoverage {
-                complete: true,
-                filtered: false,
-                source_matches: true,
-                path_count: 2,
+                position: super::super::resident::PathPositionSemantics::Independent,
                 entry_events: 1,
+                ..ClauseCoverage::complete(2)
             },
         };
 
@@ -1026,9 +1336,12 @@ mod tests {
         path1.checkpoint = ckpt1;
 
         let target = AdaptTestTarget { payload_addr: Some(0x8000_1000), csrs: Vec::new(), pre: Default::default() };
-        let mut paths = vec![path0, path1];
+        let mut legacy = path0.clone();
+        legacy.coverage.position = super::super::resident::PathPositionSemantics::EntryOnly;
+        let mut paths = vec![path0, path1, legacy];
         adapt_paths_to_target(&mut paths, &shared, &target, None);
 
+        assert_eq!(paths[2].path.pre["PC"], Val::Bits(B64::new(0x1000_0000, 64)));
         assert_eq!(paths[0].path.pre["PC"], Val::Bits(B64::new(0x8000_1000, 64)));
         assert_eq!(paths[0].path.pre["nextPC"], Val::Bits(B64::new(0x8000_1004, 64)));
         assert_eq!(paths[0].path.post["PC"], Val::Bits(B64::new(0x8000_1000, 64)));
@@ -1039,14 +1352,14 @@ mod tests {
     }
 
     #[test]
-    fn adapt_paths_constrains_symbolic_pc_to_payload_addr() {
+    fn adapt_paths_keeps_symbolic_pc_available_for_each_slot() {
         use isla_lib::{
             executor::samples::{SamplePath, Terminal},
             ir::{SharedState, Val},
             smt::{
                 checkpoint,
                 smtlib::{Exp, Ty},
-                Config, Model,
+                Config,
             },
             source_loc::SourceLoc,
         };
@@ -1087,9 +1400,10 @@ mod tests {
 
         let mut replayed = Solver::<B64>::from_checkpoint(&ctx, paths[0].checkpoint.clone());
         assert!(replayed.check_sat(SourceLoc::unknown()).is_sat().unwrap());
-        let mut model = Model::new(&replayed);
-        model.set_complete_model(true);
-        assert_eq!(model.get_var(pc_sym).unwrap().unwrap_exp(), Exp::Bits64(B64::new(0x8000_1000, 64)));
+        for pc in [0x8000_1000, 0x8000_1004] {
+            let at = Exp::Eq(Box::new(Exp::Var(pc_sym)), Box::new(Exp::Bits64(B64::new(pc, 64))));
+            assert!(replayed.check_sat_with(&at, SourceLoc::unknown()).is_sat().unwrap());
+        }
     }
 
     #[test]
@@ -1152,6 +1466,8 @@ mod tests {
                     name: "wrapped_reg".into(),
                     pin_mask: u64::MAX.into(),
                     pin_value: full_val.into(),
+                    idle_mask: Default::default(),
+                    idle_value: Default::default(),
                     nonzero_groups: Vec::new(),
                     derive_bit: None,
                     allowed: None,
@@ -1160,6 +1476,8 @@ mod tests {
                     name: "plain_reg".into(),
                     pin_mask: partial_mask.into(),
                     pin_value: partial_val.into(),
+                    idle_mask: Default::default(),
+                    idle_value: Default::default(),
                     nonzero_groups: Vec::new(),
                     derive_bit: None,
                     allowed: None,
@@ -1403,26 +1721,34 @@ mod tests {
             .unwrap());
     }
 
+    pub(super) fn region(
+        name: &str,
+        base: u64,
+        size: u64,
+        kind: &str,
+        writable: bool,
+        forbidden: bool,
+    ) -> ManifestMemoryRegion {
+        ManifestMemoryRegion {
+            source: "pma".into(),
+            name: name.into(),
+            base,
+            size,
+            symbolic_size_bounds: None,
+            kind: kind.into(),
+            readable: !forbidden,
+            writable,
+            executable: !forbidden,
+            cacheable: !forbidden,
+            forbidden,
+        }
+    }
+
     #[test]
     fn manifest_memory_layout_validation_accepts_matching_and_rejects_mismatch() {
-        let region =
-            |name: &str, base: u64, size: u64, kind: &str, writable: bool, forbidden: bool| ManifestMemoryRegion {
-                source: "pma".into(),
-                name: name.into(),
-                base,
-                size,
-                symbolic_size_bounds: None,
-                kind: kind.into(),
-                readable: !forbidden,
-                writable,
-                executable: !forbidden,
-                cacheable: !forbidden,
-                forbidden,
-            };
-
         // 1. 双方均无布局（最小无 PMA 配置）通过。
-        assert_eq!(validate_manifest_memory_layout("zADDI", None, None), Ok(()));
-        assert_eq!(validate_multi_cache_memory_layouts("zADDI", None, "zLD", None), Ok(()));
+        assert_eq!(validate_manifest_memory_layout("zADDI", None, None, true), Ok(()));
+        assert_eq!(validate_multi_cache_memory_layouts("zADDI", None, true, "zLD", None, true), Ok(()));
 
         // 2. 相同区域集合（声明顺序不同经归一化后完全相等）合并加载通过。
         let layout_a = ManifestMemoryLayout::normalized(vec![
@@ -1437,8 +1763,11 @@ mod tests {
             region("code", 0x4000_0000, 0x0010_0000, "read_only", false, false),
         ])
         .unwrap();
-        assert_eq!(validate_multi_cache_memory_layouts("zADDI", Some(&layout_a), "zLD", Some(&layout_b)), Ok(()));
-        assert_eq!(validate_manifest_memory_layout("zADDI", Some(&layout_a), Some(&layout_b)), Ok(()));
+        assert_eq!(
+            validate_multi_cache_memory_layouts("zADDI", Some(&layout_a), true, "zLD", Some(&layout_b), true),
+            Ok(())
+        );
+        assert_eq!(validate_manifest_memory_layout("zADDI", Some(&layout_a), Some(&layout_b), true), Ok(()));
 
         // 3. 区域范围不同：多缓存与单缓存校验均报错且指明具体子句与区域。
         let layout_diff_size = ManifestMemoryLayout::normalized(vec![
@@ -1448,7 +1777,8 @@ mod tests {
         ])
         .unwrap();
         let err =
-            validate_multi_cache_memory_layouts("zADDI", Some(&layout_a), "zLD", Some(&layout_diff_size)).unwrap_err();
+            validate_multi_cache_memory_layouts("zADDI", Some(&layout_a), true, "zLD", Some(&layout_diff_size), true)
+                .unwrap_err();
         assert!(err.contains("zADDI") && err.contains("zLD") && err.contains("pma:ram@0x80000000"), "{err}");
 
         // 4. forbidden 属性不同（一份禁探、一份未禁探）：直接报错。
@@ -1458,11 +1788,12 @@ mod tests {
             region("mmio", 0x1000_0000, 0x0010_0000, "pma", true, false),
         ])
         .unwrap();
-        let err = validate_manifest_memory_layout("zSD", Some(&layout_diff_forbidden), Some(&layout_a)).unwrap_err();
+        let err =
+            validate_manifest_memory_layout("zSD", Some(&layout_diff_forbidden), Some(&layout_a), true).unwrap_err();
         assert!(err.contains("zSD") && err.contains("pma:mmio@0x10000000") && err.contains("重新生成"), "{err}");
 
         // 5. 当前配置声明了 forbidden/code 区域，但旧缓存缺失 memory_layout：直接报错。
-        let err = validate_manifest_memory_layout("zLD", None, Some(&layout_a)).unwrap_err();
+        let err = validate_manifest_memory_layout("zLD", None, Some(&layout_a), true).unwrap_err();
         assert!(err.contains("zLD") && err.contains("缺少 memory_layout") && err.contains("重新生成"), "{err}");
 
         // 6. cacheable 与 symbolic_size_bounds 不同时，describe_diff 必须精确打印差异字段。
@@ -1475,14 +1806,19 @@ mod tests {
             region("mmio", 0x1000_0000, 0x0010_0000, "excluded", false, true),
         ])
         .unwrap();
-        let err = validate_multi_cache_memory_layouts("zLD", Some(&layout_a), "zSD", Some(&layout_sym)).unwrap_err();
+        let err = validate_multi_cache_memory_layouts("zLD", Some(&layout_a), true, "zSD", Some(&layout_sym), true)
+            .unwrap_err();
         assert!(err.contains("symbolic_size_bounds") && err.contains("r/w/x/c="), "{err}");
     }
 }
 
-use super::{resident::ResidentPath, target::Target};
+use super::{
+    resident::{ClauseCoverage, ClausePositionCoverage, PathPositionSemantics, ResidentPath},
+    target::Target,
+};
 use isla_lib::{
     bitvector::BV,
+    error::ExecError,
     executor::{
         path_cache::{
             self as dto, CachedPath, Facts, LegacyLinkedSegment, LegacyPathData, LinkedSegment, NameEnvironment,
@@ -1495,6 +1831,7 @@ use isla_lib::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::{
     fs::{self, File},
     io::Write,
@@ -1536,7 +1873,7 @@ impl Stages {
 
 // schema 10 移除模型异常过滤统计，分片格式沿用既有布局。
 pub(super) const CACHE_SCHEMA_VERSION: u32 = 12;
-const ENCODING_SCHEMA_VERSION: u32 = 2;
+const ENCODING_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encoding {
@@ -1545,8 +1882,13 @@ pub enum Encoding {
 }
 #[derive(Clone, Debug, Default)]
 pub struct Options {
+    /// 探索前固定的输入文件哈希及实际加载的合并配置哈希，供所有子句共用。
+    pub source_inputs: serde_json::Map<String, Value>,
     pub read: Option<PathBuf>,
     pub extra_reads: Vec<PathBuf>,
+    pub force_cache: Vec<PathBuf>,
+    pub cache_tiers: Option<PathBuf>,
+    pub cache_tier_filter: Option<tiers::CacheTier>,
     pub write: Option<PathBuf>,
     pub format: Vec<Encoding>,
     pub encoding: Option<Encoding>,
@@ -1557,8 +1899,19 @@ pub struct Options {
     pub dag_only: bool,
 }
 impl Options {
+    #[cfg(test)]
+    pub(super) fn test_read(encoding: Encoding, crosscheck: bool) -> Self {
+        Self { encoding: Some(encoding), crosscheck, ..Default::default() }
+    }
+
     pub fn enabled(&self) -> bool {
         self.read.is_some() || self.write.is_some()
+    }
+    pub fn with_merged_config(mut self, config: &toml::Value) -> Self {
+        if self.enabled() {
+            self.source_inputs = dag_inputs(&std::env::args().collect::<Vec<_>>(), config);
+        }
+        self
     }
     pub fn read_roots(&self) -> Vec<PathBuf> {
         self.read.iter().chain(&self.extra_reads).cloned().collect()
@@ -1572,6 +1925,9 @@ impl Options {
             "读回缓存并跳过探索（支持递归发现子目录缓存；fuzz 模式下可多次指定）",
             "<dir>",
         );
+        opts.optmulti("", "force-cache", "指定允许按旧语义加载的缓存目录（可重复）", "<path>");
+        opts.optopt("", "cache-tiers", "子句耗时分级清单", "<path>");
+        opts.optopt("", "cache-tier-filter", "按 --cache-tiers 清单中的耗时分级筛选子句", "<fast|medium|slow>");
         opts.optopt("", "path-cache-format", "写出格式 json、bin、both，默认 both", "<format>");
         opts.optopt("", "path-cache-encoding", "读入格式 json、bin，默认 json", "<encoding>");
         opts.optflag("", "path-cache-crosscheck", "同时解码 JSON 和 bin，逐字段核对");
@@ -1595,11 +1951,23 @@ impl Options {
             "bin" => Encoding::Bin,
             value => panic!("缓存读取格式无效：{value}"),
         };
-        for name in
-            ["path-cache-encoding", "path-cache-crosscheck", "path-cache-export-dag", "path-cache-recompute-facts"]
-        {
+        for name in [
+            "force-cache",
+            "path-cache-encoding",
+            "path-cache-crosscheck",
+            "path-cache-export-dag",
+            "path-cache-recompute-facts",
+        ] {
             assert!(!matches.opt_present(name) || read.is_some(), "--{name} 需要 --path-cache-read");
         }
+        let cache_tiers = matches.opt_str("cache-tiers").map(PathBuf::from);
+        let cache_tier_filter = matches.opt_str("cache-tier-filter").map(|value| match value.as_str() {
+            "fast" => tiers::CacheTier::Fast,
+            "medium" => tiers::CacheTier::Medium,
+            "slow" => tiers::CacheTier::Slow,
+            _ => panic!("缓存分级无效：{value}"),
+        });
+        assert!(cache_tier_filter.is_none() || cache_tiers.is_some(), "--cache-tier-filter 需要 --cache-tiers");
         assert!(
             !matches.opt_present("path-cache-format") || write.is_some(),
             "--path-cache-format 需要 --path-cache-write"
@@ -1609,9 +1977,13 @@ impl Options {
             "--path-cache-only 需要 --path-cache-write"
         );
         Self {
+            source_inputs: Default::default(),
             dag_only: matches.opt_present("path-cache-only"),
             read,
             extra_reads,
+            force_cache: matches.opt_strs("force-cache").into_iter().map(PathBuf::from).collect(),
+            cache_tiers,
+            cache_tier_filter,
             write,
             format,
             encoding: Some(encoding),
@@ -1639,6 +2011,9 @@ struct Envelope<T> {
 pub struct SourceFile {
     pub path: PathBuf,
     pub sha256: String,
+    /// 仅配置文件记录合并后的 DAG 语义，sha256 仍用于核对原始文件。
+    #[serde(default)]
+    pub dag_sha256: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SourceRecord {
@@ -1849,27 +2224,39 @@ pub fn build_manifest_memory_layout<B: BV>(
     ManifestMemoryLayout::normalized(regions)
 }
 
+/// 样例只保留部分事件，检查点主迹也可能单独记录访存。布局依赖不要求能具体化地址。
+pub fn paths_have_memory_events<B: BV>(paths: &[ResidentPath<B>]) -> bool {
+    paths.iter().any(|resident| {
+        resident.path.memory.iter().any(|event| event.is_memory_read_or_write())
+            || resident
+                .checkpoint
+                .trace()
+                .as_ref()
+                .is_some_and(|trace| trace.events_with_guards_rev().any(|(event, _)| event.is_memory_read_or_write()))
+    })
+}
+
 /// 校验单个缓存的 `memory_layout` 与当前配置是否一致。
 pub fn validate_manifest_memory_layout(
     clause: &str,
     cached: Option<&ManifestMemoryLayout>,
     current: Option<&ManifestMemoryLayout>,
+    has_memory_events: bool,
 ) -> Result<(), String> {
+    if !has_memory_events {
+        return Ok(());
+    }
     match (cached, current) {
-        (None, None) => Ok(()),
-        (Some(c), Some(cur)) if c == cur => Ok(()),
-        (Some(c), Some(cur)) => {
-            let detail = ManifestMemoryLayout::describe_diff(clause, Some(c), "当前配置", Some(cur))
-                .expect("不等布局必须产生差异描述");
-            Err(format!("缓存 {clause} 的 PMA/内存布局与当前配置不一致，请重新生成对应 DAG 缓存：{detail}"))
-        }
         (None, Some(cur)) if cur.has_strict_constraints() => Err(format!(
             "缓存 {clause} 缺少 memory_layout 摘要，但当前配置声明了 forbidden/code 区域，PMA/内存布局与当前配置不一致，请重新生成对应 DAG 缓存"
         )),
         (Some(c), None) if c.has_strict_constraints() => Err(format!(
             "缓存 {clause} 声明了 forbidden/code 区域，但当前配置未声明 memory_layout，PMA/内存布局与当前配置不一致，请重新生成对应 DAG 缓存"
         )),
-        _ => Ok(()),
+        _ => match ManifestMemoryLayout::describe_diff(clause, cached, "当前配置", current) {
+            Some(detail) => Err(format!("缓存 {clause} 的 PMA/内存布局与当前配置不一致，请重新生成对应 DAG 缓存：{detail}")),
+            None => Ok(()),
+        },
     }
 }
 
@@ -1877,9 +2264,14 @@ pub fn validate_manifest_memory_layout(
 pub fn validate_multi_cache_memory_layouts(
     first_clause: &str,
     first: Option<&ManifestMemoryLayout>,
+    first_has_memory_events: bool,
     other_clause: &str,
     other: Option<&ManifestMemoryLayout>,
+    other_has_memory_events: bool,
 ) -> Result<(), String> {
+    if !first_has_memory_events || !other_has_memory_events {
+        return Ok(());
+    }
     if let Some(detail) = ManifestMemoryLayout::describe_diff(first_clause, first, other_clause, other) {
         return Err(format!(
             "多子句缓存 {first_clause} 与 {other_clause} 的 PMA/内存布局不一致，请重新生成对应 DAG 缓存：{detail}"
@@ -1890,6 +2282,9 @@ pub fn validate_multi_cache_memory_layouts(
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Manifest<B> {
+    /// 不依赖路径条数的编码探索覆盖，旧清单只保留原入口语义。
+    #[serde(default)]
+    pub position_coverage: Option<ClauseCoverage>,
     /// 旧缓存没有入口事件边界和异常过滤记录，仍可回放主指令。
     #[serde(default)]
     pub clause_coverage: Vec<super::resident::ClauseCoverage>,
@@ -1940,7 +2335,114 @@ pub struct Timing {
     pub segments: usize,
     pub unshared_segments: u64,
 }
+/// 磁盘加载和内存构造共用同一组驻留路径、证明与子句目录。
+#[derive(Clone)]
+pub struct ResidentCache<B: BV> {
+    pub paths: Vec<ResidentPath<B>>,
+    pub facts: Vec<Facts>,
+    pub clauses: BTreeMap<String, ClausePositionCoverage<B>>,
+}
+
+impl<B: BV> ResidentCache<B> {
+    pub fn from_clause(
+        clause: String,
+        position: ClausePositionCoverage<B>,
+        paths: Vec<ResidentPath<B>>,
+        facts: Vec<Facts>,
+    ) -> Self {
+        assert!(paths.iter().all(|path| path.clause_id == clause), "驻留路径子句不一致");
+        assert_eq!(paths.len(), facts.len(), "缓存路径与证明数量不同");
+        Self { paths, facts, clauses: BTreeMap::from([(clause, position)]) }
+    }
+
+    pub fn merge(caches: impl IntoIterator<Item = Self>, target: &dyn Target<B>) -> Self {
+        let mut clauses = BTreeMap::new();
+        let mut pairs = Vec::new();
+        for cache in caches {
+            for (name, position) in cache.clauses {
+                assert!(clauses.insert(name.clone(), position).is_none(), "多子句缓存重复加载子句 {name}");
+            }
+            assert_eq!(cache.paths.len(), cache.facts.len(), "缓存路径与证明数量不同");
+            pairs.extend(cache.paths.into_iter().zip(cache.facts));
+        }
+        // 位置值由各子句的入口语义解释。寄存器集合和其他值仍须逐项一致。
+        let isa = target.sample_isa();
+        let mut entries = clauses.iter();
+        if let Some((first, reference)) = entries.next() {
+            for (name, clause) in entries {
+                assert!(
+                    clause.entry.keys().chain(reference.entry.keys()).all(|reg| {
+                        isa.is_some_and(|isa| isa.is_program_counter_register(reg))
+                            || clause.entry.get(reg) == reference.entry.get(reg)
+                    }),
+                    "多子句缓存 {name} 与 {first} 的前态环境不一致"
+                );
+            }
+        }
+        pairs.sort_by(|(a, _), (b, _)| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
+        let (paths, facts) = pairs.into_iter().unzip();
+        Self { paths, facts, clauses }
+    }
+}
+
+/// 逐份校验并移走驻留数据，只保留首份清单供后续诊断使用。
+pub(super) struct MultiCache<B: BV> {
+    first: Option<Loaded<B>>,
+    /// 首个未强载的访存子句。缺失布局本身也是需要比较的值。
+    memory_reference: Option<(String, Option<ManifestMemoryLayout>)>,
+    caches: Vec<ResidentCache<B>>,
+}
+
+impl<B: BV> MultiCache<B> {
+    pub(super) fn new() -> Self {
+        Self { first: None, memory_reference: None, caches: Vec::new() }
+    }
+
+    pub(super) fn push(&mut self, mut loaded: Loaded<B>) -> Result<(), String> {
+        if loaded.has_memory_events && !loaded.forced_legacy {
+            if let Some((clause, layout)) = &self.memory_reference {
+                validate_multi_cache_memory_layouts(
+                    clause,
+                    layout.as_ref(),
+                    true,
+                    &loaded.manifest.clause,
+                    loaded.manifest.memory_layout.as_ref(),
+                    true,
+                )?;
+            } else {
+                self.memory_reference = Some((loaded.manifest.clause.clone(), loaded.manifest.memory_layout.clone()));
+            }
+        }
+        self.caches.push(ResidentCache {
+            paths: std::mem::take(&mut loaded.paths),
+            facts: std::mem::take(&mut loaded.facts),
+            clauses: std::mem::take(&mut loaded.clauses),
+        });
+        if let Some(first) = &mut self.first {
+            first.forced_legacy |= loaded.forced_legacy;
+            first.has_memory_events |= loaded.has_memory_events;
+        } else {
+            self.first = Some(loaded);
+        }
+        Ok(())
+    }
+
+    pub(super) fn merge(self, target: &dyn Target<B>) -> Loaded<B> {
+        let mut master = self.first.expect("多子句缓存不能为空");
+        let ResidentCache { paths, facts, clauses } = ResidentCache::merge(self.caches, target);
+        master.path_signatures = paths.iter().map(|p| p.signature).collect();
+        master.paths = paths;
+        master.facts = facts;
+        master.clauses = clauses;
+        master
+    }
+}
+
 pub struct Loaded<B: BV> {
+    pub forced_legacy: bool,
+    /// 原始缓存的访存依赖。多子句加载会先移走第一份缓存的路径。
+    has_memory_events: bool,
+    pub clauses: BTreeMap<String, ClausePositionCoverage<B>>,
     /// 当前策略下保留的路径清单；manifest 继续保留缓存原始来源记录。
     pub path_signatures: Vec<u64>,
     pub paths: Vec<ResidentPath<B>>,
@@ -1949,12 +2451,50 @@ pub struct Loaded<B: BV> {
     pub timing: Timing,
 }
 impl<B: BV> Loaded<B> {
+    fn validate_coverage_versions(&mut self) {
+        let manifest = &self.manifest;
+        let clause = &manifest.clause;
+        let mut restrict = false;
+        let mut check_version = |version, field: std::fmt::Arguments| match version {
+            ClauseCoverage::PROOF_VERSION => (),
+            0 => {
+                assert!(self.forced_legacy, "缓存 {clause} 缺少 {field}.proof_version");
+                restrict = true;
+            }
+            version => panic!("缓存 {clause} 不支持 {field}.proof_version={version}"),
+        };
+        assert!(manifest.position_coverage.is_some() || self.forced_legacy, "缓存 {clause} 缺少 position_coverage");
+        let version = manifest.position_coverage.map_or(0, |coverage| coverage.proof_version);
+        check_version(version, format_args!("position_coverage"));
+        // 缺项按恢复时的默认版本处理，清单中多出的证明也必须逐项校验。
+        for index in 0..self.paths.len().max(manifest.clause_coverage.len()) {
+            let version = manifest.clause_coverage.get(index).map_or(0, |path| path.proof_version);
+            check_version(version, format_args!("clause_coverage[{index}]"));
+        }
+        if restrict {
+            self.restrict_to_entry();
+        }
+    }
+
+    /// 缺少位置证明或豁免布局差异时，子句与逐路径证明只能按原入口解释。
+    fn restrict_to_entry(&mut self) {
+        let clauses = self.clauses.values_mut().map(|clause| &mut clause.coverage);
+        let paths = self.paths.iter_mut().map(|path| &mut path.coverage);
+        for coverage in clauses.chain(paths) {
+            coverage.position = PathPositionSemantics::EntryOnly;
+            coverage.complete = false;
+        }
+    }
+
     pub(super) fn filter_model_exceptions(
         &mut self,
         names: &[String],
         shared: &SharedState<B>,
     ) -> super::solve_summary::SolveSummary {
         let mut summary = restored_summary(&self.manifest.errors);
+        for clause in self.clauses.values_mut() {
+            clause.coverage.filtered |= !names.is_empty();
+        }
         for path in &mut self.paths {
             path.coverage.filtered |= !names.is_empty();
         }
@@ -2014,11 +2554,13 @@ fn extension(encoding: Encoding) -> &'static str {
 }
 #[test]
 fn 活前导缓存要求完整来源和全部子句路径() {
-    let source: SourceRecord = serde_json::from_value(json!({"command":[],"inputs":{
+    let mut source: SourceRecord = serde_json::from_value(json!({"command":[],"inputs":{
         "-A":{"path":"ir","sha256":"a"},"-C":{"path":"config","sha256":"b"}},
         "binary":{"path":"test","sha256":"c"}}))
     .unwrap();
     let mut inputs = json!({"--arch":{"sha256":"a"},"--config":{"sha256":"b"}});
+    assert!(source_matches(&source, &inputs));
+    source.binary.sha256 = "另一个二进制哈希".into();
     assert!(source_matches(&source, &inputs));
     inputs["--arch"]["sha256"] = json!("d");
     assert!(!source_matches(&source, &inputs));
@@ -2031,9 +2573,59 @@ fn 活前导缓存要求完整来源和全部子句路径() {
     assert!(!coverage.permits(1));
 }
 
+fn dag_config_hash(mut config: toml::Value) -> String {
+    use sha2::{Digest, Sha256};
+    // 只排除回放与报告分类参数。reserved 注入禁探区间，disabled_extensions 和 profile 会改写模型。
+    if let Some(platform) = config.get_mut("platform").and_then(toml::Value::as_table_mut) {
+        platform.remove("rules");
+        if let Some(harness) = platform.get_mut("harness").and_then(toml::Value::as_table_mut) {
+            for key in [
+                "mstatus_clear_mask",
+                "m_trap_mstatus_set_mask",
+                "max_cycles",
+                "timeout_seconds",
+                "entry_mode",
+                "payload_addr",
+                "leaf_ppn_bits",
+                "vlen_bits",
+                "elen_bits",
+                "pmp_address_bits",
+                "strict_pmp",
+                "menvcfg_reset_zero",
+                "paging",
+                "csr_init",
+                "zifencei",
+                "ram_size",
+                "exit_address",
+                "have_fs_dirty",
+                "shadow",
+            ] {
+                harness.remove(key);
+            }
+            if harness.is_empty() {
+                platform.remove("harness");
+            }
+        }
+        if platform.is_empty() {
+            config.as_table_mut().unwrap().remove("platform");
+        }
+    }
+    format!("{:x}", Sha256::digest(config.to_string().as_bytes()))
+}
+
+fn dag_inputs(args: &[String], merged_config: &toml::Value) -> serde_json::Map<String, Value> {
+    let mut inputs = super::solve_summary::input_files(args);
+    for key in ["-C", "--config"] {
+        if let Some(file) = inputs.get_mut(key) {
+            file["dag_sha256"] = json!(dag_config_hash(merged_config.clone()));
+        }
+    }
+    inputs
+}
+
 fn source_matches(source: &SourceRecord, current: &Value) -> bool {
-    let normalize = |inputs: &Value| {
-        let mut hashes = std::collections::BTreeMap::new();
+    fn normalize(inputs: &Value) -> Option<BTreeMap<&str, &Value>> {
+        let mut files = BTreeMap::new();
         for (key, file) in inputs.as_object()? {
             let key = match key.as_str() {
                 "-A" => "--arch",
@@ -2041,28 +2633,61 @@ fn source_matches(source: &SourceRecord, current: &Value) -> bool {
                 other => other,
             };
             let hash = file["sha256"].as_str()?;
-            if hash.is_empty() || hashes.insert(key.to_owned(), hash.to_owned()).is_some() {
+            if hash.is_empty() || files.insert(key, file).is_some() {
                 return None;
             }
         }
-        (hashes.contains_key("--arch") && hashes.contains_key("--config")).then_some(hashes)
+        (files.contains_key("--arch") && files.contains_key("--config")).then_some(files)
+    }
+    let saved = json!(source.inputs);
+    let (Some(saved), Some(current)) = (normalize(&saved), normalize(current)) else {
+        return false;
     };
-    normalize(current).is_some_and(|hashes| normalize(&json!(source.inputs)) == Some(hashes))
+    if saved.keys().ne(current.keys())
+        || saved.iter().any(|(&key, file)| key != "--config" && file["sha256"] != current[key]["sha256"])
+    {
+        return false;
+    }
+    let (saved, current) = (saved["--config"], current["--config"]);
+    let Some(hash) = current["dag_sha256"].as_str() else {
+        return saved["sha256"] == current["sha256"] && saved["dag_sha256"].is_null();
+    };
+    if let Some(stored) = saved["dag_sha256"].as_str() {
+        return !hash.is_empty() && stored == hash;
+    }
+    // 旧清单只记录主文件字节。先验证原文，不能用已覆盖的文件或未记录的 includes 证明旧配置。
+    use sha2::{Digest, Sha256};
+    let file = if saved["sha256"] == current["sha256"] { current } else { saved };
+    let path = Path::new(file["path"].as_str().expect("缓存配置缺少路径"));
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(path) else { return false };
+    if format!("{:x}", Sha256::digest(text.as_bytes())) != saved["sha256"] {
+        return false;
+    }
+    let Ok(config) = text.parse::<toml::Value>() else { return false };
+    config.get("includes").is_none() && dag_config_hash(config) == hash
 }
 
-pub fn current_source() -> Value {
+pub fn current_source(options: &Options) -> Value {
     use sha2::{Digest, Sha256};
-    let mut source = super::solve_summary::input_manifest();
+    let mut source = json!({"command":std::env::args().collect::<Vec<_>>(), "inputs":options.source_inputs});
     let executable = std::env::current_exe().expect("读取可执行文件路径失败");
     // Linux 上运行期间可能重新构建同名文件；始终读取本进程实际执行的 inode。
     #[cfg(target_os = "linux")]
     let image = Path::new("/proc/self/exe");
     #[cfg(not(target_os = "linux"))]
     let image = executable.as_path();
-    let bytes = fs::read(image).expect("读取可执行文件失败");
-    let mut digest = Sha256::new();
-    digest.input(bytes);
-    source["binary"] = json!({"path":executable,"sha256":format!("{:x}",digest.result())});
+    // 同一进程发布多个子句时运行镜像不变。
+    static BINARY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let hash = BINARY.get_or_init(|| {
+        let bytes = fs::read(image).expect("读取可执行文件失败");
+        let mut digest = Sha256::new();
+        digest.input(bytes);
+        format!("{:x}", digest.result())
+    });
+    source["binary"] = json!({"path":executable,"sha256":hash});
     source
 }
 
@@ -2233,13 +2858,13 @@ pub fn filter_cache_dirs_by_clauses(
 
 pub fn load<B: BV>(
     dir: &Path,
-    encoding: Encoding,
-    crosscheck: bool,
+    options: &Options,
     shared: &SharedState<B>,
     clause: &str,
+    current_layout: Option<&ManifestMemoryLayout>,
     stages: &Stages,
 ) -> Loaded<B> {
-    load_inner(dir, encoding, crosscheck, Some((shared, Some(clause))), stages, false, read_manifest(dir))
+    load_checked(dir, options, shared, Some(clause), current_layout, stages, false)
 }
 
 /// 读取路径缓存目录的 `manifest.json` 声明的位宽（64 或 129），供离线命令按位宽分派（对齐 `dag_export.rs:12-15`）。
@@ -2623,8 +3248,10 @@ pub fn with_offline_replay_cache<B: BV, R>(
             validate_multi_cache_memory_layouts(
                 first_label.as_str(),
                 first_layout.as_ref(),
+                true,
                 other_label.as_str(),
                 other_layout.as_ref(),
+                true,
             )?;
         }
     }
@@ -2659,24 +3286,76 @@ pub fn with_offline_replay_cache<B: BV, R>(
 /// 按缓存清单自身的 `clause` 字段加载已认证缓存（用于多子句合并 fuzz）。
 pub fn load_with_manifest_clause<B: BV>(
     dir: &Path,
-    encoding: Encoding,
-    crosscheck: bool,
+    options: &Options,
     shared: &SharedState<B>,
+    current_layout: Option<&ManifestMemoryLayout>,
     stages: &Stages,
 ) -> Loaded<B> {
-    load_inner(dir, encoding, crosscheck, Some((shared, None)), stages, false, read_manifest(dir))
+    load_checked(dir, options, shared, None, current_layout, stages, false)
 }
 
-/// 候选缓存只能送入真正重新求解的 judge；导样本和 fuzz 继续使用 load。
+/// 候选缓存只能送入真正重新求解的 judge。
 pub fn load_for_judge<B: BV>(
     dir: &Path,
-    encoding: Encoding,
-    crosscheck: bool,
+    options: &Options,
     shared: &SharedState<B>,
     clause: &str,
+    current_layout: Option<&ManifestMemoryLayout>,
     stages: &Stages,
 ) -> Loaded<B> {
-    load_inner(dir, encoding, crosscheck, Some((shared, Some(clause))), stages, true, read_manifest(dir))
+    load_checked(dir, options, shared, Some(clause), current_layout, stages, true)
+}
+
+fn load_checked<B: BV>(
+    dir: &Path,
+    options: &Options,
+    shared: &SharedState<B>,
+    clause: Option<&str>,
+    current_layout: Option<&ManifestMemoryLayout>,
+    stages: &Stages,
+    allow_uncertified: bool,
+) -> Loaded<B> {
+    let mut loaded = load_inner(
+        dir,
+        options.encoding.unwrap(),
+        options.crosscheck,
+        Some((shared, clause, &options.source_inputs)),
+        stages,
+        allow_uncertified,
+        read_manifest(dir),
+    );
+    let checking = Instant::now();
+    if !options.force_cache.is_empty() {
+        let forced_dirs = options
+            .force_cache
+            .iter()
+            .map(|path| {
+                fs::canonicalize(path)
+                    .unwrap_or_else(|error| panic!("无法解析 --force-cache 目录 {}：{error}", path.display()))
+            })
+            .collect::<std::collections::HashSet<_>>();
+        let canonical = fs::canonicalize(dir).expect("无法解析已加载的缓存目录");
+        loaded.forced_legacy = forced_dirs.contains(&canonical);
+    }
+    loaded.validate_coverage_versions();
+    let clause = &loaded.manifest.clause;
+    if let Err(error) = validate_manifest_memory_layout(
+        clause,
+        loaded.manifest.memory_layout.as_ref(),
+        current_layout,
+        loaded.has_memory_events,
+    ) {
+        assert!(loaded.forced_legacy, "{error}");
+        loaded.restrict_to_entry();
+    }
+    if loaded.forced_legacy {
+        stages.record(
+            "cache_force",
+            checking.elapsed().as_secs_f64(),
+            json!({"clause":loaded.manifest.clause,"path":dir,"forced_legacy":true}),
+        );
+    }
+    loaded
 }
 
 fn read_manifest(dir: &Path) -> (Instant, Value) {
@@ -2714,7 +3393,7 @@ fn load_inner<B: BV>(
     dir: &Path,
     encoding: Encoding,
     crosscheck: bool,
-    current: Option<(&SharedState<B>, Option<&str>)>,
+    current: Option<(&SharedState<B>, Option<&str>, &serde_json::Map<String, Value>)>,
     stages: &Stages,
     allow_uncertified: bool,
     (started, mut raw): (Instant, Value),
@@ -2748,7 +3427,7 @@ fn load_inner<B: BV>(
         assert!(manifest.path_signatures.is_empty(), "空编码域的缓存不得包含路径");
     }
     assert_eq!(manifest.completeness, manifest.errors.completeness(), "缓存完整性与摘要不一致");
-    if let Some((shared, clause)) = current {
+    if let Some((shared, clause, _)) = current {
         if let Some(expected) = clause {
             assert_eq!(manifest.clause, expected, "缓存 clause 不一致");
         } else {
@@ -2776,11 +3455,26 @@ fn load_inner<B: BV>(
     let segments = read_segments(encoding);
     let read_paths = |encoding| -> Vec<CachedPath<B>> {
         match manifest.encoding_schema_version {
-            0 => read_data::<CachedPath<B, LegacyPathData<B>>>(dir, &manifest.paths, encoding, &manifest.batch_id)
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-            1 | ENCODING_SCHEMA_VERSION => read_data(dir, &manifest.paths, encoding, &manifest.batch_id),
+            0 => read_data::<CachedPath<B, LegacyPathData<B>, dto::LegacyFacts>>(
+                dir,
+                &manifest.paths,
+                encoding,
+                &manifest.batch_id,
+            )
+            .into_iter()
+            .map(CachedPath::<B, LegacyPathData<B>>::from)
+            .map(Into::into)
+            .collect(),
+            1 | 2 => read_data::<CachedPath<B, dto::PathData<B>, dto::LegacyFacts>>(
+                dir,
+                &manifest.paths,
+                encoding,
+                &manifest.batch_id,
+            )
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+            ENCODING_SCHEMA_VERSION => read_data(dir, &manifest.paths, encoding, &manifest.batch_id),
             version => panic!("缓存编码格式版本 {version} 不兼容，请重新生成缓存"),
         }
     };
@@ -2849,8 +3543,17 @@ fn load_inner<B: BV>(
     let started = Instant::now();
     let reader = TraceReader::from_linked(&segments);
     let mut facts = Vec::new();
-    let current_inputs = super::solve_summary::input_manifest();
-    let source_matches = source_matches(&manifest.source, &current_inputs["inputs"]);
+    let source_matches = current.is_some_and(|(_, _, inputs)| source_matches(&manifest.source, &json!(inputs)));
+    let complete = manifest.completeness == "complete"
+        && !manifest.errors.uncertified
+        && manifest.errors.stop_reason.is_none()
+        && manifest.errors.assertion_filtered_paths == 0
+        && manifest.errors.sampled_paths == 0
+        && manifest.errors.pending_batches == 0
+        && manifest.errors.omitted_cases == 0
+        && manifest.errors.execution_timeouts == 0
+        && manifest.errors.smt_timeouts == 0
+        && manifest.errors.model_query_timeouts == 0;
     let restored_paths: Vec<ResidentPath<B>> = paths
         .iter()
         .enumerate()
@@ -2858,20 +3561,11 @@ fn load_inner<B: BV>(
             facts.push(p.facts.clone());
             let mut coverage = manifest.clause_coverage.get(index).copied().unwrap_or_default();
             coverage.source_matches &= source_matches;
-            coverage.complete &= manifest.clause_coverage.len() == paths.len()
-                && manifest.completeness == "complete"
+            coverage.complete &= complete
+                && manifest.clause_coverage.len() == paths.len()
                 && manifest.errors.status == "finished"
-                && manifest.errors.stop_reason.is_none()
-                && !manifest.errors.uncertified
-                && manifest.errors.assertion_filtered_paths == 0
-                && manifest.errors.sampled_paths == 0
-                && manifest.errors.pending_batches == 0
-                && manifest.errors.omitted_cases == 0
-                && manifest.errors.execution_timeouts == 0
-                && manifest.errors.smt_timeouts == 0
-                && manifest.errors.model_query_timeouts == 0
                 && manifest.schema_version == CACHE_SCHEMA_VERSION
-                && manifest.encoding_schema_version == ENCODING_SCHEMA_VERSION;
+                && matches!(manifest.encoding_schema_version, 2 | ENCODING_SCHEMA_VERSION);
             ResidentPath {
                 coverage,
                 clause_id: manifest.clause.clone(),
@@ -2912,7 +3606,33 @@ fn load_inner<B: BV>(
         timing.rebuild_seconds,
         json!({"dto_equal":true,"paths":paths.len(),"segments":segments.len()}),
     );
-    Loaded { path_signatures: manifest.path_signatures.clone(), paths: restored_paths, facts, manifest, timing }
+    let entry = manifest
+        .pre_state
+        .iter()
+        .map(|(name, val)| {
+            (isla_lib::zencode::decode(&manifest.names.symbols[name.as_u32() as usize]), val.clone().into())
+        })
+        .collect();
+    let mut coverage =
+        manifest.position_coverage.unwrap_or(ClauseCoverage { path_count: restored_paths.len(), ..Default::default() });
+    coverage.source_matches &= source_matches;
+    coverage.complete &= complete;
+    let ResidentCache { paths, facts, clauses } = ResidentCache::from_clause(
+        manifest.clause.clone(),
+        ClausePositionCoverage { coverage, entry },
+        restored_paths,
+        facts,
+    );
+    Loaded {
+        forced_legacy: false,
+        has_memory_events: paths_have_memory_events(&paths),
+        path_signatures: manifest.path_signatures.clone(),
+        paths,
+        facts,
+        clauses,
+        manifest,
+        timing,
+    }
 }
 
 pub fn restore_target<B: BV>(manifest: &Manifest<B>, target: &mut dyn Target<B>) {
@@ -2992,7 +3712,7 @@ pub fn memory_layout_assertions(
     Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(valid))
 }
 
-/// 将从通用缓存读回的路径按当前目标配置的 `payload_addr` 完成入口 PC 重定位或符号 PC 约束注入，
+/// 将从通用缓存读回的路径按当前目标配置的 `payload_addr` 处理可证明独立的具体入口。符号位置只在查询时绑定，
 /// 为当前目标 `[symbolic_registers]` 中带有 `pin_mask != 0` 的符号寄存器注入位级固定约束，
 /// 并在启用 `difftest`（提供 `memory_layout`）时为活跃访存事件注入 `commit => memory_layout_ok` 约束。
 /// 完全基于通用 IR/事件流数据流无关性，不硬编码任何 ISA 指令名或寄存器名。
@@ -3023,20 +3743,18 @@ pub fn adapt_paths_to_target<B: BV>(
         (None, None, false)
     };
     let mut relocated_concrete_pc = 0usize;
-    let mut constrained_symbolic_pc = 0usize;
     let mut constrained_symbolic_registers = 0usize;
     let mut constrained_ram_events = 0usize;
 
     for resident in paths.iter_mut() {
         let mut concrete_pc_candidate: Option<(u64, u32)> = None;
-        let mut symbolic_pc: Option<Sym> = None;
 
         if let Some((ref entry, target_pc)) = pc_entry {
             match resident.path.pre.get(entry.pc) {
-                Some(Val::Symbolic(sym)) => {
-                    symbolic_pc = Some(*sym);
-                }
-                Some(Val::Bits(old_pc)) if old_pc.lower_u64() != target_pc => {
+                Some(Val::Bits(old_pc))
+                    if old_pc.lower_u64() != target_pc
+                        && resident.coverage.position == super::resident::PathPositionSemantics::Independent =>
+                {
                     if let Some(Val::Bits(old_next)) = resident.path.pre.get(entry.next_pc) {
                         let width = old_pc.len();
                         let post_pc_unchanged = resident
@@ -3067,50 +3785,22 @@ pub fn adapt_paths_to_target<B: BV>(
 
         let mut pinned_targets: Vec<(&isla_lib::config::SymbolicRegisterConfig, Sym)> = Vec::new();
         for &csr in &pinned_csrs {
-            let Some(mut current) = resident.path.pre.get(csr.register_name()) else {
-                continue;
-            };
-            if csr.name.contains('.') {
-                let mut resolved = true;
-                for field_text in csr.name.split('.').skip(1) {
-                    let Some(field) = shared.symtab.get(&isla_lib::zencode::encode(field_text)) else {
-                        resolved = false;
-                        break;
-                    };
-                    let Val::Struct(fields) = current else {
-                        resolved = false;
-                        break;
-                    };
-                    let Some(next) = fields.get(&field) else {
-                        resolved = false;
-                        break;
-                    };
-                    current = next;
-                }
-                if !resolved {
-                    continue;
-                }
-            } else if let Val::Struct(fields) = current {
-                if fields.len() == 1 {
-                    current = fields.values().next().unwrap();
-                }
-            }
-            if let Val::Symbolic(sym) = current {
+            if let Some(Val::Symbolic(sym)) = resident
+                .path
+                .pre
+                .get(csr.register_name())
+                .and_then(|value| super::target::register_value(csr, &shared.symtab, value))
+            {
                 pinned_targets.push((csr, *sym));
             }
         }
 
         let ram_mem_events = if memory_layout.is_some() { resident.path.active_memory_events() } else { Vec::new() };
-        if concrete_pc_candidate.is_none()
-            && symbolic_pc.is_none()
-            && pinned_targets.is_empty()
-            && ram_mem_events.is_empty()
-        {
+        if concrete_pc_candidate.is_none() && pinned_targets.is_empty() && ram_mem_events.is_empty() {
             continue;
         }
 
         let mut pc_touched_in_body = concrete_pc_candidate.is_some() && !can_trace_pc;
-        let mut symbolic_pc_width: Option<u32> = None;
         let mut pinned_widths: Vec<Option<u32>> = vec![None; pinned_targets.len()];
         if let Some(trace) = resident.checkpoint.trace() {
             let events = trace.to_vec();
@@ -3118,13 +3808,11 @@ pub fn adapt_paths_to_target<B: BV>(
             if concrete_pc_candidate.is_some() && entry_events > events.len() {
                 pc_touched_in_body = true;
             }
-            for (idx, event) in events.iter().rev().enumerate() {
-                if concrete_pc_candidate.is_some() && !pc_touched_in_body && idx >= entry_events {
+            for event in events.iter().rev() {
+                if concrete_pc_candidate.is_some() && !pc_touched_in_body {
                     if let (Some(pc_id), Some(next_pc_id)) = (pc_id, next_pc_id) {
                         match event {
-                            isla_lib::smt::Event::ReadReg(name, ..)
-                            | isla_lib::smt::Event::WriteReg(name, ..)
-                            | isla_lib::smt::Event::AssumeReg(name, ..)
+                            isla_lib::smt::Event::ReadReg(name, ..) | isla_lib::smt::Event::AssumeReg(name, ..)
                                 if *name == pc_id || *name == next_pc_id =>
                             {
                                 pc_touched_in_body = true;
@@ -3138,9 +3826,6 @@ pub fn adapt_paths_to_target<B: BV>(
                     ..,
                 ) = event
                 {
-                    if symbolic_pc == Some(*sym) {
-                        symbolic_pc_width = Some(*w);
-                    }
                     for ((_, target_sym), width_slot) in pinned_targets.iter().zip(pinned_widths.iter_mut()) {
                         if *sym == *target_sym {
                             *width_slot = Some(*w);
@@ -3169,11 +3854,6 @@ pub fn adapt_paths_to_target<B: BV>(
         }
 
         let mut extra_assertions: Vec<Exp<Sym>> = Vec::new();
-        if let (Some((_, target_pc)), Some(pc_sym), Some(width)) = (&pc_entry, symbolic_pc, symbolic_pc_width) {
-            extra_assertions
-                .push(Exp::Eq(Box::new(Exp::Var(pc_sym)), Box::new(isla_lib::smt::smtlib::bits64(*target_pc, width))));
-            constrained_symbolic_pc += 1;
-        }
         for ((csr, sym), width_opt) in pinned_targets.into_iter().zip(pinned_widths.into_iter()) {
             let Some(width) = width_opt else {
                 continue;
@@ -3202,17 +3882,12 @@ pub fn adapt_paths_to_target<B: BV>(
         }
     }
 
-    if relocated_concrete_pc > 0
-        || constrained_symbolic_pc > 0
-        || constrained_symbolic_registers > 0
-        || constrained_ram_events > 0
-    {
+    if relocated_concrete_pc > 0 || constrained_symbolic_registers > 0 || constrained_ram_events > 0 {
         eprintln!(
             "[PATH_CACHE_ADAPT] {}",
             json!({
                 "paths": paths.len(),
                 "relocated_concrete_pc": relocated_concrete_pc,
-                "constrained_symbolic_pc": constrained_symbolic_pc,
                 "constrained_symbolic_registers": constrained_symbolic_registers,
                 "constrained_ram_events": constrained_ram_events,
             })
@@ -3234,7 +3909,31 @@ fn capture_path<B: BV>(path: &ResidentPath<B>, checkpoint: dto::CheckpointData, 
     }
 }
 
-pub fn analyze<B: BV>(paths: &[ResidentPath<B>], timing: &mut Timing) -> Vec<FastFacts> {
+pub(super) fn restored_facts<B: BV>(paths: &[ResidentPath<B>], saved: &[Facts]) -> Result<Vec<FastFacts>, ExecError> {
+    assert_eq!(paths.len(), saved.len());
+    let mut context = ManagedContext::new(Config::for_model());
+    paths
+        .iter()
+        .zip(saved)
+        .map(|(path, fact)| {
+            if fact.proof_version != Some(FastFacts::PROOF_VERSION)
+                && path.path.memory.iter().any(|event| {
+                    matches!(
+                        event,
+                        isla_lib::smt::Event::ReadMem { tag_value: Some(_), .. }
+                            | isla_lib::smt::Event::WriteMem { tag_value: Some(_), .. }
+                    )
+                })
+            {
+                context.with_solver(&path.checkpoint, |solver| FastFacts::analyze(&path.path, solver, &path.records))
+            } else {
+                Ok(fact.clone().into())
+            }
+        })
+        .collect()
+}
+
+pub fn analyze<B: BV>(paths: &[ResidentPath<B>], timing: &mut Timing) -> Result<Vec<FastFacts>, ExecError> {
     let mut context = ManagedContext::new(Config::for_model());
     paths
         .iter()
@@ -3243,7 +3942,7 @@ pub fn analyze<B: BV>(paths: &[ResidentPath<B>], timing: &mut Timing) -> Vec<Fas
             context.with_solver(&path.checkpoint, |solver| {
                 timing.facts_replay_seconds += started.elapsed().as_secs_f64();
                 let started = Instant::now();
-                let facts = FastFacts::analyze(&path.path, solver, &path.records).expect("路径静态事实分析失败");
+                let facts = FastFacts::analyze(&path.path, solver, &path.records);
                 timing.facts_seconds += started.elapsed().as_secs_f64();
                 facts
             })
@@ -3255,17 +3954,20 @@ pub(super) fn recompute_facts<B: BV>(
     paths: &[ResidentPath<B>],
     saved_facts: &[isla_lib::executor::path_cache::Facts],
     timing: &mut Timing,
-) -> Vec<FastFacts> {
-    let recomputed = analyze(paths, timing);
+) -> Result<Vec<FastFacts>, ExecError> {
+    let recomputed = analyze(paths, timing)?;
     let verified = recomputed.iter().cloned().map(Into::into).collect::<Vec<isla_lib::executor::path_cache::Facts>>();
     // false 表示未证明，允许读回后取得更强证明；缓存声称已证明的条件仍须逐项核对。
     assert_eq!(saved_facts.len(), verified.len(), "缓存静态事实条目数变化");
     for (saved, current) in saved_facts.iter().zip(&verified) {
+        if saved.proof_version != Some(FastFacts::PROOF_VERSION) {
+            continue;
+        }
         assert!(!saved.guard_unique || current.guard_unique, "缓存守卫唯一性证明重新分析不一致");
         assert!(!saved.post_unique || current.post_unique, "缓存后态唯一性证明重新分析不一致");
         assert!(!saved.simple_pre || current.simple_pre, "缓存前态形状证明重新分析不一致");
     }
-    recomputed
+    Ok(recomputed)
 }
 
 pub fn write_provenance<B>(output: &Path, manifest: Option<&Manifest<B>>, source: &Value, options: &Options) {
@@ -3290,6 +3992,7 @@ pub struct Run<B: BV> {
     pub clause: String,
     pub(super) summary: super::solve_summary::SolveSummary,
     pub loaded: Option<Loaded<B>>,
+    pub(super) coverage: Option<ClauseCoverage>,
     pub memory_layout: Option<ManifestMemoryLayout>,
     pub started: Instant,
     pub stages: Stages,
@@ -3302,6 +4005,7 @@ impl<B: BV> Run<B> {
             clause: clause.into(),
             summary: Default::default(),
             loaded: None,
+            coverage: None,
             memory_layout: None,
             started,
             stages: Stages::new(Some(output), started),

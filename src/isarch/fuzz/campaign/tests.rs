@@ -1,5 +1,8 @@
 use super::*;
-use crate::isarch::{fuzz::KnownBugPolicy, target::PreStateCtx};
+use crate::isarch::{
+    fuzz::{platform::observation::RunStatus, KnownBugPolicy},
+    target::PreStateCtx,
+};
 use isla_lib::{
     bitvector::b64::B64,
     executor::samples::SamplePath,
@@ -19,6 +22,313 @@ fn budget_warning_requires_less_than_the_initial_corpus_size() {
     for budget in [Some(12), Some(13), None] {
         assert_eq!(budget_warning(budget, 12), None);
     }
+}
+
+#[test]
+fn feedback_channel_diagnostics_warns_without_silent_downgrade() {
+    // 1. Runner 支持 dut_native_perf 时，所有反馈模式与显式选择均不产生告警。
+    let supported_with_perf = ["dut_native_perf", "model_semantic", "data_diversity"];
+    for mode in [
+        FeedbackMode::Scalar,
+        FeedbackMode::VectorUarch,
+        FeedbackMode::FcovIsa,
+        FeedbackMode::DataDiversity,
+        FeedbackMode::FcovData,
+    ] {
+        let diag = feedback_channel_diagnostics(&FeedbackSelection::All, mode, Some("cva6"), &supported_with_perf);
+        assert!(diag.is_empty(), "mode={mode:?} diag={diag:?}");
+        assert!(!diag.missing_dut_native_perf);
+        assert!(diag.dropped_explicit.is_empty());
+    }
+
+    // 2. Runner 不支持 dut_native_perf 时，依赖它的模式在默认 FeedbackSelection::All 下必须产生降级告警。
+    let supported_no_perf = ["model_semantic", "data_diversity"];
+    for mode in [FeedbackMode::VectorUarch, FeedbackMode::FcovIsa, FeedbackMode::FcovData] {
+        let diag = feedback_channel_diagnostics(&FeedbackSelection::All, mode, Some("vexriscv"), &supported_no_perf);
+        assert!(!diag.is_empty(), "mode={mode:?} 应产生降级告警");
+        assert!(diag.missing_dut_native_perf);
+        assert!(diag.dropped_explicit.is_empty());
+        assert_eq!(diag.warnings.len(), 1);
+        assert!(diag.warnings[0].contains("[FUZZ_WARNING]"));
+        assert!(diag.warnings[0].contains("vexriscv"));
+        assert!(diag.warnings[0].contains("dut_native_perf"));
+        assert!(diag.warnings[0].contains(mode.as_str()));
+        let meta = diag.metadata_json(mode, Some("vexriscv"), &supported_no_perf);
+        assert_eq!(meta["runner"], json!("vexriscv"));
+        assert_eq!(meta["feedback_mode"], json!(mode));
+        assert_eq!(meta["missing_dut_native_perf"], json!(true));
+        assert_eq!(meta["supported"], json!(["model_semantic", "data_diversity"]));
+        assert_eq!(meta["dropped_explicit"], json!([]));
+    }
+
+    // 3. 不依赖 dut_native_perf 的模式（Scalar / DataDiversity）或用户主动禁用时，不误报。
+    for (sel, mode, runner) in [
+        (FeedbackSelection::All, FeedbackMode::Scalar, Some("vexriscv")),
+        (FeedbackSelection::All, FeedbackMode::DataDiversity, Some("vexriscv")),
+        (FeedbackSelection::None, FeedbackMode::FcovData, Some("vexriscv")),
+        ("model_semantic".parse().unwrap(), FeedbackMode::FcovData, Some("vexriscv")),
+        (FeedbackSelection::All, FeedbackMode::FcovData, None),
+    ] {
+        let diag = feedback_channel_diagnostics(&sel, mode, runner, &supported_no_perf);
+        assert!(diag.is_empty(), "sel={sel:?} mode={mode:?} runner={runner:?} diag={diag:?}");
+    }
+
+    // 4. 用户显式请求不被支持的通道（dut_native_perf 或 verilator_cov）时，任何模式下都必须告警。
+    let explicit_perf: FeedbackSelection = "model_semantic,dut_native_perf".parse().unwrap();
+    let diag_scalar =
+        feedback_channel_diagnostics(&explicit_perf, FeedbackMode::Scalar, Some("vexriscv"), &supported_no_perf);
+    assert_eq!(diag_scalar.dropped_explicit, vec!["dut_native_perf"]);
+    assert!(diag_scalar.missing_dut_native_perf);
+    assert_eq!(diag_scalar.warnings.len(), 1);
+    assert!(diag_scalar.warnings[0].contains("反馈通道裁剪告警"));
+    assert!(diag_scalar.warnings[0].contains("dut_native_perf"));
+
+    let diag_model_only = feedback_channel_diagnostics(&explicit_perf, FeedbackMode::Scalar, None, &["model_semantic"]);
+    assert_eq!(diag_model_only.dropped_explicit, vec!["dut_native_perf"]);
+    assert!(diag_model_only.missing_dut_native_perf);
+    assert!(diag_model_only.warnings[0].contains("纯模型模式"));
+
+    let diag_fcov =
+        feedback_channel_diagnostics(&explicit_perf, FeedbackMode::FcovData, Some("vexriscv"), &supported_no_perf);
+    assert_eq!(diag_fcov.dropped_explicit, vec!["dut_native_perf"]);
+    assert!(diag_fcov.missing_dut_native_perf);
+    assert_eq!(diag_fcov.warnings.len(), 2);
+
+    let explicit_cov: FeedbackSelection = "verilator_cov".parse().unwrap();
+    let diag_cov =
+        feedback_channel_diagnostics(&explicit_cov, FeedbackMode::Scalar, Some("cva6"), &["dut_native_perf"]);
+    assert_eq!(diag_cov.dropped_explicit, vec!["verilator_cov"]);
+    assert!(!diag_cov.missing_dut_native_perf);
+    assert_eq!(diag_cov.warnings.len(), 1);
+    assert!(diag_cov.warnings[0].contains("verilator_cov"));
+
+    // 5. write_stop 与 CampaignOutput::finish 元数据落盘验证。
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("isla-feedback-diag-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let opts = test_options(&root);
+    let diag_meta = diag_fcov.metadata_json(FeedbackMode::FcovData, Some("vexriscv"), &supported_no_perf);
+    let empty_dir = Directory { classes: BTreeMap::new(), entries: BTreeMap::new() };
+    let effective_sel = explicit_perf.supported(&supported_no_perf);
+    let (mut writer, state, _) = CampaignOutput::open(
+        &opts,
+        None,
+        &empty_dir,
+        &[],
+        &[],
+        FeedbackState::with_mode(&effective_sel, FeedbackMode::FcovData),
+        &effective_sel,
+        (None, false),
+        Instant::now(),
+        false,
+    );
+    writer.set_feedback_diagnostics(diag_meta.clone());
+    let _ = writer.finish(&opts, &effective_sel, &json!({}), &state);
+    write_stop(
+        &opts,
+        &json!({
+            "stages": {},
+            "outcome_execution": output::OutcomeExecutionStats::default().summary_json(),
+            "feedback_diagnostics": diag_meta,
+        }),
+    );
+    let summary: Value =
+        serde_json::from_reader(std::fs::File::open(root.join("feedback-summary.json")).unwrap()).unwrap();
+    let stop: Value = serde_json::from_reader(std::fs::File::open(root.join("campaign-stop.json")).unwrap()).unwrap();
+    let manifest: Value =
+        serde_json::from_reader(std::fs::File::open(root.join("run-manifest.json")).unwrap()).unwrap();
+    assert_eq!(stop["feedback_diagnostics"]["missing_dut_native_perf"], json!(true));
+    assert_eq!(stop["feedback_diagnostics"]["dropped_explicit"], json!(["dut_native_perf"]));
+    assert_eq!(manifest["feedback_diagnostics"], stop["feedback_diagnostics"]);
+    assert_eq!(summary["feedback_diagnostics"], stop["feedback_diagnostics"]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn outcome_execution_zero_generated_emits_no_warning() {
+    let summary = output::OutcomeExecutionStats::default().summary_json();
+    assert_eq!(
+        summary,
+        json!({
+            "by_ctor": {},
+            "retire": {"generated":0,"hardware_executed":0,"unobserved":0,
+                "top_rejection_reason":null,"top_rejection_count":0}
+        })
+    );
+    assert_eq!(retire_unobserved_stop_warning(&summary), None);
+}
+
+#[test]
+fn outcome_execution_all_completed_emits_no_warning() {
+    let mut stats = output::OutcomeExecutionStats::default();
+    for _ in 0..20 {
+        assert_eq!(stats.record("Retire_Success", true, &RunStatus::Completed), None);
+    }
+    let summary = stats.summary_json();
+    assert_eq!(
+        summary,
+        json!({
+            "by_ctor": {"Retire_Success":{"can_retire":true,"generated":20,"hardware_executed":20,"unobserved":0,
+                "top_rejection_reason":null,"top_rejection_count":0}},
+            "retire": {"generated":20,"hardware_executed":20,"unobserved":0,
+                "top_rejection_reason":null,"top_rejection_count":0}
+        })
+    );
+    assert_eq!(retire_unobserved_stop_warning(&summary), None);
+}
+
+#[test]
+fn outcome_execution_warns_once_at_threshold_with_top_reason() {
+    let mut stats = output::OutcomeExecutionStats::default();
+    let blocked = RunStatus::Unreplayable("U 态测试桩取指映射".into());
+    let other = RunStatus::Unreplayable("其他原因".into());
+    for _ in 0..10 {
+        assert_eq!(stats.record("Retire_Success", true, &blocked), None);
+    }
+    for _ in 0..5 {
+        assert_eq!(stats.record("Retire_Success", true, &other), None);
+    }
+    assert_eq!(
+        stats.record("Retire_Success", true, &blocked).as_deref(),
+        Some("[FUZZ_WARNING] 警告：已生成 16 条可退休结果样本（Retire_Success），但实际进入硬件执行为 0 条（16 条 unobserved/unreplayable）；Top 1 拦截原因：U 态测试桩取指映射（11 条）。fuzz 可能未按预期在硬件上执行目标指令。")
+    );
+    assert_eq!(stats.record("Retire_Success", true, &blocked), None);
+    let summary = stats.summary_json();
+    assert_eq!(
+        summary,
+        json!({
+            "by_ctor": {"Retire_Success":{"can_retire":true,"generated":17,"hardware_executed":0,"unobserved":17,
+                "top_rejection_reason":"U 态测试桩取指映射","top_rejection_count":12}},
+            "retire": {"generated":17,"hardware_executed":0,"unobserved":17,
+                "top_rejection_reason":"U 态测试桩取指映射","top_rejection_count":12}
+        })
+    );
+    assert_eq!(
+        retire_unobserved_stop_warning(&summary).as_deref(),
+        Some("[FUZZ_WARNING] 停机警告：本次共生成 17 条可退休结果样本，但实际进入硬件执行为 0 条（17 条 unobserved/unreplayable）；Top 1 拦截原因：U 态测试桩取指映射（12 条）。")
+    );
+}
+
+#[test]
+fn outcome_execution_low_execution_rate_warns_only_at_stop() {
+    let mut stats = output::OutcomeExecutionStats::default();
+    assert_eq!(stats.record("Retire_Success", true, &RunStatus::Completed), None);
+    let blocked = RunStatus::Unreplayable("U 态测试桩取指映射".into());
+    for _ in 0..19 {
+        assert_eq!(stats.record("Retire_Success", true, &blocked), None);
+    }
+    assert_eq!(
+        retire_unobserved_stop_warning(&stats.summary_json()).as_deref(),
+        Some("[FUZZ_WARNING] 停机警告：本次共生成 20 条可退休结果样本，但实际进入硬件执行仅 1 条（19 条 unobserved/unreplayable，执行率低于 10%）；Top 1 拦截原因：U 态测试桩取指映射（19 条）。")
+    );
+}
+
+#[test]
+fn outcome_execution_non_retire_unreplayable_does_not_trigger_retire_warning() {
+    let mut stats = output::OutcomeExecutionStats::default();
+    let blocked = RunStatus::Unreplayable("缺少内存映射".into());
+    for _ in 0..20 {
+        assert_eq!(stats.record("Memory_Exception", false, &blocked), None);
+    }
+    let summary = stats.summary_json();
+    assert_eq!(
+        summary,
+        json!({
+            "by_ctor": {"Memory_Exception":{"can_retire":false,"generated":20,"hardware_executed":0,"unobserved":20,
+                "top_rejection_reason":"缺少内存映射","top_rejection_count":20}},
+            "retire": {"generated":0,"hardware_executed":0,"unobserved":0,
+                "top_rejection_reason":null,"top_rejection_count":0}
+        })
+    );
+    assert_eq!(retire_unobserved_stop_warning(&summary), None);
+}
+
+#[test]
+fn outcome_execution_merges_reasons_and_breaks_ties_in_lexical_order() {
+    let mut stats = output::OutcomeExecutionStats::default();
+    assert_eq!(stats.record("C", false, &RunStatus::Completed), None);
+    for (ctor, reason, count) in [("B", "y", 4), ("B", "x", 4), ("A", "y", 4), ("A", "x", 3)] {
+        for _ in 0..count {
+            assert_eq!(stats.record(ctor, true, &RunStatus::Unreplayable(reason.into())), None);
+        }
+    }
+    assert_eq!(
+        stats.record("A", true, &RunStatus::Unreplayable("x".into())).as_deref(),
+        Some("[FUZZ_WARNING] 警告：已生成 16 条可退休结果样本（A、B），但实际进入硬件执行为 0 条（16 条 unobserved/unreplayable）；Top 1 拦截原因：x（8 条）。fuzz 可能未按预期在硬件上执行目标指令。")
+    );
+    let summary = stats.summary_json();
+    assert_eq!(summary["by_ctor"]["B"]["top_rejection_reason"], "x");
+    assert_eq!(summary["retire"]["top_rejection_reason"], "x");
+    assert_eq!(summary["retire"]["top_rejection_count"], 8);
+}
+
+#[test]
+fn outcome_execution_counts_cancelled_and_infra_only_as_generated() {
+    let mut stats = output::OutcomeExecutionStats::default();
+    for _ in 0..8 {
+        assert_eq!(stats.record("A", true, &RunStatus::Cancelled), None);
+        assert_eq!(stats.record("A", true, &RunStatus::InfraError("超时".into())), None);
+    }
+    assert_eq!(
+        retire_unobserved_stop_warning(&stats.summary_json()).as_deref(),
+        Some("[FUZZ_WARNING] 停机警告：本次共生成 16 条可退休结果样本，但实际进入硬件执行为 0 条（0 条 unobserved/unreplayable）；Top 1 拦截原因：无。")
+    );
+    assert_eq!(
+        stats.record("A", true, &RunStatus::Unreplayable(String::new())).as_deref(),
+        Some("[FUZZ_WARNING] 警告：已生成 17 条可退休结果样本（A），但实际进入硬件执行为 0 条（1 条 unobserved/unreplayable）；Top 1 拦截原因：<empty>（1 条）。fuzz 可能未按预期在硬件上执行目标指令。")
+    );
+}
+
+#[test]
+fn outcome_execution_low_rate_excludes_small_batches_and_exactly_ten_percent() {
+    let mut stats = output::OutcomeExecutionStats::default();
+    assert_eq!(stats.record("A", true, &RunStatus::Completed), None);
+    for _ in 0..14 {
+        assert_eq!(stats.record("A", true, &RunStatus::Cancelled), None);
+    }
+    assert_eq!(retire_unobserved_stop_warning(&stats.summary_json()), None);
+    assert_eq!(stats.record("A", true, &RunStatus::Completed), None);
+    for _ in 0..4 {
+        assert_eq!(stats.record("A", true, &RunStatus::Cancelled), None);
+    }
+    assert_eq!(retire_unobserved_stop_warning(&stats.summary_json()), None);
+}
+
+#[test]
+fn 空路径停机也记录空的未决原因() {
+    let root = std::env::temp_dir().join(format!("isla-empty-reasons-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    finish_empty::<B64>(&test_options(&root), &Default::default(), &[], "no-paths", Duration::ZERO).unwrap();
+    let stop: Value = serde_json::from_reader(std::fs::File::open(root.join("campaign-stop.json")).unwrap()).unwrap();
+    assert_eq!(stop["deferred_smt"], 0);
+    assert_eq!(stop["deferred_smt_reasons"], json!({}));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn write_stop_persists_outcome_execution_summary() {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("isla-outcome-execution-{nonce}"));
+    std::fs::create_dir(&root).unwrap();
+    let mut stats = output::OutcomeExecutionStats::default();
+    assert_eq!(stats.record("Retire_Success", true, &RunStatus::Unreplayable("拦截".into())), None);
+    let summary = stats.summary_json();
+    assert_eq!(
+        retire_unobserved_stop_warning(&summary).as_deref(),
+        Some("[FUZZ_WARNING] 停机警告：本次共生成 1 条可退休结果样本，但实际进入硬件执行为 0 条（1 条 unobserved/unreplayable）；Top 1 拦截原因：拦截（1 条）。")
+    );
+    write_stop(&test_options(&root), &json!({"stages":{}, "outcome_execution":summary}));
+    let stop: Value = serde_json::from_reader(std::fs::File::open(root.join("campaign-stop.json")).unwrap()).unwrap();
+    assert_eq!(
+        stop["outcome_execution"],
+        json!({
+            "by_ctor": {"Retire_Success":{"can_retire":true,"generated":1,"hardware_executed":0,"unobserved":1,
+                "top_rejection_reason":"拦截","top_rejection_count":1}},
+            "retire": {"generated":1,"hardware_executed":0,"unobserved":1,
+                "top_rejection_reason":"拦截","top_rejection_count":1}
+        })
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 pub(in crate::isarch::fuzz) struct NoModel;
@@ -220,12 +530,12 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         mab_mode: Default::default(),
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
-        path_jump_mode: Default::default(),
+        path_jump_mode: crate::isarch::fuzz::PathJumpMode::Off,
         prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
-        feedback_mode: Default::default(),
+        feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -430,12 +740,12 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         mab_mode: Default::default(),
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
-        path_jump_mode: Default::default(),
+        path_jump_mode: crate::isarch::fuzz::PathJumpMode::Off,
         prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
-        feedback_mode: Default::default(),
+        feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
         max_rounds: round_limit.then_some(1),
         stop_on_bugs: None,
         stall_samples: None,
@@ -476,7 +786,11 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         };
         facts.push(FastFacts::analyze(&path, &mut solver, &[]).unwrap());
         paths.push(ResidentPath {
-            coverage: Default::default(),
+            coverage: crate::isarch::resident::ClauseCoverage::complete(if shared_signature || round_limit {
+                1
+            } else {
+                class_count as usize
+            }),
             clause_id: clause.into(),
             signature,
             checkpoint: checkpoint(&mut solver),
@@ -599,6 +913,511 @@ fn campaign_mutators_and_classifiers_keep_three_clauses_with_one_signature() {
     }
 }
 
+#[test]
+fn lazy_prestate_首轮竞争认证软超时将原路径入队() {
+    let schedule = test_schedule(0);
+    let mut preparation = Preparation::default();
+    preparation.defer_certification(UnknownReason::SoftTimeout, &schedule, Some((7, false)));
+
+    assert_eq!(preparation.deferred_smt, 1);
+    assert_eq!(preparation.deferred_smt_reasons[&UnknownReason::SoftTimeout], 1);
+    assert_eq!(preparation.lazy_prestate.deferred, 1);
+    assert_eq!(preparation.lazy_prestate.retry_deferred, 0);
+    let state = schedule.state.lock().unwrap();
+    assert_eq!(state.lazy_retry_queue, [7]);
+    assert_eq!(state.lazy_retry_enqueued, BTreeSet::from([7]));
+}
+
+#[test]
+fn lazy_prestate_重试竞争认证软超时不再入队() {
+    let schedule = test_schedule(0);
+    let mut preparation = Preparation::default();
+    preparation.defer_certification(UnknownReason::SoftTimeout, &schedule, Some((7, false)));
+    assert_eq!(schedule.state.lock().unwrap().pop_lazy_retry(), Some(7));
+    preparation.defer_certification(UnknownReason::SoftTimeout, &schedule, Some((7, true)));
+
+    assert_eq!(preparation.deferred_smt, 2);
+    assert_eq!(preparation.deferred_smt_reasons[&UnknownReason::SoftTimeout], 2);
+    assert_eq!(preparation.lazy_prestate.deferred, 2);
+    assert_eq!(preparation.lazy_prestate.retry_deferred, 1);
+    assert!(schedule.state.lock().unwrap().lazy_retry_queue.is_empty());
+}
+
+#[test]
+fn 竞争证明复用保留本次阴影窗口与样本编号() {
+    use super::super::classifier::{live_clauses, ResidentView, TEST_CLASSIFY_PATHS};
+    use isla_lib::executor::samples::ShadowSpec;
+    let (paths, facts) = super::super::tests::two_bit_input_path();
+    let shared = SharedState::empty(Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let clauses = live_clauses(&paths, &shared, &target);
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let certifier = CandidateCertifier::new(view, &shared, &target, None);
+    let ctx = Context::new(Config::for_model());
+    let mut cache = SolverCache::for_scan();
+    let mut input = super::super::tests::example_sample();
+    input.pre_memory.clear();
+    input.pre_registers.insert("x".into(), json!({"bits":"01"}));
+    TEST_CLASSIFY_PATHS.set(0);
+    for id in [1, 2, 3] {
+        input.sample_id = id;
+        input.class_id = Some(id as usize);
+        input.shadow = (id != 3).then(|| ShadowSpec {
+            topology: "independent".into(),
+            fallthrough: vec![vec![id as u8]],
+            untaken_target: vec![vec![10 + id as u8]],
+            ..Default::default()
+        });
+        let mut record = json!({"rematerialized_dst": id == 2});
+        let outcome = certifier
+            .certify_candidate(&input, &mut record, Solvers::Cached(&ctx, &mut cache), Duration::from_secs(3))
+            .unwrap();
+        let CertifyOutcome::Accepted((row, actual)) = outcome else { panic!("相同入口应通过认证") };
+        assert_eq!(record["actual_certified"], true);
+        assert_eq!(row["sample_id"], id);
+        assert_eq!(actual.sample_id, id);
+        assert_eq!(actual.shadow, input.shadow);
+        assert_eq!(row["sample"], json!(actual));
+        assert_eq!(row["guard_vector"], "");
+        assert_eq!(row["guard_unique"], true);
+        assert_eq!(row["post_unique"], true);
+        assert_eq!(actual.post_registers["high"], json!({"bits":"0"}));
+        assert_eq!(TEST_CLASSIFY_PATHS.get(), 1);
+    }
+    // 无效的前导或链式序列不得借用主指令证明。
+    for spec in [
+        ShadowSpec { prelude: vec![vec![]], ..Default::default() },
+        ShadowSpec { chained_suffix: vec![vec![1]; 6], ..Default::default() },
+    ] {
+        input.shadow = Some(spec);
+        let mut record = json!({"actual_certified":true});
+        let outcome = certifier
+            .certify_candidate(&input, &mut record, Solvers::Cached(&ctx, &mut cache), Duration::from_secs(3))
+            .unwrap();
+        assert!(matches!(outcome, CertifyOutcome::Rejected(_)));
+        assert_eq!(record["actual_certified"], false);
+    }
+}
+
+#[test]
+fn 竞争证明复用区分安装输入与入口配置() {
+    use super::super::classifier::{live_clauses, ResidentView, TEST_CLASSIFY_PATHS};
+    use crate::isarch::{isa::riscv::EntryMode, target::RV64};
+    use isla_lib::executor::samples::{MemoryCell, Terminal};
+    let (mut paths, facts) = super::super::tests::two_bit_input_path();
+    paths[0].path.pre.insert("$encoding".into(), Val::Bits(B64::new(5, 8)));
+    paths[0].path.memory.push(isla_lib::smt::Event::ReadMem {
+        value: Val::Bits(B64::new(7, 8)),
+        read_kind: Val::Unit,
+        address: Val::Bits(B64::new(42, 64)),
+        bytes: 1,
+        tag_value: None,
+        opts: Default::default(),
+        region: "ram",
+    });
+    let shared = SharedState::empty(Symtab::new());
+    let target = RV64::default();
+    let clauses = live_clauses(&paths, &shared, &target);
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let ctx = Context::new(Config::for_model());
+    let mut base = super::super::tests::example_sample();
+    base.pre_memory.clear();
+    base.pre_registers.insert("x".into(), json!({"bits":"01"}));
+    base.pre_registers.insert("$encoding".into(), json!({"bits":"00000101"}));
+    base.pre_memory.push(MemoryCell { address: 42, bytes: 1, value: Some(7) });
+    base.post_memory.clone_from(&base.pre_memory);
+    let other = RV64 { entry_mode: EntryMode::S, ..Default::default() };
+    for field in ["寄存器", "编码", "初值", "写入字节", "写集合", "标签", "终态", "子句", "entry_mode"]
+    {
+        let mut changed = base.clone();
+        match field {
+            "寄存器" => changed.pre_registers.get_mut("x").unwrap()["bits"] = json!("10"),
+            "编码" => changed.pre_registers.get_mut("$encoding").unwrap()["bits"] = json!("00000110"),
+            "初值" => changed.pre_memory[0].value = Some(9),
+            "写入字节" => changed.post_memory[0].value = Some(8),
+            "写集合" => {
+                changed.checks.written_memory.insert(42);
+            }
+            "标签" => {
+                changed.pre_tags.insert(42, false);
+            }
+            "终态" => changed.terminal = Terminal::SailException { throw_location: "hardware_only".into() },
+            "子句" => changed.clause_id = "other".into(),
+            "entry_mode" => (),
+            _ => unreachable!(),
+        }
+        let mut cache = SolverCache::for_scan();
+        TEST_CLASSIFY_PATHS.set(0);
+        let certifier = CandidateCertifier::new(view, &shared, &target, None);
+        let other_certifier = CandidateCertifier::new(view, &shared, &other, None);
+        let mut run = |input: &Sample, config: &CandidateCertifier<B64>| {
+            config
+                .certify_candidate(input, &mut json!({}), Solvers::Cached(&ctx, &mut cache), Duration::from_secs(3))
+                .unwrap()
+        };
+        assert!(matches!(run(&base, &certifier), CertifyOutcome::Accepted(_)));
+        let outcome = run(&changed, if field == "entry_mode" { &other_certifier } else { &certifier });
+        if matches!(field, "编码" | "初值") {
+            assert!(matches!(outcome, CertifyOutcome::Rejected(_)));
+        }
+        assert_eq!(TEST_CLASSIFY_PATHS.get(), 2, "{field}");
+    }
+}
+
+#[test]
+fn 竞争证明复用不保留未决和拒绝() {
+    use super::super::classifier::{live_clauses, ResidentView, TEST_CLASSIFY_PATHS};
+    use isla_lib::executor::samples::JudgeReject;
+    let (paths, facts) = super::super::tests::two_bit_input_path();
+    let shared = SharedState::empty(Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let clauses = live_clauses(&paths, &shared, &target);
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let certifier = CandidateCertifier::new(view, &shared, &target, None);
+    let ctx = Context::new(Config::for_model());
+    let mut cache = SolverCache::for_scan();
+    let mut input = super::super::tests::example_sample();
+    input.pre_memory.clear();
+    for missing in [true, false] {
+        if !missing {
+            input.pre_registers.insert("$encoding".into(), json!({"bits":"00000101"}));
+        }
+        TEST_CLASSIFY_PATHS.set(0);
+        for _ in 0..2 {
+            let mut record = json!({"actual_certified":true});
+            let outcome = certifier
+                .certify_candidate(&input, &mut record, Solvers::Cached(&ctx, &mut cache), Duration::from_secs(3))
+                .unwrap();
+            if missing {
+                assert!(matches!(outcome, CertifyOutcome::Unknown(UnknownReason::MissingInput)));
+            } else {
+                assert!(matches!(outcome, CertifyOutcome::Rejected(JudgeReject::NoMatch)));
+            }
+            assert_eq!(record["actual_certified"], false);
+        }
+        assert_eq!(TEST_CLASSIFY_PATHS.get(), 2);
+    }
+}
+
+#[test]
+fn 竞争认证局部软超时不打开求解器且不签发证书() {
+    use super::super::classifier::{live_clauses, ResidentView, TEST_SCAN};
+    let (paths, facts) = super::super::tests::two_bit_input_path();
+    let shared = SharedState::empty(Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let ctx = Context::new(Config::for_model());
+    let clauses = live_clauses(&paths, &shared, &target);
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let certifier = CandidateCertifier::new(view, &shared, &target, None);
+    let mut cache = SolverCache::for_scan();
+    let mut sample = super::super::tests::example_sample();
+    sample.pre_memory.clear();
+    sample.pre_registers.insert("x".into(), json!({"bits":"01"}));
+    let mut record = json!({"actual_certified":true});
+    TEST_SCAN.set((0, 0, 0));
+    let mut run = |limit| {
+        let outcome =
+            certifier.certify_candidate(&sample, &mut record, Solvers::Cached(&ctx, &mut cache), limit).unwrap();
+        (outcome, record["actual_certified"].clone())
+    };
+    let (expired, certified) = run(Duration::ZERO);
+    assert!(matches!(expired, CertifyOutcome::Unknown(UnknownReason::SoftTimeout)));
+    assert_eq!(certified, false);
+    assert_eq!(TEST_SCAN.get(), (0, 0, 0));
+    isla_lib::smt::check_interruptible_query().unwrap();
+    let (accepted, certified) = run(Duration::from_secs(3));
+    assert!(matches!(accepted, CertifyOutcome::Accepted(_)));
+    assert_eq!(certified, true);
+    assert_eq!(TEST_SCAN.get(), (1, 1, 1));
+    let (expired, certified) =
+        isla_lib::smt::with_interruptible_timeout(Duration::ZERO, || run(Duration::from_secs(3)));
+    assert!(matches!(expired, CertifyOutcome::Unknown(UnknownReason::SoftTimeout)));
+    assert_eq!(certified, false);
+    assert_eq!(TEST_SCAN.get(), (1, 1, 1));
+}
+
+#[test]
+fn 末条路径证伪期间软超时不得签发先前见证() {
+    use super::super::classifier::{live_clauses, ResidentView, TEST_CLASSIFY_PATHS, TEST_ON_BIND, TEST_SCAN};
+    use isla_lib::smt::smtlib::{bits64, Exp};
+    let ([first], [fact]) = super::super::tests::two_bit_input_path();
+    let mut last = first.clone();
+    last.signature = 124;
+    let Val::Symbolic(high) = last.path.result else { unreachable!() };
+    last.checkpoint =
+        last.checkpoint.with_extra_assertions(vec![Exp::Eq(Box::new(Exp::Var(high)), Box::new(bits64(1, 1)))]);
+    let paths = [first, last];
+    let facts = [fact.clone(), fact];
+    let shared = SharedState::empty(Symtab::new());
+    let target = crate::isarch::input_plan_tests::TestTarget::default();
+    let clauses = live_clauses(&paths, &shared, &target);
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let certifier = CandidateCertifier::new(view, &shared, &target, None);
+    let ctx = Context::new(Config::for_model());
+    let mut cache = SolverCache::for_scan();
+    let mut input = super::super::tests::example_sample();
+    input.pre_memory.clear();
+    input.pre_registers.insert("x".into(), json!({"bits":"01"}));
+    let mut record = json!({});
+    TEST_SCAN.set((0, 0, 0));
+    let mut run = |input: &Sample, limit| {
+        let result = certifier.certify_candidate(input, &mut record, Solvers::Cached(&ctx, &mut cache), limit).unwrap();
+        (result, record["actual_certified"].clone())
+    };
+    let (normal, signed) = run(&input, Duration::from_secs(3));
+    assert!(matches!(normal, CertifyOutcome::Accepted(_)));
+    assert_eq!(signed, true);
+    assert_eq!(TEST_SCAN.get(), (1, 1, 1));
+    // 首条路径已接纳，末条路径准备证伪输入时耗尽本次预算。
+    TEST_ON_BIND.set(Some(|| {
+        TEST_ON_BIND.set(Some(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(matches!(
+                isla_lib::smt::check_interruptible_query(),
+                Err(ExecError::Smt(SmtError::DeferredQuery { purpose: "interruptible_timeout", .. }))
+            ));
+        }))
+    }));
+    // 换一个尚未认证的入口，使末条路径仍须证伪。
+    input.pre_registers.insert("x".into(), json!({"bits":"00"}));
+    TEST_CLASSIFY_PATHS.set(0);
+    let (expired, signed) = run(&input, Duration::from_millis(200));
+    assert!(TEST_ON_BIND.take().is_none());
+    assert!(matches!(expired, CertifyOutcome::Unknown(UnknownReason::SoftTimeout)));
+    assert_eq!(signed, false);
+    assert_eq!(TEST_SCAN.get(), (1, 1, 1));
+    let (retried, signed) = run(&input, Duration::from_secs(3));
+    assert!(matches!(retried, CertifyOutcome::Accepted(_)));
+    assert_eq!(signed, true);
+    assert_eq!(TEST_CLASSIFY_PATHS.get(), 2);
+}
+
+#[test]
+fn 默认调度拒绝懒生成和原地变异的双路径见证() {
+    use isla_lib::{bitvector::BV, executor::samples::CertifyOutcome, smt::Model};
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let options = test_options(&std::env::temp_dir());
+    assert!(!options.certify_all);
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let ctx = Context::new(Config::for_model());
+    let mut solver = Solver::new(&ctx);
+    let x = solver.declare_bitvector(8, SourceLoc::unknown());
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([("$encoding".into(), Val::Bits(B64::new(0x13, 32))), ("x".into(), Val::Symbolic(x))]),
+        post: Default::default(),
+        result: Val::Symbolic(x),
+        memory: vec![],
+        memory_guards: Default::default(),
+        register_write_guards: Default::default(),
+    };
+    let fact = FastFacts::analyze(&path, &mut solver, &[]).unwrap();
+    let point = checkpoint(&mut solver);
+    let paths = [1, 2].map(|signature| ResidentPath {
+        coverage: crate::isarch::resident::ClauseCoverage::complete(2),
+        clause_id: "C".into(),
+        signature,
+        checkpoint: point.clone(),
+        path: path.clone(),
+        records: Default::default(),
+        pure_definitions: vec![],
+    });
+    let facts = [fact.clone(), fact.clone()];
+    let clauses = super::super::classifier::live_clauses(&paths, &shared, &target);
+    let view = super::super::classifier::ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let certifier = CandidateCertifier::new(view, &shared, &target, None);
+    let mut cache = SolverCache::for_scan();
+    for lazy in [true, false] {
+        assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat);
+        let mut sample = path.materialize(&mut Model::new(&solver), &shared, "fork", 1, None).unwrap();
+        sample.clause_id = "C".into();
+        let witness = if lazy {
+            path.judge_typed(&mut solver, &shared, &sample, &[], 1, None, |_, _| Ok(())).unwrap()
+        } else {
+            path.certify_materialized_typed(
+                &mut solver,
+                &shared,
+                sample.clone(),
+                String::new(),
+                &[],
+                1,
+                Some(&fact),
+                |_, _| Ok(()),
+            )
+            .unwrap()
+        };
+        let CertifyOutcome::Accepted(witness) = witness else { panic!("单路径应能给出见证") };
+        if lazy {
+            sample.path_signature = 0;
+            sample.post_registers.clear();
+            sample.post_tags.clear();
+            sample.result = Value::Null;
+            sample.ret_val.clear();
+        } else {
+            sample = witness.sample;
+        }
+        let mut record = json!({"operator":if lazy {"lazy_prestate"}else{"smt"}});
+        let mut single = clauses.clone();
+        single.get_mut("C").unwrap().coverage.path_count = 1;
+        for filtered in [false, true] {
+            single.get_mut("C").unwrap().coverage.filtered = filtered;
+            let pool =
+                super::super::classifier::ResidentView { paths: &paths[..1], facts: &facts[..1], clauses: &single };
+            let proof = CandidateCertifier::new(pool, &shared, &target, None)
+                .certify_candidate(&sample, &mut record, Solvers::Cached(&ctx, &mut cache), Duration::from_secs(3))
+                .unwrap();
+            if filtered {
+                assert!(matches!(
+                    proof,
+                    CertifyOutcome::Unknown(isla_lib::executor::samples::UnknownReason::IncompleteCoverage)
+                ));
+            } else {
+                assert!(matches!(proof, CertifyOutcome::Accepted(_)));
+            }
+            assert_eq!(record["actual_certified"], !filtered);
+        }
+        let certified = certifier
+            .certify_candidate(&sample, &mut record, Solvers::Cached(&ctx, &mut cache), Duration::from_secs(3))
+            .unwrap();
+        assert!(matches!(
+            certified,
+            CertifyOutcome::Rejected(isla_lib::executor::samples::JudgeReject::AmbiguousCrossPath)
+        ));
+        assert_eq!(record["actual_certified"], false);
+        sample.shadow = Some(isla_lib::executor::samples::ShadowSpec {
+            topology: "independent".into(),
+            fallthrough: vec![vec![0x13, 0, 0, 0]],
+            ..Default::default()
+        });
+        let inherited = certifier
+            .certify_candidate(&sample, &mut record, Solvers::Cached(&ctx, &mut cache), Duration::from_secs(3))
+            .unwrap();
+        assert!(matches!(
+            inherited,
+            CertifyOutcome::Rejected(isla_lib::executor::samples::JudgeReject::AmbiguousCrossPath)
+        ));
+        assert_eq!(record["actual_certified"], false);
+    }
+}
+
+#[test]
+fn 默认生产者不提交懒生成或原地变异的竞争候选() {
+    use isla_lib::smt::smtlib::{Exp, Ty};
+    if !run_in_program_control_process(concat!(module_path!(), "::默认生产者不提交懒生成或原地变异的竞争候选"))
+    {
+        return;
+    }
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let ctx = Context::new(Config::for_model());
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    for (lazy, source_matches) in [(true, false), (true, true), (false, true)] {
+        let root = std::env::temp_dir().join(format!("isla-competition-{nonce}-{lazy}-{source_matches}"));
+        std::fs::create_dir(&root).unwrap();
+        let mut options = test_options(&root);
+        options.fuzz_producers = Some(if source_matches { 1 } else { 2 });
+        options.budget = Some(1);
+        assert!(!options.certify_all);
+        let mut solver = Solver::new(&ctx);
+        let x = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        let path = SamplePath {
+            terminal: Default::default(),
+            pre: BTreeMap::from([("value".into(), Val::Symbolic(x))]),
+            post: Default::default(),
+            result: Val::Symbolic(x),
+            memory: vec![],
+            memory_guards: Default::default(),
+            register_write_guards: Default::default(),
+        };
+        // 配置哈希变化时，加载器会清除覆盖记录的来源匹配标记，单路径仍可生成见证。
+        let mut coverage = crate::isarch::resident::ClauseCoverage::complete(2);
+        coverage.source_matches = source_matches;
+        if !source_matches {
+            // 固定见证，重试时由候选去重拦截，避免认证次数依赖随机种子。
+            solver.assert(Exp::Var(x));
+        }
+        // 原地变异的父本为假，唯一替代值为真，两条路径均接纳。懒生成时两条路径完全相同。
+        let paths = [1, 2].map(|signature| {
+            if !lazy && signature == 2 {
+                solver.assert(Exp::Var(x));
+            }
+            ResidentPath {
+                coverage,
+                clause_id: "C".into(),
+                signature,
+                checkpoint: checkpoint(&mut solver),
+                path: path.clone(),
+                records: Default::default(),
+                pure_definitions: vec![],
+            }
+        });
+        let facts = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
+        let mut corpus = Vec::new();
+        let mut directory = Directory { classes: BTreeMap::new(), entries: BTreeMap::new() };
+        let mut seeds = vec![];
+        if lazy {
+            seeds = super::super::classifier::order_lazy_seed_paths(&paths, None);
+            assert_eq!(seeds, [0, 1]);
+        } else {
+            let mut sample = super::super::tests::example_sample();
+            sample.sample_id = 0;
+            sample.path_signature = 1;
+            sample.clause_id = "C".into();
+            sample.pre_memory.clear();
+            sample.pre_registers = BTreeMap::from([("value".into(), json!({"bool":false}))]);
+            let id = ClassIdentity {
+                scenario_config_id: options.scenario.clone(),
+                clause_id: "C".into(),
+                path_signature: 1,
+                guard_vector: String::new(),
+            };
+            directory.entries.insert(0, id.clone());
+            directory.classes.insert(id, (0, 0));
+            corpus.push(sample);
+        }
+        let timing = run(
+            &options,
+            (None, false),
+            &corpus,
+            &corpus,
+            &directory,
+            &paths,
+            &facts,
+            &shared,
+            &target,
+            &seeds,
+            &mut NoModel,
+            1,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(timing["stop_reason"], "candidates-exhausted");
+        assert_eq!(timing["completed_samples"], 0);
+        assert_eq!(timing["corpus_added"], 0);
+        let stop: Value =
+            serde_json::from_reader(std::fs::File::open(root.join("campaign-stop.json")).unwrap()).unwrap();
+        if source_matches {
+            assert_eq!(stop["deferred_smt_reasons"], json!({}));
+        } else {
+            assert_eq!(stop["stages"]["certify"]["count"], 2);
+            assert_eq!(stop["deferred_smt"], 2);
+            assert_eq!(stop["deferred_smt_reasons"], json!({"IncompleteCoverage": 2}));
+        }
+        if lazy {
+            assert_eq!(timing["lazy_prestate"]["attempts"], if source_matches { 2 } else { 4 });
+            assert_eq!(timing["lazy_prestate"]["deferred"], if source_matches { 0 } else { 2 });
+            assert_eq!(timing["lazy_prestate"]["retried"], if source_matches { 0 } else { 2 });
+            assert_eq!(timing["lazy_prestate"]["succeeded"], 0);
+        } else {
+            assert_eq!(timing["solver_attempts"], 2);
+        }
+        assert_eq!(lines(&root.join("mutations.jsonl")), Vec::<Value>::new());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 fn wait_until(mut ready: impl FnMut() -> bool, message: &str) {
     let started = Instant::now();
     while !ready() {
@@ -710,12 +1529,12 @@ pub(super) fn test_options(output: &Path) -> Options {
         mab_mode: Default::default(),
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
-        path_jump_mode: Default::default(),
+        path_jump_mode: crate::isarch::fuzz::PathJumpMode::Off,
         prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: FeedbackSelection::None,
-        feedback_mode: Default::default(),
+        feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -1055,12 +1874,12 @@ sys.exit(7)
         mab_mode: Default::default(),
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
-        path_jump_mode: Default::default(),
+        path_jump_mode: crate::isarch::fuzz::PathJumpMode::Off,
         prior_table_mode: Default::default(),
         shadow_prob: None,
         mut_smt_timeout_secs: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
-        feedback_mode: Default::default(),
+        feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -1140,6 +1959,16 @@ sys.exit(7)
         assert_eq!(timing["stages"]["certify"]["count"], 3);
     }
     let stages = read_summary("campaign-stop.json");
+    assert_eq!(
+        stages["outcome_execution"],
+        json!({
+            "by_ctor": {"Memory_Exception":{"can_retire":false,"generated":executed,
+                "hardware_executed":if cancel.is_some() { 0 } else { 3 },"unobserved":0,
+                "top_rejection_reason":null,"top_rejection_count":0}},
+            "retire": {"generated":0,"hardware_executed":0,"unobserved":0,
+                "top_rejection_reason":null,"top_rejection_count":0}
+        })
+    );
     assert_eq!(read_summary("run-manifest.json")["stages"], stages["stages"]);
     assert_eq!(read_summary("feedback-summary.json")["stages"], stages["stages"]);
     let feedback = read_summary("feedback-summary.json");
@@ -1376,6 +2205,7 @@ fn check_stub_campaign(stop_on_round: bool) {
             identity: identity.clone(),
             buckets: BTreeSet::from(["new-point".into()]),
             potential: 4,
+            context: Default::default(),
         });
         sender
             .send(Submission {
@@ -2224,9 +3054,16 @@ fn sdmodel_hardware_only_entries_are_excluded_from_smt_parent_selection() {
     // falling back to the SDModel entry (preventing sample_mutation.rs invariant panics).
     state.exhausted.insert((0, 0, 0, MutationOperator::Smt));
     assert_eq!(state.select_parent_entry(0, &targets, MutationOperator::Smt, None, true, false), None);
-    assert!(!state.has_eligible(0, &targets, None, true, &[MutationOperator::Smt]));
+    state.shadow_enabled = true;
+    let eligibility = RoundEligibility {
+        options: &test_options(Path::new(".")),
+        control_classes: &BTreeSet::new(),
+        quota: None,
+        enabled_ops: &[MutationOperator::Smt],
+    };
+    assert!(!state.class_active(0, &eligibility));
     #[cfg(feature = "fuzz-drvfuzz")]
-    assert!(state.has_eligible(0, &targets, None, false, &[MutationOperator::DrvFuzz]));
+    assert!(state.class_active(0, &RoundEligibility { enabled_ops: &[MutationOperator::DrvFuzz], ..eligibility }));
 }
 
 #[test]
@@ -2360,7 +3197,7 @@ fn path_jump_cli_options_parse_and_validate() {
     let base_args = ["--fuzz-mode", "campaign", "--fuzz-scenario", "s", "--fuzz-output", "output/fuzz-unit/parse-only"];
     let default_matches = opts.parse(base_args).unwrap();
     let parsed_default = Options::parse(&default_matches).unwrap();
-    assert_eq!(parsed_default.path_jump_mode, PathJumpMode::Off);
+    assert_eq!(parsed_default.path_jump_mode, PathJumpMode::Near75Far25Guided);
     assert_eq!(parsed_default.shadow_prob, None);
 
     let mut args = base_args.to_vec();
@@ -2403,28 +3240,14 @@ fn path_jump_cli_options_parse_and_validate() {
     assert!(Options::parse(&opts.parse(bad_to).unwrap()).is_err());
 }
 
-#[test]
-fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_and_75_25_ratio() {
-    if !run_in_program_control_process(concat!(
-        module_path!(),
-        "::campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_and_75_25_ratio"
-    )) {
-        return;
-    }
-    use crate::isarch::fuzz::PathJumpMode;
+fn jump_guard(record_id: usize, condition: Sym) -> isla_lib::executor::RegionMergeRecord<B64> {
     use isla_lib::{
-        executor::{
-            samples::{fast::FastFacts, ShadowSpec},
-            RegionMergeRecord, RegionRecordOutcome,
-        },
+        executor::{RegionMergeRecord, RegionRecordOutcome},
         ir::{regions::RegionPoint, Name},
-        smt::smtlib::{bits64, Exp},
     };
     use std::collections::HashSet;
 
-    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-
-    let mk_record = |record_id: usize, condition: Sym| RegionMergeRecord::<B64> {
+    RegionMergeRecord {
         record_id,
         parent_record: None,
         arm: "root",
@@ -2439,7 +3262,190 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
         input_symbols: Arc::new(HashSet::new()),
         single_arm_reads: Arc::from([]),
         memory_reads: Arc::from([]),
+    }
+}
+
+#[test]
+fn campaign_类内耗尽后仍可翻转守卫的父类不得提前结束首轮() {
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_类内耗尽后仍可翻转守卫的父类不得提前结束首轮"
+    )) {
+        return;
+    }
+    use isla_lib::smt::smtlib::{bits64, Exp};
+
+    // A 可在类内变异。B 的守卫为 x != 00，守卫为 0 时只有种子本身可满足。
+    let ([mut a], [a_facts]) = super::super::tests::two_bit_input_path();
+    a.clause_id = "A".into();
+    let mut b = a.clone();
+    b.clause_id = "B".into();
+    b.signature = 124;
+    let context = Context::new(Config::new());
+    let mut solver = Solver::from_checkpoint(&context, b.checkpoint.clone());
+    let Val::Symbolic(x) = b.path.pre["x"] else { unreachable!() };
+    let guard = solver
+        .define_const(Exp::Not(Box::new(Exp::Eq(Box::new(Exp::Var(x)), Box::new(bits64(0, 2))))), SourceLoc::unknown());
+    b.records = vec![jump_guard(0, guard)].into();
+    let b_facts = FastFacts::analyze(&b.path, &mut solver, &b.records).unwrap();
+    b.checkpoint = checkpoint(&mut solver);
+
+    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/round-within-exhausted");
+    std::fs::create_dir_all(&output).unwrap();
+    let mut options = test_options(&output);
+    options.path_jump_mode = super::super::PathJumpMode::Near75Far25;
+    options.max_rounds = Some(1);
+    // 单生产者先后选择 A、B、A 的类内变异，随后从 B 近跳。
+    options.random_seed = 11;
+    options.budget = Some(3);
+    let paths = [a, b];
+    let mut directory = Directory { classes: BTreeMap::new(), entries: BTreeMap::new() };
+    let corpus = [0, 1].map(|i| {
+        let mut seed = super::super::tests::example_sample();
+        seed.sample_id = i as u64;
+        seed.clause_id.clone_from(&paths[i].clause_id);
+        seed.path_signature = paths[i].signature;
+        seed.pre_memory.clear();
+        seed.pre_registers.insert("x".into(), json!({"bits":"00"}));
+        let identity = ClassIdentity {
+            scenario_config_id: options.scenario.clone(),
+            clause_id: seed.clause_id.clone(),
+            path_signature: seed.path_signature,
+            guard_vector: ["", "0"][i].into(),
+        };
+        directory.entries.insert(seed.sample_id, identity.clone());
+        directory.classes.insert(identity, (0, seed.sample_id));
+        seed
+    });
+    let timing = run(
+        &options,
+        (None, false),
+        &corpus,
+        &corpus,
+        &directory,
+        &paths,
+        &[a_facts, b_facts],
+        &SharedState::empty(Symtab::new()),
+        &crate::isarch::target::RV64::default(),
+        &[],
+        &mut NoModel,
+        1,
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(timing["exhausted_requests"], 1);
+    assert_eq!(timing["stop_reason"], "budget-exhausted");
+    assert_eq!(timing["completed_samples"], 3);
+    let summary: Value =
+        serde_json::from_reader(std::fs::File::open(output.join("feedback-summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["path_jump"]["within_class_dispatches"], 3);
+    assert_eq!(summary["path_jump"]["near_jump_dispatches"], 1);
+    let rows = lines(&output.join("mutations.jsonl"));
+    for row in &rows[..2] {
+        assert_eq!(row["parent_sample_id"], 0);
+        assert_eq!(row["form"], "within_class");
+    }
+    assert_eq!(rows[2]["parent_sample_id"], 1);
+    assert_eq!(rows[2]["parent_corpus_entry"]["identity"]["guard_vector"], "0");
+    assert_eq!(rows[2]["jump_kind"], "same_path_guard_flip_1_2_new");
+    assert_eq!(rows[2]["actual_identity"]["guard_vector"], "1");
+    assert_eq!(rows[2]["actual_certified"], true);
+}
+
+#[test]
+fn campaign_path_jump_无阴影槽位时直接调度类内变异并竞争认证() {
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_path_jump_无阴影槽位时直接调度类内变异并竞争认证"
+    )) {
+        return;
+    }
+    use isla_lib::smt::smtlib::{bits64, Exp};
+
+    // 高位是可翻转的守卫，低位是类内唯一的自由位。首次调度就应从 00 变为 01。
+    let ([mut path], _) = super::super::tests::two_bit_input_path();
+    let context = Context::new(Config::new());
+    let mut solver = Solver::from_checkpoint(&context, path.checkpoint.clone());
+    let Val::Symbolic(high) = path.path.result else { unreachable!() };
+    let guard = solver.define_const(Exp::Eq(Box::new(Exp::Var(high)), Box::new(bits64(1, 1))), SourceLoc::unknown());
+    path.records = vec![jump_guard(0, guard)].into();
+    let facts = FastFacts::analyze(&path.path, &mut solver, &path.records).unwrap();
+    path.checkpoint = checkpoint(&mut solver);
+
+    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/path-jump-within");
+    std::fs::create_dir_all(&output).unwrap();
+    let mut options = test_options(&output);
+    options.path_jump_mode = super::super::PathJumpMode::Near75Far25Guided;
+    options.random_seed = 3;
+    options.budget = Some(1);
+    let mut seed = super::super::tests::example_sample();
+    seed.pre_memory.clear();
+    seed.pre_registers.insert("x".into(), json!({"bits":"00"}));
+    let identity = ClassIdentity {
+        scenario_config_id: options.scenario.clone(),
+        clause_id: seed.clause_id.clone(),
+        path_signature: seed.path_signature,
+        guard_vector: "0".into(),
     };
+    let directory = Directory {
+        entries: BTreeMap::from([(seed.sample_id, identity.clone())]),
+        classes: BTreeMap::from([(identity.clone(), (0, seed.sample_id))]),
+    };
+    let timing = run(
+        &options,
+        (None, false),
+        std::slice::from_ref(&seed),
+        std::slice::from_ref(&seed),
+        &directory,
+        &[path],
+        &[facts],
+        &SharedState::empty(Symtab::new()),
+        &crate::isarch::target::RV64::default(),
+        &[],
+        &mut NoModel,
+        1,
+        Duration::ZERO,
+    )
+    .unwrap();
+    let summary: Value =
+        serde_json::from_reader(std::fs::File::open(output.join("feedback-summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["path_jump"]["near_jump_dispatches"], 0);
+    assert_eq!(summary["path_jump"]["far_jump_dispatches"], 0);
+    assert_eq!(summary["path_jump"]["within_class_dispatches"], 1);
+    assert_eq!(timing["stages"]["mutate"]["count"], 1);
+    assert_eq!(timing["stages"]["certify"]["count"], 1);
+    let mutations = lines(&output.join("mutations.jsonl"));
+    assert_eq!(mutations.len(), 1);
+    let row = &mutations[0];
+    assert_eq!(row["operator"], "A");
+    assert_eq!(row["form"], "within_class");
+    assert_eq!(row["target_identity"], json!(identity));
+    assert_eq!(row["actual_identity"], row["target_identity"]);
+    assert_eq!(row["actual_certified"], true);
+    let certs = lines(&output.join("certified.jsonl"));
+    assert_eq!(certs.len(), 1);
+    assert_eq!(certs[0]["sample"]["sample_id"], row["sample_id"]);
+    assert_eq!(certs[0]["guard_vector"], "0");
+    assert_eq!(certs[0]["guard_unique"], true);
+    assert_eq!(certs[0]["post_unique"], true);
+    assert_eq!(certs[0]["sample"]["pre_registers"]["x"]["bits"], "01");
+}
+
+#[test]
+fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_and_75_25_ratio() {
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_and_75_25_ratio"
+    )) {
+        return;
+    }
+    use crate::isarch::fuzz::PathJumpMode;
+    use isla_lib::{
+        executor::samples::{fast::FastFacts, ShadowSpec},
+        smt::smtlib::{bits64, Exp},
+    };
+
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
 
     let run_fixture = |mode: PathJumpMode, case_dir: &str| -> (Value, Value, Vec<Value>) {
         let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit").join(case_dir);
@@ -2469,7 +3475,7 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
                     ),
                     SourceLoc::unknown(),
                 );
-                recs.push(mk_record(b, g));
+                recs.push(jump_guard(b, g));
             }
             let path = SamplePath {
                 terminal: Default::default(),
@@ -2491,7 +3497,7 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
             };
             let fact = FastFacts::analyze(&path, &mut solver, &recs).unwrap();
             let resident = ResidentPath {
-                coverage: Default::default(),
+                coverage: crate::isarch::resident::ClauseCoverage::complete(if clause == "zLOAD" { 2 } else { 1 }),
                 clause_id: clause.to_owned(),
                 signature: sig,
                 checkpoint: checkpoint(&mut solver),
@@ -2935,6 +3941,33 @@ fn 跨路径阴影使用认证后态和真实回放配置() {
 }
 
 #[test]
+fn 跳转计划共享截止时间且不启动已超时的目标() {
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(10);
+    let mut invoked = Vec::new();
+    // 前两个目标依次耗尽，第三个目标和类内回退到达时预算已用完。
+    for (target, elapsed) in [(0, 0), (1, 6), (2, 10), (3, 11)] {
+        let now = started + Duration::from_secs(elapsed);
+        let attempt: Attempt<(), ()> = solve_jump_target(deadline, now, || {
+            invoked.push(target);
+            Ok(Err(MutationMiss::Exhausted(())))
+        });
+        match target {
+            0 | 1 => assert!(matches!(attempt, Attempt::ProvenExhausted(()))),
+            2 | 3 => assert!(matches!(attempt, Attempt::Deferred)),
+            _ => unreachable!(),
+        }
+    }
+    // 读取剩余预算后发生调度延迟，实际进入求解时绝对截止时间已过。
+    let delayed: Attempt<(), ()> = solve_jump_target(started, started - Duration::from_secs(1), || {
+        invoked.push(4);
+        Ok(Ok(()))
+    });
+    assert!(matches!(delayed, Attempt::Deferred));
+    assert_eq!(invoked, [0, 1]);
+}
+
+#[test]
 fn 类内耗尽只关闭任务且软超时释放预约() {
     let schedule = Arc::new(test_schedule(2));
     let key = (0, 0, 0, MutationOperator::Smt);
@@ -2953,7 +3986,7 @@ fn 类内耗尽只关闭任务且软超时释放预约() {
     let request =
         || Reservation { schedule: schedule.clone(), class: Some(0), is_lazy_retry: false, mutation: Some(key) };
     let first = request();
-    let timed_out: Attempt<(), ()> = solve_attempt(Duration::ZERO, || {
+    let timed_out: Attempt<(), ()> = solve_attempt(Instant::now(), || {
         Err(ExecError::Unproven(SmtError::DeferredQuery {
             source_loc: SourceLoc::unknown(),
             purpose: "interruptible_timeout",
@@ -2967,7 +4000,12 @@ fn 类内耗尽只关闭任务且软超时释放预约() {
         state.generating.insert(key);
     }
     let mut second = request();
-    second.generated(Some((None, false, false, &[MutationOperator::Smt])));
+    second.generated(Some(&RoundEligibility {
+        options: &test_options(Path::new(".")),
+        control_classes: &BTreeSet::new(),
+        quota: None,
+        enabled_ops: &[MutationOperator::Smt],
+    }));
     drop(second);
     let state = schedule.state.lock().unwrap();
     assert_eq!(state.exhausted, BTreeSet::from([key]));
@@ -3380,11 +4418,11 @@ fn leave_one_out_feedback_and_prior_cli_combinations_parse_cleanly() {
     }
     let base = ["--fuzz-mode", "campaign", "--fuzz-scenario", "s", "--fuzz-output", "output/fuzz-unit/loo-parse"];
 
-    // Legacy default keeps Scalar + PriorTableMode::Auto (effective_prior_table == false) for backwards compatibility.
+    // Default enables FcovData + PriorTableMode::Auto (effective_prior_table == true) matching the paper system.
     let default_opts = Options::parse(&opts.parse(base).unwrap()).unwrap();
-    assert_eq!(default_opts.feedback_mode, FeedbackMode::Scalar);
+    assert_eq!(default_opts.feedback_mode, FeedbackMode::FcovData);
     assert_eq!(default_opts.prior_table_mode, PriorTableMode::Auto);
-    assert!(!default_opts.effective_prior_table());
+    assert!(default_opts.effective_prior_table());
 
     // Arm 1: fcov_isa only
     let mut arm1 = base.to_vec();
@@ -3538,7 +4576,7 @@ fn campaign_lazy_prestate_zero_startup_smt_concurrent_producers_admit_corpus_and
             solver.assert_eq(bit, expected);
             let point = checkpoint(&mut solver);
             ResidentPath {
-                coverage: Default::default(),
+                coverage: crate::isarch::resident::ClauseCoverage::complete(2),
                 clause_id: clause.into(),
                 signature: sig,
                 checkpoint: point,
@@ -3557,7 +4595,7 @@ fn campaign_lazy_prestate_zero_startup_smt_concurrent_producers_admit_corpus_and
         })
         .collect()
     });
-    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
+    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
 
     // 1. 启动阶段空 corpus + 空 directory 零 SMT 认证。
     super::super::classifier::TEST_SCAN.set((0, 0, 0));
@@ -3600,7 +4638,7 @@ fn campaign_lazy_prestate_zero_startup_smt_concurrent_producers_admit_corpus_and
         shadow_prob: None,
         mut_smt_timeout_secs: Some(5),
         feedback: FeedbackSelection::None,
-        feedback_mode: Default::default(),
+        feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -3741,7 +4779,7 @@ fn campaign_lazy_prestate_with_control_percent_terminates_without_deadlock() {
                 solver.assert_eq(bit, expected);
                 let point = checkpoint(&mut solver);
                 ResidentPath {
-                    coverage: Default::default(),
+                    coverage: crate::isarch::resident::ClauseCoverage::complete(1),
                     clause_id: clause.into(),
                     signature: sig,
                     checkpoint: point,
@@ -3760,7 +4798,7 @@ fn campaign_lazy_prestate_with_control_percent_terminates_without_deadlock() {
             })
             .collect()
     });
-    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
+    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
     let lazy_seed_paths = super::super::classifier::order_lazy_seed_paths(&paths, None);
     assert_eq!(lazy_seed_paths, vec![0, 1]);
 
@@ -3804,7 +4842,7 @@ fn campaign_lazy_prestate_with_control_percent_terminates_without_deadlock() {
         shadow_prob: None,
         mut_smt_timeout_secs: Some(5),
         feedback: FeedbackSelection::None,
-        feedback_mode: Default::default(),
+        feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -3905,7 +4943,7 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
                 }
                 let point = checkpoint(&mut solver);
                 ResidentPath {
-                    coverage: Default::default(),
+                    coverage: crate::isarch::resident::ClauseCoverage::complete(1),
                     clause_id: clause.into(),
                     signature: sig,
                     checkpoint: point,
@@ -3924,7 +4962,7 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
             })
             .collect()
     });
-    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
+    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
     let lazy_seed_paths = super::super::classifier::order_lazy_seed_paths(&paths, None);
     assert_eq!(lazy_seed_paths, vec![0, 1, 2]);
 
@@ -3961,7 +4999,7 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
         shadow_prob: None,
         mut_smt_timeout_secs: Some(5),
         feedback: FeedbackSelection::None,
-        feedback_mode: Default::default(),
+        feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -4032,7 +5070,7 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
                 }
                 let point = checkpoint(&mut solver);
                 ResidentPath {
-                    coverage: Default::default(),
+                    coverage: crate::isarch::resident::ClauseCoverage::complete(1),
                     clause_id: clause.into(),
                     signature: sig,
                     checkpoint: point,
@@ -4051,7 +5089,7 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
             })
             .collect()
     });
-    let jump_facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&jump_paths, &mut Default::default());
+    let jump_facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&jump_paths, &mut Default::default()).unwrap();
     let jump_seeds = super::super::classifier::order_lazy_seed_paths(&jump_paths, None);
     assert_eq!(jump_seeds, vec![0, 1]);
     let jump_directory = Directory::reconfirm("lazy-unsat-jump", &[], &[], &jump_dir, None).unwrap();
@@ -4256,7 +5294,7 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
         );
         let point = checkpoint(&mut solver);
         vec![ResidentPath {
-            coverage: Default::default(),
+            coverage: crate::isarch::resident::ClauseCoverage::complete(1),
             clause_id: "clause_retry".into(),
             signature: 701,
             checkpoint: point,
@@ -4273,7 +5311,7 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
             pure_definitions: Vec::new(),
         }]
     });
-    let sat_facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&sat_paths, &mut Default::default());
+    let sat_facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&sat_paths, &mut Default::default()).unwrap();
     let sat_seeds = super::super::classifier::order_lazy_seed_paths(&sat_paths, None);
     assert_eq!(sat_seeds, vec![0]);
 
@@ -4310,7 +5348,7 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
         shadow_prob: None,
         mut_smt_timeout_secs: Some(5),
         feedback: FeedbackSelection::None,
-        feedback_mode: Default::default(),
+        feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -4362,7 +5400,7 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
                 solver.assert_eq(isla_lib::smt::smtlib::Exp::Var(x), isla_lib::smt::smtlib::bits64(1, 8));
                 let point = checkpoint(&mut solver);
                 ResidentPath {
-                    coverage: Default::default(),
+                    coverage: crate::isarch::resident::ClauseCoverage::complete(1),
                     clause_id: clause.into(),
                     signature: sig,
                     checkpoint: point,
@@ -4381,7 +5419,8 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
             })
             .collect()
     });
-    let unsat_facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&unsat_paths, &mut Default::default());
+    let unsat_facts: Vec<FastFacts> =
+        crate::isarch::path_cache::analyze(&unsat_paths, &mut Default::default()).unwrap();
     let unsat_seeds = super::super::classifier::order_lazy_seed_paths(&unsat_paths, None);
     assert_eq!(unsat_seeds, vec![0, 1]);
 
@@ -4463,7 +5502,7 @@ fn campaign_lazy_prestate_retries_deferred_once_and_stops_without_loop() {
                 );
                 let point = checkpoint(&mut solver);
                 ResidentPath {
-                    coverage: Default::default(),
+                    coverage: crate::isarch::resident::ClauseCoverage::complete(1),
                     clause_id: format!("clause_deferred_{idx}"),
                     signature: 800 + idx as u64,
                     checkpoint: point,
@@ -4482,7 +5521,7 @@ fn campaign_lazy_prestate_retries_deferred_once_and_stops_without_loop() {
             })
             .collect()
     });
-    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
+    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
     let lazy_seed_paths = super::super::classifier::order_lazy_seed_paths(&paths, None);
     assert_eq!(lazy_seed_paths, vec![0, 1]);
 
@@ -4524,7 +5563,7 @@ fn campaign_lazy_prestate_retries_deferred_once_and_stops_without_loop() {
         shadow_prob: None,
         mut_smt_timeout_secs: Some(5),
         feedback: FeedbackSelection::None,
-        feedback_mode: Default::default(),
+        feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -5420,4 +6459,196 @@ fn inflight_uncompleted_class_preserves_unit_decay_across_advanced_rounds_until_
         (decayed - (-0.25_f64).exp()).abs() < 1e-12,
         "首次零增益完成并推进 1 轮后应精确衰减至 exp(-0.25)，实际={decayed}"
     );
+}
+
+#[test]
+fn 初始语料跳过仅后缀可达的路径并保留下一条路径() {
+    use crate::isarch::{
+        fuzz, path_cache,
+        resident::{ClauseCoverage, PathPositionSemantics},
+        target::{riscv::RiscvPlatformConfig, RV64},
+    };
+    use isla_lib::smt::smtlib::{bits64, Exp};
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let root = std::env::temp_dir().join(format!("isla-initial-slot-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let mut target = RV64::default();
+    target.platform =
+        RiscvPlatformConfig::from_merged_toml(&"[platform.harness]\npayload_addr = 4096".parse().unwrap()).unwrap();
+    let context = Context::new(Config::for_model());
+    let mut coverage = ClauseCoverage::complete(2);
+    coverage.position = PathPositionSemantics::Independent;
+    let paths = [(1, 0x1004), (2, 0x1000)].map(|(signature, address)| {
+        let mut solver = Solver::new(&context);
+        let pc = solver.declare_bitvector(64, SourceLoc::unknown());
+        solver.assert_eq(Exp::Var(pc), bits64(address, 64));
+        ResidentPath {
+            coverage,
+            clause_id: "zTEST".into(),
+            signature,
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [("PC".into(), Val::Symbolic(pc))].into(),
+                post: Default::default(),
+                result: Val::Bool(true),
+                memory: vec![],
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Default::default(),
+            pure_definitions: vec![],
+        }
+    });
+    let dir = root.join("cache");
+    let mut timing = path_cache::Timing::default();
+    let facts = path_cache::analyze(&paths, &mut timing).unwrap();
+    path_cache::save(
+        &path_cache::Options {
+            write: Some(dir.clone()),
+            format: vec![path_cache::Encoding::Bin],
+            ..Default::default()
+        },
+        "zTEST",
+        coverage,
+        &paths,
+        &facts,
+        &shared,
+        &target,
+        None,
+        &crate::isarch::solve_summary::SolveSummary::default().json(),
+        &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
+        &mut timing,
+        &path_cache::Stages::new(None, Instant::now()),
+    );
+    std::fs::write(root.join("inputs.jsonl"), "").unwrap();
+    std::fs::write(root.join("mutations.json"), "[]").unwrap();
+    for mode in [Mode::JudgeOnly, Mode::ReplayLog] {
+        let output = root.join(format!("{mode:?}"));
+        let mut options = test_options(&output);
+        options.mode = mode;
+        options.inputs = Some(root.join("inputs.jsonl"));
+        options.mutations = Some(root.join("mutations.json"));
+        options.class_limit = Some(1);
+        let session = fuzz::Session::new(&options).unwrap();
+        let mut cache = path_cache::Run::new(&Default::default(), "zTEST", &output);
+        let mut loaded = path_cache::load(
+            &dir,
+            &path_cache::Options::test_read(path_cache::Encoding::Bin, false),
+            &shared,
+            "zTEST",
+            None,
+            &cache.stages,
+        );
+        // 合成检查点没有外部模型和配置文件，使用本次生成的覆盖记录。
+        loaded.clauses.get_mut("zTEST").unwrap().coverage = coverage;
+        for path in &mut loaded.paths {
+            path.coverage = coverage;
+        }
+        let paths = std::mem::take(&mut loaded.paths);
+        cache.loaded = Some(loaded);
+        fuzz::run(&session, paths, &shared, &target, 1, 0.0, cache, &Default::default(), None).unwrap();
+        let rows = lines(&output.join("initial-corpus.jsonl"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["path_signature"], 2);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn schedule_boosts_rare_entry_mode_and_priv_outcome_context_buckets() {
+    use crate::isarch::isa::ContextBucketKey;
+
+    let make_class = |gv: &str| ClassIdentity {
+        scenario_config_id: "scen".into(),
+        clause_id: "op_mem".into(),
+        path_signature: 11,
+        guard_vector: gv.into(),
+    };
+    let c_hot = make_class("0");
+    let c_rare = make_class("1");
+    let classes = vec![c_hot.clone(), c_rare.clone()];
+
+    let ctx_hot = ContextBucketKey {
+        entry_mode: Some("mode_proxy".into()),
+        privilege: Some("lvl_u".into()),
+        outcome: Some("out_err".into()),
+    };
+    let ctx_rare = ContextBucketKey {
+        entry_mode: Some("mode_direct".into()),
+        privilege: Some("lvl_s".into()),
+        outcome: Some("out_ok".into()),
+    };
+
+    let mut feedback = FeedbackState::new(&"model_semantic".parse().unwrap());
+    let f_hot = Feature {
+        identity: c_hot.clone(),
+        buckets: ["b:shared".into()].into_iter().collect(),
+        potential: 8,
+        context: ctx_hot.clone(),
+    };
+    let f_rare = Feature {
+        identity: c_rare.clone(),
+        buckets: ["b:shared".into()].into_iter().collect(),
+        potential: 8,
+        context: ctx_rare.clone(),
+    };
+    for _ in 0..4 {
+        feedback.record(Some(&f_hot), None, None);
+    }
+    feedback.record(Some(&f_rare), None, None);
+
+    let mut e_hot = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "e_hot".into(),
+        "initial",
+        ShadowSlots::Unreplayable,
+        true,
+    );
+    e_hot.context = ctx_hot;
+    e_hot.selections = 2;
+
+    let mut e_rare = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "e_rare".into(),
+        "novel",
+        ShadowSlots::Unreplayable,
+        true,
+    );
+    e_rare.context = ctx_rare;
+    e_rare.selections = 2;
+
+    let mut state = Schedule::new(vec![vec![e_hot.clone()], vec![e_rare.clone()]], feedback, true, Instant::now());
+    state.classes = classes.clone();
+
+    let base_coverage = 1.0 + 4.0 * 7.0 / 8.0; // potential=8, buckets.len()=1
+    let expected_hot = base_coverage * (1.0 + 1.0 / 4.0_f64.sqrt()).powi(3);
+    let expected_rare = base_coverage * (1.0 + 1.0 / 1.0_f64.sqrt()).powi(3);
+    assert_eq!(state.compute_class_score(0, &c_hot), expected_hot);
+    assert_eq!(state.compute_class_score(1, &c_rare), expected_rare);
+
+    // Within a single class holding both saturated and rare entries at equal selection counts,
+    // select_parent_entry prefers the rare-context entry (index 1).
+    let mut mixed_feedback = FeedbackState::new(&"model_semantic".parse().unwrap());
+    let f_mixed_hot = Feature {
+        identity: c_hot.clone(),
+        buckets: ["b:shared".into()].into_iter().collect(),
+        potential: 8,
+        context: e_hot.context.clone(),
+    };
+    let f_mixed_rare = Feature {
+        identity: c_hot.clone(),
+        buckets: ["b:shared".into()].into_iter().collect(),
+        potential: 8,
+        context: e_rare.context.clone(),
+    };
+    for _ in 0..4 {
+        mixed_feedback.record(Some(&f_mixed_hot), None, None);
+    }
+    mixed_feedback.record(Some(&f_mixed_rare), None, None);
+    let mut mixed_state = Schedule::new(vec![vec![e_hot, e_rare]], mixed_feedback, true, Instant::now());
+    mixed_state.classes = vec![c_hot];
+    assert_eq!(mixed_state.select_parent_entry(0, &[0], MutationOperator::Smt, None, false, false), Some(1));
+    assert_eq!(mixed_state.select_path_jump_entry(0, false, false), Some(1));
 }

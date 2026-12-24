@@ -115,6 +115,7 @@ pub struct ExecutionResult {
     pub perf_counters: BTreeMap<String, u64>,
     pub dut_cpu_secs: Option<f64>,
     pub dut_wall_secs: Option<f64>,
+    pub entry_mode: Option<String>,
 }
 
 pub(in crate::isarch::fuzz) fn env_flag_enabled(name: &str) -> bool {
@@ -138,6 +139,7 @@ impl ExecutionResult {
             execution_time: Duration::ZERO,
             dut_cpu_secs: None,
             dut_wall_secs: None,
+            entry_mode: None,
         }
     }
 

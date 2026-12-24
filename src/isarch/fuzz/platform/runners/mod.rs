@@ -7,7 +7,9 @@ pub mod ibex;
 pub(in crate::isarch::fuzz) mod process;
 pub(in crate::isarch) mod riscv;
 mod spike;
+pub mod testbench_server;
 pub mod vexiiriscv;
+pub mod vexiiriscv_testbench_server;
 pub mod vexriscv;
 pub(in crate::isarch::fuzz) mod xiangshan;
 
@@ -40,6 +42,10 @@ pub trait PlatformRunner: Send + Sync {
 
     fn supported_feedback(&self) -> Vec<&'static str> {
         Vec::new()
+    }
+
+    fn entry_mode_label(&self, _case: &GeneratedCase) -> Option<&'static str> {
+        None
     }
 
     fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError>;

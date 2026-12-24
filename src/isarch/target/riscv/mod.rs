@@ -16,7 +16,7 @@ pub mod pma;
 mod pmp;
 pub mod vector_primops;
 pub(crate) use input_plan::{instruction_width_matches, INSTRUCTION_CODECS};
-pub use platform::{configure_disabled_extensions, RiscvPlatformConfig};
+pub use platform::{configure_disabled_extensions, configure_excluded_accesses, RiscvPlatformConfig};
 pub use pmp::{PmpConfig, PmpMode};
 
 pub(super) fn reject_platform_config(merged: &toml::Value, target_name: &str) -> Result<(), String> {
@@ -358,7 +358,27 @@ pub trait RISCV<B: BV>: Target<B> {
     }
 }
 
+/// 具体回放与运行器读取同一份平台设置。无测试桩的平台只保留指令语义。
+fn replay_platform<const XLEN: usize>(
+    merged: &toml::Value,
+) -> Result<(crate::isarch::isa::riscv::RiscvIsa<XLEN>, crate::isarch::isa::riscv::EntryMode), String> {
+    use crate::isarch::isa::riscv::{EntryMode, RiscvIsa};
+    let Some(platform) = merged.get("platform").filter(|p| p.get("isa").is_some()) else {
+        return Ok((RiscvIsa::new(), EntryMode::Mprv));
+    };
+    let harness = platform.get("harness").ok_or("平台缺少测试桩配置")?;
+    let mode = match platform.get("runner_config").and_then(|c| c.get("entry_mode")).and_then(toml::Value::as_str) {
+        Some("s") => EntryMode::S,
+        Some("mret") => EntryMode::Mret,
+        Some("mprv") | None => EntryMode::Mprv,
+        Some(value) => return Err(format!("未知入口模式 {value}")),
+    };
+    Ok((RiscvIsa::with_replay(RiscvIsa::<XLEN>::replay_config(merged, harness)?), mode))
+}
+
 pub struct RV32<B: BV> {
+    pub isa: crate::isarch::isa::riscv::Riscv32Isa,
+    pub entry_mode: crate::isarch::isa::riscv::EntryMode,
     pub pmp_symbolic: bool,
     pub platform: RiscvPlatformConfig,
     pub model_bindings: Vec<(String, Sym)>,
@@ -370,6 +390,8 @@ pub struct RV32<B: BV> {
 impl<B: BV> Default for RV32<B> {
     fn default() -> Self {
         RV32 {
+            isa: crate::isarch::isa::riscv::Riscv32Isa::new(),
+            entry_mode: crate::isarch::isa::riscv::EntryMode::Mprv,
             pmp_symbolic: false,
             platform: RiscvPlatformConfig::default(),
             model_bindings: Vec::new(),
@@ -380,11 +402,26 @@ impl<B: BV> Default for RV32<B> {
     }
 }
 
+impl<B: BV> RV32<B> {
+    pub fn configure_replay(&mut self, merged: &toml::Value) -> Result<(), String> {
+        (self.isa, self.entry_mode) = replay_platform(merged)?;
+        Ok(())
+    }
+}
+
 impl<B: BV> Target<B> for RV32<B> {
     fn sample_isa(&self) -> Option<&dyn crate::isarch::isa::Isa> {
-        use crate::isarch::isa::riscv::Riscv32Isa;
-        static ISA: Riscv32Isa = Riscv32Isa::new();
-        Some(&ISA)
+        Some(&self.isa)
+    }
+
+    fn bind_replay(
+        &self,
+        paths: &[&isla_lib::executor::samples::SamplePath<B>],
+        context: crate::isarch::samples::ReplayContext,
+        shared: &SharedState<B>,
+        solver: &mut Solver<B>,
+    ) -> Result<crate::isarch::samples::ReplayPlan, ExecError> {
+        self.isa.bind_replay(paths, context, self.entry_mode, shared, solver)
     }
 
     fn instruction_union(&self) -> &'static str {
@@ -479,6 +516,7 @@ impl<B: BV> Target<B> for RV32<B> {
         type_info: &IRTypeInfo,
         defaults: &mut HashMap<Name, Val<B>>,
     ) -> Result<(), String> {
+        self.configure_replay(merged)?;
         self.platform = RiscvPlatformConfig::from_merged_toml(merged)?;
         self.pmp_symbolic = self.platform.pmp.as_ref().is_some_and(|pmp| pmp.symbolic);
         self.model_bindings.clear();
@@ -576,6 +614,8 @@ impl<B: BV> RISCV<B> for RV32<B> {
 }
 
 pub struct RV64<B: BV> {
+    pub isa: crate::isarch::isa::riscv::Riscv64Isa,
+    pub entry_mode: crate::isarch::isa::riscv::EntryMode,
     pub pmp_symbolic: bool,
     pub platform: RiscvPlatformConfig,
     pub model_bindings: Vec<(String, Sym)>,
@@ -587,6 +627,8 @@ pub struct RV64<B: BV> {
 impl<B: BV> Default for RV64<B> {
     fn default() -> Self {
         RV64 {
+            isa: crate::isarch::isa::riscv::Riscv64Isa::new(),
+            entry_mode: crate::isarch::isa::riscv::EntryMode::Mprv,
             pmp_symbolic: false,
             platform: RiscvPlatformConfig::default(),
             model_bindings: Vec::new(),
@@ -599,9 +641,17 @@ impl<B: BV> Default for RV64<B> {
 
 impl<B: BV> Target<B> for RV64<B> {
     fn sample_isa(&self) -> Option<&dyn crate::isarch::isa::Isa> {
-        use crate::isarch::isa::riscv::Riscv64Isa;
-        static ISA: Riscv64Isa = Riscv64Isa::new();
-        Some(&ISA)
+        Some(&self.isa)
+    }
+
+    fn bind_replay(
+        &self,
+        paths: &[&isla_lib::executor::samples::SamplePath<B>],
+        context: crate::isarch::samples::ReplayContext,
+        shared: &SharedState<B>,
+        solver: &mut Solver<B>,
+    ) -> Result<crate::isarch::samples::ReplayPlan, ExecError> {
+        self.isa.bind_replay(paths, context, self.entry_mode, shared, solver)
     }
 
     fn instruction_union(&self) -> &'static str {
@@ -696,6 +746,7 @@ impl<B: BV> Target<B> for RV64<B> {
         type_info: &IRTypeInfo,
         defaults: &mut HashMap<Name, Val<B>>,
     ) -> Result<(), String> {
+        (self.isa, self.entry_mode) = replay_platform(merged)?;
         self.platform = RiscvPlatformConfig::from_merged_toml(merged)?;
         self.pmp_symbolic = self.platform.pmp.as_ref().is_some_and(|pmp| pmp.symbolic);
         self.model_bindings.clear();

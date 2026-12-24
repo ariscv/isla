@@ -41,7 +41,8 @@ impl RegisteredRunner for ChipyardRunner {
         {
             Some("mprv") => EntryMode::Mprv,
             Some("s") => EntryMode::S,
-            _ => return Err("Chipyard 入口必须为 mprv 或 s".into()),
+            Some("mret") => EntryMode::Mret,
+            _ => return Err("Chipyard 入口必须为 mprv、s 或 mret".into()),
         };
         let replay = Riscv64Isa::replay_config(&config.architecture, &config.harness)?;
         let [base, end] = replay.harness.reserved;
@@ -94,6 +95,10 @@ impl PlatformRunner for ChipyardRunner {
             channels.push("verilator_cov");
         }
         channels
+    }
+
+    fn entry_mode_label(&self, case: &GeneratedCase) -> Option<&'static str> {
+        Some(riscv::entry_mode_label(case, self.entry_mode))
     }
 
     fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {

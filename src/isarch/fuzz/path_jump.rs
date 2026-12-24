@@ -17,12 +17,12 @@ use std::{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PathJumpMode {
-    /// 关闭（默认）：保持与既有实现逐比特一致的行为。
-    #[default]
+    /// 关闭：保持与旧版无主动路径跳转一致的行为。
     Off,
     /// 解锁全部已求解 `ResidentPath`，按 `75% Near / 25% Far` 在语义路径 DAG 上主动变异并动态接纳新类。
     Near75Far25,
-    /// `75% Near / 25% Far` + FineGrainedFuzz (DATE'26) Sail-DAG 稀有度/未探索邻域加权 + HScheduler (C&S'25) 历史节流。
+    /// `75% Near / 25% Far` + FineGrainedFuzz (DATE'26) Sail-DAG 稀有度/未探索邻域加权 + HScheduler (C&S'25) 历史节流（默认）。
+    #[default]
     Near75Far25Guided,
 }
 

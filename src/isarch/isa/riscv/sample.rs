@@ -1,4 +1,5 @@
 //! 只恢复实际访存路径上的 PTE 地址；期望结果直接取样本，不重做模型裁决。
+use super::super::Installation;
 use super::*;
 use isla_lib::executor::samples::{MemoryCell, Terminal};
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,9 +61,12 @@ pub struct RiscvReplayConfig {
 
 #[derive(Clone, Debug)]
 pub struct Pmp {
+    /// Sail 数组槽数，由 sys_pmp_count 决定。
     pub entries: usize,
+    /// 参与模型权限判断的前缀，其余可写硬件槽只能安装关闭状态。
     pub usable_entries: usize,
     pub strict: bool,
+    pub(crate) mailbox: Option<replay::Mailbox>,
     pub address_bits: u8,
     pub grain: u8,
 }
@@ -115,7 +119,11 @@ impl Harness {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct PagingIsa {
-    pub svrsw60t59b: bool,
+    #[serde(default)]
+    pub asid_bits: u8,
+    #[serde(default)]
+    pub sv48: bool,
+    pub svrsw60t59b: PagingExtension,
     pub standard_paging: bool,
     pub nonleaf_reserved: Option<bool>,
     pub svnapot: Option<PagingExtension>,
@@ -157,10 +165,12 @@ impl PagingIsa {
         let (invalid, nonleaf) = self.pte_encoding(pte, level, menvcfg);
         let unsupported_napot =
             pte.bits >> 63 != 0 && self.svnapot.as_ref().is_some_and(|ext| !ext.model || !ext.platform);
-        (invalid || unsupported_napot, nonleaf)
+        let unsupported_rsw60t59b =
+            pte.bits & (3 << 59) != 0 && (!self.svrsw60t59b.model || !self.svrsw60t59b.platform);
+        (invalid || unsupported_napot || unsupported_rsw60t59b, nonleaf)
     }
 
-    // 先检查编码本身，再区分模型和平台能否解释合法的 NAPOT 叶项。
+    // 先检查编码本身，再区分模型和平台能否解释合法的 NAPOT / Svrsw60t59b 项。
     fn pte_encoding(&self, pte: &RiscvPte, level: usize, menvcfg: u64) -> (bool, bool) {
         let nonleaf = !(pte.has_read() || pte.has_write() || pte.has_execute());
         let n = pte.bits >> 63 != 0;
@@ -169,7 +179,7 @@ impl PagingIsa {
         let invalid = !pte.is_valid()
             || (pte.has_write() && !pte.has_read())
             || pte.bits & (0x1f << 54) != 0
-            || (!self.svrsw60t59b && pte.bits & (3 << 59) != 0)
+            || (!self.svrsw60t59b.model && !self.svrsw60t59b.platform && pte.bits & (3 << 59) != 0)
             || (nonleaf && ((self.nonleaf_reserved.unwrap_or(self.standard_paging) && pte.bits & 0xd0 != 0) || n))
             || (pbmt != 0 && (!pbmte || nonleaf || pbmt == 3))
             || (n && (!self.standard_paging || level != 0 || pte_ppn(pte) & 15 != 8));
@@ -184,6 +194,32 @@ impl Region {
 
     pub(crate) fn is_readable_memory(&self) -> bool {
         !self.forbidden && self.attributes.readable && self.attributes.cacheable
+    }
+}
+
+impl Installation for RiscvReplayConfig {
+    fn slot_bytes(&self) -> u64 {
+        8
+    }
+    fn fill_byte(&self) -> u8 {
+        0x5a
+    }
+    fn initial_write_byte(&self, post_byte: u8) -> u8 {
+        post_byte ^ 0xff
+    }
+    fn slot_allowed(&self, address: u64, written: bool) -> bool {
+        let base = address & !(self.slot_bytes() - 1);
+        if written {
+            self.ram(base)
+        } else {
+            self.readable_memory_range(base, self.slot_bytes())
+        }
+    }
+    fn payload_allowed(&self, pc: u64, payload_len: u64) -> bool {
+        pc.checked_add(payload_len)
+            .and_then(|end| end.checked_add(256))
+            .is_some_and(|limit| limit < self.harness.reserved[1])
+            && self.region(pc, payload_len).is_some_and(|r| r.is_ram() && r.attributes.executable)
     }
 }
 
@@ -212,15 +248,18 @@ impl RiscvReplayConfig {
     }
 }
 
-fn pmp_entries(pre: &BTreeMap<String, Value>, pmp: Option<&Pmp>, xlen: usize) -> Result<Vec<PmpEntry>, String> {
+pub(super) fn pmp_entries(
+    pre: &BTreeMap<String, Value>,
+    pmp: Option<&Pmp>,
+    xlen: usize,
+) -> Result<Vec<PmpEntry>, String> {
     let Some(pmp) = pmp.filter(|pmp| pmp.entries != 0) else { return Ok(Vec::new()) };
     if pmp.entries > 64 || !(1..=54).contains(&pmp.address_bits) || pmp.grain > 53 {
         return Err("PMP 项数、地址位宽或粒度超出架构范围".into());
     }
     match (pre.get("pmpcfg_n"), pre.get("pmpaddr_n")) {
         (None, None) => Ok(Vec::new()),
-        (None, _) | (_, None) if pmp.strict => Err("样本必须同时提供 PMP 地址与配置".into()),
-        (None, _) | (_, None) => Ok(Vec::new()),
+        (None, _) | (_, None) => Err("样本必须同时提供 PMP 地址与配置".into()),
         (Some(cfg), Some(address)) => {
             let cfg = cfg["vector"].as_array().map(Vec::as_slice).ok_or("样本 PMP 配置必须为向量")?;
             let address = address["vector"].as_array().map(Vec::as_slice).ok_or("样本 PMP 地址必须为向量")?;
@@ -229,25 +268,13 @@ fn pmp_entries(pre: &BTreeMap<String, Value>, pmp: Option<&Pmp>, xlen: usize) ->
             }
             let mut entries = Vec::with_capacity(pmp.usable_entries);
             for (index, (addr, config)) in address.iter().zip(cfg).enumerate() {
-                if !pmp.strict && index == pmp.entries {
-                    break;
-                }
                 let address = bits(addr, xlen)?;
                 let cfg = bits(&config["struct"]["bits"], 8)? as u8;
-                if index >= pmp.usable_entries {
+                if index >= pmp.entries || pmp.strict && index >= pmp.usable_entries {
                     if address != 0 || cfg != 0 {
                         return Err(format!("未实现的 PMP 条目 {index} 必须为零"));
                     }
                     continue;
-                }
-                if pmp.grain != 0 && cfg & 0x18 == 0x10 {
-                    return Err(format!("PMP 条目 {index} 在当前粒度下不支持 NA4"));
-                }
-                if pmp.strict && address >> pmp.address_bits != 0 {
-                    return Err(format!("pmpaddr{index} 超出 {} 位", pmp.address_bits));
-                }
-                if pmp.strict && (cfg & 0x60 != 0 || cfg & 3 == 2) {
-                    return Err(format!("PMP 条目 {index} 含保留配置 {cfg:#x}"));
                 }
                 entries.push(PmpEntry { address, cfg });
             }
@@ -301,7 +328,10 @@ pub(crate) fn pmp_allows_s_access(
         for index in 0..entries.len() {
             if let Some((begin, end)) = pmp_range(entries, index, address_bits, grain) {
                 if address < end && address + u128::from(bytes) > begin {
-                    if address < begin || address + u128::from(bytes) > end || entries[index].cfg & permission == 0 {
+                    if address < begin
+                        || address + u128::from(bytes) > end
+                        || entries[index].cfg & permission != permission
+                    {
                         return false;
                     }
                     break;
@@ -332,19 +362,31 @@ pub(crate) fn pmp_allows_m_instruction_fetch(
     start: u64,
     end: u64,
 ) -> bool {
+    pmp_allows_machine(entries, address_bits, grain, start, end, 4)
+}
+
+pub(crate) fn pmp_allows_machine(
+    entries: &[PmpEntry],
+    address_bits: u8,
+    grain: u8,
+    start: u64,
+    end: u64,
+    permission: u8,
+) -> bool {
     let (start, end) = (u128::from(start), u128::from(end));
     entries
         .iter()
         .enumerate()
         .find_map(|(index, entry)| {
             let (begin, limit) = pmp_range(entries, index, address_bits, grain)?;
-            (start < limit && end > begin)
-                .then(|| start >= begin && end <= limit && (entry.cfg & 0x80 == 0 || entry.cfg & 4 != 0))
+            (start < limit && end > begin).then(|| {
+                start >= begin && end <= limit && (entry.cfg & 0x80 == 0 || entry.cfg & permission == permission)
+            })
         })
         .unwrap_or(true)
 }
 
-fn pmp_allows_m_harness_access(
+pub(crate) fn pmp_allows_m_harness_access(
     entries: &[PmpEntry],
     address_bits: u8,
     grain: u8,
@@ -370,16 +412,6 @@ fn pmp_allows_m_harness_access(
         }
     }
     true
-}
-
-pub(crate) fn pmp_allows_m_harness_fetch(
-    entries: &[PmpEntry],
-    address_bits: u8,
-    grain: u8,
-    start: u64,
-    end: u64,
-) -> bool {
-    pmp_allows_m_harness_access(entries, address_bits, grain, start, end, 7)
 }
 
 /// 检查 M 态测试桩后态取证读是否被已锁定(L=1) PMP 条目阻止：
@@ -436,13 +468,21 @@ pub(crate) fn read_word(memory: &BTreeMap<u64, Option<u8>>, address: u64) -> Res
     Ok(u64::from_le_bytes(bytes))
 }
 
-fn fill_touched_slots(filled: &mut BTreeMap<u64, Option<u8>>, expected_memory: &mut BTreeMap<u64, Option<u8>>) {
-    let slots = filled.keys().chain(expected_memory.keys()).map(|address| address & !7).collect::<BTreeSet<_>>();
+fn fill_touched_slots(
+    platform: &dyn Installation,
+    filled: &mut BTreeMap<u64, Option<u8>>,
+    expected_memory: &mut BTreeMap<u64, Option<u8>>,
+) {
+    let slots = filled
+        .keys()
+        .chain(expected_memory.keys())
+        .map(|address| address & !(platform.slot_bytes() - 1))
+        .collect::<BTreeSet<_>>();
     for slot in slots {
-        for offset in 0..8 {
+        for offset in 0..platform.slot_bytes() {
             let address = slot + offset;
-            filled.entry(address).or_insert(Some(0x5a));
-            expected_memory.entry(address).or_insert(Some(0x5a));
+            filled.entry(address).or_insert(Some(platform.fill_byte()));
+            expected_memory.entry(address).or_insert(Some(platform.fill_byte()));
         }
     }
 }
@@ -676,7 +716,7 @@ impl ScalarAccess {
 }
 
 pub(crate) fn effective_data_privilege(privilege: Privilege, status: u64) -> Privilege {
-    if privilege != Privilege::Machine || status & (1 << 17) == 0 {
+    if status & (1 << 17) == 0 {
         return privilege;
     }
     match (status >> 11) & 3 {
@@ -766,12 +806,27 @@ pub(super) fn decode_trap(result: &Value, xlen: usize) -> Result<Option<(u64, Op
     }))
 }
 
+pub(super) fn hardware_exception(ctor: &str) -> bool {
+    matches!(
+        ctor,
+        "Ext_CSR_Check_Failure"
+            | "Ext_ControlAddr_Check_Failure"
+            | "Ext_DataAddr_Check_Failure"
+            | "Ext_XRET_Priv_Failure"
+    )
+}
+
 pub(super) fn expected_outcome(sample: &Sample, xlen: usize) -> Result<ExpectedOutcome, CaseGenerationError> {
     for name in ["PC", "nextPC"] {
         if sample.checks.nondeterministic_registers.contains(name) {
             return Err(CaseGenerationError::UnobservableState(name.into()));
         }
     }
+    // TLB 是 Sail 的内部翻译状态，保留在路径与链式连接中，不属于硬件寄存器观测集合。
+    let mut checks = sample.checks.clone();
+    checks.written_registers.remove("tlb");
+    checks.preserved_registers.remove("tlb");
+    checks.nondeterministic_registers.remove("tlb");
     match &sample.terminal {
         Terminal::SailException { throw_location } => {
             return Ok(ExpectedOutcome::UnmodeledSailException { location: throw_location.clone() });
@@ -780,7 +835,7 @@ pub(super) fn expected_outcome(sample: &Sample, xlen: usize) -> Result<ExpectedO
         Terminal::ExecutionError { .. } => return Err("执行错误的路径不可回放".into()),
     }
     if let Some((cause, tval)) = decode_trap(&sample.result, xlen)? {
-        let mut partial_checks = sample.checks.clone();
+        let mut partial_checks = checks;
         // execute 返回的是陷入请求。陷入后的状态栈及入口寄存器由硬件更新。
         for name in ["mstatus", "mepc", "mcause", "mtval", "sepc", "scause", "stval", "cur_privilege", "nextPC"] {
             partial_checks.written_registers.remove(name);
@@ -797,16 +852,11 @@ pub(super) fn expected_outcome(sample: &Sample, xlen: usize) -> Result<ExpectedO
             Ok(ExpectedOutcome::Retired {
                 next_pc: bits(sample.post_registers.get("nextPC").ok_or("缺少退休落点")?, xlen)?,
                 post_privilege: privilege(sample.post_registers.get("cur_privilege").ok_or("缺少退休特权级")?)?,
-                checks: sample.checks.clone(),
+                checks,
             })
         }
         "Enter_Wait" if sample.result["value"]["enum"].is_string() => Ok(ExpectedOutcome::WaitForEvent),
-        "Ext_CSR_Check_Failure"
-        | "Ext_ControlAddr_Check_Failure"
-        | "Ext_DataAddr_Check_Failure"
-        | "Ext_XRET_Priv_Failure"
-            if sample.result["value"] == serde_json::json!({"unit":true}) =>
-        {
+        name if hardware_exception(name) && sample.result["value"] == serde_json::json!({"unit":true}) => {
             Ok(ExpectedOutcome::UnmodeledSailException { location: ctor.into() })
         }
         _ => Err(format!("无效的 Sail 结局 {ctor}").into()),
@@ -885,6 +935,9 @@ pub(super) fn generate_case(
     if sample.schema_version != 1 || sample.truncated {
         return Err("要求返回完整执行结果的 samples v1 样本".into());
     }
+    if !sample.pre_tags.is_empty() || !sample.post_tags.is_empty() {
+        return Err(CaseGenerationError::UnobservableState("内存标签".into()));
+    }
     let pre = &sample.pre_registers;
     let instruction_bytes = instruction_encoding(sample)?;
     let xlen = platform.xlen;
@@ -914,6 +967,7 @@ pub(super) fn generate_case(
     let status = csr_value(required("mstatus")?)?;
     let menvcfg = pre.get("menvcfg").map(csr_value).transpose()?.unwrap_or(0);
     let pmp_entries = pmp_entries(pre, platform.pmp.as_ref(), xlen)?;
+    replay::validate_state(platform, satp, status, &pmp_entries)?;
     for (name, actual) in [("mstatus", status), ("menvcfg", menvcfg)] {
         if let Some(mask) = platform.csr_init.get(format!("{name}_mask")) {
             if actual & integer(mask)? != integer(&platform.csr_init[format!("{name}_value")])? {
@@ -1005,8 +1059,7 @@ pub(super) fn generate_case(
     let reads_atomic_memory = all_chain_insns().any(|b| matches!(b, [a, _, _, d] if a & 127 == 0x2f && d >> 3 != 3));
     for (address, byte) in &mut before {
         let written = sample.checks.written_memory.contains(address) || (*byte != post[address]);
-        let allowed =
-            if written { platform.ram(*address & !7) } else { platform.readable_memory_range(*address & !7, 8) };
+        let allowed = platform.slot_allowed(*address, written);
         if !allowed {
             return Err(CaseGenerationError::OutsideCommonRam(*address));
         }
@@ -1017,7 +1070,7 @@ pub(super) fn generate_case(
             if !sample.checks.written_memory.contains(address) {
                 return Err("没有已提交写入证据的内存字节缺少前态".into());
             }
-            *byte = Some(post[address].unwrap() ^ 0xff);
+            *byte = Some(platform.initial_write_byte(post[address].unwrap()));
         }
     }
     let pages = if xlen == 32 {
@@ -1028,15 +1081,20 @@ pub(super) fn generate_case(
     } else {
         coverage::walked_ptes(sample, Some(platform), scalar_access)?
     };
-    // 即使模型翻译后发生访问异常，另一侧也会因 N 位提前发生页异常。
-    if let Some(paging) =
-        platform.paging.as_ref().filter(|paging| paging.svnapot.as_ref().is_some_and(|ext| ext.model != ext.platform))
-    {
-        if pages.iter().any(|entry| {
-            entry.value >> 63 != 0
-                && paging.pte_encoding(&RiscvPte { bits: entry.value }, entry.level, menvcfg) == (false, false)
-        }) {
+    // 即使模型翻译后发生访问异常，另一侧也会因 N 位提前发生页异常；Svrsw60t59b 在叶/非叶 PTE 上均会导致两侧分歧。
+    if let Some(paging) = platform.paging.as_ref() {
+        if paging.svnapot.as_ref().is_some_and(|ext| ext.model != ext.platform)
+            && pages.iter().any(|entry| {
+                entry.value >> 63 != 0
+                    && paging.pte_encoding(&RiscvPte { bits: entry.value }, entry.level, menvcfg) == (false, false)
+            })
+        {
             return Err(CaseGenerationError::UnobservableState("Svnapot".into()));
+        }
+        if paging.svrsw60t59b.model != paging.svrsw60t59b.platform
+            && pages.iter().any(|entry| entry.value & (3 << 59) != 0)
+        {
+            return Err(CaseGenerationError::UnobservableState("Svrsw60t59b".into()));
         }
     }
     let mut seen = BTreeSet::new();
@@ -1087,6 +1145,19 @@ pub(super) fn generate_case(
                 };
                 if !range_ok {
                     return Err(CaseGenerationError::OutsideCommonRam(pa));
+                }
+                // 固定输入若预期成功，真实 PMP 必须允许数据访问。异常见证保留原来的拒绝结果。
+                if let Some(p) = platform.pmp.as_ref().filter(|p| p.entries != 0) {
+                    let perm = if access.store { 2 } else { 1 };
+                    let allowed = if effective_data_privilege(privilege, status) == Privilege::Machine {
+                        pmp_allows_machine(&pmp_entries, p.address_bits, p.grain, pa, pa + width, perm)
+                    } else {
+                        !pmp_entries.is_empty()
+                            && pmp_allows_s_access(&pmp_entries, p.address_bits, p.grain, pa, width, perm)
+                    };
+                    if !allowed {
+                        return Err("PMP 阻止应当成功的数据访问".into());
+                    }
                 }
                 let attributes = &region.expect("共同 RAM/只读代码区必须具备 PMA 区域").attributes;
                 if misaligned
@@ -1191,7 +1262,7 @@ pub(super) fn generate_case(
         }
     }
 
-    fill_touched_slots(&mut before, &mut post);
+    fill_touched_slots(platform.as_ref(), &mut before, &mut post);
     let addresses: BTreeSet<_> = before.keys().map(|address| address & !7).collect();
     let memory_writes: Vec<MemoryWrite> = addresses
         .into_iter()
@@ -1221,8 +1292,7 @@ pub(super) fn generate_case(
         let Some(payload_end) = pc.checked_add(payload_len) else {
             return Err(CaseGenerationError::UnobservableState("链式载荷地址溢出".into()));
         };
-        if payload_end.checked_add(256).is_none_or(|limit| limit >= platform.harness.reserved[1])
-            || !platform.region(pc, payload_len).is_some_and(|r| r.is_ram() && r.attributes.executable)
+        if !platform.payload_allowed(pc, payload_len)
             || memory_writes.iter().any(|w| w.address < payload_end && w.address.saturating_add(8) > pc)
         {
             return Err(CaseGenerationError::UnobservableState("链式载荷安装地址窗口不可用或与访存冲突".into()));
@@ -1296,6 +1366,7 @@ pub(super) fn generate_case(
             post_values: sample.post_registers.clone(),
             scalar_access,
             any_scalar_access,
+            step_writes: sample.shadow.as_ref().map(|s| s.step_writes.clone()).unwrap_or_default(),
             satp,
             status,
             menvcfg,
@@ -1306,6 +1377,9 @@ pub(super) fn generate_case(
             replay: Arc::clone(platform),
         }),
     };
+    if !case.chained_suffix.is_empty() && !sample.checks.written_memory.is_empty() && !replay::proxy_allowed(&case) {
+        replay::validate_payload(&case, privilege)?;
+    }
     if !case.prelude.is_empty() {
         let start = pc.checked_sub(case.prelude_bytes().len() as u64).unwrap();
         if crate::isarch::fuzz::platform::runners::riscv::untaken_branch_target(&case)

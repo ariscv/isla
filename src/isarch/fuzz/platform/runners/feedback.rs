@@ -47,12 +47,19 @@ pub(super) fn parse_perf(log: &str) -> (BTreeMap<String, u64>, BTreeMap<String, 
         Regex::new(r"\[PERF\s*\]\s*(?:\[[^\]]*\]\s*)*([\w.$/\[\]-]+)\s*:\s*([\w.$/\[\]-]+)\s*[,=:]\s*([0-9][0-9.,]*(?:[eE][+-]?[0-9]+)?)").unwrap()
     });
     static SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(instrCnt|cycleCnt|mcycle|cycles|IPC|simCycles|sim_cycles|simulation cycles|Guest cycle spent)\s*[:=]\s*([0-9][0-9.,]*)")
-            .unwrap()
+        Regex::new(
+            r"\b(instrCnt|minstret|cycleCnt|mcycle|Executed cycles|simulation cycles|Guest cycle spent|simCycles|sim_cycles|cycles|IPC)\s*[:=]\s*([0-9][0-9.,]*)",
+        )
+        .unwrap()
+    });
+    static LINE_SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^[ \t]*(Cycles|Instructions Retired)[ \t]*:[ \t]*([0-9][0-9,]*)[ \t]*\r?$").unwrap()
     });
     static COMPLETED_CYCLES: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:Completed|\*\*\*\s*(?:PASSED|SUCCESS|FAILED)\s*\*\*\*[^\r\n]*?)\s+after\s+([0-9][0-9,]*)\s+(simulation\s+)?cycles\b")
-            .unwrap()
+        Regex::new(
+            r"(?:Completed|Simulation terminated|\*\*\*\s*(?:PASSED|SUCCESS|FAILED)\s*\*\*\*[^\r\n]*?)\s+after\s+([0-9][0-9,]*)\s+(simulation\s+)?cycles\b",
+        )
+        .unwrap()
     });
     static TSI_ASSERTION_CYCLES: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -94,11 +101,22 @@ pub(super) fn parse_perf(log: &str) -> (BTreeMap<String, u64>, BTreeMap<String, 
             }
         } else if let Ok(value) = value.parse() {
             let key = match name {
-                "instrCnt" => "instrCnt",
+                "instrCnt" | "minstret" => "instrCnt",
                 "cycleCnt" | "mcycle" | "cycles" => "hardware_cycles",
                 _ => "simulation_cycles",
             };
             counters.insert(key.into(), value);
+        }
+    }
+    for captures in LINE_SUMMARY.captures_iter(log) {
+        let value = captures[2].replace(',', "");
+        if let Ok(value) = value.parse::<u64>() {
+            let key = match &captures[1] {
+                "Cycles" => "hardware_cycles",
+                "Instructions Retired" => "instrCnt",
+                _ => unreachable!(),
+            };
+            counters.entry(key.into()).or_insert(value);
         }
     }
     for captures in COMPLETED_CYCLES.captures_iter(log) {

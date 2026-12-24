@@ -39,6 +39,7 @@ pub(crate) fn case(runner: &str, bytes: &[u8]) -> GeneratedCase {
             post_values: BTreeMap::new(),
             scalar_access: None,
             any_scalar_access: false,
+            step_writes: Vec::new(),
             pmp_entries: Vec::new(),
             vector: None,
             pte_addresses: Vec::new(),
@@ -346,6 +347,31 @@ fn all_verilator_runners_expose_verilator_cov_when_enabled() {
         assert!(
             platform.supported_feedback().contains(&"verilator_cov"),
             "{file} 开启 verilator_coverage 后必须上报 verilator_cov 反馈通道"
+        );
+    }
+}
+
+#[test]
+fn runners_accurately_report_dut_native_perf_support() {
+    use crate::isarch::fuzz::platform::Platform;
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (file, expected_native_perf) in [
+        ("configs/riscv64_xiangshan.toml", true),
+        ("configs/riscv64_rocket.toml", true),
+        ("configs/riscv64_boom.toml", true),
+        ("configs/riscv64_ara.toml", true),
+        ("configs/riscv64_vexiiriscv.toml", true),
+        ("configs/riscv64_cva6.toml", true),
+        ("configs/riscv64_cva6_rva20s64.toml", true),
+        ("configs/riscv32_ibex.toml", true),
+        ("configs/riscv32_vexriscv.toml", false),
+    ] {
+        let cfg = PlatformConfig::load(&manifest_dir.join(file), None).unwrap().unwrap();
+        let platform = Platform::from_config(cfg, &CliOverrides::default()).unwrap();
+        assert_eq!(
+            platform.supported_feedback().contains(&"dut_native_perf"),
+            expected_native_perf,
+            "{file} 的 dut_native_perf 能力声明不符合真实仿真输出"
         );
     }
 }

@@ -13,6 +13,78 @@ use isla_lib::source_loc::SourceLoc;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+/// 同一求解模型中确定的附加安装槽。按地址合并，不能覆盖已有的前态或已提交写。
+#[derive(Default)]
+pub struct ReplayPlan {
+    pub slots: Vec<(Exp<isla_lib::smt::Sym>, Exp<isla_lib::smt::Sym>, Exp<isla_lib::smt::Sym>)>,
+    pub vectors: BTreeMap<String, Vec<Exp<isla_lib::smt::Sym>>>,
+}
+
+impl ReplayPlan {
+    pub(crate) fn words<B: BV>(&self, model: &mut Model<B>) -> Result<Vec<(u64, u64)>, ExecError> {
+        let mut words = BTreeMap::new();
+        for (active, address, value) in &self.slots {
+            if matches!(model.get_exp(active)?.unwrap_exp(), Exp::Bool(true)) {
+                let mut number = |e| -> Result<u64, ExecError> {
+                    let Exp::Bits64(v) = model.get_exp(e)?.unwrap_exp() else { panic!("安装槽必须是位向量") };
+                    Ok(v.lower_u64())
+                };
+                let (a, v) = (number(address)?, number(value)?);
+                if let Some(previous) = words.insert(a, v) {
+                    assert_eq!(previous, v, "同一安装槽有不同初值");
+                }
+            }
+        }
+        Ok(words.into_iter().collect())
+    }
+
+    pub(crate) fn concretize<B: BV>(&self, sample: &mut Sample, model: &mut Model<B>) -> Result<(), ExecError> {
+        use isla_lib::executor::samples::MemoryCell;
+        if self.vectors.is_empty() && self.slots.is_empty() {
+            return Ok(());
+        }
+        model.set_complete_model(true);
+        for (name, values) in &self.vectors {
+            let mut vector = Vec::new();
+            for value in values {
+                let Exp::Bits64(v) = model.get_exp(value)?.unwrap_exp() else {
+                    panic!("入口向量元素必须是位向量")
+                };
+                vector.push(serde_json::json!({"bits":format!("{:0width$b}",v.lower_u64(),width=v.len() as usize)}));
+            }
+            let reg = serde_json::json!({"vector":vector});
+            assert!(sample.pre_registers.insert(name.clone(), reg).is_none());
+        }
+        let words = self.words(model)?;
+        if words.is_empty() {
+            return Ok(());
+        }
+        for (address, value) in words {
+            for (offset, b) in value.to_le_bytes().into_iter().enumerate() {
+                let a = address + offset as u64;
+                let byte = MemoryCell { address: a, value: Some(b), bytes: 1 };
+                match sample.pre_memory.iter_mut().find(|c| c.address == a) {
+                    Some(cell) => assert_eq!(*cell.value.get_or_insert(b), b, "回放初值与路径读值不一致"),
+                    None => sample.pre_memory.push(byte.clone()),
+                }
+                if !sample.post_memory.iter().any(|c| c.address == a) {
+                    sample.post_memory.push(byte);
+                }
+            }
+        }
+        sample.pre_memory.sort_by_key(|c| c.address);
+        sample.post_memory.sort_by_key(|c| c.address);
+        Ok(())
+    }
+}
+
+/// 链的具体部分与符号部分共用一个安装入口。
+#[derive(Default)]
+pub struct ReplayContext<'a> {
+    pub prefix: Option<&'a Sample>,
+    pub suffix: Option<&'a Sample>,
+}
+
 #[derive(Default)]
 pub struct SampleOptions {
     pub witness_randomization_seed: Option<u64>,
@@ -199,7 +271,97 @@ impl SampleSession {
     }
 }
 
+pub(crate) fn retirement<B: BV>(
+    result: &Val<B>,
+    shared: &SharedState<B>,
+    isa: &dyn super::isa::Isa,
+    solver: &mut Solver<B>,
+) -> Result<Exp<isla_lib::smt::Sym>, ExecError> {
+    use isla_lib::{executor::program_control, zencode};
+    let accepts = |name| isa.outcome_ctor_can_retire(&zencode::decode(shared.symtab.to_str(name)));
+    let mut pending = vec![(result, false)];
+    let mut values = Vec::new();
+    while let Some((value, finish)) = pending.pop() {
+        if program_control::stopping() {
+            return Err(ExecError::ProgramStopped);
+        }
+        let condition = match value {
+            Val::Unit => Exp::Bool(true),
+            Val::Bool(b) => Exp::Bool(*b),
+            Val::Symbolic(s) if solver.is_bool(*s) => Exp::Var(*s),
+            Val::Ctor(name, _) => Exp::Bool(accepts(*name)),
+            Val::Guarded(_, arms) if !finish => {
+                pending.extend([(value, true), (&arms.1, false), (&arms.0, false)]);
+                continue;
+            }
+            Val::Guarded(g, _) => {
+                let no = values.pop().unwrap();
+                let yes = values.pop().unwrap();
+                let condition = Exp::Ite(Box::new(Exp::Var(*g)), Box::new(yes), Box::new(no)).eval();
+                match condition {
+                    Exp::Bool(_) | Exp::Var(_) => condition,
+                    _ => Exp::Var(solver.define_const(condition, SourceLoc::unknown())),
+                }
+            }
+            Val::SymbolicCtor(tag, choices) => {
+                let mut any = Exp::Bool(false);
+                for name in choices.keys() {
+                    if program_control::stopping() {
+                        return Err(ExecError::ProgramStopped);
+                    }
+                    if accepts(*name) {
+                        any = Exp::Or(
+                            Box::new(any),
+                            Box::new(Exp::Eq(Box::new(Exp::Var(*tag)), Box::new(name.to_smt()))),
+                        );
+                    }
+                }
+                any.eval()
+            }
+            _ => Exp::Bool(false),
+        };
+        values.push(condition);
+    }
+    Ok(values.pop().unwrap())
+}
+
 /// 从真实完成检查点导出，现场帧和缓存使用同一守卫枚举器。
+/// 具体样本的生成器独占此求解器，驻留检查点保留模型自身的所有位置约束。
+pub(super) fn bind_payload<B: BV>(path: &SamplePath<B>, target: &dyn Target<B>, solver: &mut Solver<B>) {
+    if let Some(entry) = target.instruction_entry_registers() {
+        if let (Some(pc), Some(Val::Symbolic(symbol))) = (entry.payload_addr, path.pre.get(entry.pc)) {
+            let width = solver.length(*symbol).expect("入口地址必须为位向量");
+            solver.assert_eq(isla_lib::smt::smtlib::Exp::Var(*symbol), isla_lib::smt::smtlib::bits64(pc, width));
+        }
+    }
+}
+
+pub(super) fn bind_export<B: BV>(
+    path: &SamplePath<B>,
+    target: &dyn Target<B>,
+    shared: &SharedState<B>,
+    solver: &mut Solver<B>,
+) -> Result<Option<ReplayPlan>, ExecError> {
+    bind_payload(path, target, solver);
+    let replay = target.bind_replay(&[path], Default::default(), shared, solver)?;
+    Ok(solver.check_sat(SourceLoc::unknown()).is_sat()?.then_some(replay))
+}
+
+pub(super) fn idle_preference<B: BV>(
+    path: &SamplePath<B>,
+    target: &dyn Target<B>,
+    shared: &SharedState<B>,
+    solver: &Solver<B>,
+) -> Option<Exp<isla_lib::smt::Sym>> {
+    super::target::idle_register_preference(target.symbolic_csrs(), &shared.symtab, solver, |name| path.pre.get(name))
+}
+
+pub enum CachedExport {
+    NotEnumerated,
+    SlotUnsat,
+    Enumerated(serde_json::Value),
+}
+
 pub fn export_cached_path<B: BV>(
     path: &super::resident::ResidentPath<B>,
     solver: &mut Solver<B>,
@@ -209,27 +371,41 @@ pub fn export_cached_path<B: BV>(
     writer: Option<&SampleOutputs>,
     checker: Option<&SampleChecker>,
     witness_seed: Option<u64>,
-) -> Result<Option<serde_json::Value>, ExecError> {
+) -> Result<CachedExport, ExecError> {
     use isla_lib::executor::{MergeEnumeration, TaskState};
     if let Some(checker) = checker {
-        checker.check_path_with_judge(&path.path, solver, shared, path.signature, &path.records, |sample, model| {
-            sample.isa_state = isa_state(target, sample, model, shared)?;
-            Ok(())
-        })?;
+        checker.check_path_with_installation(
+            &path.path,
+            solver,
+            shared,
+            path.signature,
+            &path.records,
+            |sample, model| {
+                sample.isa_state = isa_state(target, sample, model, shared)?;
+                Ok(())
+            },
+            |input, judged| {
+                if let Some(isa) = target.sample_isa() {
+                    isa.restore_replay_inputs(input, judged)
+                }
+            },
+        )?;
     }
-    let Some(writer) = writer else { return Ok(None) };
+    let Some(writer) = writer else { return Ok(CachedExport::NotEnumerated) };
+    let Some(replay) = bind_export(&path.path, target, shared, solver)? else { return Ok(CachedExport::SlotUnsat) };
     let output_path = writer.start_path(path.signature);
     let complete = |class, metadata: &serde_json::Value| {
         writer.finish_class(output_path, Some(class), metadata);
         Ok(())
     };
     let state = TaskState::new().with_execution_options(limits.clone());
+    let preference = idle_preference(&path.path, target, shared, solver);
     let enumeration = MergeEnumeration {
         records: &path.records,
         pure_definitions: &path.pure_definitions,
         signature: path.signature,
     }
-    .enumerate_merges_output_with(
+    .enumerate_merges_with_preference(
         solver,
         &state,
         shared,
@@ -239,6 +415,7 @@ pub fn export_cached_path<B: BV>(
                 return Err(ExecError::SampleOutputStopped(reason));
             }
             let mut sample = path.path.materialize(model, shared, "merge", path.signature, Some(class))?;
+            replay.concretize(&mut sample, model)?;
             sample.clause_id.clone_from(&path.clause_id);
             sample.isa_state = isa_state(target, &sample, model, shared)?;
             sample.truncated = truncated;
@@ -250,11 +427,16 @@ pub fn export_cached_path<B: BV>(
         if writer.grouped() { Some(&complete) } else { None },
         false,
         witness_seed,
+        preference.as_ref(),
     )?;
     // 关闭枚举时只输出每条缓存路径的一个模型。judge 已使用上方的原路径约束。
     if enumeration.is_none() && writer.stop_reason().is_none() {
-        let mut sample =
-            concretize_path_sample(&path.path, solver, shared, target, "merge", path.signature, witness_seed)?;
+        let Some(mut sample) =
+            concretize_path_sample(&path.path, solver, shared, target, "merge", path.signature, witness_seed, &replay)?
+        else {
+            writer.finish_path(output_path, false);
+            return Ok(CachedExport::SlotUnsat);
+        };
         sample.clause_id.clone_from(&path.clause_id);
         let accepted = writer.append(output_path, 0, &[], sample);
         if writer.grouped() && accepted {
@@ -267,7 +449,7 @@ pub fn export_cached_path<B: BV>(
     }
     writer
         .finish_path(output_path, enumeration.as_ref().is_some_and(|value| value["path_truncated"].as_bool().unwrap()));
-    Ok(enumeration)
+    Ok(enumeration.map_or(CachedExport::NotEnumerated, CachedExport::Enumerated))
 }
 
 /// 未枚举时，现场终态和缓存路径都只具体化一个代表。
@@ -279,16 +461,22 @@ pub(super) fn concretize_path_sample<B: BV>(
     mode: &str,
     signature: u64,
     witness_seed: Option<u64>,
-) -> Result<Sample, ExecError> {
+    replay: &ReplayPlan,
+) -> Result<Option<Sample>, ExecError> {
+    let preference = idle_preference(path, target, shared, solver);
+    let isolate = preference.is_some();
     let concretize = |solver: &mut Solver<B>, seed| {
-        assert!(solver.check_sat(SourceLoc::unknown()).is_sat()?, "完成路径必须可满足");
+        if !solver.check_sat_for_witness(preference)? {
+            return Ok(None);
+        }
         if let Some(seed) = seed {
             solver.fill_unassigned_witness(seed)?;
         }
         let mut model = Model::new(solver);
         let mut sample = path.materialize(&mut model, shared, mode, signature, None)?;
+        replay.concretize(&mut sample, &mut model)?;
         sample.isa_state = isa_state(target, &sample, &mut model, shared)?;
-        Ok(sample)
+        Ok(Some(sample))
     };
     if let Some(seed) = witness_seed {
         let seed = sample_witness_seed(seed, signature, 0, 0);
@@ -300,7 +488,13 @@ pub(super) fn concretize_path_sample<B: BV>(
         }
         return concretize(&mut representative_solver, Some(seed));
     }
-    concretize(solver, None)
+    // 现场求解器还会用于后续编码，成功的偏好也只保留到本次具体化结束。
+    let tx = isolate.then(|| solver.start_transaction());
+    let result = concretize(solver, None);
+    if let Some(tx) = tx {
+        solver.rollback_transaction(tx);
+    }
+    result
 }
 
 pub fn path<B: BV>(

@@ -59,6 +59,8 @@ misa = "0x80000000003411af"
 medeleg = 0
 
 [platform.harness.paging]
+sv48 = true
+asid_bits = 16
 standard_paging = true
 svrsw60t59b = false
 nonleaf_reserved = true

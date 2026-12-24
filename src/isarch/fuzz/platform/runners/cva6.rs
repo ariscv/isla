@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs,
     path::Path,
     process::Command,
@@ -83,11 +84,11 @@ impl RegisteredRunner for Cva6Runner {
 
 impl PlatformRunner for Cva6Runner {
     fn supported_feedback(&self) -> Vec<&'static str> {
+        let mut channels = vec!["dut_native_perf"];
         if self.config.dut.verilator_coverage {
-            vec!["verilator_cov"]
-        } else {
-            Vec::new()
+            channels.push("verilator_cov");
         }
+        channels
     }
 
     fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {
@@ -174,8 +175,10 @@ impl PlatformRunner for Cva6Runner {
         request: ExecutionRequest<'_>,
     ) -> ExecutionResult {
         let started = Instant::now();
+        let capture_perf = request.feedback.enabled("dut_native_perf");
         let verilator_cov = self.config.dut.verilator_coverage && request.feedback.enabled("verilator_cov");
         let mut coverage_file = None;
+        let mut perf_counters = BTreeMap::new();
         let mut dut_cpu_secs = None;
         let mut dut_wall_secs = None;
         let mut run = || -> Result<DifftestObservation, String> {
@@ -200,8 +203,15 @@ impl PlatformRunner for Cva6Runner {
             } else {
                 dut.env_remove("ISLA_COVERAGE_FILE");
             }
-            let (mut outcome, mut evidence, _, cpu_secs, wall_secs) =
-                spike::run_side_with_rusage(&mut dut, &dut_dir, request.stop, self.timeout, Backend::Cva6, false)?;
+            let (mut outcome, mut evidence, counters, cpu_secs, wall_secs) = spike::run_side_with_rusage(
+                &mut dut,
+                &dut_dir,
+                request.stop,
+                self.timeout,
+                Backend::Cva6,
+                capture_perf,
+            )?;
+            perf_counters = counters;
             dut_cpu_secs = cpu_secs;
             dut_wall_secs = Some(wall_secs);
             if let Outcome::Observed { code, failed_check } = outcome {
@@ -213,6 +223,7 @@ impl PlatformRunner for Cva6Runner {
                 if !verify_store(&trace, artifact.symbols["htif_store"], tohost, value) {
                     outcome = Outcome::Unobserved(Failure::InvalidExit);
                     evidence["reason"] = json!("RVFI 写入与 HTIF 退出码不一致");
+                    perf_counters.clear();
                 }
                 evidence["rvfi"] = json!(path);
                 evidence["tohost"] = json!(value << 1 | 1);
@@ -243,6 +254,7 @@ impl PlatformRunner for Cva6Runner {
         let observation = run().unwrap_or_else(|reason| spike::worker_error(&self.config, sample, case, reason));
         ExecutionResult {
             coverage_file,
+            perf_counters,
             dut_cpu_secs,
             dut_wall_secs,
             ..ExecutionResult::new(request.submit_index, observation)

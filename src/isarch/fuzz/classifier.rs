@@ -1,19 +1,24 @@
-//! 分类最多持有一个求解器。单路径生产批次复用该求解器，多路径扫描按路径释放。
+//! 竞争认证使用独立的路径检查点，不得带入生成见证时附加的回放约束。
+use super::backward::BackwardChainOutcome;
 use super::corpus::{incompatible, validate_input, Directory};
 use super::io::{canonical_coordinates, write_json, write_lines};
+use super::solver_cache::SolverCache;
 use super::{Executor, Mode, ReplayScheduler, Scheduler, Session};
 use crate::isarch::isa::Isa;
-use crate::isarch::resident::ResidentPath;
+use crate::isarch::resident::{ClausePositionCoverage, ResidentPath};
 use crate::isarch::target::Target;
 use isla_lib::bitvector::BV;
 use isla_lib::error::{ExecError, SmtError};
-use isla_lib::executor::samples::{fast::FastFacts, Sample};
-use isla_lib::ir::{BitsSegment, SharedState, Val};
-use isla_lib::smt::{Config, ManagedContext, Solver};
+use isla_lib::executor::samples::{
+    fast::FastFacts, CertifyFatal, CertifyOutcome, CertifyResult, JudgeReject, JudgedSample, MemoryCell, Sample,
+    UnknownReason,
+};
+use isla_lib::ir::{BitsSegment, Name, SharedState, Val};
+use isla_lib::smt::{smtlib::Exp, Config, Context, ManagedContext, Solver, Sym};
 use isla_lib::source_loc::SourceLoc;
 use isla_lib::zencode;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
@@ -301,7 +306,7 @@ pub(super) fn classify(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Classification {
+pub enum Classification {
     Fast,
     Certified,
     ExternalCorpus,
@@ -319,34 +324,106 @@ impl Classification {
 
 #[cfg(test)]
 thread_local! {
-    // 分类的当前求解器数、峰值和恢复检查点次数。
+    // 直接统计分类次数，不受求解器复用和静态剪枝影响。
+    pub(super) static TEST_CLASSIFY_PATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // 分类的当前求解器数、峰值和尝试恢复检查点的次数。
     pub(super) static TEST_SCAN: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+    pub(super) static TEST_ON_BIND: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 
-fn with_path_solver<B: BV, R>(
-    context: &mut ManagedContext,
-    path: &ResidentPath<B>,
-    run: impl FnOnce(&mut Solver<B>) -> R,
-) -> R {
-    let result = context.with_solver(&path.checkpoint, |solver| {
+pub(super) struct ScanSolver<'ctx, B: BV>(Solver<'ctx, B>);
+
+fn scan_error(error: SmtError) -> ExecError {
+    match error {
+        SmtError::ProgramStopped => ExecError::ProgramStopped,
+        other => ExecError::Smt(other),
+    }
+}
+
+impl<'ctx, B: BV> ScanSolver<'ctx, B> {
+    fn open(ctx: &'ctx Context, path: &ResidentPath<B>) -> Result<Self, ExecError> {
         #[cfg(test)]
         {
-            let (active, peak, opened) = TEST_SCAN.get();
-            TEST_SCAN.set((active + 1, peak.max(active + 1), opened + 1));
+            let (active, peak, attempts) = TEST_SCAN.get();
+            TEST_SCAN.set((active, peak, attempts + 1));
         }
-        run(solver)
-    });
-    #[cfg(test)]
-    {
+        let solver = Solver::from_checkpoint_for_scan(ctx, path.checkpoint.clone()).map_err(scan_error)?;
+        #[cfg(test)]
+        {
+            let (active, peak, attempts) = TEST_SCAN.get();
+            TEST_SCAN.set((active + 1, peak.max(active + 1), attempts));
+        }
+        Ok(Self(solver))
+    }
+}
+
+#[cfg(test)]
+impl<B: BV> Drop for ScanSolver<'_, B> {
+    fn drop(&mut self) {
         let (active, peak, opened) = TEST_SCAN.get();
         TEST_SCAN.set((active - 1, peak, opened));
     }
-    result
 }
 
+#[cfg(test)]
 pub(super) type Classify<'a> = dyn FnMut(&Sample, Classification) -> Result<Option<Value>, ExecError> + 'a;
 
-/// 只有整批恰好一条路径时，才能把 with_solver 的借用延长到整批而不增加分类峰值。
+/// 路径和快档证明按下标配对。子句目录独立保存，也包括没有驻留路径的子句。
+#[derive(Clone, Copy)]
+pub(super) struct ResidentView<'a, B: BV> {
+    pub paths: &'a [ResidentPath<B>],
+    pub facts: &'a [FastFacts],
+    pub clauses: &'a BTreeMap<String, ClausePositionCoverage<B>>,
+}
+
+impl<B: BV> ResidentView<'_, B> {
+    pub(super) fn complete_at(&self, slot: Option<(u64, &str)>, scope: Option<&str>) -> bool {
+        let mut counts = BTreeMap::new();
+        for path in self.paths {
+            *counts.entry(path.clause_id.as_str()).or_insert(0usize) += 1;
+        }
+        self.clauses.iter().filter(|(id, _)| scope.is_none_or(|selected| selected == id.as_str())).all(
+            |(id, clause)| {
+                let c = clause.coverage;
+                c.permits(counts.get(id.as_str()).copied().unwrap_or(0))
+                    && match slot {
+                        Some((pc, name)) => clause.position_matches(c.position, pc, name),
+                        None => c.position == crate::isarch::resident::PathPositionSemantics::Independent,
+                    }
+            },
+        )
+    }
+}
+
+/// 现场探索的入口来自当前目标。读缓存时必须直接使用加载器保留的完整目录。
+pub(super) fn live_clauses<B: BV>(
+    paths: &[ResidentPath<B>],
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+) -> BTreeMap<String, ClausePositionCoverage<B>> {
+    let mut clauses = BTreeMap::new();
+    for path in paths {
+        if !clauses.contains_key(&path.clause_id) {
+            let entry = target
+                .pre_state()
+                .iter()
+                .map(|(name, value)| (zencode::decode(shared.symtab.to_str(*name)), value.clone()))
+                .collect();
+            let mut coverage = path.coverage;
+            if target.pre_state().len() == 0
+                && coverage.position == crate::isarch::resident::PathPositionSemantics::EntryOnly
+            {
+                // 现场独立构造的路径没有共享的固定入口。路径本身仍需证明可平移。
+                coverage.position = crate::isarch::resident::PathPositionSemantics::Independent;
+                coverage.path_count = paths.iter().filter(|p| p.clause_id == path.clause_id).count();
+            }
+            clauses.insert(path.clause_id.clone(), ClausePositionCoverage { coverage, entry });
+        }
+    }
+    clauses
+}
+
+#[cfg(test)]
 pub(super) fn with_campaign_classifier<B: BV, R>(
     paths: &[ResidentPath<B>],
     facts: &[FastFacts],
@@ -355,23 +432,19 @@ pub(super) fn with_campaign_classifier<B: BV, R>(
     replay: Option<&dyn Isa>,
     run: impl FnOnce(&mut Classify<'_>) -> R,
 ) -> R {
-    let mut context = ManagedContext::new(Config::for_model());
-    if let [path] = paths {
-        with_path_solver(&mut context, path, |solver| {
-            run(&mut |input, mode| {
-                classify_with(input, mode, paths, Solvers::Single(solver), facts, shared, target, replay)
-            })
-        })
-    } else {
+    let clauses = live_clauses(paths, shared, target);
+    let view = ResidentView { paths, facts, clauses: &clauses };
+    ManagedContext::new(Config::for_model()).with_context(|ctx| {
+        let mut cache = SolverCache::for_scan();
         run(&mut |input, mode| {
-            classify_with(input, mode, paths, Solvers::Scan(&mut context), facts, shared, target, replay)
+            classify_with(input, mode, view, Solvers::Cached(ctx, &mut cache), shared, target, replay)
         })
-    }
+    })
 }
 
-enum Solvers<'a, 'ctx, B: BV> {
-    Single(&'a mut Solver<'ctx, B>),
+pub(super) enum Solvers<'a, 'ctx, B: BV> {
     Scan(&'a mut ManagedContext),
+    Cached(&'ctx Context, &'a mut SolverCache<ScanSolver<'ctx, B>>),
 }
 
 #[cfg(test)]
@@ -385,7 +458,9 @@ pub(super) fn classify_input<B: BV>(
     target: &dyn Target<B>,
     replay: Option<&dyn Isa>,
 ) -> Result<Option<Value>, ExecError> {
-    classify_with(input, mode, paths, Solvers::Scan(context), facts, shared, target, replay)
+    let clauses = live_clauses(paths, shared, target);
+    let view = ResidentView { paths, facts, clauses: &clauses };
+    classify_with(input, mode, view, Solvers::Scan(context), shared, target, replay)
 }
 
 fn bv_matches_bits<B: BV>(bv: B, bits: &str) -> bool {
@@ -459,9 +534,23 @@ fn mixed_bits_may_match<B: BV>(segments: &[BitsSegment<B>], bits: &str) -> bool 
 }
 
 /// 纯内存静态前态兼容检查：仅在数学上必然 UNSAT 时返回 `false`，任何符号项或无法静态判定的结构一律返回 `true`。
-fn val_may_match<B: BV>(reg_val: &Val<B>, input_val: &Value, shared: &SharedState<B>) -> bool {
+pub(super) fn val_may_match<B: BV>(reg_val: &Val<B>, input_val: &Value, shared: &SharedState<B>) -> bool {
+    visit_matching_value(reg_val, input_val, shared, &mut |_, _| {})
+}
+
+fn visit_matching_value<'a, B: BV>(
+    reg_val: &Val<B>,
+    input_val: &'a Value,
+    shared: &SharedState<B>,
+    bind: &mut dyn FnMut(Sym, &'a Value),
+) -> bool {
     match reg_val {
+        Val::Symbolic(symbol) => {
+            bind(*symbol, input_val);
+            true
+        }
         Val::Poison => false,
+        // 只有与分支选择无关的输入才能用于反证。
         Val::Guarded(_, values) => {
             val_may_match(&values.0, input_val, shared) || val_may_match(&values.1, input_val, shared)
         }
@@ -499,28 +588,34 @@ fn val_may_match<B: BV>(reg_val: &Val<B>, input_val: &Value, shared: &SharedStat
         },
         Val::Ctor(id, inner) => match (input_val.get("ctor").and_then(Value::as_str), input_val.get("value")) {
             (Some(ctor_name), Some(inner_val)) => {
-                zencode::decode(shared.symtab.to_str(*id)) == ctor_name && val_may_match(inner, inner_val, shared)
+                zencode::decode(shared.symtab.to_str(*id)) == ctor_name
+                    && visit_matching_value(inner, inner_val, shared, bind)
             }
             _ => true,
         },
         Val::Struct(fields) => match input_val.get("struct").and_then(Value::as_object) {
             Some(map) if map.len() == fields.len() => fields.iter().all(|(id, field_val)| {
                 let key = zencode::decode(shared.symtab.to_str(*id));
-                map.get(&key).is_none_or(|iv| val_may_match(field_val, iv, shared))
+                map.get(&key).is_none_or(|iv| visit_matching_value(field_val, iv, shared, bind))
             }),
             _ => true,
         },
         Val::Vector(vals) => match input_val.get("vector").and_then(Value::as_array) {
-            Some(arr) => vals.len() == arr.len() && vals.iter().zip(arr).all(|(v, iv)| val_may_match(v, iv, shared)),
+            Some(arr) => {
+                vals.len() == arr.len() && vals.iter().zip(arr).all(|(v, iv)| visit_matching_value(v, iv, shared, bind))
+            }
             None => true,
         },
         Val::List(vals) => match input_val.get("list").and_then(Value::as_array) {
-            Some(arr) => vals.len() == arr.len() && vals.iter().zip(arr).all(|(v, iv)| val_may_match(v, iv, shared)),
+            Some(arr) => {
+                vals.len() == arr.len() && vals.iter().zip(arr).all(|(v, iv)| visit_matching_value(v, iv, shared, bind))
+            }
             None => true,
         },
         Val::VectorPrefix { slots, .. } => match input_val.get("vector").and_then(Value::as_array) {
             Some(arr) => {
-                arr.len() <= slots.len() && slots.iter().zip(arr).all(|(slot, iv)| val_may_match(slot, iv, shared))
+                arr.len() <= slots.len()
+                    && slots.iter().zip(arr).all(|(slot, iv)| visit_matching_value(slot, iv, shared, bind))
             }
             None => true,
         },
@@ -528,59 +623,180 @@ fn val_may_match<B: BV>(reg_val: &Val<B>, input_val: &Value, shared: &SharedStat
     }
 }
 
-fn pre_state_may_match<B: BV>(path: &ResidentPath<B>, input: &Sample, shared: &SharedState<B>) -> bool {
+fn pre_state_may_match<'a, B: BV>(
+    path: &ResidentPath<B>,
+    input: &'a Sample,
+    shared: &SharedState<B>,
+    forbidden: Option<&BTreeSet<String>>,
+    relocating: Option<&dyn Isa>,
+    mut bind: impl FnMut(Sym, &'a Value),
+) -> bool {
     for (name, reg_val) in &path.path.pre {
+        // 非确定寄存器的任意字段见证都不能用于静态剪枝。位置寄存器在平移后再比较。
+        if forbidden.is_some_and(|names| names.contains(name))
+            || relocating.is_some_and(|isa| isa.is_program_counter_register(name))
+        {
+            continue;
+        }
         let Some(input_val) = input.pre_registers.get(name) else {
             continue;
         };
-        if !val_may_match(reg_val, input_val, shared) {
+        if !visit_matching_value(reg_val, input_val, shared, &mut bind) {
             return false;
         }
     }
     true
 }
 
-fn classify_with<B: BV>(
+pub(super) fn classification_row(row: &JudgedSample, clause_id: &str, step_classes: &[super::DagClassKey]) -> Value {
+    let mut row = serde_json::to_value(row).unwrap();
+    row["clause_id"] = json!(clause_id);
+    if !step_classes.is_empty() {
+        row["chain_step_classes"] = json!(step_classes);
+    }
+    canonical_coordinates(&mut row);
+    row
+}
+
+pub(super) fn classify_with<B: BV>(
     input: &Sample,
     mode: Classification,
-    paths: &[ResidentPath<B>],
-    mut solvers: Solvers<'_, '_, B>,
-    facts: &[FastFacts],
+    view: ResidentView<'_, B>,
+    solvers: Solvers<'_, '_, B>,
     shared: &SharedState<B>,
     target: &dyn Target<B>,
     replay: Option<&dyn Isa>,
 ) -> Result<Option<Value>, ExecError> {
+    match classify_paths(input, mode, view, solvers, shared, target, replay)? {
+        CertifyOutcome::Accepted((row, clause, steps)) => Ok(Some(classification_row(&row, &clause, &steps))),
+        CertifyOutcome::Rejected(JudgeReject::AmbiguousCrossPath) => {
+            Err(ExecError::Type(format!("输入 {} 被多条路径接纳", input.sample_id), SourceLoc::unknown()))
+        }
+        CertifyOutcome::Rejected(JudgeReject::PostStateMismatch) if mode == Classification::ExternalCorpus => {
+            Err(ExecError::Type("非确定寄存器的联合见证不可达".into(), SourceLoc::unknown()))
+        }
+        CertifyOutcome::Rejected(_) | CertifyOutcome::Unknown(_) => Ok(None),
+    }
+}
+
+/// 语料导入和倒接重验共用同一分类、校验及错误边界。
+pub(super) fn certify_input<B: BV, T>(
+    input: &Sample,
+    mode: Classification,
+    view: ResidentView<'_, B>,
+    solvers: Solvers<'_, '_, B>,
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+    replay: Option<&dyn Isa>,
+    allow_prelude: bool,
+    check_identity: Option<&str>,
+    accept: impl FnOnce(JudgedSample, Vec<super::DagClassKey>, Value) -> T,
+) -> CertifyResult<T> {
+    let isa = replay.or_else(|| target.sample_isa());
+    for path in view.paths {
+        if let Err(error) = isla_lib::smt::check_interruptible_query() {
+            return CertifyOutcome::from_error(error);
+        }
+        if input.clause_id.is_empty() || input.clause_id == path.clause_id {
+            if let Err(error) = validate_input(input, &path.path.pre, shared, isa, allow_prelude) {
+                return Ok(CertifyOutcome::Rejected(JudgeReject::InvalidInput(error)));
+            }
+        }
+    }
+    let (row, clause, steps) = match classify_paths(input, mode, view, solvers, shared, target, replay) {
+        Ok(CertifyOutcome::Accepted(result)) => result,
+        Ok(CertifyOutcome::Rejected(reason)) => return Ok(CertifyOutcome::Rejected(reason)),
+        Ok(CertifyOutcome::Unknown(reason)) => return Ok(CertifyOutcome::Unknown(reason)),
+        Err(error) => return CertifyOutcome::from_error(error),
+    };
+    if mode == Classification::ExternalCorpus
+        && (input.pre_tags != row.sample.pre_tags || input.post_tags != row.sample.post_tags)
+    {
+        return Ok(CertifyOutcome::Rejected(JudgeReject::PostStateMismatch));
+    }
+    let value = Some(classification_row(&row, &clause, &steps));
+    if let Some(scenario) = check_identity {
+        if let Err(error) = Directory::checked_identity(scenario, input, &value, isa) {
+            return Ok(CertifyOutcome::Rejected(JudgeReject::InvalidInput(error)));
+        }
+    }
+    Ok(CertifyOutcome::Accepted(accept(row, steps, value.unwrap())))
+}
+
+#[cfg(feature = "fuzz-shadow")]
+impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
+    pub fn certify_with_steps(
+        &mut self,
+        input: &Sample,
+        mode: Classification,
+    ) -> CertifyResult<(JudgedSample, Vec<super::DagClassKey>)> {
+        if let Some(error) = &self.facts_error {
+            return CertifyOutcome::from_error(error.clone());
+        }
+        certify_input(
+            input,
+            mode,
+            ResidentView { paths: &self.paths, facts: &self.facts, clauses: &self.clauses },
+            Solvers::Scan(&mut self.context),
+            self.shared,
+            self.target,
+            Some(self.isa),
+            true,
+            (mode == Classification::ExternalCorpus).then_some(self.scenario),
+            |row, steps, _| (row, steps),
+        )
+    }
+    pub fn certify(&mut self, input: &Sample, mode: Classification) -> CertifyResult<JudgedSample> {
+        Ok(match self.certify_with_steps(input, mode)? {
+            CertifyOutcome::Accepted((row, _)) => CertifyOutcome::Accepted(row),
+            CertifyOutcome::Rejected(reason) => CertifyOutcome::Rejected(reason),
+            CertifyOutcome::Unknown(reason) => CertifyOutcome::Unknown(reason),
+        })
+    }
+}
+
+fn classify_paths<B: BV>(
+    input: &Sample,
+    mode: Classification,
+    view: ResidentView<'_, B>,
+    mut solvers: Solvers<'_, '_, B>,
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+    replay: Option<&dyn Isa>,
+) -> Result<CertifyOutcome<(JudgedSample, String, Vec<super::DagClassKey>)>, ExecError> {
+    #[cfg(test)]
+    TEST_CLASSIFY_PATHS.set(TEST_CLASSIFY_PATHS.get() + 1);
     let chained = input.shadow.as_ref().is_some_and(|s| s.is_chained());
     let isa = replay.or_else(|| target.sample_isa());
     if chained {
         if super::corpus::validate_sample_prelude(input, isa, true).is_err() {
-            return Ok(None);
+            return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch));
         }
         #[cfg(not(feature = "fuzz-shadow"))]
         {
-            let _ = (paths, &mut solvers, facts, shared, target, replay, mode);
-            return Ok(None);
+            let _ = (view.clauses, &mut solvers, shared, target, replay, mode);
+            return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch));
         }
         #[cfg(feature = "fuzz-shadow")]
         {
-            let Some(isa) = isa else { return Ok(None) };
+            let Some(isa) = isa else { return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch)) };
             let proved = match &mut solvers {
                 Solvers::Scan(context) => super::shadow::prove_chain_with_steps_and_context(
                     input,
                     mode == Classification::ExternalCorpus,
-                    paths,
+                    view,
                     shared,
                     target,
                     isa,
                     replay,
                     context,
                 )?,
-                Solvers::Single(_) => {
+                Solvers::Cached(..) => {
                     let mut ctx = ManagedContext::new(Config::for_model());
                     super::shadow::prove_chain_with_steps_and_context(
                         input,
                         mode == Classification::ExternalCorpus,
-                        paths,
+                        view,
                         shared,
                         target,
                         isa,
@@ -589,88 +805,305 @@ fn classify_with<B: BV>(
                     )?
                 }
             };
-            let Some((row, clause_id, step_classes)) = proved else { return Ok(None) };
-            let mut row = serde_json::to_value(row).unwrap();
-            row["clause_id"] = json!(clause_id);
-            if !step_classes.is_empty() {
-                row["chain_step_classes"] = json!(step_classes);
-            }
-            canonical_coordinates(&mut row);
-            return Ok(Some(row));
+            return Ok(match proved {
+                CertifyOutcome::Accepted(proof) => {
+                    let clause = proof.judged.sample.clause_id.clone();
+                    CertifyOutcome::Accepted((proof.judged, clause, proof.chain_step_classes))
+                }
+                CertifyOutcome::Rejected(r) => CertifyOutcome::Rejected(r),
+                CertifyOutcome::Unknown(r) => CertifyOutcome::Unknown(r),
+            });
         }
     } else {
         super::corpus::validate_sample_prelude(input, isa, true)
             .map_err(|error| ExecError::Type(error, SourceLoc::unknown()))?;
     }
-    let mut accepted = None;
-    assert_eq!(paths.len(), facts.len());
-    for (path, fact) in paths.iter().zip(facts) {
-        if !input.clause_id.is_empty() && input.clause_id != path.clause_id {
-            continue;
-        }
-        if !pre_state_may_match(path, input, shared) {
-            continue;
-        }
-        let mut candidate: Option<isla_lib::executor::samples::JudgedSample> = None;
-        let mut visit =
-            |solver: &mut Solver<B>| {
-                let consume = |sample: &mut Sample, model: &mut isla_lib::smt::Model<B>| {
-                    sample.clause_id.clone_from(&path.clause_id);
-                    sample.shadow.clone_from(&input.shadow);
-                    sample.isa_state = crate::isarch::samples::isa_state(target, sample, model, shared)?;
-                    Ok(())
-                };
-                let row = if mode != Classification::Fast {
-                    path.path.judge(solver, shared, input, &path.records, path.signature, consume)
-                } else {
-                    path.path.classify(solver, shared, input, &path.records, path.signature, fact, consume)
-                }?;
-                if let Some(mut row) = row {
-                    if accepted.is_some() {
-                        return Err(ExecError::Type(
-                            format!("输入 {} 被多条路径接纳", input.sample_id),
-                            SourceLoc::unknown(),
-                        ));
-                    }
-                    if mode == Classification::ExternalCorpus {
-                        let names = &input.checks.nondeterministic_registers;
-                        if *names != row.sample.checks.nondeterministic_registers {
-                            return Err(ExecError::Type("非确定寄存器集合改变".into(), SourceLoc::unknown()));
-                        }
-                        for name in names {
-                            if !input.post_registers.get(name).is_some_and(|value| {
-                                super::corpus::value_shape(value, path.path.post.get(name), shared)
-                            }) {
-                                return Err(ExecError::Type(
-                                    format!("非确定寄存器 {name} 缺少合法后态"),
-                                    SourceLoc::unknown(),
-                                ));
-                            }
-                        }
-                        if !path.path.check_register_witness(solver, shared, input)? {
-                            return Err(ExecError::Type("非确定寄存器的联合见证不可达".into(), SourceLoc::unknown()));
-                        }
-                        // 原见证已联合验证。保留它供目录严格比较，写守卫等字段仍取自独立认证。
-                        for name in names {
-                            row.sample.post_registers.get_mut(name).unwrap().clone_from(&input.post_registers[name]);
-                        }
-                    }
-                    candidate = Some(row);
-                }
-                Ok::<_, ExecError>(())
-            };
-        match &mut solvers {
-            Solvers::Single(solver) => visit(solver),
-            Solvers::Scan(context) => with_path_solver(context, path, visit),
-        }?;
-        if let Some(row) = candidate {
-            let mut row = serde_json::to_value(row).unwrap();
-            row["clause_id"] = json!(path.clause_id);
-            canonical_coordinates(&mut row);
-            accepted = Some(row);
+    let mut expanded = installed_input(input, isa);
+    let mut classify = |entry: &Sample| {
+        let borrowed = match &mut solvers {
+            Solvers::Scan(context) => Solvers::Scan(context),
+            Solvers::Cached(ctx, cache) => Solvers::Cached(ctx, cache),
+        };
+        classify_step(entry, mode, view, borrowed, shared, target, isa, None)
+    };
+    let mut outcome = classify(&expanded)?;
+    // 生成父样本时可以只给寄存器。若首次发现纯写足迹，用它建立安装入口，再独立扫描完整路径池。
+    // 已声明的内存（包括显式空初值）绝不能用此次见证改写。
+    if let CertifyOutcome::Accepted((_, candidate, _)) = &outcome {
+        if mode != Classification::ExternalCorpus
+            && input.pre_memory.is_empty()
+            && input.post_memory.is_empty()
+            && input.checks.written_memory.is_empty()
+            && !candidate.sample.pre_memory.is_empty()
+            && candidate.sample.pre_memory.iter().all(|cell| cell.value.is_none())
+        {
+            expanded.pre_memory = installed_input(&candidate.sample, isa).pre_memory;
+            outcome = classify(&expanded)?;
         }
     }
-    Ok(accepted)
+    Ok(match outcome {
+        CertifyOutcome::Accepted((_, mut row, _)) => {
+            if let Some(isa) = isa {
+                isa.restore_replay_inputs(input, &mut row.sample);
+            }
+            if isa.is_some_and(|isa| !isa.layout_allowed(&row.sample)) {
+                return Ok(CertifyOutcome::Rejected(JudgeReject::UninstallableLayout));
+            }
+            // 首次访问为写时具体化只记录空初值。保留输入明确给出的字节，空初值仍按最终写入值安装。
+            if row.sample.pre_memory.iter().any(|cell| cell.value.is_none()) {
+                let explicit: BTreeMap<_, _> =
+                    input.pre_memory.iter().filter_map(|cell| cell.value.map(|byte| (cell.address, byte))).collect();
+                for cell in &mut row.sample.pre_memory {
+                    if cell.value.is_none() {
+                        cell.value = explicit.get(&cell.address).copied();
+                    }
+                }
+            }
+            if !installation_matches(&expanded, &row.sample, isa) {
+                return Ok(CertifyOutcome::Unknown(UnknownReason::StateConflict));
+            }
+            let clause = row.sample.clause_id.clone();
+            CertifyOutcome::Accepted((row, clause, vec![]))
+        }
+        CertifyOutcome::Rejected(r) => CertifyOutcome::Rejected(r),
+        CertifyOutcome::Unknown(r) => CertifyOutcome::Unknown(r),
+    })
+}
+
+pub(super) fn installed_input(input: &Sample, isa: Option<&dyn Isa>) -> Sample {
+    let mut expanded = input.clone();
+    if let Some(platform) = isa.and_then(|isa| isa.installation()) {
+        expanded.pre_memory = platform
+            .installed_bytes(input)
+            .into_iter()
+            .map(|(address, b)| MemoryCell { address, bytes: 1, value: Some(b) })
+            .collect();
+    }
+    expanded
+}
+
+pub(super) fn installation_matches(installed: &Sample, sample: &Sample, isa: Option<&dyn Isa>) -> bool {
+    let actual = installed_input(sample, isa);
+    let cells = |cell: &MemoryCell| (cell.address, cell.bytes, cell.value);
+    actual.pre_memory.iter().map(cells).eq(installed.pre_memory.iter().map(cells))
+        && actual.pre_tags == installed.pre_tags
+}
+
+pub(super) type PreservedFields = BTreeMap<String, BTreeSet<Vec<Name>>>;
+
+/// 入口绑定与后缀重验共用完整路径池。先检查子句覆盖，再逐路径核对位置和输入。
+pub(super) fn classify_step<B: BV>(
+    input: &Sample,
+    mode: Classification,
+    view: ResidentView<'_, B>,
+    mut solvers: Solvers<'_, '_, B>,
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+    isa: Option<&dyn Isa>,
+    forbidden: Option<&BTreeSet<String>>,
+) -> Result<CertifyOutcome<(usize, JudgedSample, PreservedFields)>, ExecError> {
+    use crate::isarch::resident::PathPositionSemantics as Position;
+    use CertifyOutcome::*;
+    let ResidentView { paths, facts, clauses } = view;
+    assert_eq!(paths.len(), facts.len());
+    let slot = isa.and_then(|isa| Some((isa.chain_start_pc(input)?, isa.chain_entry_registers()?.0)));
+    // 无编码的通用样本只选择自身子句。有无具体位置都必须检查该语义域的覆盖。
+    let scope = (!input.pre_registers.contains_key("$encoding") && !input.clause_id.is_empty())
+        .then_some(input.clause_id.as_str());
+    if !view.complete_at(slot, scope) {
+        return Ok(Unknown(UnknownReason::IncompleteCoverage));
+    }
+    let mut accepted = None;
+    let mut unknown = None;
+    let mut rejection = None;
+    for (index, (path, fact)) in paths.iter().zip(facts).enumerate() {
+        isla_lib::smt::check_interruptible_query()?;
+        if scope.is_some_and(|id| id != path.clause_id) {
+            continue;
+        }
+        if !pre_state_may_match(path, input, shared, forbidden, isa, |_, _| {}) {
+            continue;
+        }
+        let clause = &clauses[&path.clause_id];
+        let mut local = std::borrow::Cow::Borrowed(input);
+        let mut translated = None;
+        if slot.is_some_and(|(pc, name)| !clause.position_matches(path.coverage.position, pc, name)) {
+            if let (Some((_, name)), Some(isa)) = (slot, isa) {
+                let (_, next) = isa.chain_entry_registers().unwrap();
+                if path.coverage.position == Position::EntryOnly
+                    && clause.coverage.position == Position::Independent
+                    && path.pc_independent(shared, isa)
+                {
+                    if let (Some(Val::Bits(old)), Some(Val::Bits(old_next))) =
+                        (path.path.pre.get(name), path.path.pre.get(next))
+                    {
+                        let len = input.pre_registers["$encoding"]["bits"].as_str().unwrap().len() / 8;
+                        if old.lower_u64().checked_add(len as u64) != Some(old_next.lower_u64()) {
+                            continue;
+                        }
+                        for (reg, v) in [(name, old), (next, old_next)] {
+                            local.to_mut().pre_registers.insert(
+                                reg.into(),
+                                json!({"bits":format!("{:0width$b}",v.lower_u64(),width=v.len() as usize)}),
+                            );
+                        }
+                        translated = Some((name, next));
+                    }
+                }
+                if translated.is_none() {
+                    unknown = Some(UnknownReason::Relocation);
+                    continue;
+                }
+            }
+        }
+        // 非确定写的具体见证不能筛掉读取另一取值的路径。未读的常量占位也不约束该见证。
+        if let Some(names) = forbidden.filter(|set| !set.is_empty()) {
+            for name in names {
+                if path.path.pre.get(name).is_some_and(Val::is_concrete) {
+                    local.to_mut().pre_registers.remove(name);
+                }
+            }
+            // 链式禁读可能要求按不同字段集重验，只检查平移后的兼容性。
+            if !pre_state_may_match(path, &local, shared, forbidden, None, |_, _| {}) {
+                continue;
+            }
+        } else {
+            let mut leaves = ahash::AHashMap::new();
+            if !pre_state_may_match(path, &local, shared, None, None, |sym, value| {
+                #[cfg(test)]
+                if let Some(on_bind) = TEST_ON_BIND.take() {
+                    on_bind();
+                }
+                leaves.insert(sym, value);
+            }) {
+                continue;
+            }
+            if !leaves.is_empty()
+                && path
+                    .checkpoint
+                    .refutes_input(|sym, ty| {
+                        isla_lib::executor::samples::leaf_json_to_exp(ty, leaves.get(&sym)?, shared)
+                    })
+                    .map_err(scan_error)?
+            {
+                continue;
+            }
+        }
+        let mut preserved = PreservedFields::new();
+        let mut visit = |solver: &mut Solver<B>| {
+            if let Some(names) = forbidden.filter(|set| !set.is_empty()) {
+                let (read, partial) = path.register_access_conditions(shared, names);
+                if read != Exp::Bool(false) || !partial.is_empty() {
+                    let mut known = local.as_ref().clone();
+                    known.pre_registers.retain(|name, _| !names.contains(name));
+                    if path.path.permits_read(solver, shared, &known, read)? {
+                        return Ok(Unknown(UnknownReason::StateConflict));
+                    }
+                    for (name, fields) in partial {
+                        for (field, uncovered) in fields {
+                            if uncovered != Exp::Bool(true) {
+                                if !path.path.permits_read(solver, shared, &known, uncovered.clone())? {
+                                    continue;
+                                }
+                                // 同一入口下写与不写都可达时，不能用某个模型决定字段来源。
+                                let written = Exp::Not(Box::new(uncovered)).eval();
+                                if path.path.permits_read(solver, shared, &known, written)? {
+                                    return Ok(Unknown(UnknownReason::StateConflict));
+                                }
+                            }
+                            preserved.entry(name.clone()).or_default().insert(field);
+                        }
+                    }
+                }
+            }
+            let mut tag_writes_allowed = true;
+            let consume = |sample: &mut Sample, model: &mut isla_lib::smt::Model<B>| {
+                if let Some(platform) = isa.and_then(|isa| isa.installation()) {
+                    tag_writes_allowed = path.path.tag_writes_allowed(model, |a| platform.slot_allowed(a, true))?;
+                }
+                sample.clause_id.clone_from(&path.clause_id);
+                sample.shadow.clone_from(&input.shadow);
+                sample.isa_state = crate::isarch::samples::isa_state(target, sample, model, shared)?;
+                Ok(())
+            };
+            let mut outcome = path.path.judge_typed(
+                solver,
+                shared,
+                &local,
+                &path.records,
+                path.signature,
+                (mode == Classification::Fast).then_some(fact),
+                consume,
+            )?;
+            if let Accepted(row) = &mut outcome {
+                let checks = &mut row.sample.checks;
+                preserved.retain(|name, _| checks.written_registers.contains(name));
+                checks.nondeterministic_registers.extend(preserved.keys().cloned());
+                if !tag_writes_allowed {
+                    return Ok(Rejected(JudgeReject::UninstallableLayout));
+                }
+                if let Some((name, next)) = translated {
+                    for reg in [name, next] {
+                        row.sample.pre_registers.insert(reg.into(), input.pre_registers[reg].clone());
+                        row.sample.post_registers.insert(reg.into(), input.pre_registers[reg].clone());
+                    }
+                }
+                if mode == Classification::ExternalCorpus {
+                    let names = &input.checks.nondeterministic_registers;
+                    if *names != row.sample.checks.nondeterministic_registers
+                        || names.iter().any(|name| {
+                            !input.post_registers.get(name).is_some_and(|value| {
+                                super::corpus::value_shape(value, path.path.post.get(name), shared)
+                            })
+                        })
+                        || !path.path.check_register_witness(solver, shared, &local)?
+                    {
+                        return Ok(Rejected(JudgeReject::PostStateMismatch));
+                    }
+                    for name in names {
+                        row.sample.post_registers.get_mut(name).unwrap().clone_from(&input.post_registers[name]);
+                    }
+                }
+            }
+            Ok::<_, ExecError>(outcome)
+        };
+        let outcome = match &mut solvers {
+            Solvers::Scan(context) => context.with_context(|ctx| visit(&mut ScanSolver::open(ctx, path)?.0)),
+            Solvers::Cached(ctx, cache) => cache.with(
+                (&path.clause_id, path.signature),
+                || ScanSolver::open(ctx, path),
+                |ScanSolver(solver)| {
+                    let outcome = visit(solver)?;
+                    assert_eq!(solver.transaction_depth(), 0, "竞争认证遗留了未关闭的事务");
+                    Ok(outcome)
+                },
+                |outcome| !matches!(outcome, Unknown(_)),
+            ),
+        }?;
+        match outcome {
+            Accepted(row) => {
+                if accepted.is_some() {
+                    return Ok(Rejected(JudgeReject::AmbiguousCrossPath));
+                }
+                accepted = Some((index, row, preserved));
+            }
+            Unknown(reason) => unknown = Some(reason),
+            Rejected(JudgeReject::NoMatch) => (),
+            Rejected(reason) => rejection = Some(reason),
+        }
+    }
+    // 最后一条路径也可能在证伪输入时耗尽预算，此后不会再进入循环头。
+    isla_lib::smt::check_interruptible_query()?;
+    if let Some(reason) = unknown {
+        return Ok(Unknown(reason));
+    }
+    if let Some(reason) = rejection {
+        return Ok(if accepted.is_some() { Unknown(UnknownReason::StateConflict) } else { Rejected(reason) });
+    }
+    Ok(match accepted {
+        Some(row) => Accepted(row),
+        None => Rejected(JudgeReject::NoMatch),
+    })
 }
 
 /// 只在当前分类器已返回完整证明后调用。跨 JSON 边界不复制任何认证位。
@@ -683,53 +1116,72 @@ pub(super) fn record_chain_proof(sample: &mut Sample, installed: bool) {
     }
 }
 
-#[derive(Clone)]
-enum CertifyError {
-    Stopped,
-    Rejected(String),
-}
-
-// 只隔离外部链式序列。保留原始行和编号，绝不去掉失效窗口后执行主指令。
-fn certify_corpus_with(
+// 只隔离明确拒绝的外部链式序列，保持条目原编号和认证次序。
+fn certify_corpus_with<T>(
     corpus: &mut Vec<Sample>,
     isolate_chained: bool,
     rejected: &mut BTreeMap<u64, Value>,
-    mut certify: impl FnMut(&Sample) -> Result<Option<Value>, CertifyError>,
-) -> Result<Vec<Option<Value>>, String> {
-    let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
+    mut certify: impl FnMut(&Sample) -> CertifyResult<T>,
+) -> BackwardChainOutcome<Vec<T>> {
+    use BackwardChainOutcome::*;
+    let checks = isla_lib::executor::program_control::CheckScope::enter(true);
     let mut rows = Vec::with_capacity(corpus.len());
+    let mut updates = rejected.clone();
     let mut skipped = 0;
     for batch in corpus.chunks(MODEL_BATCH_SIZE) {
         for input in batch {
             let row = certify(input);
-            if matches!(row, Err(CertifyError::Stopped)) || isla_lib::executor::program_control::stopping() {
-                return Err(format!("初始 corpus 认证因 {} 停止，未发布正式文件", stop_reason_label()));
+            if let Err(error @ CertifyFatal::Internal(_)) = row {
+                return CancelledOrError(error);
+            }
+            if isla_lib::executor::program_control::stopping() {
+                return CancelledOrError(CertifyFatal::Stopped);
             }
             match row {
-                Ok(value) => {
+                Ok(CertifyOutcome::Accepted(value)) => {
                     rows.push(value);
-                    // 续跑可能不再包含上轮隔离的样本。仅撤销本轮重新通过认证的记录。
-                    rejected.remove(&input.sample_id);
+                    updates.remove(&input.sample_id);
                 }
-                Err(CertifyError::Rejected(error))
-                    if isolate_chained && input.shadow.as_ref().is_some_and(|s| s.is_chained()) =>
-                {
+                Ok(CertifyOutcome::Rejected(reason)) => {
+                    let error = match reason {
+                        JudgeReject::InvalidInput(error) => error,
+                        reason => format!("样本 {} 被拒绝：{reason:?}", input.sample_id),
+                    };
+                    if !isolate_chained || !input.shadow.as_ref().is_some_and(|s| s.is_chained()) {
+                        return CancelledOrError(CertifyFatal::InvalidCorpus(error));
+                    }
                     skipped += 1;
-                    rejected.insert(input.sample_id, json!({"sample_id":input.sample_id,"reason":error}));
+                    updates.insert(input.sample_id, json!({"sample_id":input.sample_id,"reason":error}));
                 }
-                Err(CertifyError::Rejected(error)) => return Err(error),
-                Err(CertifyError::Stopped) => unreachable!("上方已拦截停止错误"),
+                Ok(CertifyOutcome::Unknown(reason)) => return Unknown(reason),
+                Err(error) => return CancelledOrError(error),
             }
         }
         eprintln!("[FUZZ_PROGRESS] {}", json!({"certified":true,"completed":rows.len()+skipped,"total":corpus.len()}));
     }
+    drop(checks);
+    *rejected = updates;
     if skipped > 0 {
         corpus.retain(|s| !rejected.contains_key(&s.sample_id));
     }
     if corpus.is_empty() {
-        return Err(incompatible("重认证后没有可用的语料条目"));
+        return CancelledOrError(CertifyFatal::InvalidCorpus(incompatible("重认证后没有可用的语料条目")));
     }
-    Ok(rows)
+    Sat(rows)
+}
+
+fn corpus_rows<T>(outcome: BackwardChainOutcome<Vec<T>>) -> Result<Vec<T>, String> {
+    use BackwardChainOutcome::*;
+    match outcome {
+        Sat(rows) => Ok(rows),
+        CancelledOrError(CertifyFatal::Stopped) => {
+            Err(format!("初始 corpus 认证因 {} 停止，未发布正式文件", stop_reason_label()))
+        }
+        CancelledOrError(CertifyFatal::InvalidCorpus(error)) => Err(error),
+        CancelledOrError(CertifyFatal::Internal(error)) => Err(format!("初始 corpus 认证失败：{error}")),
+        Unknown(reason) => Err(format!("初始 corpus 认证未决：{reason:?}")),
+        BudgetExhausted { .. } | ProvenUnsat => unreachable!("语料认证不枚举倒接候选"),
+    }
 }
 
 #[cfg(test)]
@@ -739,28 +1191,34 @@ fn certify_corpus(
     rejected: &mut BTreeMap<u64, Value>,
     mut certify: impl FnMut(&Sample) -> Result<Option<Value>, String>,
 ) -> Result<Vec<Option<Value>>, String> {
-    certify_corpus_with(corpus, isolate_chained, rejected, |input| certify(input).map_err(CertifyError::Rejected))
+    corpus_rows(certify_corpus_with(corpus, isolate_chained, rejected, |input| {
+        Ok(match certify(input) {
+            Ok(row) => CertifyOutcome::Accepted(row),
+            Err(error) => CertifyOutcome::Rejected(JudgeReject::InvalidInput(error)),
+        })
+    }))
 }
 
-fn certify_corpus_parallel<S, M, F>(
+/// 每个工作线程独占求解状态，按语料原顺序收集类型化认证结果。
+pub fn certify_corpus_parallel<T: Send, S, M, F>(
     corpus: &mut Vec<Sample>,
     isolate_chained: bool,
     rejected: &mut BTreeMap<u64, Value>,
     workers: usize,
     make_state: M,
     certify_one: F,
-) -> Result<Vec<Option<Value>>, String>
+) -> BackwardChainOutcome<Vec<T>>
 where
     M: Fn() -> S + Sync,
-    F: Fn(&mut S, &Sample) -> Result<Option<Value>, CertifyError> + Sync,
+    F: Fn(&mut S, &Sample) -> CertifyResult<T> + Sync,
 {
     if workers <= 1 {
         let mut state = make_state();
         return certify_corpus_with(corpus, isolate_chained, rejected, |input| certify_one(&mut state, input));
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let outcomes: std::sync::Mutex<Vec<Option<Result<Option<Value>, CertifyError>>>> =
-        std::sync::Mutex::new(vec![None; corpus.len()]);
+    let outcomes: std::sync::Mutex<Vec<Option<CertifyResult<T>>>> =
+        std::sync::Mutex::new((0..corpus.len()).map(|_| None).collect());
     std::thread::scope(|scope| {
         let corpus_ref = &*corpus;
         let next = &next;
@@ -785,9 +1243,18 @@ where
             });
         }
     });
-    let mut outcomes = outcomes.into_inner().unwrap().into_iter();
+    let mut outcomes = outcomes.into_inner().unwrap();
+    for result in &mut outcomes {
+        if matches!(result, Some(Err(CertifyFatal::Internal(_)))) {
+            return BackwardChainOutcome::CancelledOrError(result.take().unwrap().err().unwrap());
+        }
+    }
+    if outcomes.iter().any(|result| matches!(result, None | Some(Err(CertifyFatal::Stopped)))) {
+        return BackwardChainOutcome::CancelledOrError(CertifyFatal::Stopped);
+    }
+    let mut outcomes = outcomes.into_iter();
     certify_corpus_with(corpus, isolate_chained, rejected, |_| {
-        outcomes.next().flatten().unwrap_or(Err(CertifyError::Stopped))
+        outcomes.next().expect("认证结果与语料行数不一致").expect("已检查全部工作线程结果")
     })
 }
 
@@ -809,6 +1276,22 @@ pub fn run<B: BV>(
     paths.sort_by(|a, b| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
     options.target_scope.validate_against_paths(&paths)?;
     if paths.is_empty() {
+        if cache.options.write.is_some() {
+            crate::isarch::path_cache::save(
+                &cache.options,
+                &cache.clause,
+                cache.coverage.expect("现场探索缺少子句覆盖"),
+                &paths,
+                &[],
+                shared,
+                target,
+                cache.memory_layout.clone(),
+                &cache.summary.json(),
+                &crate::isarch::path_cache::current_source(&cache.options),
+                &mut Default::default(),
+                &cache.stages,
+            );
+        }
         return super::campaign::finish_empty(options, &cache.summary, &paths, "no-paths", std::time::Duration::ZERO);
     }
     let startup_watchdog =
@@ -940,6 +1423,7 @@ pub fn run<B: BV>(
                     limits.path_merge.merge_enumeration.path_cap =
                         Some(per_path_class_limit(remaining, remaining_paths));
                 }
+                use crate::isarch::samples::CachedExport;
                 let enumeration = match context.with_solver(&resident.checkpoint, |solver| {
                     crate::isarch::samples::export_cached_path(
                         resident,
@@ -952,8 +1436,9 @@ pub fn run<B: BV>(
                         witness_seed,
                     )
                 }) {
-                    Ok(Some(enumeration)) => enumeration,
-                    Ok(None) => panic!("初始 corpus 必须开启枚举"),
+                    Ok(CachedExport::Enumerated(enumeration)) => enumeration,
+                    Ok(CachedExport::SlotUnsat) => continue,
+                    Ok(CachedExport::NotEnumerated) => panic!("初始 corpus 必须开启枚举"),
                     Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
                         drop(writer);
                         std::fs::remove_file(&temporary_path).expect("删除已取消的初始 corpus 临时文件失败");
@@ -1018,18 +1503,28 @@ pub fn run<B: BV>(
         if cache.options.recompute_facts {
             crate::isarch::path_cache::recompute_facts(&paths, &loaded.facts, &mut cache_timing)
         } else {
-            loaded.facts.iter().cloned().map(Into::into).collect::<Vec<FastFacts>>()
+            crate::isarch::path_cache::restored_facts(&paths, &loaded.facts)
         }
     } else {
         crate::isarch::path_cache::analyze(&paths, &mut cache_timing)
+    }
+    .map_err(|e| e.to_string())?;
+    let live;
+    let clauses = if let Some(loaded) = &cache.loaded {
+        &loaded.clauses
+    } else {
+        live = live_clauses(&paths, shared, target);
+        &live
     };
+    let view = ResidentView { paths: &paths, facts: &facts, clauses };
     cache.stages.record("fast_facts", facts_started.elapsed().as_secs_f64(), json!({"paths":paths.len(),"recomputed":cache.loaded.is_none() || cache.options.recompute_facts,"z3_replay_seconds":cache_timing.facts_replay_seconds,"analysis_seconds":cache_timing.facts_seconds}));
     if cache.options.enabled() {
-        let source = crate::isarch::path_cache::current_source();
+        let source = crate::isarch::path_cache::current_source(&cache.options);
         if cache.options.write.is_some() {
             crate::isarch::path_cache::save(
                 &cache.options,
                 &cache.clause,
+                cache.coverage.expect("现场探索缺少子句覆盖"),
                 &paths,
                 &facts,
                 shared,
@@ -1071,33 +1566,29 @@ pub fn run<B: BV>(
     } else {
         let mode = if external { Classification::ExternalCorpus } else { Classification::Certified };
         let workers = threads.max(1).min(corpus.len().max(1));
-        certify_corpus_parallel(
+        corpus_rows(certify_corpus_parallel(
             &mut corpus,
             isolate_chained,
             &mut rejected,
             workers,
             || ManagedContext::new(Config::for_model()),
             |context, input| {
-                for path in &paths {
-                    if input.clause_id.is_empty() || input.clause_id == path.clause_id {
-                        validate_input(input, &path.path.pre, shared, effective_isa, allow_prelude)
-                            .map_err(CertifyError::Rejected)?;
-                    }
-                }
-                let row = classify_with(input, mode, &paths, Solvers::Scan(context), &facts, shared, target, replay)
-                    .map_err(|error| match error {
-                        ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped) => CertifyError::Stopped,
-                        other => {
-                            CertifyError::Rejected(incompatible(format!("样本 {} 认证失败：{other}", input.sample_id)))
-                        }
-                    })?;
-                if isolate_chained && input.shadow.as_ref().is_some_and(|s| s.is_chained()) {
-                    Directory::checked_identity(&options.scenario, input, &row, effective_isa)
-                        .map_err(CertifyError::Rejected)?;
-                }
-                Ok(row)
+                let check_identity = (isolate_chained && input.shadow.as_ref().is_some_and(|s| s.is_chained()))
+                    .then_some(options.scenario.as_str());
+                certify_input(
+                    input,
+                    mode,
+                    view,
+                    Solvers::Scan(context),
+                    shared,
+                    target,
+                    replay,
+                    allow_prelude,
+                    check_identity,
+                    |_, _, row| Some(row),
+                )
             },
-        )
+        ))
     };
     let mut corpus_rows = match result {
         Ok(rows) => rows,
@@ -1232,8 +1723,7 @@ pub fn run<B: BV>(
             &source_corpus,
             &directory,
             &initial_chain_classes,
-            &paths,
-            &facts,
+            view,
             shared,
             target,
             &lazy_seed_paths,
@@ -1271,8 +1761,6 @@ pub fn run<B: BV>(
             let input_rx = input_rx.clone();
             let output_tx = output_tx.clone();
             let ready_tx = ready_tx.clone();
-            let paths = &paths;
-            let facts = &facts;
             scope.spawn(move || {
                 let work = catch_unwind(AssertUnwindSafe(|| {
                     let mut context = ManagedContext::new(Config::for_model());
@@ -1281,9 +1769,8 @@ pub fn run<B: BV>(
                         let accepted = classify_with(
                             &input,
                             Classification::for_mutant(certified),
-                            paths,
+                            view,
                             Solvers::Scan(&mut context),
-                            facts,
                             shared,
                             target,
                             replay,
@@ -1635,7 +2122,7 @@ fn multi_worker_certify_corpus_soft_stop_does_not_reject_chained() {
         sample.sample_id = 100 + idx as u64;
     }
     let mut rejected = BTreeMap::new();
-    let err = certify_corpus_parallel(
+    let err = corpus_rows(certify_corpus_parallel(
         &mut corpus,
         true,
         &mut rejected,
@@ -1643,16 +2130,16 @@ fn multi_worker_certify_corpus_soft_stop_does_not_reject_chained() {
         || (),
         |_, sample| {
             if sample.sample_id == 100 {
-                return Ok(Some(json!(1)));
+                return Ok(CertifyOutcome::Accepted(Some(json!(1))));
             }
             let wait_start = Instant::now();
             while !isla_lib::executor::program_control::stopping() {
                 assert!(wait_start.elapsed() < Duration::from_secs(2), "工作线程未感知启动看门狗软停止");
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Err(CertifyError::Stopped)
+            Err(CertifyFatal::Stopped)
         },
-    )
+    ))
     .unwrap_err();
     assert_eq!(err, "初始 corpus 认证因 time-limit 停止，未发布正式文件");
     assert!(rejected.is_empty(), "软停止中止认证不得把链式序列样本写入 rejected 映射：{rejected:?}");
@@ -1661,8 +2148,151 @@ fn multi_worker_certify_corpus_soft_stop_does_not_reject_chained() {
 
 #[cfg(test)]
 #[test]
+fn 竞争认证不把守卫分支中的符号当作无条件绑定() {
+    let shared = SharedState::<isla_lib::bitvector::b64::B64>::empty(isla_lib::ir::Symtab::new());
+    let direct = Sym::from_u32(1);
+    let guarded = Val::Guarded(Sym::from_u32(2), Box::new((Val::Symbolic(Sym::from_u32(3)), Val::Bool(false))));
+    let reg = Val::Vector(vec![Val::Symbolic(direct), guarded]);
+    let input = json!({"vector":[{"bool":true},{"bool":false}]});
+    let mut bindings = Vec::new();
+    assert!(visit_matching_value(&reg, &input, &shared, &mut |sym, value| bindings.push((sym, value))));
+    assert_eq!(bindings, [(direct, &input["vector"][0])]);
+}
+
+#[cfg(test)]
+#[test]
+fn 竞争认证只跳过前态已证伪的断言() {
+    let ([mut path], facts) = super::tests::two_bit_input_path();
+    let Val::Symbolic(high) = path.path.result else { unreachable!() };
+    path.checkpoint = path
+        .checkpoint
+        .with_extra_assertions(vec![Exp::Eq(Box::new(Exp::Var(high)), Box::new(isla_lib::smt::smtlib::bits64(1, 1)))]);
+    let paths = [path];
+    let shared = SharedState::empty(isla_lib::ir::Symtab::new());
+    let target = crate::isarch::input_plan_tests::TestTarget::default();
+    let clauses = live_clauses(&paths, &shared, &target);
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let mut input = super::tests::example_sample();
+    input.pre_memory.clear();
+    let mut ctx = ManagedContext::new(Config::for_model());
+    let mut classify = |sample: &Sample, forbidden: Option<&BTreeSet<String>>| {
+        classify_step(
+            sample,
+            Classification::Certified,
+            view,
+            Solvers::Scan(&mut ctx),
+            &shared,
+            &target,
+            None,
+            forbidden,
+        )
+        .unwrap()
+    };
+    TEST_SCAN.set((0, 0, 0));
+    input.pre_registers.insert("x".into(), json!({"bits":"01"}));
+    for forbidden in [None, Some(&BTreeSet::new())] {
+        assert!(matches!(classify(&input, forbidden), CertifyOutcome::Rejected(JudgeReject::NoMatch)));
+        assert_eq!(TEST_SCAN.get(), (0, 0, 0));
+    }
+    TEST_ON_BIND.set(Some(|| panic!("禁读集合非空时不应收集 x")));
+    let forbidden = BTreeSet::from(["other".to_owned()]);
+    assert!(matches!(classify(&input, Some(&forbidden)), CertifyOutcome::Rejected(JudgeReject::NoMatch)));
+    TEST_ON_BIND.take();
+    assert_eq!(TEST_SCAN.get(), (0, 1, 1));
+    input.pre_registers.insert("x".into(), json!({"bits":"10"}));
+    assert!(matches!(classify(&input, None), CertifyOutcome::Accepted(_)));
+    input.pre_registers.remove("x");
+    assert!(matches!(classify(&input, None), CertifyOutcome::Unknown(UnknownReason::MissingInput)));
+    assert_eq!(TEST_SCAN.get(), (0, 1, 3));
+}
+
+#[cfg(test)]
+#[test]
+fn 竞争认证前态证伪停止时不打开或缓存求解器() {
+    use isla_lib::executor::program_control::{request_soft_stop, CheckScope, SoftStopGuard};
+    if !super::campaign::tests::run_in_program_control_process(concat!(
+        module_path!(),
+        "::竞争认证前态证伪停止时不打开或缓存求解器"
+    )) {
+        return;
+    }
+    let (paths, facts) = super::tests::two_bit_input_path();
+    let shared = SharedState::empty(isla_lib::ir::Symtab::new());
+    let target = crate::isarch::input_plan_tests::TestTarget::default();
+    let clauses = live_clauses(&paths, &shared, &target);
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let ctx = Context::new(Config::for_model());
+    let mut cache = SolverCache::for_scan();
+    let mut input = super::tests::example_sample();
+    input.pre_memory.clear();
+    // 最后一条路径的位宽不匹配，若丢失停止信号，完整判定会在查询前拒绝输入。
+    input.pre_registers.insert("x".into(), json!({"bits":"1"}));
+    TEST_SCAN.set((0, 0, 0));
+    let mut classify = |sample: &Sample| {
+        classify_step(
+            sample,
+            Classification::Certified,
+            view,
+            Solvers::Cached(&ctx, &mut cache),
+            &shared,
+            &target,
+            None,
+            None,
+        )
+    };
+    let guard = SoftStopGuard::new();
+    let checks = CheckScope::enter(true);
+    TEST_ON_BIND.set(Some(request_soft_stop));
+    assert!(matches!(classify(&input), Err(ExecError::ProgramStopped)));
+    assert_eq!(TEST_SCAN.get(), (0, 0, 0));
+    drop(checks);
+    drop(guard);
+    // 停止解除后的首次认证必须重新构造，只有完整求解器可以复用。
+    for bits in ["01", "10"] {
+        input.pre_registers.insert("x".into(), json!({"bits":bits}));
+        assert!(matches!(classify(&input), Ok(CertifyOutcome::Accepted(_))));
+        assert_eq!(TEST_SCAN.get(), (1, 1, 1));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn 竞争认证缺失输入后重建并继续复用() {
+    let (paths, facts) = super::tests::two_bit_input_path();
+    let shared = SharedState::empty(isla_lib::ir::Symtab::new());
+    let target = crate::isarch::input_plan_tests::TestTarget::default();
+    let clauses = live_clauses(&paths, &shared, &target);
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let ctx = Context::new(Config::for_model());
+    let mut cache = SolverCache::for_scan();
+    let mut input = super::tests::example_sample();
+    input.pre_memory.clear();
+    TEST_SCAN.set((0, 0, 0));
+    let mut classify = |input: &Sample| {
+        classify_step(
+            input,
+            Classification::Certified,
+            view,
+            Solvers::Cached(&ctx, &mut cache),
+            &shared,
+            &target,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    assert!(matches!(classify(&input), CertifyOutcome::Unknown(UnknownReason::MissingInput)));
+    assert_eq!(TEST_SCAN.get(), (0, 1, 1));
+    for bits in ["01", "10"] {
+        input.pre_registers.insert("x".into(), json!({"bits": bits}));
+        assert!(matches!(classify(&input), CertifyOutcome::Accepted(_)));
+        assert_eq!(TEST_SCAN.get(), (1, 1, 2));
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn classify_input_prunes_incompatible_sibling_paths_without_opening_solver() {
-    use crate::isarch::target::RV64;
     use isla_lib::{
         bitvector::b64::B64,
         executor::samples::SamplePath,
@@ -1681,7 +2311,7 @@ fn classify_input_prunes_incompatible_sibling_paths_without_opening_solver() {
     shared.type_info.enums.insert(enum_ty, vec![mode_a, mode_b]);
     shared.type_info.enum_members.insert(mode_a, (0, 2, enum_ty));
     shared.type_info.enum_members.insert(mode_b, (1, 2, enum_ty));
-    let target = RV64::default();
+    let target = crate::isarch::input_plan_tests::TestTarget::default();
 
     let ctx = Context::new(Config::for_model());
     let mut s_match = Solver::<B64>::new(&ctx);
@@ -1692,7 +2322,7 @@ fn classify_input_prunes_incompatible_sibling_paths_without_opening_solver() {
     let cp_empty = checkpoint(&mut s_empty);
 
     let mk_path = |sig: u64, pre: BTreeMap<String, Val<B64>>, cp| ResidentPath {
-        coverage: Default::default(),
+        coverage: crate::isarch::resident::ClauseCoverage::complete(5),
         clause_id: "zTEST".into(),
         signature: sig,
         path: SamplePath {
@@ -1796,6 +2426,21 @@ fn classify_input_prunes_incompatible_sibling_paths_without_opening_solver() {
     ]);
 
     let mut managed = ManagedContext::new(Config::for_model());
+    // 通用夹具还带有 8 个字节，纯寄存器路径重新具体化后会丢失这段安装入口。
+    let clauses = live_clauses(&paths, &shared, &target);
+    assert!(matches!(
+        classify_paths(
+            &input,
+            Classification::Certified,
+            ResidentView { paths: &paths, facts: &facts, clauses: &clauses },
+            Solvers::Scan(&mut managed),
+            &shared,
+            &target,
+            None,
+        ),
+        Ok(CertifyOutcome::Unknown(UnknownReason::StateConflict))
+    ));
+    input.pre_memory.clear();
     TEST_SCAN.set((0, 0, 0));
     let row = classify_input(&input, Classification::Certified, &paths, &mut managed, &facts, &shared, &target, None)
         .unwrap()

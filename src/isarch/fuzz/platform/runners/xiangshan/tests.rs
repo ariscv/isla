@@ -378,6 +378,87 @@ fn fault_rules_require_synchronous_exceptions_without_extra_check_failures() {
     let reference = sync(13, Some(access.va));
     let dut = sync(5, None);
     assert_eq!(comparison(&case, dut.clone(), reference.clone(), Some("cause")).as_deref(), Some("R-XS-001"));
+
+    // Conservative mstatus.FS Clean->Dirty (SD 0->1) allowed only when no other bit changes.
+    let pre_clean = 0x0000_000a_0000_4000u64;
+    let dirty_sd = 0x8000_000a_0000_6000u64;
+    case.expected = ExpectedOutcome::Retired {
+        next_pc: 0x8000_1004,
+        post_privilege: crate::isarch::isa::Privilege::Machine,
+        checks: Default::default(),
+    };
+    case.riscv_mut().privilege = crate::isarch::isa::Privilege::Machine;
+    case.riscv_mut().status = pre_clean;
+    let mut fs_rule_cfg = crate::isarch::fuzz::platform::config::RulesConfig::default();
+    fs_rule_cfg.known_bugs = platform.rules.known_bugs.iter().cloned().collect();
+    fs_rule_cfg.allowed_mismatches = platform.rules.allowed_mismatches.iter().cloned().collect();
+    fs_rule_cfg.allowed_mismatches.push(json!({
+        "rule_id": "R-DIFF-002",
+        "rule": "conservative_fs_dirty",
+        "predicate": "conservative_fs_dirty",
+        "classification": "allowed-implementation-freedom",
+        "reason": "RISC-V 特权规范允许硬件与 NEMU 保守地将 mstatus.FS 从 Clean 置为 Dirty（SD 同步置 1）",
+    }));
+    let fs_rules = MismatchRules::new(&fs_rule_cfg, observe::predicates());
+    let fs_check_with = |active_rules: &MismatchRules,
+                         case: &crate::isarch::isa::GeneratedCase,
+                         dut_status: u64,
+                         ref_status: Option<u64>,
+                         failure: Option<&str>| {
+        let mut dut = SideObservation::new("香山", ObservedSideOutcome::Retired);
+        dut.failed_check = failure.map(str::to_owned);
+        dut.evidence.insert("registers".into(), json!({"mstatus": dut_status}));
+        let mut reference = SideObservation::new("NEMU", ObservedSideOutcome::Retired);
+        if let Some(status) = ref_status {
+            reference.evidence.insert("registers".into(), json!({"mstatus": status}));
+        }
+        let mut observation = DifftestObservation::from_sides(
+            0,
+            "dut!=expected".into(),
+            Some(&case.expected),
+            dut,
+            reference,
+            RunStatus::Completed,
+        );
+        active_rules.apply(case, &mut observation);
+        observation.mismatch.rule_id
+    };
+    let fs_check =
+        |case: &crate::isarch::isa::GeneratedCase, dut_status: u64, ref_status: Option<u64>, failure: Option<&str>| {
+            fs_check_with(&fs_rules, case, dut_status, ref_status, failure)
+        };
+    // 默认不启用 R-DIFF-002 过滤，避免静默掩盖潜在问题。
+    assert_eq!(fs_check_with(&rules, &case, dirty_sd, Some(dirty_sd), Some("csr")), None);
+    // 显式配置启用 R-DIFF-002 后，仅放行精确的 FS Clean->Dirty / SD 0->1。
+    assert_eq!(fs_check(&case, dirty_sd, Some(dirty_sd), Some("csr")).as_deref(), Some("R-DIFF-002"));
+    assert_eq!(fs_check(&case, dirty_sd | 0x8, Some(dirty_sd | 0x8), Some("csr")), None);
+    assert_eq!(fs_check(&case, dirty_sd, Some(pre_clean), Some("csr")), None);
+    assert_eq!(fs_check(&case, dirty_sd, Some(dirty_sd), Some("gpr")), None);
+
+    // S/U 态浮点指令经 mret 进入并通过 s_return: ecall 陷入 trap_handler 时，
+    // 观察点寄存器的 mstatus 携带 MPP=S/U、MPIE=原MIE、MIE=0、MDT=1、MPRV=0。
+    let mut fp_case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0x4012_1053u32.to_le_bytes());
+    for (priv_level, pre_status, expected_obs) in [
+        (
+            crate::isarch::isa::Privilege::User,
+            0x0000_000a_0002_4008u64, // User, MPRV=1, FS=Clean, MIE=1
+            0x8000_040a_0000_6080u64, // FS=Dirty, SD=1, MDT=1, MPP=User(0), MPIE=1, MIE=0, MPRV=0
+        ),
+        (
+            crate::isarch::isa::Privilege::Supervisor,
+            0x0000_000a_0000_4800u64, // Supervisor, MPP=S, FS=Clean, MIE=0
+            0x8000_040a_0000_6800u64, // FS=Dirty, SD=1, MDT=1, MPP=Supervisor(1), MPIE=0, MIE=0, MPRV=0
+        ),
+    ] {
+        fp_case.riscv_mut().privilege = priv_level;
+        fp_case.riscv_mut().status = pre_status;
+        fp_case.expected =
+            ExpectedOutcome::Retired { next_pc: 0x8000_1004, post_privilege: priv_level, checks: Default::default() };
+        assert_eq!(fs_check(&fp_case, expected_obs, Some(expected_obs), Some("csr")).as_deref(), Some("R-DIFF-002"));
+        // 缺少 MDT 位或额外改写 MIE 都不能误匹配 R-DIFF-002。
+        assert_eq!(fs_check(&fp_case, expected_obs & !(1 << 42), Some(expected_obs & !(1 << 42)), Some("csr")), None);
+        assert_eq!(fs_check(&fp_case, expected_obs | 0x8, Some(expected_obs | 0x8), Some("csr")), None);
+    }
     for pte in [bad_leaf & !1, bad_leaf | (1 << 54), RiscvPte::new(0x82400, 3).bits, bad_leaf | 0xc0] {
         set_leaf(&mut case, pte);
         assert_eq!(comparison(&case, dut.clone(), reference.clone(), None), None, "{pte:#x}");
@@ -606,7 +687,7 @@ with tarfile.open(p,'w:gz') as a:
         bundle: "~/emu-bundle".into(),
         cores: 4,
     };
-    let settings = HostSettings { observer, max_cycles: 100_000, timeout: 120 };
+    let settings = HostSettings { observer, max_cycles: 100_000, timeout: 120, fork_server: false };
     let built = BuiltArtifact {
         elf,
         elf_sha256: String::new(),
@@ -618,8 +699,10 @@ with tarfile.open(p,'w:gz') as a:
         ]),
         build_command: vec![],
     };
+    let fork_pool = super::host::ForkServerPool::default();
     let probe =
-        super::host::run(&host, &settings, &built, &json!({}), &directory, &AtomicBool::new(false), None).unwrap();
+        super::host::run(&host, &settings, &fork_pool, &built, &json!({}), &directory, &AtomicBool::new(false), None)
+            .unwrap();
     assert_eq!(probe.outcome.code(), Some(0));
     assert_eq!(probe.elapsed, 1.2);
     assert_eq!(
@@ -633,10 +716,219 @@ with tarfile.open(p,'w:gz') as a:
     for name in ["case-cancel", "case-cancel-assigned"] {
         let cancelled = root.join(name);
         std::fs::create_dir(&cancelled).unwrap();
-        let probe =
-            super::host::run(&host, &settings, &built, &json!({}), &cancelled, &AtomicBool::new(false), None).unwrap();
+        let probe = super::host::run(
+            &host,
+            &settings,
+            &fork_pool,
+            &built,
+            &json!({}),
+            &cancelled,
+            &AtomicBool::new(false),
+            None,
+        )
+        .unwrap();
         assert!(probe.outcome.cancelled);
         assert!(!cancelled.join("scheduler-artifacts.tar.gz").exists());
     }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fork_server_opt_in_reads_runner_config_and_env() {
+    use super::{PlatformRunner, XiangShanRunner};
+    use crate::isarch::fuzz::platform::{CliOverrides, PlatformConfig};
+    use std::sync::Arc;
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml");
+    let flag = "ISLA_EMU_FORK_SERVER_CHILD";
+    if std::env::var_os(flag).is_some() {
+        let cfg = PlatformConfig::load(&path, None).unwrap().unwrap();
+        let runner = XiangShanRunner::new(Arc::new(cfg), &CliOverrides::default()).unwrap();
+        assert!(runner.settings.fork_server);
+        assert!(!runner.supported_feedback().contains(&"verilator_cov"));
+        return;
+    }
+
+    let base = PlatformConfig::load(&path, None).unwrap().unwrap();
+    if std::env::var_os("ISLA_EMU_FORK_SERVER").is_none() {
+        let runner = XiangShanRunner::new(Arc::new(base), &CliOverrides::default()).unwrap();
+        assert!(!runner.settings.fork_server);
+    }
+
+    let mut enabled = PlatformConfig::load(&path, None).unwrap().unwrap();
+    enabled.runner_config.insert("fork_server".into(), true.into());
+    let runner = XiangShanRunner::new(Arc::new(enabled), &CliOverrides::default()).unwrap();
+    assert!(runner.settings.fork_server);
+
+    let mut invalid = PlatformConfig::load(&path, None).unwrap().unwrap();
+    invalid.runner_config.insert("fork_server".into(), "true".into());
+    assert_eq!(
+        XiangShanRunner::new(Arc::new(invalid), &CliOverrides::default()).err().as_deref(),
+        Some("香山 [platform.runner_config].fork_server 必须为布尔值")
+    );
+
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", concat!(module_path!(), "::fork_server_opt_in_reads_runner_config_and_env"), "--nocapture"])
+        .env(flag, "1")
+        .env("ISLA_EMU_FORK_SERVER", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn fork_request_formats_five_fields_and_validates_inputs() {
+    use super::host::format_fork_request;
+    let symbols = BTreeMap::from([
+        ("payload_ins".into(), 0x8000_1000),
+        ("good_trap_ins".into(), 0x8000_1050),
+        ("exit_end".into(), 0x8000_1100),
+    ]);
+    let line = format_fork_request(Path::new("/tmp/case/program.elf"), Path::new("/tmp/case"), &symbols).unwrap();
+    assert_eq!(line, "/tmp/case/program.elf|/tmp/case|0x80001000|0x80001050|0x800010ff\n");
+
+    assert!(format_fork_request(Path::new("/tmp/a|b/program.elf"), Path::new("/tmp/case"), &symbols).is_err());
+    assert!(format_fork_request(Path::new("/tmp/case/program.elf"), Path::new("/tmp/a\nb"), &symbols).is_err());
+
+    let mut missing = symbols.clone();
+    missing.remove("payload_ins");
+    assert!(format_fork_request(Path::new("/tmp/case/program.elf"), Path::new("/tmp/case"), &missing).is_err());
+
+    let huge = format!("/tmp/{}", "a".repeat(4100));
+    assert!(format_fork_request(Path::new(&huge), Path::new("/tmp/case"), &symbols).is_err());
+}
+
+#[test]
+fn fork_child_exit_parses_and_decodes_waitpid_status() {
+    use super::host::{fork_exit_to_outcome, parse_fork_child_exit};
+
+    assert_eq!(parse_fork_child_exit("FORK_READY cycles=1083 uptime_ms=1557\n").unwrap(), None);
+    assert_eq!(parse_fork_child_exit("random log line\n").unwrap(), None);
+    assert_eq!(parse_fork_child_exit("FORK_CHILD_EXIT pid=123 status=0").unwrap(), Some((123, 0, None)));
+    assert_eq!(
+        parse_fork_child_exit("FORK_CHILD_EXIT pid=123 status=0 cpu_us=4250000\n").unwrap(),
+        Some((123, 0, Some(4.25)))
+    );
+    assert_eq!(parse_fork_child_exit("FORK_CHILD_EXIT pid=4321 status=0\n").unwrap(), Some((4321, 0, None)));
+    assert_eq!(parse_fork_child_exit("FORK_CHILD_EXIT pid=4321 status=256\r\n").unwrap(), Some((4321, 256, None)));
+    assert!(parse_fork_child_exit("FORK_CHILD_EXIT pid=0 status=0").is_err());
+    assert!(parse_fork_child_exit("FORK_CHILD_EXIT pid=12").is_err());
+    assert!(parse_fork_child_exit("FORK_CHILD_EXIT pid=12 status=0 cpu_us=bad").is_err());
+    assert!(parse_fork_child_exit("FORK_CHILD_EXIT pid=12 status=0 cpu_us=1 cpu_us=2").is_err());
+    assert!(parse_fork_child_exit("FORK_CHILD_EXITfoo").is_err());
+
+    let ok = fork_exit_to_outcome(0, Some(4.25));
+    assert_eq!(ok.code(), Some(0));
+    assert_eq!(ok.cpu_secs, Some(4.25));
+    assert_eq!(ok.evidence()["exit_code"], 0);
+    assert_eq!(ok.evidence()["terminated"], false);
+
+    let legacy_ok = fork_exit_to_outcome(0, None);
+    assert_eq!(legacy_ok.code(), Some(0));
+    assert_eq!(legacy_ok.cpu_secs, None);
+
+    let exit_one = fork_exit_to_outcome(1 << 8, None);
+    assert_eq!(exit_one.code(), Some(1));
+    assert_eq!(exit_one.cpu_secs, None);
+    assert_eq!(exit_one.evidence()["exit_code"], 1);
+    assert_eq!(exit_one.evidence()["terminated"], false);
+
+    let sigabrt = fork_exit_to_outcome(libc::SIGABRT, None);
+    assert_eq!(sigabrt.code(), Some(-i64::from(libc::SIGABRT)));
+    assert_eq!(sigabrt.evidence()["exit_code"], Value::Null);
+    assert_eq!(sigabrt.evidence()["signal"], libc::SIGABRT);
+    assert_eq!(sigabrt.evidence()["terminated"], true);
+
+    let sigterm = fork_exit_to_outcome(libc::SIGTERM, None);
+    assert_eq!(sigterm.code(), Some(-i64::from(libc::SIGTERM)));
+    assert_eq!(sigterm.evidence()["signal"], libc::SIGTERM);
+}
+
+#[test]
+fn fork_server_pool_reuses_resident_server_and_cleans_up_on_drop() {
+    use super::{host, BuiltArtifact, HostSettings};
+    use crate::isarch::fuzz::options::EmuHost;
+    use std::{os::unix::fs::PermissionsExt, sync::atomic::AtomicBool};
+
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("xiangshan-fork-pool-{nonce}"));
+    std::fs::create_dir_all(&root).unwrap();
+    let emu = root.join("emu-fork");
+    let nemu = root.join("nemu.so");
+    let observer = root.join("observer.so");
+    let pid_file = root.join("server.pid");
+    std::fs::write(&nemu, "nemu").unwrap();
+    std::fs::write(&observer, "observer").unwrap();
+    std::fs::write(
+        &emu,
+        format!(
+            r#"#!/usr/bin/env python3
+import os, pathlib, sys
+assert os.environ.get("EMU_FORK_SERVER") == "1"
+assert os.environ.get("XIANGSHAN_DIFF_SO") == {nemu:?}
+assert "--diff" in sys.argv and "-C" in sys.argv
+pathlib.Path({pid_file:?}).write_text(str(os.getpid()))
+print("FORK_READY cycles=1083 uptime_ms=10", flush=True)
+seq = 0
+for line in sys.stdin:
+    line = line.rstrip("\r\n")
+    if not line or line == "QUIT":
+        break
+    seq += 1
+    elf, workdir, payload_pc, exit_low, exit_high = line.split("|")
+    pathlib.Path(workdir, "difftest.log").write_text(
+        f"server_pid={{os.getpid()}} seq={{seq}} elf={{elf}} payload={{payload_pc}} exit={{exit_low}}..{{exit_high}}\n"
+    )
+    print(f"FORK_CHILD_EXIT pid={{9000 + seq}} status=0", flush=True)
+"#,
+            nemu = nemu.display().to_string(),
+            pid_file = pid_file.display().to_string(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&emu, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let settings = HostSettings { observer, max_cycles: 25_000, timeout: 30, fork_server: true };
+    let files = json!({"emu": emu, "nemu": nemu});
+    let pool = host::ForkServerPool::default();
+    let stop = AtomicBool::new(false);
+
+    for idx in 1..=2 {
+        let dir = root.join(format!("case-{idx}"));
+        std::fs::create_dir(&dir).unwrap();
+        let elf = dir.join("program.elf");
+        std::fs::write(&elf, format!("elf-{idx}")).unwrap();
+        let built = BuiltArtifact {
+            elf,
+            elf_sha256: String::new(),
+            symbols: BTreeMap::from([
+                ("payload_ins".into(), 0x8000_1000),
+                ("good_trap_ins".into(), 0x8000_1050),
+                ("exit_end".into(), 0x8000_1100),
+            ]),
+            build_command: vec![],
+        };
+        let probe = host::run(&EmuHost::Local, &settings, &pool, &built, &files, &dir, &stop, None).unwrap();
+        assert_eq!(probe.outcome.code(), Some(0));
+        let log = std::fs::read_to_string(dir.join("difftest.log")).unwrap();
+        assert!(log.contains(&format!("seq={idx}")), "{log}");
+        assert!(log.contains("payload=0x80001000 exit=0x80001050..0x800010ff"), "{log}");
+    }
+
+    let server_pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    let log1 = std::fs::read_to_string(root.join("case-1/difftest.log")).unwrap();
+    let log2 = std::fs::read_to_string(root.join("case-2/difftest.log")).unwrap();
+    assert!(log1.contains(&format!("server_pid={server_pid}")), "{log1}");
+    assert!(log2.contains(&format!("server_pid={server_pid}")), "{log2}");
+
+    drop(pool);
+    // Drop 已通过 kill(-pid, SIGKILL) + waitpid 回收驻留进程。
+    let alive = unsafe { libc::kill(server_pid, 0) } == 0;
+    assert!(!alive, "ForkServerPool Drop 后驻留进程 {server_pid} 必须已退出");
     std::fs::remove_dir_all(root).unwrap();
 }

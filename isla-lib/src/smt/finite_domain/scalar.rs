@@ -523,9 +523,8 @@ impl<B: BV> Solver<'_, B> {
         }
     }
 
-    /// 某个 ITE 值臂可能直接来自带有限类型断言的输入。这些值只用来提出
-    /// 待验证的完整域，不能据此排除另一个值臂或发布任何结果。
-    fn declared_arm_values(&self, sym: Sym) -> Vec<Exp<Sym>> {
+    /// 用输入声明或值臂的有限运算结果提出候选。仍须在原前缀证明其覆盖所有值臂。
+    fn finite_arm_values(&self, sym: Sym, fits: impl Fn(&Exp<Sym>) -> bool) -> Vec<Exp<Sym>> {
         #[derive(Clone, Copy, Hash, PartialEq, Eq)]
         enum Cast {
             Extract(u32, u32),
@@ -543,10 +542,30 @@ impl<B: BV> Solver<'_, B> {
                     if !seen.insert((*s, in_choice, casts.clone())) {
                         continue;
                     }
-                    if let Some(def) = prefix.definition(*s) {
-                        pending.push((def, in_choice, casts));
-                    } else if in_choice && self.length(*s).is_some() {
-                        for value in prefix.assertion_bound(exp, exp).unwrap_or_default() {
+                    let definition = prefix.definition(*s);
+                    if let Some(def) = definition {
+                        if !in_choice
+                            || matches!(
+                                def,
+                                Exp::Var(_)
+                                    | Exp::Ite(..)
+                                    | Exp::Extract(..)
+                                    | Exp::SignExtend(..)
+                                    | Exp::ZeroExtend(..)
+                            )
+                        {
+                            pending.push((def, in_choice, casts));
+                            continue;
+                        }
+                    }
+                    if in_choice && self.length(*s).is_some() {
+                        let candidates = if definition.is_some() {
+                            self.loop_choice_upper(&prefix, *s)
+                        } else {
+                            prefix.assertion_bound(exp, exp)
+                        };
+                        let start = values.len();
+                        for value in candidates.unwrap_or_default() {
                             let mut ast = self.translate_exp(&value);
                             for cast in casts.iter().rev() {
                                 ast = match *cast {
@@ -555,10 +574,15 @@ impl<B: BV> Solver<'_, B> {
                                     Cast::Unsigned(n) => ast.zero_extend(n),
                                 };
                             }
-                            let Some(value) = required_constant(ast.finite_bits(), "有限输入的位宽转换应得到常量")
+                            let Some(value) = required_constant(ast.finite_bits(), "有限值臂的位宽转换应得到常量")
                             else {
                                 return Vec::new();
                             };
+                            // 宽松的算术上界本身若已越界，不能拿它的局部子集充当该臂的完整候选。
+                            if definition.is_some() && !fits(&value) {
+                                values.truncate(start);
+                                break;
+                            }
                             if !values.contains(&value) {
                                 values.push(value);
                             }
@@ -647,7 +671,7 @@ impl<B: BV> Solver<'_, B> {
                             })
                         );
                     }
-                    let input_values = if can_defer { self.declared_arm_values(sym) } else { Vec::new() };
+                    let input_values = if can_defer { self.finite_arm_values(sym, fits) } else { Vec::new() };
                     let proposed: Vec<_> =
                         values.iter().filter(|v| fits(v) && input_values.contains(v)).cloned().collect();
                     let use_input = !proposed.is_empty() && values.iter().any(|v| fits(v) && !input_values.contains(v));
