@@ -1,0 +1,114 @@
+diff --git a/src/test/csrc/emu/emu.cpp b/src/test/csrc/emu/emu.cpp
+index f2f450a36..bf030b3a1 100644
+--- a/src/test/csrc/emu/emu.cpp
++++ b/src/test/csrc/emu/emu.cpp
+@@ -25,6 +25,8 @@
+ #include <getopt.h>
+ #include <signal.h>
+ #include <sys/resource.h>
++#include <sys/wait.h>
++#include <unistd.h>
+ #ifndef CONFIG_NO_DIFFTEST
+ #include "difftest.h"
+ #include "goldenmem.h"
+@@ -589,6 +591,100 @@ int Emulator::tick() {
+ #endif // !CONFIG_NO_DIFFTEST && CONFIG_DIFFTEST_AMUCTRLEVENT
+     }
+   }
++
++  // Optional post-reset fork server (enabled only when EMU_FORK_SERVER=1).
++  // Waits until the first committed instruction (after SRAM reset FSM finishes),
++  // then reads "<image_path>\n" lines from stdin and forks a CoW child per case.
++  {
++    static int fork_srv_mode = -1;
++    static bool fork_srv_is_child = false;
++    if (fork_srv_mode < 0) {
++      const char *env = getenv("EMU_FORK_SERVER");
++      fork_srv_mode = (env && env[0] == '1') ? 1 : 0;
++    }
++    if (fork_srv_mode == 1 && !fork_srv_is_child) {
++      bool ready = false;
++      const char *cyc_env = getenv("EMU_FORK_CYCLE");
++      if (cyc_env && cyc_env[0] != '\0') {
++        uint64_t target = strtoull(cyc_env, nullptr, 0);
++        ready = (cycles >= target);
++      } else {
++#ifndef CONFIG_NO_DIFFTEST
++        ready = (difftest[0]->get_trap_event()->instrCnt >= 1);
++#else
++        ready = (cycles >= 2000);
++#endif
++      }
++      if (ready) {
++        fprintf(stdout, "FORK_READY cycles=%" PRIu64 " uptime_ms=%u\n", cycles, uptime());
++        fflush(stdout);
++        char line[4096];
++        while (fgets(line, sizeof(line), stdin)) {
++          size_t len = strlen(line);
++          while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
++            line[--len] = '\0';
++          }
++          if (len == 0 || strcmp(line, "QUIT") == 0) {
++            break;
++          }
++          fflush(stdout);
++          fflush(stderr);
++          pid_t pid = fork();
++          if (pid < 0) {
++            fprintf(stderr, "EMU_FORK_SERVER: fork() failed\n");
++            fflush(stderr);
++            break;
++          }
++          if (pid == 0) {
++            fork_srv_is_child = true;
++            uint32_t child_t0 = uptime();
++            // Support both 1-field "<image>" and 5-field "<image>|<workdir>|<payload_pc>|<exit_low>|<exit_high>".
++            char *fields[5] = {line, nullptr, nullptr, nullptr, nullptr};
++            int nfields = 1;
++            for (char *p = line; *p != '\0' && nfields < 5; ++p) {
++              if (*p == '|') {
++                *p = '\0';
++                fields[nfields++] = p + 1;
++              }
++            }
++            if (nfields == 5) {
++              if (chdir(fields[1]) != 0) {
++                fprintf(stderr, "EMU_FORK_SERVER: chdir(%s) failed\n", fields[1]);
++                _exit(126);
++              }
++              if (!freopen("difftest.log", "w", stdout)) {
++                _exit(126);
++              }
++              dup2(STDOUT_FILENO, STDERR_FILENO);
++              setenv("PAYLOAD_PC", fields[2], 1);
++              setenv("EXIT_LOW", fields[3], 1);
++              setenv("EXIT_HIGH", fields[4], 1);
++            }
++            dut_ptr->atClone();
++            load_ram_image(fields[0]);
++            elapsed_time = child_t0;
++#ifndef CONFIG_NO_DIFFTEST
++            // Ensure NEMU reference memory stays in sync with the newly loaded ELF.
++            if (args.enable_diff && simMemory) {
++              for (int i = 0; i < NUM_CORES; i++) {
++                difftest[i]->proxy->mem_init(PMEM_BASE, simMemory->as_ptr(), simMemory->get_img_size(), DUT_TO_REF);
++              }
++            }
++#endif
++            fprintf(stdout, "FORK_CHILD_START pid=%d image=%s child_t0_ms=%u\n", getpid(), fields[0], child_t0);
++            fflush(stdout);
++            return 0;
++          }
++          int status = 0;
++          waitpid(pid, &status, 0);
++          fprintf(stdout, "FORK_CHILD_EXIT pid=%d status=%d\n", pid, status);
++          fflush(stdout);
++        }
++        trapCode = STATE_GOODTRAP;
++        return STATE_GOODTRAP;
++      }
++    }
++  }
+   return 0;
+ }
+ 

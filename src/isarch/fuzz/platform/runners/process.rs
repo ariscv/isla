@@ -319,7 +319,7 @@ pub(in crate::isarch::fuzz) struct ProcessOutcome {
 }
 
 impl ProcessOutcome {
-    fn signed_status(status: ExitStatus) -> i64 {
+    pub(super) fn signed_status(status: ExitStatus) -> i64 {
         status.code().map(i64::from).unwrap_or_else(|| -i64::from(status.signal().unwrap()))
     }
 

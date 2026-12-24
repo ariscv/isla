@@ -25,6 +25,7 @@ struct HostSettings {
     observer: PathBuf,
     max_cycles: u64,
     timeout: u64,
+    fork_server: bool,
 }
 
 pub struct XiangShanRunner {
@@ -36,6 +37,7 @@ pub struct XiangShanRunner {
     dut_name: String,
     ref_name: String,
     verilator_coverage: bool,
+    fork_pool: host::ForkServerPool,
 }
 
 impl XiangShanRunner {
@@ -85,7 +87,12 @@ impl XiangShanRunner {
             }
             None => None,
         };
-        let settings = HostSettings { observer, max_cycles, timeout };
+        let config_fork_server = match config.runner_config.get("fork_server") {
+            None => false,
+            Some(value) => value.as_bool().ok_or("香山 [platform.runner_config].fork_server 必须为布尔值")?,
+        };
+        let fork_server = config_fork_server || crate::isarch::fuzz::difftest::env_flag_enabled("ISLA_EMU_FORK_SERVER");
+        let settings = HostSettings { observer, max_cycles, timeout, fork_server };
         Ok(Self {
             host: overrides.host.clone().unwrap_or(EmuHost::Local),
             settings,
@@ -95,6 +102,7 @@ impl XiangShanRunner {
             dut_name: config.dut.name.clone(),
             ref_name: config.reference.name.clone(),
             verilator_coverage: config.dut.verilator_coverage,
+            fork_pool: host::ForkServerPool::default(),
         })
     }
 }
@@ -146,7 +154,7 @@ impl PlatformRunner for XiangShanRunner {
 
     fn supported_feedback(&self) -> Vec<&'static str> {
         let mut channels = vec!["dut_native_perf"];
-        if self.verilator_coverage && matches!(self.host, EmuHost::Local) {
+        if self.verilator_coverage && matches!(self.host, EmuHost::Local) && !self.settings.fork_server {
             channels.push("verilator_cov");
         }
         channels
@@ -288,8 +296,16 @@ SECTIONS {{
             if verilator_cov {
                 coverage_file.clone_from(&coverage_dump);
             }
-            let probe =
-                host::run(&self.host, &self.settings, built, &self.files, directory, stop, coverage_dump.as_deref())?;
+            let probe = host::run(
+                &self.host,
+                &self.settings,
+                &self.fork_pool,
+                built,
+                &self.files,
+                directory,
+                stop,
+                coverage_dump.as_deref(),
+            )?;
             if matches!(self.host, EmuHost::Local) {
                 dut_cpu_secs = probe.outcome.cpu_secs;
                 dut_wall_secs = Some(probe.elapsed);
@@ -529,11 +545,20 @@ mod host {
     use super::{io, BuiltArtifact as Built, EmuHost, HostSettings};
     use serde_json::{json, Value};
     use std::{
+        collections::{BTreeMap, VecDeque},
+        io::{BufRead, BufReader, Read, Write},
+        os::unix::process::{CommandExt, ExitStatusExt},
         path::{Path, PathBuf},
-        process::{Command, Stdio},
-        sync::atomic::{AtomicBool, Ordering},
+        process::{Child, ChildStdin, Command, ExitStatus, Stdio},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Mutex,
+        },
         time::{Duration, Instant},
     };
+
+    const FORK_LINE_LIMIT: usize = 4096;
+    const DIAGNOSTIC_TAIL_LINES: usize = 64;
 
     pub(in crate::isarch::fuzz) struct Probe {
         pub outcome: ProcessOutcome,
@@ -551,6 +576,343 @@ mod host {
         pub nemu_path: PathBuf,
     }
 
+    enum StreamLine {
+        Stdout(String),
+        Stderr(String),
+        IoErr(String),
+    }
+
+    enum WaitOutcome<T> {
+        Matched(T),
+        Interrupted(ProcessOutcome),
+    }
+
+    enum ServerEvent {
+        Ready(ForkServer),
+        Outcome(ProcessOutcome, Vec<String>),
+    }
+
+    struct ForkServer {
+        child: Child,
+        reaped: bool,
+        stdin: Option<ChildStdin>,
+        rx: mpsc::Receiver<StreamLine>,
+        reader_threads: [Option<std::thread::JoinHandle<()>>; 2],
+        command: Vec<String>,
+    }
+
+    impl ForkServer {
+        fn is_alive(&mut self) -> bool {
+            if self.reaped {
+                return false;
+            }
+            match self.child.try_wait() {
+                Ok(None) => true,
+                Ok(Some(_)) => {
+                    self.reaped = true;
+                    false
+                }
+                Err(_) => false,
+            }
+        }
+
+        fn wait_for_protocol<T>(
+            &mut self,
+            stop: &AtomicBool,
+            timeout: Duration,
+            phase_err: &str,
+            mut on_stdout: impl FnMut(&str) -> Result<Option<T>, String>,
+        ) -> Result<WaitOutcome<T>, String> {
+            let started = Instant::now();
+            let mut tail = VecDeque::with_capacity(DIAGNOSTIC_TAIL_LINES);
+            loop {
+                let cancelled = stop.load(Ordering::SeqCst) || cancelled_requested();
+                let timed_out = !cancelled && started.elapsed() > timeout;
+                if cancelled || timed_out {
+                    return Ok(WaitOutcome::Interrupted(ProcessOutcome {
+                        status: Some(-i64::from(libc::SIGKILL)),
+                        cancelled,
+                        timed_out,
+                        cpu_secs: None,
+                    }));
+                }
+                match self.rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(StreamLine::Stdout(line)) => {
+                        if let Some(matched) = on_stdout(&line)? {
+                            return Ok(WaitOutcome::Matched(matched));
+                        }
+                        push_tail(&mut tail, line);
+                    }
+                    Ok(StreamLine::Stderr(line)) => push_tail(&mut tail, line),
+                    Ok(StreamLine::IoErr(err)) => return Err(format!("读取 {phase_err} 输出失败：{err}")),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        let status = self.child.wait().map_err(|e| e.to_string())?;
+                        self.reaped = true;
+                        return Err(format!("{phase_err}（{status}）：\n{}", tail.make_contiguous().join("")));
+                    }
+                }
+            }
+        }
+
+        fn spawn(
+            config: &HostSettings,
+            paths: &Executables,
+            observer: &Path,
+            init_elf: &Path,
+            directory: &Path,
+            stop: &AtomicBool,
+        ) -> Result<ServerEvent, String> {
+            let arguments = vec![
+                "-i".to_owned(),
+                init_elf.display().to_string(),
+                "--diff".into(),
+                observer.display().to_string(),
+                "-C".into(),
+                config.max_cycles.to_string(),
+            ];
+            let mut recorded = vec![paths.emu_path.display().to_string()];
+            recorded.extend(arguments.iter().cloned());
+
+            let mut command = Command::new(&paths.emu_path);
+            command
+                .args(&arguments)
+                .current_dir(directory)
+                .env("EMU_FORK_SERVER", "1")
+                .env("XIANGSHAN_DIFF_SO", &paths.nemu_path)
+                .env("ISLA_NEMU_TIMEOUT_SECS", config.timeout.to_string())
+                .env("ISLA_NEMU_MAX_STEPS", config.max_cycles.to_string())
+                .env("PAYLOAD_PC", "0x0")
+                .env("EXIT_LOW", "0x0")
+                .env("EXIT_HIGH", "0x0")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0);
+            let parent_pid = std::process::id() as libc::pid_t;
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
+            let mut child = command.spawn().map_err(|e| format!("启动 emu-fork 失败：{e}"))?;
+            let stdin = child.stdin.take().expect("piped stdin");
+            let stdout = child.stdout.take().expect("piped stdout");
+            let stderr = child.stderr.take().expect("piped stderr");
+
+            let (tx, rx) = mpsc::channel();
+            let spawn_reader = |stream: Box<dyn Read + Send>, is_stdout: bool, sender: mpsc::Sender<StreamLine>| {
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream);
+                    let mut buf = Vec::new();
+                    loop {
+                        buf.clear();
+                        match reader.read_until(b'\n', &mut buf) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                let text = String::from_utf8_lossy(&buf).into_owned();
+                                let line = if is_stdout { StreamLine::Stdout(text) } else { StreamLine::Stderr(text) };
+                                if sender.send(line).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                let _ = sender.send(StreamLine::IoErr(err.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                })
+            };
+            let out_handle = spawn_reader(Box::new(stdout), true, tx.clone());
+            let err_handle = spawn_reader(Box::new(stderr), false, tx);
+
+            let mut server = Self {
+                child,
+                reaped: false,
+                stdin: Some(stdin),
+                rx,
+                reader_threads: [Some(out_handle), Some(err_handle)],
+                command: recorded,
+            };
+
+            match server.wait_for_protocol(
+                stop,
+                Duration::from_secs(config.timeout),
+                "emu-fork 启动期提前退出",
+                |line| Ok(is_fork_ready_line(line).then_some(())),
+            )? {
+                WaitOutcome::Matched(()) => Ok(ServerEvent::Ready(server)),
+                WaitOutcome::Interrupted(outcome) => {
+                    let cmd = server.command.clone();
+                    Ok(ServerEvent::Outcome(outcome, cmd))
+                }
+            }
+        }
+    }
+
+    impl Drop for ForkServer {
+        fn drop(&mut self) {
+            drop(self.stdin.take());
+            if !self.reaped {
+                let pid = self.child.id() as i32;
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                let _ = self.child.wait();
+                self.reaped = true;
+            }
+            for handle in self.reader_threads.iter_mut().filter_map(Option::take) {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct ForkServerPool {
+        idle: Mutex<Vec<ForkServer>>,
+    }
+
+    impl ForkServerPool {
+        fn acquire_idle(&self) -> Option<ForkServer> {
+            let mut guard = self.idle.lock().unwrap();
+            while let Some(mut server) = guard.pop() {
+                if server.is_alive() {
+                    return Some(server);
+                }
+            }
+            None
+        }
+
+        fn release_idle(&self, server: ForkServer) {
+            self.idle.lock().unwrap().push(server);
+        }
+
+        fn run_case(
+            &self,
+            config: &HostSettings,
+            built: &Built,
+            paths: &Executables,
+            observer: &Path,
+            directory: &Path,
+            stop: &AtomicBool,
+        ) -> Result<(ProcessOutcome, Value), String> {
+            if stop.load(Ordering::SeqCst) || cancelled_requested() {
+                return Ok((
+                    ProcessOutcome { status: None, cancelled: true, timed_out: false, cpu_secs: None },
+                    json!([]),
+                ));
+            }
+            let request = format_fork_request(&built.elf, directory, &built.symbols)?;
+            let mut server = match self.acquire_idle() {
+                Some(server) => server,
+                None => match ForkServer::spawn(config, paths, observer, &built.elf, directory, stop)? {
+                    ServerEvent::Ready(server) => server,
+                    ServerEvent::Outcome(outcome, cmd) => return Ok((outcome, json!(cmd))),
+                },
+            };
+            let command = json!(server.command);
+            {
+                let stdin = server.stdin.as_mut().expect("ForkServer stdin 不可为空");
+                stdin
+                    .write_all(request.as_bytes())
+                    .and_then(|_| stdin.flush())
+                    .map_err(|e| format!("向 emu-fork 发送请求失败：{e}"))?;
+            }
+            match server.wait_for_protocol(
+                stop,
+                Duration::from_secs(config.timeout),
+                "emu-fork 进程提前退出，未返回 FORK_CHILD_EXIT",
+                |line| Ok(parse_fork_child_exit(line)?.map(|(_, raw_status)| fork_exit_to_outcome(raw_status))),
+            )? {
+                WaitOutcome::Matched(outcome) => {
+                    self.release_idle(server);
+                    Ok((outcome, command))
+                }
+                WaitOutcome::Interrupted(outcome) => Ok((outcome, command)),
+            }
+        }
+    }
+
+    fn push_tail(tail: &mut VecDeque<String>, line: String) {
+        if tail.len() == DIAGNOSTIC_TAIL_LINES {
+            tail.pop_front();
+        }
+        tail.push_back(line);
+    }
+
+    pub(super) fn format_fork_request(
+        image: &Path,
+        workdir: &Path,
+        symbols: &BTreeMap<String, u64>,
+    ) -> Result<String, String> {
+        let image = image.to_str().ok_or("ELF 路径非有效 UTF-8")?;
+        let workdir = workdir.to_str().ok_or("工作目录路径非有效 UTF-8")?;
+        if image.contains(['|', '\n', '\r']) || workdir.contains(['|', '\n', '\r']) {
+            return Err("emu-fork 路径不能包含 '|' 或换行符".into());
+        }
+        let payload_pc = symbols.get("payload_ins").copied().ok_or("ELF 缺少符号 payload_ins")?;
+        let exit_low = symbols.get("good_trap_ins").copied().ok_or("ELF 缺少符号 good_trap_ins")?;
+        let exit_end = symbols.get("exit_end").copied().ok_or("ELF 缺少符号 exit_end")?;
+        let exit_high = exit_end.checked_sub(1).ok_or("ELF 符号 exit_end 不能为 0")?;
+        let line = format!("{image}|{workdir}|{payload_pc:#x}|{exit_low:#x}|{exit_high:#x}\n");
+        if line.len() >= FORK_LINE_LIMIT {
+            return Err(format!("emu-fork 请求行长度 {} 超出 {FORK_LINE_LIMIT} 字节上限", line.len()));
+        }
+        Ok(line)
+    }
+
+    fn is_fork_ready_line(line: &str) -> bool {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        trimmed == "FORK_READY" || trimmed.starts_with("FORK_READY ")
+    }
+
+    pub(super) fn parse_fork_child_exit(line: &str) -> Result<Option<(i32, i32)>, String> {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let Some(rest) = trimmed.strip_prefix("FORK_CHILD_EXIT") else {
+            return Ok(None);
+        };
+        if !rest.starts_with(' ') {
+            return Err(format!("FORK_CHILD_EXIT 格式无效：{trimmed}"));
+        }
+        let mut pid = None;
+        let mut status = None;
+        for token in rest.split_whitespace() {
+            if let Some(val) = token.strip_prefix("pid=") {
+                let parsed = val.parse::<i32>().map_err(|_| format!("FORK_CHILD_EXIT pid 无效：{trimmed}"))?;
+                if pid.replace(parsed).is_some() {
+                    return Err(format!("FORK_CHILD_EXIT 重复 pid：{trimmed}"));
+                }
+            } else if let Some(val) = token.strip_prefix("status=") {
+                let parsed = val.parse::<i32>().map_err(|_| format!("FORK_CHILD_EXIT status 无效：{trimmed}"))?;
+                if status.replace(parsed).is_some() {
+                    return Err(format!("FORK_CHILD_EXIT 重复 status：{trimmed}"));
+                }
+            }
+        }
+        match (pid, status) {
+            (Some(p), Some(s)) if p > 0 => Ok(Some((p, s))),
+            _ => Err(format!("FORK_CHILD_EXIT 缺少有效 pid/status：{trimmed}")),
+        }
+    }
+
+    pub(super) fn fork_exit_to_outcome(raw_status: i32) -> ProcessOutcome {
+        let exit_status = ExitStatus::from_raw(raw_status);
+        ProcessOutcome {
+            status: Some(ProcessOutcome::signed_status(exit_status)),
+            cancelled: false,
+            timed_out: false,
+            cpu_secs: None,
+        }
+    }
+
     pub(in crate::isarch::fuzz) fn local_executables(files: &Value) -> Result<Executables, String> {
         let resolve = |name: &str| {
             let path = files[name].as_str().unwrap_or_else(|| panic!("工具清单缺少 {name}"));
@@ -559,9 +921,11 @@ mod host {
         Ok(Executables { emu_path: resolve("emu")?, nemu_path: resolve("nemu")? })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         host: &EmuHost,
         config: &HostSettings,
+        fork_pool: &ForkServerPool,
         built: &Built,
         files: &Value,
         directory: &Path,
@@ -577,6 +941,19 @@ mod host {
                 let paths = local_executables(files)?;
                 std::os::unix::fs::symlink(&paths.nemu_path, directory.join("riscv64-nemu-interpreter-so"))
                     .map_err(|e| e.to_string())?;
+                if config.fork_server {
+                    assert!(coverage.is_none(), "EMU_FORK_SERVER 模式尚未支持逐用例 Verilator 覆盖采集");
+                    drop(log);
+                    let (outcome, command) = fork_pool.run_case(config, built, &paths, &observer, directory, stop)?;
+                    let paths = outcome.status.is_some().then_some(paths);
+                    return Ok(Probe {
+                        outcome,
+                        command,
+                        elapsed: started.elapsed().as_secs_f64(),
+                        paths,
+                        collection_error: None,
+                    });
+                }
                 let arguments = vec![
                     "-i".to_owned(),
                     built.elf.display().to_string(),
