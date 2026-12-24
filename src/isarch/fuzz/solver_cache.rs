@@ -27,6 +27,11 @@ impl<T> SolverCache<T> {
         Self { scan: true, ..Self::new(8) }
     }
 
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub(super) fn with<R>(
         &mut self,
         key: PathKey<'_>,

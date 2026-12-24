@@ -158,7 +158,7 @@ impl<B: BV> ShadowCatalog<B> {
         isa: &dyn Isa,
         directory: &Directory,
         scenario: &str,
-        ctx: &mut ManagedContext,
+        mut solvers: Solvers<'_, '_, B>,
         mut joint: Option<(&ResidentPath<B>, &mut Solver<B>)>,
     ) -> BackwardChainOutcome<ChainProof> {
         use BackwardChainOutcome::*;
@@ -305,7 +305,7 @@ impl<B: BV> ShadowCatalog<B> {
                     solver.rollback_transaction(tx);
                     result
                 } else {
-                    ctx.with_solver(&path.checkpoint, |solver| concrete(candidate, solver))
+                    solvers.with_checkpoint_solver(&path.checkpoint, |solver| concrete(candidate, solver))
                 };
                 let (result, classes) = match generated {
                     Ok(CertifyOutcome::Rejected(_)) => continue,
@@ -323,7 +323,16 @@ impl<B: BV> ShadowCatalog<B> {
                         continue;
                     }
                     Ok(CertifyOutcome::Accepted(Witness { input, classes })) => (
-                        prove_chain_with_steps_and_context(&input, false, view, shared, target, isa, Some(isa), ctx),
+                        prove_chain_with_steps_and_context(
+                            &input,
+                            false,
+                            view,
+                            shared,
+                            target,
+                            isa,
+                            Some(isa),
+                            solvers.reborrow(),
+                        ),
                         classes,
                     ),
                     Err(e) => (Err(e), None),
@@ -602,7 +611,7 @@ fn prepend_有界预算下确定性打乱候选且不超过预算() {
         &isa,
         &directory,
         "test-prepend-budget",
-        &mut managed,
+        Solvers::Scan(&mut managed),
         None,
     );
     match full_outcome {
@@ -632,7 +641,7 @@ fn prepend_有界预算下确定性打乱候选且不超过预算() {
             &isa,
             &directory,
             "test-prepend-budget",
-            &mut managed,
+            Solvers::Scan(&mut managed),
             None,
         );
         match outcome {
@@ -667,7 +676,7 @@ fn prepend_有界预算下确定性打乱候选且不超过预算() {
             &isa,
             &directory,
             "test-prepend-budget",
-            &mut managed,
+            Solvers::Scan(&mut managed),
             None,
         ),
         BackwardChainOutcome::Sat(p) if p.judged.path_signature == 6
@@ -684,7 +693,7 @@ fn prepend_有界预算下确定性打乱候选且不超过预算() {
             &isa,
             &directory,
             "test-prepend-budget",
-            &mut managed,
+            Solvers::Scan(&mut managed),
             None,
         ),
         BackwardChainOutcome::BudgetExhausted { had_unknown: false }
