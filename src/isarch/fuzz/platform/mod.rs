@@ -70,7 +70,13 @@ impl RunnerRegistry {
         let mut registry = Self::default();
         registry.register::<runners::xiangshan::XiangShanRunner>();
         registry.register::<runners::ara::AraRunner>();
-        registry.register::<runners::testbench_server::TestBenchServerRunner>();
+        registry.register::<runners::vexiiriscv_testbench_server::VexiiRiscvTestBenchServerRunner>();
+        // 兼容历史配置 `runner = "testbench_server"`，复用同一实现且零重复逻辑。
+        registry.register_fn(runners::testbench_server::LEGACY_KEY, |config, overrides| {
+            Ok(Arc::new(runners::vexiiriscv_testbench_server::VexiiRiscvTestBenchServerRunner::from_config(
+                config, overrides,
+            )?))
+        });
         registry.register::<runners::vexiiriscv::VexiiRiscvRunner>();
         registry.register::<runners::chipyard::ChipyardRunner>();
         registry.register::<runners::cva6::Cva6Runner>();
