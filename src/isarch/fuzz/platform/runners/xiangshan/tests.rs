@@ -389,26 +389,47 @@ fn fault_rules_require_synchronous_exceptions_without_extra_check_failures() {
     };
     case.riscv_mut().privilege = crate::isarch::isa::Privilege::Machine;
     case.riscv_mut().status = pre_clean;
+    let mut fs_rule_cfg = crate::isarch::fuzz::platform::config::RulesConfig::default();
+    fs_rule_cfg.known_bugs = platform.rules.known_bugs.iter().cloned().collect();
+    fs_rule_cfg.allowed_mismatches = platform.rules.allowed_mismatches.iter().cloned().collect();
+    fs_rule_cfg.allowed_mismatches.push(json!({
+        "rule_id": "R-DIFF-002",
+        "rule": "conservative_fs_dirty",
+        "predicate": "conservative_fs_dirty",
+        "classification": "allowed-implementation-freedom",
+        "reason": "RISC-V 特权规范允许硬件与 NEMU 保守地将 mstatus.FS 从 Clean 置为 Dirty（SD 同步置 1）",
+    }));
+    let fs_rules = MismatchRules::new(&fs_rule_cfg, observe::predicates());
+    let fs_check_with = |active_rules: &MismatchRules,
+                         case: &crate::isarch::isa::GeneratedCase,
+                         dut_status: u64,
+                         ref_status: Option<u64>,
+                         failure: Option<&str>| {
+        let mut dut = SideObservation::new("香山", ObservedSideOutcome::Retired);
+        dut.failed_check = failure.map(str::to_owned);
+        dut.evidence.insert("registers".into(), json!({"mstatus": dut_status}));
+        let mut reference = SideObservation::new("NEMU", ObservedSideOutcome::Retired);
+        if let Some(status) = ref_status {
+            reference.evidence.insert("registers".into(), json!({"mstatus": status}));
+        }
+        let mut observation = DifftestObservation::from_sides(
+            0,
+            "dut!=expected".into(),
+            Some(&case.expected),
+            dut,
+            reference,
+            RunStatus::Completed,
+        );
+        active_rules.apply(case, &mut observation);
+        observation.mismatch.rule_id
+    };
     let fs_check =
         |case: &crate::isarch::isa::GeneratedCase, dut_status: u64, ref_status: Option<u64>, failure: Option<&str>| {
-            let mut dut = SideObservation::new("香山", ObservedSideOutcome::Retired);
-            dut.failed_check = failure.map(str::to_owned);
-            dut.evidence.insert("registers".into(), json!({"mstatus": dut_status}));
-            let mut reference = SideObservation::new("NEMU", ObservedSideOutcome::Retired);
-            if let Some(status) = ref_status {
-                reference.evidence.insert("registers".into(), json!({"mstatus": status}));
-            }
-            let mut observation = DifftestObservation::from_sides(
-                0,
-                "dut!=expected".into(),
-                Some(&case.expected),
-                dut,
-                reference,
-                RunStatus::Completed,
-            );
-            rules.apply(case, &mut observation);
-            observation.mismatch.rule_id
+            fs_check_with(&fs_rules, case, dut_status, ref_status, failure)
         };
+    // 默认不启用 R-DIFF-002 过滤，避免静默掩盖潜在问题。
+    assert_eq!(fs_check_with(&rules, &case, dirty_sd, Some(dirty_sd), Some("csr")), None);
+    // 显式配置启用 R-DIFF-002 后，仅放行精确的 FS Clean->Dirty / SD 0->1。
     assert_eq!(fs_check(&case, dirty_sd, Some(dirty_sd), Some("csr")).as_deref(), Some("R-DIFF-002"));
     assert_eq!(fs_check(&case, dirty_sd | 0x8, Some(dirty_sd | 0x8), Some("csr")), None);
     assert_eq!(fs_check(&case, dirty_sd, Some(pre_clean), Some("csr")), None);
