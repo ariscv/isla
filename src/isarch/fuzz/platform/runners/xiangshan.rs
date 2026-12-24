@@ -1242,10 +1242,10 @@ pub(super) mod observe {
             },
             super::MismatchPredicate {
                 category: MismatchCategory::AllowedMismatch,
-                definition: json!({"rule":CONSERVATIVE_FS_DIRTY_RULE,"rule_id":"R-DIFF-002","classification":"allowed-implementation-freedom",
+                definition: json!({"rule":CONSERVATIVE_FS_DIRTY_RULE,"predicate":CONSERVATIVE_FS_DIRTY_RULE,"rule_id":"R-DIFF-002","classification":"allowed-implementation-freedom",
                     "reason":"RISC-V 特权规范允许硬件与 NEMU 保守地将 mstatus.FS 从 Clean 置为 Dirty（SD 同步置 1），即使本条浮点指令未改变 fflags"}),
                 matches: |case, observation| conservative_fs_dirty(case, observation),
-                enabled_by_default: true,
+                enabled_by_default: false,
             },
             super::MismatchPredicate {
                 category: MismatchCategory::KnownBug,
