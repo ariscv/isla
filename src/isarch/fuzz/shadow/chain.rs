@@ -1106,7 +1106,13 @@ fn solve_next_step<B: BV>(
                 Err(ExecError::ProgramStopped) => return StepSolveOutcome::Cancelled,
                 Err(e) => return StepSolveOutcome::SolverError(e.to_string()),
             };
-            // 5. 软冒险引导：在子事务内尝试 RAW 寄存器绑定与访存前递/合并地址约束，UNSAT 即回滚。
+            let retire_hint = match crate::isarch::samples::retirement(&resident.path.result, shared, isa, solver) {
+                Ok(Exp::Bool(_)) => None,
+                Ok(cond) => Some(cond),
+                Err(ExecError::ProgramStopped) => return StepSolveOutcome::Cancelled,
+                Err(e) => return StepSolveOutcome::SolverError(e.to_string()),
+            };
+            // 5. 软冒险引导：在子事务内尝试 RAW 寄存器绑定、访存前递/合并地址约束与软退休偏好，UNSAT 即回滚。
             let mut try_solve_with_hints = |extra: &[Exp<Sym>]| -> Result<Option<Sample>, StepSolveOutcome> {
                 let remaining = chain_deadline.saturating_duration_since(Instant::now()).min(step_timeout);
                 if remaining.is_zero() {
@@ -1164,13 +1170,16 @@ fn solve_next_step<B: BV>(
                 }
             }
 
-            // 优先尝试：Store-to-Load / Store-to-Store 精确同址 -> 同 64B 缓存行 -> RAW 寄存器依赖 -> 无软引导。
+            // 优先尝试：Store-to-Load / Store-to-Store 精确同址 -> 同 64B 缓存行 -> RAW 寄存器依赖 -> 软退休偏好 -> 无软引导。
             let mut candidate_attempts: Vec<(Vec<Exp<Sym>>, bool)> = Vec::new();
             if let Some(target_addr) = target_mem_addr {
                 if let Some((addr_exp, commit, _, _)) = mem_events.first() {
                     let mut exact = raw_exprs.clone();
                     exact.push(commit.clone());
                     exact.push(Exp::Eq(Box::new(addr_exp.clone()), Box::new(Exp::Bits64(B64::new(target_addr, 64)))));
+                    if let Some(retire) = &retire_hint {
+                        exact.push(retire.clone());
+                    }
                     candidate_attempts.push((exact, raw_guided));
 
                     let line_mask = Exp::Bits64(B64::new(!63u64, 64));
@@ -1180,11 +1189,21 @@ fn solve_next_step<B: BV>(
                         Box::new(Exp::Bvand(Box::new(addr_exp.clone()), Box::new(line_mask))),
                         Box::new(Exp::Bits64(B64::new(target_addr & !63, 64))),
                     ));
+                    if let Some(retire) = &retire_hint {
+                        same_line.push(retire.clone());
+                    }
                     candidate_attempts.push((same_line, raw_guided));
                 }
             }
             if !raw_exprs.is_empty() {
-                candidate_attempts.push((raw_exprs, true));
+                let mut raw_attempt = raw_exprs;
+                if let Some(retire) = &retire_hint {
+                    raw_attempt.push(retire.clone());
+                }
+                candidate_attempts.push((raw_attempt, true));
+            }
+            if let Some(retire) = retire_hint {
+                candidate_attempts.push((vec![retire], false));
             }
             candidate_attempts.push((Vec::new(), false));
 
