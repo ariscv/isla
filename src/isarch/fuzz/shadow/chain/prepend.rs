@@ -459,6 +459,7 @@ fn prepend_有界预算下确定性打乱候选且不超过预算() {
             medeleg_mask: None,
             mideleg_mask: None,
             mie_mask: None,
+            cbo_flush_initial_memory: false,
         },
         pmp: None,
         paging: None,

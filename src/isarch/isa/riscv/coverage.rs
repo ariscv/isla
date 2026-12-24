@@ -611,6 +611,7 @@ mod tests {
                 medeleg_mask: None,
                 mideleg_mask: None,
                 mie_mask: None,
+                cbo_flush_initial_memory: false,
             },
             regions: vec![
                 super::super::sample::Region {

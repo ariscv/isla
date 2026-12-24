@@ -92,6 +92,8 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             mie_mask: Option<toml::Value>,
             #[serde(default)]
             menvcfg_reset_zero: bool,
+            #[serde(default)]
+            cbo_flush_initial_memory: bool,
             leaf_ppn_bits: Option<u32>,
             vlen_bits: Option<u32>,
             pmp_address_bits: Option<u8>,
@@ -139,6 +141,7 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             medeleg_mask,
             mideleg_mask,
             mie_mask,
+            cbo_flush_initial_memory: harness.cbo_flush_initial_memory,
         };
         layout.validate_payload_addr()?;
         if let Some(address) = payload_addr {
