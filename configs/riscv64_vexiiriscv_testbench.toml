@@ -106,7 +106,7 @@ atomic = false
 
 [platform]
 isa = "riscv64"
-runner = "testbench_server"
+runner = "vexiiriscv_testbench_server"
 
 [platform.dut]
 name = "VexiiRiscv"
