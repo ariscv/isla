@@ -277,6 +277,21 @@ impl FeedbackScheduler {
 const COMBINED_FEEDBACK_MULT_MIN: f64 = 0.25;
 const COMBINED_FEEDBACK_MULT_MAX: f64 = 32.0;
 
+/// 按 `(clause_id, path_signature)` 统计活跃类数 `N`，将同路径下每个类的调度权重除以 `sqrt(N)`，
+/// 以次线性阻尼打破单个 `ResidentPath` 因 `guard_vector` 组合爆炸导致的 `N:1` 滚雪球垄断，
+/// 兼顾同子句其他路径广度与复杂路径 `sqrt(N)` 倍深度探索空间，同时保留同路径内不同类之间的相对反馈权重。
+fn normalize_scores_by_path(classes: &[ClassIdentity], scores: &mut [f64]) {
+    assert_eq!(classes.len(), scores.len());
+    let mut path_class_counts = BTreeMap::<(&str, u64), usize>::new();
+    for class in classes {
+        *path_class_counts.entry(class.path_key()).or_insert(0) += 1;
+    }
+    for (class, score) in classes.iter().zip(scores.iter_mut()) {
+        let count = path_class_counts[&class.path_key()];
+        *score /= (count as f64).sqrt();
+    }
+}
+
 /// 向量反馈模式下的统一三要素类得分与停滞衰减计算：
 /// 1. 单一动态反馈：`vec_mult * decay`（per-class 能量对数增益 × 停滞衰减）
 /// 2. 轻量拓扑引导：`dag_boost`（DAG 稀有度/邻近度引导）
@@ -1049,6 +1064,7 @@ impl Schedule {
             .map_or(0, |id| id.checked_add(1).expect("路径内类号耗尽"));
         self.class_ids.push(next);
         targets.push(new_idx);
+        let path_class_count = targets.len();
         let gvs = self.guard_vectors_by_path.entry(pkey.clone()).or_default();
         if !gvs.contains(&identity.guard_vector) {
             gvs.push(identity.guard_vector.clone());
@@ -1066,7 +1082,7 @@ impl Schedule {
         self.rounds.in_flight.push(0);
         self.rounds.served.push(false);
         if let Some(weighted) = &mut self.weighted {
-            weighted.grow(2.0);
+            weighted.grow(2.0 / (path_class_count as f64).sqrt());
         }
         self.baseline.grow_round_robin(self.classes.len());
         (new_idx, true)
@@ -1345,13 +1361,25 @@ impl Schedule {
         }
     }
 
+    fn path_class_count(&self, class: &ClassIdentity, active_classes: &[ClassIdentity]) -> usize {
+        if !self.targets_by_path.is_empty() {
+            self.targets_by_path
+                .get(&(class.clause_id.clone(), class.path_signature))
+                .map_or(1, |targets| targets.len().max(1))
+        } else {
+            active_classes.iter().filter(|other| other.path_key() == class.path_key()).count().max(1)
+        }
+    }
+
     fn update_class_score(&mut self, index: usize, classes: &[ClassIdentity]) {
         if let Some(model) = self.feedback.model.as_mut() {
             model.round = self.rounds.completed;
         }
         if self.weighted.is_some() {
             let active_classes = if self.classes.is_empty() { classes } else { self.classes.as_slice() };
-            let score = self.compute_class_score(index, &active_classes[index]);
+            let class = &active_classes[index];
+            let path_class_count = self.path_class_count(class, active_classes);
+            let score = self.compute_class_score(index, class) / (path_class_count as f64).sqrt();
             self.weighted.as_mut().unwrap().set_score(index, score);
         }
     }
@@ -1362,11 +1390,12 @@ impl Schedule {
         }
         if self.weighted.is_some() {
             let active_classes = if self.classes.is_empty() { classes } else { self.classes.as_slice() };
-            let scores = active_classes
+            let mut scores: Vec<f64> = active_classes
                 .iter()
                 .enumerate()
                 .map(|(index, class)| self.compute_class_score(index, class))
                 .collect();
+            normalize_scores_by_path(active_classes, &mut scores);
             self.weighted.as_mut().unwrap().set_scores(scores);
         }
     }

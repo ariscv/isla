@@ -1720,3 +1720,222 @@ fn cross_path_无多余被动冻结与重复最终查询() {
     // 1次 resolve_guard_target + 1次 soft_order(all_trial, 全部接受) = 2次查询；无 passive_unfixed 和重复 final query
     assert_eq!(m.profile.queries, 2);
 }
+
+#[test]
+fn outcome_guards_精确提取结果守卫并在跨路径翻转中优先命中() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let mut shared = SharedState::empty(crate::ir::Symtab::new());
+    let ctor_a = shared.symtab.intern("zRetire");
+    let ctor_b = shared.symtab.intern("zTrap");
+    let loc = SourceLoc::unknown();
+
+    // 场景 1：32 个守卫中仅有第 25 号守卫直接控制 Val::Guarded 结果分支。
+    {
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let mut pre = BTreeMap::new();
+        let mut records = Vec::new();
+        let mut guard_syms = Vec::new();
+        for i in 0..32usize {
+            let sym = solver.declare_const(Ty::Bool, loc);
+            pre.insert(format!("g{i:02}"), Val::Symbolic(sym));
+            records.push(super::tests::judge_record(i, sym));
+            guard_syms.push(sym);
+        }
+        let outcome_idx = 25usize;
+        let path = SamplePath {
+            terminal: Default::default(),
+            pre,
+            post: BTreeMap::new(),
+            result: Val::Guarded(
+                guard_syms[outcome_idx],
+                Box::new((Val::Ctor(ctor_a, Box::new(Val::Unit)), Val::Ctor(ctor_b, Box::new(Val::Unit)))),
+            ),
+            memory: Vec::new(),
+            memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
+        };
+        assert!(solver.check_sat(loc).is_sat().unwrap());
+        let schema = std::sync::Arc::new(mutation::PathMutationSchema::new(&path, &solver, &records).unwrap());
+        assert_eq!(schema.outcome_guards(), &[outcome_idx]);
+
+        let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
+        for i in 0..32usize {
+            parent.pre_registers.insert(format!("g{i:02}"), json!({"bool": false}));
+        }
+        let reference = "0".repeat(32);
+        let mut expected_gv = vec![b'0'; 32];
+        expected_gv[outcome_idx] = b'1';
+        let expected_gv = String::from_utf8(expected_gv).unwrap();
+
+        let mut mutator = mutation::PathMutator::from_schema(schema, &solver, mutation::MutationHistory::default());
+        // random() 恒返回 0：首轮 (random() & 1) == 0 走 outcome_guards 优先分支，精准翻转第 25 位。
+        let res = mutator
+            .generate_cross_path(
+                &path,
+                &mut solver,
+                &shared,
+                &parent,
+                mutation::GuardTarget::HammingRange {
+                    reference: &reference,
+                    min_dist: 1,
+                    max_dist: 1,
+                    avoid: std::slice::from_ref(&reference),
+                    only_unvisited: true,
+                },
+                &mut || 0,
+            )
+            .unwrap()
+            .expect("结果守卫翻转必须可满足");
+        assert_eq!(res.guard_vector, expected_gv);
+    }
+
+    // 场景 2：Val::SymbolicCtor 的 tag 通过 DefineConst 间接引用第 19 号守卫，一步展开也能精确提取。
+    {
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let mut pre = BTreeMap::new();
+        let mut records = Vec::new();
+        let mut guard_syms = Vec::new();
+        for i in 0..32usize {
+            let sym = solver.declare_const(Ty::Bool, loc);
+            pre.insert(format!("g{i:02}"), Val::Symbolic(sym));
+            records.push(super::tests::judge_record(i, sym));
+            guard_syms.push(sym);
+        }
+        let outcome_idx = 19usize;
+        let tag = solver.define_const(
+            Exp::Ite(Box::new(Exp::Var(guard_syms[outcome_idx])), Box::new(ctor_a.to_smt()), Box::new(ctor_b.to_smt())),
+            loc,
+        );
+        let path = SamplePath {
+            terminal: Default::default(),
+            pre,
+            post: BTreeMap::new(),
+            result: Val::SymbolicCtor(tag, [(ctor_a, Val::Unit), (ctor_b, Val::Unit)].into_iter().collect()),
+            memory: Vec::new(),
+            memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
+        };
+        assert!(solver.check_sat(loc).is_sat().unwrap());
+        let schema = std::sync::Arc::new(mutation::PathMutationSchema::new(&path, &solver, &records).unwrap());
+        assert_eq!(schema.outcome_guards(), &[outcome_idx]);
+
+        let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
+        for i in 0..32usize {
+            parent.pre_registers.insert(format!("g{i:02}"), json!({"bool": true}));
+        }
+        let reference = "1".repeat(32);
+        let mut mutator = mutation::PathMutator::from_schema(schema, &solver, mutation::MutationHistory::default());
+        // GuardTarget::Any 下 random() 恒为 0：优先命中 outcome_guards[0]=19 并偏好翻转至 '0'。
+        let res = mutator
+            .generate_cross_path(
+                &path,
+                &mut solver,
+                &shared,
+                &parent,
+                mutation::GuardTarget::Any { avoid: std::slice::from_ref(&reference) },
+                &mut || 0,
+            )
+            .unwrap()
+            .expect("GuardTarget::Any 优先翻转结果守卫必须可满足");
+        assert_eq!(res.guard_vector.as_bytes()[outcome_idx], b'0');
+    }
+}
+
+#[test]
+fn outcome_guards_多步展开反相包装与多层嵌套构造子且不拉入守卫前置条件() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let mut symtab = crate::ir::Symtab::new();
+    let ctor_a = symtab.intern("zRetire");
+    let ctor_b = symtab.intern("zTrapA");
+    let ctor_c = symtab.intern("zTrapB");
+    let ctor_d = symtab.intern("zTrapC");
+    let loc = SourceLoc::unknown();
+
+    // 场景 1：模拟 (Val::SymbolicCtor, Val::Ctor) 合并的 2 步 Not(Var(b)) 包装。
+    {
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let g_unused = solver.declare_const(Ty::Bool, loc);
+        let g_outer = solver.declare_const(Ty::Bool, loc);
+        let not_outer = solver.define_const(Exp::Not(Box::new(Exp::Var(g_outer))), loc);
+        let tag = solver.define_const(
+            Exp::Ite(Box::new(Exp::Var(not_outer)), Box::new(ctor_b.to_smt()), Box::new(ctor_a.to_smt())),
+            loc,
+        );
+        let records = vec![super::tests::judge_record(0, g_unused), super::tests::judge_record(1, g_outer)];
+        let path = SamplePath {
+            terminal: Default::default(),
+            pre: BTreeMap::from([("g0".into(), Val::Symbolic(g_unused)), ("g1".into(), Val::Symbolic(g_outer))]),
+            post: BTreeMap::new(),
+            result: Val::SymbolicCtor(tag, [(ctor_a, Val::Unit), (ctor_b, Val::Unit)].into_iter().collect()),
+            memory: Vec::new(),
+            memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
+        };
+        assert!(solver.check_sat(loc).is_sat().unwrap());
+        let schema = mutation::PathMutationSchema::new(&path, &solver, &records).unwrap();
+        assert_eq!(schema.outcome_guards(), &[1]);
+    }
+
+    // 场景 2：3 路以上多层嵌套 SymbolicCtor 合并，验证内/中/外层结果守卫均被精确提取，
+    // 且命中结果守卫后立即停止展开，不会误收结果守卫自身引用的前置条件守卫。
+    {
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let g_pre = solver.declare_const(Ty::Bool, loc);
+        let raw_inner = solver.declare_const(Ty::Bool, loc);
+        let raw_mid = solver.declare_const(Ty::Bool, loc);
+        let g_inner = solver.define_const(Exp::And(Box::new(Exp::Var(g_pre)), Box::new(Exp::Var(raw_inner))), loc);
+        let g_mid = solver.define_const(Exp::And(Box::new(Exp::Var(g_pre)), Box::new(Exp::Var(raw_mid))), loc);
+        let g_outer = solver.declare_const(Ty::Bool, loc);
+        let g_unrelated = solver.declare_const(Ty::Bool, loc);
+
+        let tag_inner = solver.define_const(
+            Exp::Ite(Box::new(Exp::Var(g_inner)), Box::new(ctor_a.to_smt()), Box::new(ctor_b.to_smt())),
+            loc,
+        );
+        let not_mid = solver.define_const(Exp::Not(Box::new(Exp::Var(g_mid))), loc);
+        let tag_mid = solver.define_const(
+            Exp::Ite(Box::new(Exp::Var(not_mid)), Box::new(ctor_c.to_smt()), Box::new(Exp::Var(tag_inner))),
+            loc,
+        );
+        let not_outer = solver.define_const(Exp::Not(Box::new(Exp::Var(g_outer))), loc);
+        let tag_outer = solver.define_const(
+            Exp::Ite(Box::new(Exp::Var(not_outer)), Box::new(ctor_d.to_smt()), Box::new(Exp::Var(tag_mid))),
+            loc,
+        );
+
+        let records = vec![
+            super::tests::judge_record(0, g_pre),
+            super::tests::judge_record(1, g_inner),
+            super::tests::judge_record(2, g_mid),
+            super::tests::judge_record(3, g_outer),
+            super::tests::judge_record(4, g_unrelated),
+        ];
+        let path = SamplePath {
+            terminal: Default::default(),
+            pre: BTreeMap::from([
+                ("g_pre".into(), Val::Symbolic(g_pre)),
+                ("raw_inner".into(), Val::Symbolic(raw_inner)),
+                ("raw_mid".into(), Val::Symbolic(raw_mid)),
+                ("g_outer".into(), Val::Symbolic(g_outer)),
+                ("g_unrelated".into(), Val::Symbolic(g_unrelated)),
+            ]),
+            post: BTreeMap::new(),
+            result: Val::SymbolicCtor(
+                tag_outer,
+                [(ctor_a, Val::Unit), (ctor_b, Val::Unit), (ctor_c, Val::Unit), (ctor_d, Val::Unit)]
+                    .into_iter()
+                    .collect(),
+            ),
+            memory: Vec::new(),
+            memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
+        };
+        assert!(solver.check_sat(loc).is_sat().unwrap());
+        let schema = mutation::PathMutationSchema::new(&path, &solver, &records).unwrap();
+        assert_eq!(schema.outcome_guards(), &[1, 2, 3]);
+    }
+}
