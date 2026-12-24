@@ -143,6 +143,7 @@ leaf_ppn_bits = 20
 ram_size = 0x80000000
 max_cycles = 10000
 timeout_seconds = 60
+disabled_extensions = ["Svrsw60t59b", "Svnapot", "Svpbmt"]
 
 [platform.harness.csr_init]
 misa = "0x800000000014112d"
@@ -150,6 +151,6 @@ misa = "0x800000000014112d"
 [platform.harness.paging]
 standard_paging = true
 nonleaf_reserved = true
-svrsw60t59b = { platform = false, model = true }
-svnapot = { platform = false, model = true }
-svpbmt = { platform = false, model = false }
+svrsw60t59b = false
+svnapot = false
+svpbmt = false
