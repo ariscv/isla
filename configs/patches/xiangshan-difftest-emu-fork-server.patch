@@ -1,5 +1,5 @@
 diff --git a/src/test/csrc/emu/emu.cpp b/src/test/csrc/emu/emu.cpp
-index f2f450a36..bf030b3a1 100644
+index f2f450a36..96bea37be 100644
 --- a/src/test/csrc/emu/emu.cpp
 +++ b/src/test/csrc/emu/emu.cpp
 @@ -25,6 +25,8 @@
@@ -11,7 +11,7 @@ index f2f450a36..bf030b3a1 100644
  #ifndef CONFIG_NO_DIFFTEST
  #include "difftest.h"
  #include "goldenmem.h"
-@@ -589,6 +591,100 @@ int Emulator::tick() {
+@@ -589,6 +591,110 @@ int Emulator::tick() {
  #endif // !CONFIG_NO_DIFFTEST && CONFIG_DIFFTEST_AMUCTRLEVENT
      }
    }
@@ -85,13 +85,23 @@ index f2f450a36..bf030b3a1 100644
 +              setenv("EXIT_HIGH", fields[4], 1);
 +            }
 +            dut_ptr->atClone();
-+            load_ram_image(fields[0]);
++            uint64_t prev_img_size = simMemory ? simMemory->get_img_size() : 0;
++            uint64_t ram_size = simMemory ? simMemory->get_size() : DEFAULT_EMU_RAM_SIZE;
++            delete simMemory;
++            simMemory = nullptr;
++            init_ram(fields[0], ram_size, args.random_mem, args.seed);
 +            elapsed_time = child_t0;
 +#ifndef CONFIG_NO_DIFFTEST
-+            // Ensure NEMU reference memory stays in sync with the newly loaded ELF.
++            // Re-sync goldenmem and NEMU reference memory with the newly loaded ELF.
 +            if (args.enable_diff && simMemory) {
++              goldenmem_finish();
++              init_goldenmem();
++              uint64_t sync_size = simMemory->get_img_size();
++              if (prev_img_size > sync_size) {
++                sync_size = prev_img_size;
++              }
 +              for (int i = 0; i < NUM_CORES; i++) {
-+                difftest[i]->proxy->mem_init(PMEM_BASE, simMemory->as_ptr(), simMemory->get_img_size(), DUT_TO_REF);
++                difftest[i]->proxy->mem_init(PMEM_BASE, simMemory->as_ptr(), sync_size, DUT_TO_REF);
 +              }
 +            }
 +#endif
