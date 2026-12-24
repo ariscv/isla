@@ -1,0 +1,160 @@
+# 香山（KunmingHu）标准全 PMA / 非裁剪架构与差分平台配置。
+# 相比临时实验配置 kmhv2-pmp2-unified-nompv.toml，本配置去除全部过裁剪：
+#   1. 保留 riscv64_xiangshan_fullsym.toml 中的香山真实九段 PMA 地图（xiangshan_0..8：
+#      低地址 MMIO、CLINT、空洞、DRAM 与高地址空洞），不把 [0x0, 0x80000000) 整体设为 forbidden；
+#   2. 恢复香山完整 32 个有效 PMP 条目（sys_pmp_usable_count = 32），而非裁剪为 pmp2；
+#   3. 入口采用 mret，mstatus_clear_mask 仅清除取证陷入必需的 MDT[42]/SDT[24]，不额外抹除 MPV/GVA；
+#   4. [platform.harness.paging] 完整声明 sv48 = true 与 asid_bits = 16。
+includes = ["riscv64_xiangshan_fullsym.toml"]
+
+[registers.defaults]
+PC = "0x0000000080001000"
+
+[symbolic_registers.misa]
+# 固定为香山对应的 Sail misa（Sail 不实现 H 扩展；硬件实机侧由 csr_init.misa 置 H 位）。
+pin_mask = "0xffffffffffffffff"
+pin_value = "0x800000000034112f"
+
+[constraints]
+initial_extra = [
+    # 香山 satp.MODE 硬件 WARL：仅支持 Bare(0)、Sv39(8)、Sv48(9)，其余 satp 位保持符号自由。
+    "or (= ((_ extract 63 60) satp) #x0) (= ((_ extract 63 60) satp) #x8) (= ((_ extract 63 60) satp) #x9)",
+    # IALIGN>=16：EPC 最低位硬连线为零。
+    "= ((_ extract 0 0) mepc) #b0",
+    "= ((_ extract 0 0) sepc) #b0",
+    # 香山有效 PMP 条目为 32 个，槽位 32..63 在硬件上为只读恒零。
+    "= pmpcfg_n[32].bits #x00",
+    "= pmpaddr_n[32] #x0000000000000000",
+    "= pmpcfg_n[33].bits #x00",
+    "= pmpaddr_n[33] #x0000000000000000",
+    "= pmpcfg_n[34].bits #x00",
+    "= pmpaddr_n[34] #x0000000000000000",
+    "= pmpcfg_n[35].bits #x00",
+    "= pmpaddr_n[35] #x0000000000000000",
+    "= pmpcfg_n[36].bits #x00",
+    "= pmpaddr_n[36] #x0000000000000000",
+    "= pmpcfg_n[37].bits #x00",
+    "= pmpaddr_n[37] #x0000000000000000",
+    "= pmpcfg_n[38].bits #x00",
+    "= pmpaddr_n[38] #x0000000000000000",
+    "= pmpcfg_n[39].bits #x00",
+    "= pmpaddr_n[39] #x0000000000000000",
+    "= pmpcfg_n[40].bits #x00",
+    "= pmpaddr_n[40] #x0000000000000000",
+    "= pmpcfg_n[41].bits #x00",
+    "= pmpaddr_n[41] #x0000000000000000",
+    "= pmpcfg_n[42].bits #x00",
+    "= pmpaddr_n[42] #x0000000000000000",
+    "= pmpcfg_n[43].bits #x00",
+    "= pmpaddr_n[43] #x0000000000000000",
+    "= pmpcfg_n[44].bits #x00",
+    "= pmpaddr_n[44] #x0000000000000000",
+    "= pmpcfg_n[45].bits #x00",
+    "= pmpaddr_n[45] #x0000000000000000",
+    "= pmpcfg_n[46].bits #x00",
+    "= pmpaddr_n[46] #x0000000000000000",
+    "= pmpcfg_n[47].bits #x00",
+    "= pmpaddr_n[47] #x0000000000000000",
+    "= pmpcfg_n[48].bits #x00",
+    "= pmpaddr_n[48] #x0000000000000000",
+    "= pmpcfg_n[49].bits #x00",
+    "= pmpaddr_n[49] #x0000000000000000",
+    "= pmpcfg_n[50].bits #x00",
+    "= pmpaddr_n[50] #x0000000000000000",
+    "= pmpcfg_n[51].bits #x00",
+    "= pmpaddr_n[51] #x0000000000000000",
+    "= pmpcfg_n[52].bits #x00",
+    "= pmpaddr_n[52] #x0000000000000000",
+    "= pmpcfg_n[53].bits #x00",
+    "= pmpaddr_n[53] #x0000000000000000",
+    "= pmpcfg_n[54].bits #x00",
+    "= pmpaddr_n[54] #x0000000000000000",
+    "= pmpcfg_n[55].bits #x00",
+    "= pmpaddr_n[55] #x0000000000000000",
+    "= pmpcfg_n[56].bits #x00",
+    "= pmpaddr_n[56] #x0000000000000000",
+    "= pmpcfg_n[57].bits #x00",
+    "= pmpaddr_n[57] #x0000000000000000",
+    "= pmpcfg_n[58].bits #x00",
+    "= pmpaddr_n[58] #x0000000000000000",
+    "= pmpcfg_n[59].bits #x00",
+    "= pmpaddr_n[59] #x0000000000000000",
+    "= pmpcfg_n[60].bits #x00",
+    "= pmpaddr_n[60] #x0000000000000000",
+    "= pmpcfg_n[61].bits #x00",
+    "= pmpaddr_n[61] #x0000000000000000",
+    "= pmpcfg_n[62].bits #x00",
+    "= pmpaddr_n[62] #x0000000000000000",
+    "= pmpcfg_n[63].bits #x00",
+    "= pmpaddr_n[63] #x0000000000000000",
+]
+
+[const_primops]
+# Sail 类型要求 sys_pmp_count 属于 {0, 16, 64}；香山 CSR 槽位为 64，实际有效条目为 32（32..63 为只读恒零），粒度 G=10（4 KiB）。
+sys_pmp_count = "64 : %i64"
+sys_pmp_usable_count = "32 : %i64"
+sys_pmp_grain = "10 : %i64"
+
+[platform]
+isa = "riscv64"
+runner = "xiangshan"
+
+[platform.harness]
+# 仅清除入口必需的 MDT[42] 和 SDT[24]（防止取证陷入触发双重陷入），不额外抹除 MPV/GVA。
+mstatus_clear_mask = "0x0000040001000000"
+reserved = ["0x80000000", "0x80100000"]
+payload_addr = "0x80001000"
+leaf_ppn_bits = 36
+pmp_address_bits = 46
+vlen_bits = 128
+# Smdbltrp 在陷入 M 态时置 mstatus.MDT[42]。
+m_trap_mstatus_set_mask = "0x0000040000000000"
+max_cycles = 25000
+timeout_seconds = 120
+# rv64d-dedup.ir 中以下 Zvk / BF16 扩展的 hartSupports 已在 Sail 编译期折叠为布尔常量，
+# 通过此处在 hartSupports 入口关闭（与香山 MinimalConfig 及 NEMU 实际支持对齐，避免无效路径求解超时）。
+disabled_extensions = [
+    "Zfbfmin",
+    "Zvfbfmin",
+    "Zvfbfwma",
+    "Zvbb",
+    "Zvbc",
+    "Zvkb",
+    "Zvkg",
+    "Zvkned",
+    "Zvknha",
+    "Zvknhb",
+    "Zvksed",
+    "Zvksh",
+]
+
+[platform.harness.csr_init]
+# 被测指令访问 misa 时要求与平台的硬连线值一致（香山实机 emu 与 NEMU 均置 H 位 bit 7）。
+misa = "0x80000000003411af"
+medeleg = 0
+
+[platform.harness.paging]
+sv48 = true
+asid_bits = 16
+standard_paging = true
+svrsw60t59b = false
+nonleaf_reserved = true
+svnapot = { platform = true, model = true }
+svpbmt = { platform = true, model = true }
+
+[platform.dut]
+name = "XiangShan"
+executable = "emu"
+
+[platform.reference]
+name = "NEMU"
+executable = "riscv64-nemu-interpreter-so"
+
+[platform.runner_config]
+entry_mode = "mret"
+observer = "nemu_native_observer.so"
+# 常驻 emu fork-server 默认关闭以兼容普通 emu 与覆盖率收集；需加速时可改为 true 或设 ISLA_EMU_FORK_SERVER=1。
+fork_server = false
+
+[platform.rules]
+known_bugs = "rules/xiangshan-known-bugs.json"
