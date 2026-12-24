@@ -696,12 +696,15 @@ impl PerfMetrics {
         path_key: Option<(&str, u64)>,
     ) -> ([usize; CORE_SUBSPACE_COUNT], [f64; CORE_SUBSPACE_COUNT]) {
         for (name, value) in counters {
+            if *value == 0 {
+                continue;
+            }
             let total = self.counters.entry(name.clone()).or_default();
             *total = total.saturating_add(*value);
         }
         let mut strict_novel = [0usize; CORE_SUBSPACE_COUNT];
         let mut gain = [0.0f64; CORE_SUBSPACE_COUNT];
-        if counters.is_empty() {
+        if !counters.values().any(|&v| v != 0) {
             return (strict_novel, gain);
         }
         self.total_observations += 1;
@@ -783,12 +786,15 @@ impl PerfMetrics {
         path_key: Option<(&str, u64)>,
     ) -> ([usize; CORE_SUBSPACE_COUNT], [f64; CORE_SUBSPACE_COUNT]) {
         for (name, value) in counters {
+            if *value == 0 {
+                continue;
+            }
             let total = self.counters.entry(name.clone()).or_default();
             *total = total.saturating_add(*value);
         }
         let mut strict_novel = [0usize; CORE_SUBSPACE_COUNT];
         let mut gain = [0.0f64; CORE_SUBSPACE_COUNT];
-        if counters.is_empty() {
+        if !counters.values().any(|&v| v != 0) {
             return (strict_novel, gain);
         }
         self.total_observations += 1;
@@ -835,6 +841,9 @@ impl FeedbackSource for PerfMetrics {
 
     fn record(&mut self, counters: &Self::Input) -> usize {
         for (name, value) in counters {
+            if *value == 0 {
+                continue;
+            }
             let total = self.counters.entry(name.clone()).or_default();
             *total = total.saturating_add(*value);
         }

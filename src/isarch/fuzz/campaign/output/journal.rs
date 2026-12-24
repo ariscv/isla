@@ -12,6 +12,7 @@ use std::{
 };
 
 const JOURNAL_BATCH: usize = 256;
+const JOURNAL_MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const JOURNAL: &str = "feedback-state.jsonl";
 const DICTIONARY: &str = "coverage-points.dict.jsonl";
 
@@ -235,7 +236,7 @@ impl Journal {
         }
         record.append_to(&mut self.pending, digest);
         self.count += 1;
-        if self.count == JOURNAL_BATCH {
+        if self.count >= JOURNAL_BATCH || self.pending.len() >= JOURNAL_MAX_PENDING_BYTES {
             self.sync();
         }
     }
@@ -274,6 +275,9 @@ impl Journal {
         });
         write(&mut self.file, &self.pending);
         self.pending.clear();
+        if self.pending.capacity() > JOURNAL_MAX_PENDING_BYTES {
+            self.pending.shrink_to(0);
+        }
         self.dirty.clear();
         self.count = 0;
         self.publishing = false;

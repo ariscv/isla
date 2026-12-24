@@ -81,15 +81,9 @@ fn snapshot(root: &Path) -> BTreeMap<&'static str, Vec<u8>> {
 fn reject_unchanged(root: &Path, expected_diag: &str) {
     let before = snapshot(root);
     let err = std::panic::catch_unwind(|| recover_history(root)).expect_err("损坏日志必须被明确完整性错误拒绝");
-    let msg = err
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| err.downcast_ref::<&str>().copied())
-        .unwrap_or("");
-    assert!(
-        msg.contains(expected_diag),
-        "完整性拒绝必须命中精确诊断 {expected_diag:?}，实际 panic: {msg:?}"
-    );
+    let msg =
+        err.downcast_ref::<String>().map(String::as_str).or_else(|| err.downcast_ref::<&str>().copied()).unwrap_or("");
+    assert!(msg.contains(expected_diag), "完整性拒绝必须命中精确诊断 {expected_diag:?}，实际 panic: {msg:?}");
     assert_eq!(snapshot(root), before);
 }
 
@@ -356,4 +350,38 @@ fn compact_journal_failed_publication_is_never_retried() {
         );
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn 提交日志超过十六兆字节上限提前刷盘并缩容() {
+    let root = directory("pending-bytes");
+    let mut journal = Journal::open(&root, true);
+    journal.checkpoint(&root);
+    let payload = "x".repeat(1024 * 1024);
+    let make_record = |id| FeedbackRecord {
+        sample_id: Some(id),
+        perf: BTreeMap::from([(payload.clone(), id)]),
+        ..FeedbackRecord::default()
+    };
+    let rows = |id| BTreeMap::from([(LEDGER, json!({"sample_id":id}))]);
+
+    // 15 条共约 15 MiB，未达到 16 MiB 上限且条数远小于 256，不应刷盘
+    for id in 1..=15 {
+        journal.commit(make_record(id), None, &rows(id));
+    }
+    assert_eq!(journal.count, 15);
+    assert!(journal.pending.len() < JOURNAL_MAX_PENDING_BYTES);
+    assert_eq!(read_lines::<FeedbackRecord>(&root.join(JOURNAL)).count(), 1);
+
+    // 第 16 条使缓冲超过 16 MiB，即使条数 < 256 也必须立即刷盘、清空 pending 并释放超额容量
+    journal.commit(make_record(16), None, &rows(16));
+    assert_eq!(journal.count, 0);
+    assert!(journal.pending.is_empty());
+    assert_eq!(journal.pending.capacity(), 0);
+    assert_eq!(read_lines::<FeedbackRecord>(&root.join(JOURNAL)).count(), 17);
+
+    drop(journal);
+    recover_history(&root);
+    assert_eq!(read_lines::<FeedbackRecord>(&root.join(JOURNAL)).count(), 17);
+    fs::remove_dir_all(root).unwrap();
 }

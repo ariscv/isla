@@ -91,7 +91,7 @@ pub(super) struct HotMutators<'a, 'ctx, 'ir, B: BV> {
 }
 
 impl<'a, 'ctx, 'ir, B: BV> HotMutators<'a, 'ctx, 'ir, B> {
-    const DEFAULT_CAPACITY: usize = 32;
+    const DEFAULT_CAPACITY: usize = 8;
 
     pub(super) fn new(
         histories: &'ctx BTreeMap<PathKey<'a>, MutationHistory>,

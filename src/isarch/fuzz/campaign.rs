@@ -3020,9 +3020,10 @@ pub(super) fn run_with_chain_classes<B: BV>(
                     None => None,
                 };
                 // 休眠等待门控时不持有 Z3 上下文，配合 --z3-memory-budget 避免内存空占。
-                let mut context = ManagedContext::new(Config::for_model());
                 let mut managed = ManagedContext::new(Config::for_model());
                 let exit = managed.run_scopes(|ctx, budget| {
+                    // 放入作用域内，确保 ScopeAction::Recycle 时与 managed 一起释放所有 Z3/Bitwuzla 上下文。
+                    let mut context = ManagedContext::new(Config::for_model());
                     let classify = |sample: &Sample, certified, solvers: Solvers<'_, '_, B>| {
                         #[cfg(test)]
                         if paths.is_empty() {
@@ -5085,7 +5086,6 @@ pub(super) fn run_with_chain_classes<B: BV>(
                     ScopeAction::Done(ProduceExit::Done)
                 });
                 drop(managed);
-                drop(context);
                 drop(permit);
                 if exit != Some(ProduceExit::Yielded) {
                     break;
