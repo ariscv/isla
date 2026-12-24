@@ -2582,6 +2582,9 @@ fn dag_config_hash(mut config: toml::Value) -> String {
             for key in [
                 "mstatus_clear_mask",
                 "m_trap_mstatus_set_mask",
+                "medeleg_mask",
+                "mideleg_mask",
+                "mie_mask",
                 "max_cycles",
                 "timeout_seconds",
                 "entry_mode",

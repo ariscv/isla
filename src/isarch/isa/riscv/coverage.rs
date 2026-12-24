@@ -608,6 +608,9 @@ mod tests {
                 payload_addr: Some(0x8000_1000),
                 leaf_ppn_bits: Some(36),
                 vlen_bits: None,
+                medeleg_mask: None,
+                mideleg_mask: None,
+                mie_mask: None,
             },
             regions: vec![
                 super::super::sample::Region {
