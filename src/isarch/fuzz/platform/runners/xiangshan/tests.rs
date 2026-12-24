@@ -932,3 +932,44 @@ for line in sys.stdin:
     assert!(!alive, "ForkServerPool Drop 后驻留进程 {server_pid} 必须已退出");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn fullpma_config_loads_real_xiangshan_pma_and_pmp_without_low_forbidden() {
+    use super::XiangShanRunner;
+    use crate::isarch::{
+        fuzz::platform::{CliOverrides, PlatformConfig},
+        isa::riscv::{EntryMode, RiscvIsa},
+    };
+    use std::sync::Arc;
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan_fullpma.toml");
+    let config = PlatformConfig::load(&path, None).unwrap().unwrap();
+    let replay = RiscvIsa::<64>::replay_config(&config.architecture, &config.harness).unwrap();
+
+    let pmp = replay.pmp.as_ref().expect("香山全 PMA 配置必须启用 PMP");
+    assert_eq!(pmp.entries, 64);
+    assert_eq!(pmp.usable_entries, 32);
+    assert_eq!(pmp.grain, 10);
+    assert_eq!(pmp.address_bits, 46);
+    assert_eq!(replay.harness.leaf_ppn_bits, Some(36));
+    assert_eq!(replay.mstatus_clear_mask, 0x0000_0400_0100_0000);
+
+    let paging = replay.paging.as_ref().expect("香山全 PMA 配置必须启用分页参数");
+    assert!(paging.sv48);
+    assert_eq!(paging.asid_bits, 16);
+
+    // 保留香山完整九段 PMA 地图，禁止把 [0x0, 0x80000000) 整体标成单段 forbidden。
+    assert_eq!(replay.regions.len(), 9);
+    assert!(!replay.regions.iter().any(|region| region.forbidden));
+    assert!(!replay.regions.iter().any(|region| region.base == 0 && region.size == 0x8000_0000));
+    let dram = replay
+        .regions
+        .iter()
+        .find(|region| region.base == 0x8000_0000)
+        .expect("香山全 PMA 配置必须包含 0x80000000 DRAM 段");
+    assert_eq!(dram.size, 0x0000_07ff_8000_0000);
+    assert!(dram.is_ram());
+
+    let runner = XiangShanRunner::new(Arc::new(config), &CliOverrides::default()).unwrap();
+    assert_eq!(runner.entry_mode, EntryMode::Mret);
+}
