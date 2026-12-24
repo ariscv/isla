@@ -593,6 +593,729 @@ fn 固定种子同簇轮换子句和路径且跨堆混排不虚构依赖() {
 }
 
 #[test]
+fn ranked_leading_clauses按同类突发和跨簇混合对称排序() {
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let (shared, mut paths) = build_fixture_paths();
+    paths.truncate(1);
+    let mut fixed = |name: &str, signature, word, dst: &str| {
+        let mut path = paths[0].path.clone();
+        path.pre =
+            BTreeMap::from([("$instruction".into(), Val::Unit), ("$encoding".into(), Val::Bits(B64::new(word, 32)))]);
+        path.post.clear();
+        path.register_write_guards = BTreeMap::from([(dst.into(), Exp::Bool(true))]);
+        paths.push(ResidentPath {
+            coverage: Default::default(),
+            clause_id: name.into(),
+            signature,
+            path,
+            checkpoint: paths[0].checkpoint.clone(),
+            records: Default::default(),
+            pure_definitions: vec![],
+        });
+    };
+    fixed("zRTYPE_PEER", 201, 0x0020_81b3, "x3");
+    fixed("zFADD_PEER", 202, 0x0031_00d3, "f1");
+    let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+
+    let mut parent = crate::isarch::fuzz::tests::example_sample();
+    parent.clause_id = "zRTYPE".into();
+    parent.path_signature = paths[0].signature;
+
+    let candidates = ["zRTYPE", "zRTYPE_PEER", "zFADD_PEER"];
+    let burst = catalog.ranked_leading_clauses(
+        &parent,
+        &candidates,
+        WindowStrategy::SameClusterBurst,
+        &isa,
+        &mut ChaCha8Rng::seed_from_u64(42),
+    );
+    assert_eq!(burst, vec!["zRTYPE_PEER", "zRTYPE", "zFADD_PEER"]);
+
+    let mix = catalog.ranked_leading_clauses(
+        &parent,
+        &candidates,
+        WindowStrategy::CrossClusterMix,
+        &isa,
+        &mut ChaCha8Rng::seed_from_u64(42),
+    );
+    assert_eq!(mix[0], "zFADD_PEER");
+}
+
+#[test]
+fn prepend回退_具体态命中时不调用符号倒接() {
+    use crate::isarch::fuzz::backward::BackwardChainOutcome;
+    let mut metrics = ChainMetrics::default();
+    let mut sym_called = false;
+    let mut dummy_ctx = ();
+    let (outcome, used_symbolic) = super::try_prepend_with_fallback(
+        &mut dummy_ctx,
+        &mut metrics,
+        |_| BackwardChainOutcome::Sat(7u8),
+        |_| {
+            sym_called = true;
+            BackwardChainOutcome::Sat(9u8)
+        },
+    );
+    assert!(matches!(outcome, BackwardChainOutcome::Sat(7)));
+    assert!(!used_symbolic);
+    assert!(!sym_called);
+    assert_eq!(metrics.prepend_concrete_attempts, 1);
+    assert_eq!(metrics.prepend_symbolic_attempts, 0);
+}
+
+#[test]
+fn prepend回退_具体态unsat时回退符号倒接并准确计数() {
+    use crate::isarch::fuzz::backward::BackwardChainOutcome;
+    let mut metrics = ChainMetrics::default();
+    let mut dummy_ctx = ();
+    let (outcome, used_symbolic) = super::try_prepend_with_fallback(
+        &mut dummy_ctx,
+        &mut metrics,
+        |_| BackwardChainOutcome::<u8>::ProvenUnsat,
+        |_| BackwardChainOutcome::Sat(42u8),
+    );
+    assert!(matches!(outcome, BackwardChainOutcome::Sat(42)));
+    assert!(used_symbolic);
+    assert_eq!(metrics.prepend_concrete_attempts, 1);
+    assert_eq!(metrics.prepend_symbolic_attempts, 1);
+}
+
+#[test]
+fn prepend回退_具体态unknown或取消时不回退符号倒接() {
+    use crate::isarch::fuzz::backward::BackwardChainOutcome;
+    use isla_lib::executor::samples::{CertifyFatal, UnknownReason};
+    let mut metrics = ChainMetrics::default();
+    let mut sym_called = false;
+    let mut dummy_ctx = ();
+    let (outcome, used_symbolic) = super::try_prepend_with_fallback(
+        &mut dummy_ctx,
+        &mut metrics,
+        |_| BackwardChainOutcome::<u8>::Unknown(UnknownReason::StateConflict),
+        |_| {
+            sym_called = true;
+            BackwardChainOutcome::Sat(1u8)
+        },
+    );
+    assert!(matches!(outcome, BackwardChainOutcome::Unknown(UnknownReason::StateConflict)));
+    assert!(!used_symbolic);
+    assert!(!sym_called);
+
+    let (outcome2, used_symbolic2) = super::try_prepend_with_fallback(
+        &mut dummy_ctx,
+        &mut metrics,
+        |_| BackwardChainOutcome::<u8>::CancelledOrError(CertifyFatal::Stopped),
+        |_| {
+            sym_called = true;
+            BackwardChainOutcome::Sat(2u8)
+        },
+    );
+    assert!(matches!(outcome2, BackwardChainOutcome::CancelledOrError(CertifyFatal::Stopped)));
+    assert!(!used_symbolic2);
+    assert!(!sym_called);
+    assert_eq!(metrics.prepend_concrete_attempts, 2);
+    assert_eq!(metrics.prepend_symbolic_attempts, 0);
+}
+
+#[test]
+fn chain_metrics_merge正确累加前导具体态和符号态计数() {
+    let mut a = ChainMetrics { prepend_concrete_attempts: 3, prepend_symbolic_attempts: 1, ..Default::default() };
+    let b = ChainMetrics { prepend_concrete_attempts: 5, prepend_symbolic_attempts: 4, ..Default::default() };
+    a.merge(&b);
+    assert_eq!(a.prepend_concrete_attempts, 8);
+    assert_eq!(a.prepend_symbolic_attempts, 5);
+}
+
+#[test]
+fn clause_cost_tier正确区分fast_medium_slow三档() {
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let (shared, mut paths) = build_fixture_paths();
+    paths.truncate(1);
+    let mut catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+    let base_sig = catalog.signatures[0].clone();
+    let base_prof = catalog.chain_profiles[0].clone();
+    let push_tier = |cat: &mut ShadowCatalog<B64>, name: &str, mem: bool, cf: bool, sys: bool, mem_write: bool| {
+        let idx = cat.signatures.len();
+        let mut sig = base_sig.clone();
+        sig.path_index = 0;
+        sig.clause_id = name.into();
+        sig.can_retire = true;
+        sig.has_memory = mem;
+        sig.is_control_flow = cf;
+        sig.has_system_effects = sys;
+        let mut prof = base_prof.clone();
+        prof.has_mem_write = mem_write;
+        cat.signatures.push(sig);
+        cat.chain_profiles.push(prof);
+        cat.by_clause.insert(name.into(), vec![idx]);
+    };
+    push_tier(&mut catalog, "SLOW_STORE", true, false, false, true);
+    push_tier(&mut catalog, "MEDIUM_CF", false, true, false, false);
+    push_tier(&mut catalog, "FAST_ALU", false, false, false, false);
+
+    assert_eq!(catalog.clause_cost_tier("FAST_ALU"), 0);
+    assert_eq!(catalog.clause_cost_tier("MEDIUM_CF"), 1);
+    assert_eq!(catalog.clause_cost_tier("SLOW_STORE"), 2);
+    assert_eq!(catalog.clause_cost_tier("UNKNOWN_CLAUSE"), 2);
+}
+
+#[test]
+fn prepend超时降级判断_按线程cpu时间而非墙钟决定是否切到fast_medium() {
+    use crate::isarch::fuzz::backward::BackwardChainOutcome;
+    use isla_lib::executor::samples::{CertifyFatal, UnknownReason};
+    let budget = Some(Duration::from_millis(500));
+
+    // Sat / ProvenUnsat / CancelledOrError 均不降级
+    assert!(!super::should_downgrade_prepend_to_fast(
+        &BackwardChainOutcome::Sat(1u8),
+        Duration::from_millis(500),
+        budget
+    ));
+    assert!(!super::should_downgrade_prepend_to_fast(
+        &BackwardChainOutcome::<u8>::ProvenUnsat,
+        Duration::from_millis(500),
+        budget
+    ));
+    assert!(!super::should_downgrade_prepend_to_fast(
+        &BackwardChainOutcome::<u8>::CancelledOrError(CertifyFatal::Stopped),
+        Duration::from_millis(500),
+        budget,
+    ));
+
+    // Unknown 但线程 CPU 时间未达预算（如未被调度到）时，不误降级
+    assert!(!super::should_downgrade_prepend_to_fast(
+        &BackwardChainOutcome::<u8>::Unknown(UnknownReason::StateConflict),
+        Duration::from_millis(120),
+        budget,
+    ));
+
+    // Unknown 且线程 CPU 时间达到或超过预算时，降级到 Fast/Medium
+    assert!(super::should_downgrade_prepend_to_fast(
+        &BackwardChainOutcome::<u8>::Unknown(UnknownReason::StateConflict),
+        Duration::from_millis(500),
+        budget,
+    ));
+
+    // 配置禁用降级（None）时，Unknown 与 BudgetExhausted 均不降级
+    assert!(!super::should_downgrade_prepend_to_fast(
+        &BackwardChainOutcome::<u8>::Unknown(UnknownReason::StateConflict),
+        Duration::from_secs(10),
+        None,
+    ));
+    assert!(!super::should_downgrade_prepend_to_fast(
+        &BackwardChainOutcome::<u8>::BudgetExhausted { had_unknown: true },
+        Duration::from_secs(10),
+        None,
+    ));
+
+    // 启用降级时，显式 BudgetExhausted 立即降级
+    assert!(super::should_downgrade_prepend_to_fast(
+        &BackwardChainOutcome::<u8>::BudgetExhausted { had_unknown: false },
+        Duration::ZERO,
+        budget,
+    ));
+}
+
+#[test]
+fn prepend_loop_遇unknown后降级跳过剩余慢子句并接受快子句且不丢弃() {
+    use crate::isarch::fuzz::backward::BackwardChainOutcome;
+    use isla_lib::executor::samples::UnknownReason;
+    use std::cell::Cell;
+
+    // 慢簇 SameClusterBurst 场景：前 5 条全为慢子句，第 6 条为快子句。
+    let ranked = ["SLOW_0", "SLOW_1", "SLOW_2", "SLOW_3", "SLOW_4", "FAST_0"];
+    let mut metrics = ChainMetrics::default();
+    let mut dummy_ctx = ();
+    let mut visited = Vec::new();
+    // 模拟线程 CPU 时钟：SLOW_0 烧 3s CPU（< 5s 暂不降级），SLOW_1 烧 2.5s CPU（累计 5.5s >= 5s 触发降级）。
+    let cpu_now = Cell::new(Duration::ZERO);
+    let res = super::execute_prepend_attempts(
+        &ranked,
+        4,
+        Some(Duration::from_millis(5000)),
+        &mut dummy_ctx,
+        &mut metrics,
+        |clause| if clause.starts_with("SLOW_") { 2 } else { 0 },
+        || Some(cpu_now.get()),
+        |clause, _| {
+            visited.push(clause.to_owned());
+            match clause {
+                "SLOW_0" => {
+                    cpu_now.set(cpu_now.get() + Duration::from_millis(3000));
+                    BackwardChainOutcome::Unknown(UnknownReason::SoftTimeout)
+                }
+                "SLOW_1" => {
+                    cpu_now.set(cpu_now.get() + Duration::from_millis(2500));
+                    BackwardChainOutcome::Unknown(UnknownReason::SoftTimeout)
+                }
+                "FAST_0" => {
+                    cpu_now.set(cpu_now.get() + Duration::from_millis(10));
+                    BackwardChainOutcome::Sat("fast_proof")
+                }
+                other => panic!("降级后不应再尝试慢子句 {other}"),
+            }
+        },
+        |_, _| unreachable!("不应调用符号回退"),
+        Some,
+        || false,
+    );
+    // 必须保留后续 Fast 子句的 Sat，绝不可被先前的 Unknown 吞掉。
+    assert_eq!(res.accepted, Some(("fast_proof", false, true)));
+    assert!(!res.saw_unknown);
+    assert!(!res.cancelled);
+    assert_eq!(visited, vec!["SLOW_0", "SLOW_1", "FAST_0"]);
+    assert_eq!(metrics.attempts, 3);
+    assert_eq!(metrics.prepend_concrete_attempts, 3);
+    assert_eq!(metrics.prepend_symbolic_attempts, 0);
+}
+
+#[test]
+fn prepend_loop_os调度抖动未耗尽cpu时不误降级且禁用降级不跳过慢子句() {
+    use crate::isarch::fuzz::backward::BackwardChainOutcome;
+    use isla_lib::executor::samples::UnknownReason;
+    use std::cell::Cell;
+
+    // 1. OS 调度抖动：每步墙钟超时但线程 CPU 仅耗 100ms，累计 200ms < 5000ms，不误降级。
+    let ranked = ["SLOW_0", "SLOW_1", "FAST_0"];
+    let mut metrics = ChainMetrics::default();
+    let mut dummy_ctx = ();
+    let mut visited = Vec::new();
+    let cpu_now = Cell::new(Duration::ZERO);
+    let res = super::execute_prepend_attempts(
+        &ranked,
+        4,
+        Some(Duration::from_millis(5000)),
+        &mut dummy_ctx,
+        &mut metrics,
+        |clause| if clause.starts_with("SLOW_") { 2 } else { 0 },
+        || Some(cpu_now.get()),
+        |clause, _| {
+            visited.push(clause.to_owned());
+            cpu_now.set(cpu_now.get() + Duration::from_millis(100));
+            match clause {
+                "SLOW_0" => BackwardChainOutcome::Unknown(UnknownReason::SoftTimeout),
+                "SLOW_1" => BackwardChainOutcome::Sat("slow_ok"),
+                _ => unreachable!(),
+            }
+        },
+        |_, _| unreachable!(),
+        Some,
+        || false,
+    );
+    assert_eq!(res.accepted, Some(("slow_ok", false, false)));
+    assert!(!res.saw_unknown);
+    assert_eq!(visited, vec!["SLOW_0", "SLOW_1"]);
+
+    // 2. 禁用自动降级（fallback_cpu = None）：即使遇到 BudgetExhausted 与 Unknown，也不跳过后续慢子句。
+    let ranked2 = ["SLOW_0", "SLOW_1", "SLOW_2"];
+    let mut metrics2 = ChainMetrics::default();
+    let mut visited2 = Vec::new();
+    let res2 = super::execute_prepend_attempts(
+        &ranked2,
+        4,
+        None,
+        &mut dummy_ctx,
+        &mut metrics2,
+        |_| 2,
+        || Some(Duration::from_secs(100)),
+        |clause, _| {
+            visited2.push(clause.to_owned());
+            match clause {
+                "SLOW_0" => BackwardChainOutcome::BudgetExhausted { had_unknown: true },
+                "SLOW_1" => BackwardChainOutcome::Unknown(UnknownReason::SoftTimeout),
+                "SLOW_2" => BackwardChainOutcome::Sat("still_slow"),
+                _ => unreachable!(),
+            }
+        },
+        |_, _| unreachable!(),
+        Some,
+        || false,
+    );
+    assert_eq!(res2.accepted, Some(("still_slow", false, false)));
+    assert!(!res2.saw_unknown);
+    assert_eq!(visited2, vec!["SLOW_0", "SLOW_1", "SLOW_2"]);
+}
+
+#[test]
+fn thread_cpu_time在unix下单调非递减() {
+    let t0 = super::thread_cpu_time().expect("unix 应支持 CLOCK_THREAD_CPUTIME_ID");
+    let mut acc = 0u64;
+    for i in 0..10_000 {
+        acc = acc.wrapping_add(i);
+    }
+    std::hint::black_box(acc);
+    let t1 = super::thread_cpu_time().expect("unix 应支持 CLOCK_THREAD_CPUTIME_ID");
+    assert!(t1 >= t0);
+}
+
+#[test]
+fn choose_chain_is_prepend按配置比例选择且无候选时关闭() {
+    assert!(super::choose_chain_is_prepend(0, true, 70));
+    assert!(super::choose_chain_is_prepend(69, true, 70));
+    assert!(!super::choose_chain_is_prepend(70, true, 70));
+    assert!(!super::choose_chain_is_prepend(99, true, 70));
+    assert!(super::choose_chain_is_prepend(100, true, 70));
+    assert!(!super::choose_chain_is_prepend(0, false, 70));
+    assert!(!super::choose_chain_is_prepend(0, true, 0));
+    assert!(super::choose_chain_is_prepend(99, true, 100));
+}
+
+#[test]
+fn shadow_growth_config读取前缀链占比和快指令降级预算toml() {
+    let default_cfg = ShadowGrowthConfig::default();
+    assert_eq!(default_cfg.prefix_chain_percent, 70);
+    assert_eq!(default_cfg.chain_fast_fallback_cpu_ms, DEFAULT_CHAIN_FAST_FALLBACK_CPU_MS);
+    assert_eq!(default_cfg.effective_chain_fast_fallback_cpu(), Some(Duration::from_millis(5000)));
+
+    let custom: toml::Value = toml::from_str(
+        r#"
+[shadow]
+prefix_chain_percent = 85
+chain_fast_fallback_cpu_ms = 1200
+"#,
+    )
+    .unwrap();
+    let cfg = ShadowGrowthConfig::from_harness(&custom);
+    assert_eq!(cfg.prefix_chain_percent, 85);
+    assert_eq!(cfg.chain_fast_fallback_cpu_ms, 1200);
+    assert_eq!(cfg.effective_chain_fast_fallback_cpu(), Some(Duration::from_millis(1200)));
+    let frozen = cfg.frozen_initial();
+    assert_eq!(frozen.prefix_chain_percent, 85);
+    assert_eq!(frozen.chain_fast_fallback_cpu_ms, 1200);
+
+    let disabled: toml::Value = toml::from_str(
+        r#"
+[shadow]
+prefix_chain_percent = 150
+chain_fast_fallback_cpu_ms = 0
+"#,
+    )
+    .unwrap();
+    let dis_cfg = ShadowGrowthConfig::from_harness(&disabled);
+    assert_eq!(dis_cfg.prefix_chain_percent, 100);
+    assert_eq!(dis_cfg.chain_fast_fallback_cpu_ms, 0);
+    assert_eq!(dis_cfg.effective_chain_fast_fallback_cpu(), None);
+}
+
+#[test]
+#[should_panic(expected = "前缀链占比不能为负")]
+fn shadow_growth_config拒绝负数前缀链占比() {
+    let bad: toml::Value = toml::from_str("[shadow]\nprefix_chain_percent = -1\n").unwrap();
+    let _ = ShadowGrowthConfig::from_harness(&bad);
+}
+
+#[test]
+#[should_panic(expected = "快指令降级 CPU 预算不能为负")]
+fn shadow_growth_config拒绝负数快指令降级预算() {
+    let bad: toml::Value = toml::from_str("[shadow]\nchain_fast_fallback_cpu_ms = -5\n").unwrap();
+    let _ = ShadowGrowthConfig::from_harness(&bad);
+}
+
+#[test]
+fn 前向链式按策略区分同簇突发与跨簇混合并记录strategy() {
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let target = crate::isarch::target::riscv::RV64::<B64>::default();
+    let (shared, mut paths) = build_chain_raw_paths();
+    // 保留 zADD_X5 (父)、zADD_X6 (同簇异子句 GPR)、再构造一条跨簇的浮点寄存器写回路径 zFADD_F1。
+    paths.truncate(2);
+    let mut fp_path = paths[1].clone();
+    fp_path.clause_id = "zFADD_F1".into();
+    fp_path.signature = 109;
+    fp_path.path.pre.insert("$encoding".into(), Val::Bits(B64::new(0x0031_00d3, 32)));
+    fp_path.path.register_write_guards.clear();
+    fp_path.path.register_write_guards.insert("f1".into(), Exp::Bool(true));
+    // 让 zFADD_F1 的后态与 zADD_X6 保持合法顺序推进（不改变 x5/x6），确保两条候选都可解。
+    fp_path.path.pre.remove("x5");
+    fp_path.path.post.remove("x6");
+    paths.push(fp_path);
+
+    let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+    assert_eq!(
+        catalog.signature_for("zADD_X5", 101).unwrap().cluster_key(&isa),
+        catalog.signature_for("zADD_X6", 102).unwrap().cluster_key(&isa)
+    );
+    assert_ne!(
+        catalog.signature_for("zADD_X5", 101).unwrap().cluster_key(&isa),
+        catalog.signature_for("zFADD_F1", 109).unwrap().cluster_key(&isa)
+    );
+
+    let bits64 = |v: u64| json!({"bits": format!("{v:064b}")});
+    let parent = Sample {
+        terminal: Terminal::Normal,
+        schema_version: 1,
+        sample_id: 1,
+        mode: "fork".into(),
+        path_signature: 101,
+        clause_id: "zADD_X5".into(),
+        class_id: Some(0),
+        truncated: false,
+        pre_registers: BTreeMap::from([
+            ("$encoding".into(), json!({"bits": format!("{:032b}", 0x0100_8293u32)})),
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("mstatus".into(), bits64(0x2200)),
+            ("misa".into(), bits64(1u64 << 5)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x0)),
+            ("x6".into(), bits64(0x0)),
+        ]),
+        post_registers: BTreeMap::from([
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("mstatus".into(), bits64(0x2200)),
+            ("misa".into(), bits64(1u64 << 5)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x110)),
+            ("x6".into(), bits64(0x0)),
+        ]),
+        checks: isla_lib::executor::samples::ExpectedStateChecks {
+            written_registers: BTreeSet::from(["x5".into()]),
+            preserved_registers: BTreeSet::from(["x1".into(), "x6".into()]),
+            written_memory: BTreeSet::new(),
+            nondeterministic_registers: BTreeSet::new(),
+        },
+        isa_state: BTreeMap::new(),
+        pre_tags: Default::default(),
+        post_tags: Default::default(),
+        pre_memory: Vec::new(),
+        post_memory: Vec::new(),
+        result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+        ret_val: "Retire_Success(())".into(),
+        shadow: None,
+    };
+
+    let mut ctx = ManagedContext::new(Config::for_model());
+    let cfg = ShadowGrowthConfig { initial_chain_len: 2, max_chain_len: 2, ..Default::default() };
+    let mut saw_burst = false;
+    let mut saw_mix = false;
+    for seed in 0..16u64 {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut metrics = ChainMetrics::default();
+        let ShadowSynthesizeOutcome::Synthesized(_, spec, _, stats) = catalog.synthesize_chained_sequence(
+            &parent,
+            0,
+            cfg,
+            &target,
+            &shared,
+            &isa,
+            &mut rng,
+            &paths,
+            &mut ctx,
+            &mut metrics,
+            Duration::from_secs(5),
+        ) else {
+            panic!("应成功按策略合成前向链");
+        };
+        assert_eq!(stats["downgraded_fast_only"], false);
+        match stats["strategy"].as_str().unwrap() {
+            "SameClusterBurst" => {
+                // 同簇突发必须优先选同簇异子句 zADD_X6。
+                assert_eq!(spec.chained_suffix, vec![0x0202_8313u32.to_le_bytes().to_vec()]);
+                saw_burst = true;
+            }
+            "CrossClusterMix" => {
+                // 跨簇混合必须优先选跨簇子句 zFADD_F1。
+                assert_eq!(spec.chained_suffix, vec![0x0031_00d3u32.to_le_bytes().to_vec()]);
+                saw_mix = true;
+            }
+            other => panic!("未预期的 strategy 值：{other}"),
+        }
+    }
+    assert!(saw_burst && saw_mix, "应同时覆盖 SameClusterBurst 与 CrossClusterMix");
+}
+
+#[test]
+fn 前向链式墙钟余量与累计cpu单次宽限降级与前缀对称() {
+    // 1. 墙钟余量：2*smt_timeout <= cpu_budget <= 4*smt_timeout 区间必须严格留出余量，且 smt_timeout=0 保持 0。
+    assert_eq!(super::chain::forward_chain_wall_budget(Duration::ZERO, Some(Duration::from_secs(5))), Duration::ZERO);
+    assert_eq!(
+        super::chain::forward_chain_wall_budget(Duration::from_secs(2), Some(Duration::from_secs(5))),
+        Duration::from_secs(7)
+    );
+    assert_eq!(
+        super::chain::forward_chain_wall_budget(Duration::from_secs(3), Some(Duration::from_secs(5))),
+        Duration::from_secs(8)
+    );
+    assert_eq!(
+        super::chain::forward_chain_wall_budget(Duration::from_secs(3), Some(Duration::from_secs(10))),
+        Duration::from_secs(13)
+    );
+    assert_eq!(
+        super::chain::forward_chain_wall_budget(Duration::from_secs(3), Some(Duration::from_secs(100))),
+        Duration::from_secs(15)
+    );
+    assert_eq!(super::chain::forward_chain_wall_budget(Duration::from_secs(3), None), Duration::from_secs(6));
+
+    // 2. 降级状态机：未达预算或禁用降级时不触发；首次达预算置 fast_only 并仅授予一次宽限窗口。
+    let t0 = Instant::now();
+    let smt = Duration::from_secs(3);
+    let mut deadline = t0 + Duration::from_secs(6);
+    let mut fast_only = false;
+    assert!(!super::chain::maybe_downgrade_forward_to_fast(
+        &mut fast_only,
+        Duration::from_millis(4999),
+        Some(Duration::from_secs(5)),
+        &mut deadline,
+        t0 + Duration::from_secs(5),
+        smt,
+    ));
+    assert!(!fast_only);
+    assert_eq!(deadline, t0 + Duration::from_secs(6));
+
+    assert!(!super::chain::maybe_downgrade_forward_to_fast(
+        &mut fast_only,
+        Duration::from_secs(10),
+        None,
+        &mut deadline,
+        t0 + Duration::from_secs(6),
+        smt,
+    ));
+    assert!(!fast_only);
+
+    let trigger_at = t0 + Duration::from_secs(6);
+    assert!(super::chain::maybe_downgrade_forward_to_fast(
+        &mut fast_only,
+        Duration::from_secs(5),
+        Some(Duration::from_secs(5)),
+        &mut deadline,
+        trigger_at,
+        smt,
+    ));
+    assert!(fast_only);
+    assert_eq!(deadline, trigger_at + smt);
+
+    // 再次超时不会重复延长 deadline（防止无限延长）。
+    assert!(!super::chain::maybe_downgrade_forward_to_fast(
+        &mut fast_only,
+        Duration::from_secs(9),
+        Some(Duration::from_secs(5)),
+        &mut deadline,
+        trigger_at + Duration::from_secs(2),
+        smt,
+    ));
+    assert_eq!(deadline, trigger_at + smt);
+}
+
+#[test]
+fn 前向链式累计线程cpu耗尽时降级跳过慢路径而禁用降级不跳过() {
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let target = crate::isarch::target::riscv::RV64::<B64>::default();
+    let (shared, base_paths) = build_chain_raw_paths();
+    let mut paths = Vec::with_capacity(40);
+    for i in 0..40u64 {
+        let mut p = base_paths[1].clone();
+        p.clause_id = format!("zSLOW_STORE_{i}");
+        p.signature = 2000 + i;
+        paths.push(p);
+    }
+    let mut catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+    // 将 40 条候选全部标记为 Slow（has_mem_write = true -> solve_cost_tier == 2）。
+    for prof in &mut catalog.chain_profiles {
+        prof.has_mem_write = true;
+    }
+
+    let bits64 = |v: u64| json!({"bits": format!("{v:064b}")});
+    let parent = Sample {
+        terminal: Terminal::Normal,
+        schema_version: 1,
+        sample_id: 1,
+        mode: "fork".into(),
+        path_signature: 101,
+        clause_id: "zADD_X5".into(),
+        class_id: Some(0),
+        truncated: false,
+        pre_registers: BTreeMap::from([
+            ("$encoding".into(), json!({"bits": format!("{:032b}", 0x0100_8293u32)})),
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x0)),
+            ("x6".into(), bits64(0x0)),
+        ]),
+        post_registers: BTreeMap::from([
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x110)),
+            ("x6".into(), bits64(0x0)),
+        ]),
+        checks: isla_lib::executor::samples::ExpectedStateChecks {
+            written_registers: BTreeSet::from(["x5".into()]),
+            preserved_registers: BTreeSet::from(["x1".into(), "x6".into()]),
+            written_memory: BTreeSet::new(),
+            nondeterministic_registers: BTreeSet::new(),
+        },
+        isa_state: BTreeMap::new(),
+        pre_tags: Default::default(),
+        post_tags: Default::default(),
+        pre_memory: Vec::new(),
+        post_memory: Vec::new(),
+        result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+        ret_val: "Retire_Success(())".into(),
+        shadow: None,
+    };
+
+    let mk_rlimit_ctx = || {
+        let mut rlimit_cfg = Config::for_model();
+        rlimit_cfg.set_param_value("rlimit", "1");
+        ManagedContext::new(rlimit_cfg)
+    };
+
+    // 1. 禁用降级（chain_fast_fallback_cpu_ms = 0）：40 条慢路径必须全部被探测。
+    let mut ctx_off = mk_rlimit_ctx();
+    let mut metrics_off = ChainMetrics::default();
+    let cfg_off = ShadowGrowthConfig {
+        initial_chain_len: 2,
+        max_chain_len: 2,
+        chain_fast_fallback_cpu_ms: 0,
+        ..Default::default()
+    };
+    let out_off = catalog.synthesize_chained_sequence(
+        &parent,
+        0,
+        cfg_off,
+        &target,
+        &shared,
+        &isa,
+        &mut ChaCha8Rng::seed_from_u64(1),
+        &paths,
+        &mut ctx_off,
+        &mut metrics_off,
+        Duration::from_secs(5),
+    );
+    assert!(matches!(out_off, ShadowSynthesizeOutcome::Unknown));
+    assert_eq!(metrics_off.step_timeout_skips, 40);
+
+    // 2. 启用 1ms CPU 降级预算：累计 CPU 达 1ms 后置 fast_only=true，跳过剩余慢路径。
+    let mut ctx_on = mk_rlimit_ctx();
+    let mut metrics_on = ChainMetrics::default();
+    let cfg_on = ShadowGrowthConfig {
+        initial_chain_len: 2,
+        max_chain_len: 2,
+        chain_fast_fallback_cpu_ms: 1,
+        ..Default::default()
+    };
+    let out_on = catalog.synthesize_chained_sequence(
+        &parent,
+        0,
+        cfg_on,
+        &target,
+        &shared,
+        &isa,
+        &mut ChaCha8Rng::seed_from_u64(1),
+        &paths,
+        &mut ctx_on,
+        &mut metrics_on,
+        Duration::from_secs(5),
+    );
+    assert!(matches!(out_on, ShadowSynthesizeOutcome::Unknown));
+    assert!(
+        metrics_on.step_timeout_skips > 0 && metrics_on.step_timeout_skips < 40,
+        "启用 CPU 降级后应在触发 fast_only 时跳过剩余慢路径，实际探测次数={}",
+        metrics_on.step_timeout_skips
+    );
+}
+
+#[test]
 fn native_operand_analysis_covers_bv5_compressed_bv3_implicit_x1_and_trap_dst_inheritance() {
     let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
     let (shared, paths) = build_fixture_paths();
@@ -1126,7 +1849,10 @@ fn 前向链式非零寄存器_raw_推进与增量生长及重认证() {
         ),
         ShadowSynthesizeOutcome::NoCandidate
     ));
-    let (mut grown, grown_spec, _, grown_stats) = match catalog.synthesize_chained_sequence(
+    // 第 2 轮：隔离 zADD_X7 作为增量后续（避免随机抽到 x5 再次拼接 zADD_X6），再对完整 3 路径池重认证。
+    let grow_paths = vec![paths[0].clone(), paths[2].clone()];
+    let grow_catalog = ShadowCatalog::from_paths(&grow_paths, &shared, 1, &isa);
+    let (mut grown, grown_spec, _, grown_stats) = match grow_catalog.synthesize_chained_sequence(
         &child,
         1,
         cfg,
@@ -1134,7 +1860,7 @@ fn 前向链式非零寄存器_raw_推进与增量生长及重认证() {
         &shared,
         &isa,
         &mut rng,
-        &paths,
+        &grow_paths,
         &mut ctx,
         &mut metrics,
         Duration::from_secs(5),

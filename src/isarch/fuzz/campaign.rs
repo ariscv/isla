@@ -2353,9 +2353,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
         .by_clause
         .iter()
         .filter_map(|(name, indices)| {
-            (options.target_scope.matches_clause(name)
-                && indices.iter().any(|&index| shadow_catalog.signatures[index].can_retire))
-            .then_some(name.as_str())
+            // 前导倒接候选覆盖所有可退休子句（目标指令集 + 辅助指令集），不再受 target_scope 限制。
+            indices.iter().any(|&index| shadow_catalog.signatures[index].can_retire).then_some(name.as_str())
         })
         .collect::<Vec<_>>();
     let shadow_enabled = want_shadow && (shadow_catalog.has_candidates() || chain_limit > 0);
@@ -3452,72 +3451,121 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             let mut claimed = None;
                             let mut synth_unknown = false;
                             let mut synth_cancelled = false;
-                            // 每项链任务独立选择方向。倒接未命中时直接结束本项任务。
+                            // 前后多指令堆叠机制对称，前缀链占比由 [harness.shadow].prefix_chain_percent 配置（默认 70）。
                             #[cfg(feature = "fuzz-shadow")]
                             let prepend = matches!(slots, ShadowAttempt::Chained)
-                                && !leading_clauses.is_empty()
-                                && job.rng.next_u64() % 2 == 0;
-                            for _ in 0..4 {
+                                && super::shadow::choose_chain_is_prepend(
+                                    job.rng.next_u64(),
+                                    !leading_clauses.is_empty(),
+                                    shadow_growth.prefix_chain_percent,
+                                );
+                            #[cfg(not(feature = "fuzz-shadow"))]
+                            let prepend = false;
+                            if prepend {
                                 #[cfg(feature = "fuzz-shadow")]
-                                if prepend {
-                                    use super::backward::BackwardChainOutcome::*;
-                                    let clause = leading_clauses[job.rng.next_u64() as usize % leading_clauses.len()];
-                                    preparation.chain_metrics.attempts += 1;
-                                    let outcome = isla_lib::smt::with_interruptible_timeout(smt_timeout, || {
-                                        shadow_catalog.prepend(
-                                            clause,
-                                            &job.parent,
-                                            None,
-                                            view,
-                                            shared,
-                                            target,
-                                            isa.unwrap(),
-                                            directory,
-                                            &options.scenario,
-                                            &mut context,
-                                            None,
-                                        )
-                                    });
-                                    match outcome {
-                                        Sat(proof) => {
+                                {
+                                    let prepend_strategy = if job.rng.next_u64() & 1 == 0 {
+                                        super::shadow::WindowStrategy::SameClusterBurst
+                                    } else {
+                                        super::shadow::WindowStrategy::CrossClusterMix
+                                    };
+                                    let ranked_prepend = shadow_catalog.ranked_leading_clauses(
+                                        &job.parent,
+                                        leading_clauses,
+                                        prepend_strategy,
+                                        isa.unwrap(),
+                                        &mut job.rng,
+                                    );
+                                    let uninstallable = &mut preparation.shadow_uninstallable;
+                                    let loop_res = super::shadow::execute_prepend_attempts(
+                                        &ranked_prepend,
+                                        4,
+                                        shadow_growth.effective_chain_fast_fallback_cpu(),
+                                        &mut context,
+                                        &mut preparation.chain_metrics,
+                                        |clause| shadow_catalog.clause_cost_tier(clause),
+                                        super::shadow::thread_cpu_time,
+                                        |clause, ctx| {
+                                            isla_lib::smt::with_interruptible_timeout(smt_timeout, || {
+                                                shadow_catalog.prepend(
+                                                    clause,
+                                                    &job.parent,
+                                                    None,
+                                                    view,
+                                                    shared,
+                                                    target,
+                                                    isa.unwrap(),
+                                                    directory,
+                                                    &options.scenario,
+                                                    ctx,
+                                                    None,
+                                                )
+                                            })
+                                        },
+                                        |clause, ctx| {
+                                            isla_lib::smt::with_interruptible_timeout(smt_timeout, || {
+                                                shadow_catalog.prepend_with_symbolic(
+                                                    clause,
+                                                    &job.parent,
+                                                    None,
+                                                    view,
+                                                    shared,
+                                                    target,
+                                                    isa.unwrap(),
+                                                    directory,
+                                                    &options.scenario,
+                                                    ctx,
+                                                )
+                                            })
+                                        },
+                                        |proof| {
                                             let spec = proof.judged.sample.shadow.clone().unwrap();
                                             if isa.unwrap().generate_case(&proof.judged.sample).is_err() {
-                                                preparation.shadow_uninstallable += 1;
-                                                continue;
+                                                *uninstallable += 1;
+                                                return None;
                                             }
-                                            let Some(submission) = prepare_chain_submission(
+                                            let submission = prepare_chain_submission(
                                                 directory,
                                                 &options.scenario,
                                                 &proof.judged,
                                                 &proof.chain_step_classes,
                                                 |sample, sig| schedule.claim_candidate(sample, sig),
-                                            ) else {
-                                                continue;
-                                            };
-                                            preparation.chain_metrics.synthesized += 1;
-                                            *preparation
-                                                .chain_metrics
-                                                .length_hist
-                                                .entry(proof.steps.len())
-                                                .or_default() += 1;
-                                            job.record["target_identity"] = json!(&submission.identity);
-                                            job.record["form"] = json!("chain_prepend");
-                                            let window = json!({"direction":"prepend","chain_len":proof.steps.len(),"steps":proof.chain_step_classes});
-                                            claimed = Some((submission, spec, false, window));
-                                        }
-                                        Unknown(_) | BudgetExhausted { .. } => synth_unknown = true,
-                                        CancelledOrError(CertifyFatal::Stopped) => {
-                                            if program_control::stopping() {
-                                                synth_cancelled = true;
-                                            } else {
-                                                synth_unknown = true;
-                                            }
-                                        }
-                                        CancelledOrError(error) => panic!("倒接求解失败 {error:?}"),
-                                        ProvenUnsat => (),
+                                            )?;
+                                            Some((submission, spec, proof.steps.len(), proof.chain_step_classes))
+                                        },
+                                        program_control::stopping,
+                                    );
+                                    synth_cancelled = loop_res.cancelled;
+                                    if let Some((
+                                        (submission, spec, chain_len, chain_step_classes),
+                                        used_symbolic,
+                                        downgraded_fast_only,
+                                    )) = loop_res.accepted
+                                    {
+                                        preparation.chain_metrics.synthesized += 1;
+                                        *preparation.chain_metrics.length_hist.entry(chain_len).or_default() += 1;
+                                        job.record["target_identity"] = json!(&submission.identity);
+                                        job.record["form"] = json!(if used_symbolic {
+                                            "chain_prepend_symbolic"
+                                        } else {
+                                            "chain_prepend"
+                                        });
+                                        let window = json!({
+                                            "direction": "prepend",
+                                            "symbolic": used_symbolic,
+                                            "strategy": prepend_strategy,
+                                            "downgraded_fast_only": downgraded_fast_only,
+                                            "chain_len": chain_len,
+                                            "steps": chain_step_classes,
+                                        });
+                                        claimed = Some((submission, spec, false, window));
+                                        synth_unknown = false;
+                                    } else {
+                                        synth_unknown = loop_res.saw_unknown;
                                     }
-                                    break;
                                 }
+                            } else {
+                                for _ in 0..4 {
                                 let synthesized = match slots {
                                     ShadowAttempt::Chained => {
                                         #[cfg(feature = "fuzz-shadow")]
@@ -3775,12 +3823,13 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 };
                                 claimed = Some((submission, spec, rematerialized, window));
                                 break;
+                                }
                             }
                             preparation.mutate.record(generate_started.elapsed());
                             if synth_cancelled {
                                 break 'produce;
                             }
-                            if synth_unknown {
+                            if claimed.is_none() && synth_unknown {
                                 // UNKNOWN 为暂时性求解未决，不计入确定耗尽或重复。
                                 preparation.shadow_unknown += 1;
                                 isla_lib::log!(
@@ -4336,7 +4385,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                         && options.difftest.is_some()
                                                         && job.rng.next_u64() % 5 == 0
                                                     {
-                                                        super::prelude::attach_serialization_prelude(
+                                                        super::prelude::attach_transparent_prelude(
                                                             &mut sample,
                                                             isa.expect("前导指令需要 ISA 能力实现"),
                                                             &mut job.rng,
@@ -4517,7 +4566,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 && job.rng.next_u64() % 5 == 0;
                                             if attach_prelude {
                                                 if let Some(prelude_isa) = isa {
-                                                    super::prelude::attach_serialization_prelude(
+                                                    super::prelude::attach_transparent_prelude(
                                                         &mut sample,
                                                         prelude_isa,
                                                         &mut job.rng,

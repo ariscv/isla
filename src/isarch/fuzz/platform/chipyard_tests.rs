@@ -917,6 +917,362 @@ fn 序列化前导只生成一条屏障() {
     assert_eq!(sample.shadow.unwrap().prelude, vec![0x0000_100fu32.to_le_bytes().to_vec()]);
 }
 
+#[cfg(feature = "fuzz-prelude")]
+#[test]
+fn 纯x0整数前导放行基础算术移位与高低位立即数() {
+    use isla_lib::executor::samples::ShadowSpec;
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let isa = platform.isa();
+
+    let seq = vec![
+        0x0010_8013u32.to_le_bytes().to_vec(), // addi x0, x1, 1
+        0x0010_9013u32.to_le_bytes().to_vec(), // slli x0, x1, 1
+        0x4010_d013u32.to_le_bytes().to_vec(), // srai x0, x1, 1
+        0x0020_8033u32.to_le_bytes().to_vec(), // add x0, x1, x2
+        0x4020_8033u32.to_le_bytes().to_vec(), // sub x0, x1, x2
+        0x0020_803bu32.to_le_bytes().to_vec(), // addw x0, x1, x2 (RV64)
+    ];
+    let mut sample = addi();
+    sample.shadow = Some(ShadowSpec {
+        topology: "prelude_transparent".into(),
+        prelude: seq.clone(),
+        fallthrough: Vec::new(),
+        untaken_target: Vec::new(),
+        ..Default::default()
+    });
+    assert_eq!(isa.generate_case(&sample).unwrap().prelude, seq);
+
+    // 单独验证高位立即数（LUI / AUIPC x0, 0）
+    let upper = vec![
+        0x0000_0017u32.to_le_bytes().to_vec(), // auipc x0, 0
+        0x0000_0037u32.to_le_bytes().to_vec(), // lui x0, 0
+    ];
+    sample.shadow.as_mut().unwrap().prelude = upper.clone();
+    assert_eq!(isa.generate_case(&sample).unwrap().prelude, upper);
+}
+
+#[cfg(feature = "fuzz-prelude")]
+#[test]
+fn m扩展x0前导按misa开关放行或拒绝() {
+    use isla_lib::executor::samples::ShadowSpec;
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let isa = platform.isa();
+    let mul_x0 = vec![0x0220_8033u32.to_le_bytes().to_vec()]; // mul x0, x1, x2
+    let div_x0 = vec![0x0220_c033u32.to_le_bytes().to_vec()]; // div x0, x1, x2
+
+    let mut m_on = addi();
+    m_on.pre_registers.insert("misa".into(), json!({"bits": format!("{:064b}", 1u64 << 12)}));
+    m_on.shadow = Some(ShadowSpec {
+        topology: "prelude_transparent".into(),
+        prelude: mul_x0.clone(),
+        fallthrough: Vec::new(),
+        untaken_target: Vec::new(),
+        ..Default::default()
+    });
+    assert_eq!(isa.generate_case(&m_on).unwrap().prelude, mul_x0);
+
+    m_on.shadow.as_mut().unwrap().prelude = div_x0.clone();
+    assert_eq!(isa.generate_case(&m_on).unwrap().prelude, div_x0);
+
+    let mut m_off = m_on;
+    m_off.pre_registers.insert("misa".into(), json!({"bits": format!("{:064b}", 0u64)}));
+    assert!(isa.generate_case(&m_off).is_err());
+}
+
+#[cfg(feature = "fuzz-prelude")]
+#[test]
+fn 无标志fp_to_int前导按fs和fd扩展及xlen严格校验() {
+    use isla_lib::executor::samples::ShadowSpec;
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let isa = platform.isa();
+    let fclass_s = 0xe000_1053u32.to_le_bytes().to_vec();
+    let fmv_x_w = 0xe000_0053u32.to_le_bytes().to_vec();
+    let fclass_d = 0xe200_1053u32.to_le_bytes().to_vec();
+    let fmv_x_d = 0xe200_0053u32.to_le_bytes().to_vec();
+
+    let mut fp = addi();
+    fp.pre_registers.insert("$encoding".into(), json!({"bits": format!("{:032b}", 0x0031_00d3u32)}));
+    fp.pre_registers.insert("mstatus".into(), json!({"bits": format!("{:064b}", 0x2200u64)})); // FS != Off
+    fp.pre_registers.insert("misa".into(), json!({"bits": format!("{:064b}", 0x28u64)})); // F | D
+    fp.shadow = Some(ShadowSpec {
+        topology: "prelude_transparent".into(),
+        prelude: vec![fclass_s.clone(), fmv_x_w.clone(), fclass_d.clone(), fmv_x_d.clone()],
+        fallthrough: Vec::new(),
+        untaken_target: Vec::new(),
+        ..Default::default()
+    });
+    assert_eq!(
+        isa.generate_case(&fp).unwrap().prelude,
+        vec![fclass_s.clone(), fmv_x_w, fclass_d.clone(), fmv_x_d.clone()]
+    );
+
+    // 仅 F 未开 D 时，必须拒绝 fclass.d / fmv.x.d
+    let mut f_only = fp.clone();
+    f_only.pre_registers.insert("misa".into(), json!({"bits": format!("{:064b}", 0x20u64)}));
+    f_only.shadow.as_mut().unwrap().prelude = vec![fclass_d];
+    assert!(isa.generate_case(&f_only).is_err());
+
+    // FS=Off 时，必须拒绝 fclass.s
+    let mut fs_off = fp.clone();
+    fs_off.pre_registers.insert("mstatus".into(), json!({"bits": format!("{:064b}", 0u64)}));
+    fs_off.shadow.as_mut().unwrap().prelude = vec![fclass_s];
+    assert!(isa.generate_case(&fs_off).is_err());
+
+    // RV32 上必须拒绝 fmv.x.d
+    let mut rv32_sample = fp;
+    rv32_sample.shadow.as_mut().unwrap().prelude = vec![fmv_x_d];
+    assert!(crate::isarch::isa::riscv::fuzz_support::validate_riscv_prelude_with_state(
+        &rv32_sample,
+        &rv32_sample.shadow.as_ref().unwrap().prelude,
+        32,
+        None,
+        Some(0x2200),
+    )
+    .is_err());
+}
+
+#[cfg(feature = "fuzz-prelude")]
+#[test]
+fn 透明前导拒绝非x0目标和带副作用编码() {
+    use isla_lib::executor::samples::ShadowSpec;
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let isa = platform.isa();
+
+    for bad_word in [
+        0x0010_8093u32, // addi x1, x1, 1 (写非 x0)
+        0x0031_0053u32, // fadd.s f0, f2, f3 (会写浮点寄存器与 fflags)
+        0xe000_2053u32, // 非法 OP-FP funct3
+        0xe010_1053u32, // rs2 != 0 的 OP-FP
+        0xfe20_8033u32, // 非法 funct7 的 OP
+    ] {
+        let mut sample = addi();
+        sample.pre_registers.insert("mstatus".into(), json!({"bits": format!("{:064b}", 0x2200u64)}));
+        sample.pre_registers.insert("misa".into(), json!({"bits": format!("{:064b}", 0x1028u64)}));
+        sample.shadow = Some(ShadowSpec {
+            topology: "prelude_transparent".into(),
+            prelude: vec![bad_word.to_le_bytes().to_vec()],
+            fallthrough: Vec::new(),
+            untaken_target: Vec::new(),
+            ..Default::default()
+        });
+        assert!(isa.generate_case(&sample).is_err(), "编码 0x{bad_word:08x} 不应通过透明前导校验");
+    }
+}
+
+#[cfg(feature = "fuzz-prelude")]
+#[test]
+fn 透明前导候选按目标指令语义优先同类结构争用() {
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let isa = platform.isa();
+
+    // 1. 浮点目标（FS=On, F|D）优先给出 fclass.s x0, f0
+    let mut fp = addi();
+    fp.pre_registers.insert("$encoding".into(), json!({"bits": format!("{:032b}", 0x0031_00d3u32)}));
+    fp.pre_registers.insert("mstatus".into(), json!({"bits": format!("{:064b}", 0x2200u64)}));
+    fp.pre_registers.insert("misa".into(), json!({"bits": format!("{:064b}", 0x28u64)}));
+    assert_eq!(isa.transparent_prelude_candidates(&fp, 3)[0], 0xe000_1053u32.to_le_bytes().to_vec());
+
+    // 2. M 扩展整数目标优先给出 mul x0, x1, x2
+    let mut mul = addi();
+    mul.pre_registers.insert("$encoding".into(), json!({"bits": format!("{:032b}", 0x0220_81b3u32)}));
+    mul.pre_registers.insert("misa".into(), json!({"bits": format!("{:064b}", 1u64 << 12)}));
+    assert_eq!(isa.transparent_prelude_candidates(&mul, 3)[0], 0x0220_8033u32.to_le_bytes().to_vec());
+
+    // 3. 立即数目标优先给出 addi x0, x1, 1
+    let mut imm = addi();
+    imm.pre_registers.insert("$encoding".into(), json!({"bits": format!("{:032b}", 0x0010_8193u32)}));
+    assert_eq!(isa.transparent_prelude_candidates(&imm, 3)[0], 0x0010_8013u32.to_le_bytes().to_vec());
+}
+
+#[cfg(feature = "fuzz-prelude")]
+#[test]
+fn attach_transparent_prelude不覆盖已有前导或链式样本() {
+    use isla_lib::executor::samples::ShadowSpec;
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let isa = platform.isa();
+
+    let existing = vec![0x0330_000fu32.to_le_bytes().to_vec()];
+    let mut with_prelude = addi();
+    with_prelude.shadow = Some(ShadowSpec {
+        topology: "prelude_barrier".into(),
+        prelude: existing.clone(),
+        fallthrough: Vec::new(),
+        untaken_target: Vec::new(),
+        ..Default::default()
+    });
+    let mut rng = rand::rngs::mock::StepRng::new(1, 0);
+    crate::isarch::fuzz::prelude::attach_transparent_prelude(&mut with_prelude, isa, &mut rng);
+    assert_eq!(with_prelude.shadow.unwrap().prelude, existing);
+
+    let mut chained = addi();
+    chained.shadow = Some(ShadowSpec {
+        topology: "chained_sequence".into(),
+        chained_suffix: vec![0x0000_0013u32.to_le_bytes().to_vec()],
+        ..Default::default()
+    });
+    crate::isarch::fuzz::prelude::attach_transparent_prelude(&mut chained, isa, &mut rng);
+    assert!(chained.shadow.unwrap().prelude.is_empty());
+}
+
+#[cfg(feature = "fuzz-prelude")]
+#[test]
+fn 透明前导受平台replay_misa与mstatus_clear_mask严格约束且d依赖f() {
+    use isla_lib::executor::samples::ShadowSpec;
+    let mul_x0 = 0x0220_8033u32.to_le_bytes().to_vec();
+    let fclass_s = 0xe000_1053u32.to_le_bytes().to_vec();
+    let fclass_d = 0xe200_1053u32.to_le_bytes().to_vec();
+    let fmv_x_d = 0xe200_0053u32.to_le_bytes().to_vec();
+
+    // 1. 平台不可写 misa 且未启用 M/F/D：即使样本 pre_registers["misa"] 声明了 M/F/D，也必须拦截。
+    let mut no_mfd_cfg = config("boom");
+    no_mfd_cfg.harness["csr_init"]["misa"] = toml::Value::String("0x8000000000140100".into()); // 仅 I/S/U
+    let no_mfd_platform = Platform::from_config(no_mfd_cfg, &CliOverrides::default()).unwrap();
+    let no_mfd_isa = no_mfd_platform.isa();
+
+    let mut claimed_mfd = addi();
+    claimed_mfd.pre_registers.insert("$encoding".into(), json!({"bits": format!("{:032b}", 0x0031_00d3u32)}));
+    claimed_mfd.pre_registers.insert("mstatus".into(), json!({"bits": format!("{:064b}", 0x2200u64)}));
+    claimed_mfd.pre_registers.insert("misa".into(), json!({"bits": format!("{:064b}", 0x1028u64)})); // M | F | D
+    let cands = no_mfd_isa.transparent_prelude_candidates(&claimed_mfd, 3);
+    assert!(!cands.contains(&mul_x0), "无 M 平台不应产出 mul 前导");
+    assert!(!cands.contains(&fclass_s), "无 F 平台不应产出 fclass.s 前导");
+    assert!(!cands.contains(&fclass_d), "无 D 平台不应产出 fclass.d 前导");
+
+    for forbidden in [mul_x0.clone(), fclass_s.clone(), fclass_d.clone()] {
+        let mut s = claimed_mfd.clone();
+        s.shadow =
+            Some(ShadowSpec { topology: "prelude_transparent".into(), prelude: vec![forbidden], ..Default::default() });
+        assert!(no_mfd_isa.generate_case(&s).is_err());
+    }
+
+    // 2. mstatus_clear_mask 清除 FS（0x6000）时，必须拦截所有浮点透明前导。
+    let mut clear_fs_cfg = config("boom");
+    clear_fs_cfg
+        .harness
+        .as_table_mut()
+        .unwrap()
+        .insert("mstatus_clear_mask".into(), toml::Value::String("0x6000".into()));
+    let clear_fs_platform = Platform::from_config(clear_fs_cfg, &CliOverrides::default()).unwrap();
+    let clear_fs_isa = clear_fs_platform.isa();
+    assert!(!clear_fs_isa.transparent_prelude_candidates(&claimed_mfd, 3).contains(&fclass_s));
+    let mut fs_cleared = claimed_mfd.clone();
+    fs_cleared.shadow = Some(ShadowSpec {
+        topology: "prelude_transparent".into(),
+        prelude: vec![fclass_s.clone()],
+        ..Default::default()
+    });
+    assert!(clear_fs_isa.validate_prelude(&fs_cleared, &vec![fclass_s.clone()]).is_err());
+
+    // 3. misa 中 D=1 但 F=0（违反 RISC-V D 依赖 F）时，必须拒绝 fclass.d 与 fmv.x.d。
+    let mut d_without_f = addi();
+    d_without_f.pre_registers.insert("mstatus".into(), json!({"bits": format!("{:064b}", 0x2200u64)}));
+    d_without_f.pre_registers.insert("misa".into(), json!({"bits": format!("{:064b}", 0x8u64)})); // 仅 D，无 F
+    for word in [fclass_d, fmv_x_d] {
+        assert!(crate::isarch::isa::riscv::fuzz_support::validate_riscv_prelude_with_state(
+            &d_without_f,
+            &[word],
+            64,
+            None,
+            Some(0x2200),
+        )
+        .is_err());
+    }
+
+    // 4. 平台有 F/D 时，给纯整数载荷附着 fclass.d 前导，emit_case 必须成功并初始化浮点状态。
+    let boom = Platform::from_config(config("boom"), &CliOverrides::default()).unwrap();
+    let mut fp_prelude_on_int = addi();
+    fp_prelude_on_int.pre_registers.insert("mstatus".into(), json!({"bits": format!("{:064b}", 0xa_0000_2000u64)}));
+    fp_prelude_on_int.shadow = Some(ShadowSpec {
+        topology: "prelude_transparent".into(),
+        prelude: vec![0xe200_1053u32.to_le_bytes().to_vec()], // fclass.d x0, f0
+        ..Default::default()
+    });
+    let case = boom.isa().generate_case(&fp_prelude_on_int).unwrap();
+    let emitted = boom.runner.emit_case(&case).unwrap();
+    assert!(emitted.assembly.contains("payload_prelude:\n    .4byte 0xe2001053"));
+    assert!(emitted.assembly.contains("initial_float:"));
+}
+
+#[cfg(feature = "fuzz-prelude")]
+#[test]
+fn rv32透明前导拒绝rv64指令和超宽移位并放行合法fclass_d() {
+    let mut sample = addi();
+    sample.pre_registers.insert("mstatus".into(), json!({"bits": format!("{:064b}", 0x2200u64)}));
+    sample.pre_registers.insert("misa".into(), json!({"bits": format!("{:064b}", 0x1028u64)})); // M | F | D
+
+    for rv64_only in [
+        0x0010_801bu32, // addiw x0, x1, 1
+        0x0010_901bu32, // slliw x0, x1, 1
+        0x0020_803bu32, // addw x0, x1, x2
+        0x0220_803bu32, // mulw x0, x1, x2
+        0x0220_c03bu32, // divw x0, x1, x2
+        0x0200_9013u32, // slli x0, x1, 32 (shamt[5]=1)
+        0x0200_d013u32, // srli x0, x1, 32
+        0x4200_d013u32, // srai x0, x1, 32
+        0xe200_0053u32, // fmv.x.d x0, f0
+    ] {
+        assert!(
+            crate::isarch::isa::riscv::fuzz_support::validate_riscv_prelude_with_state(
+                &sample,
+                &[rv64_only.to_le_bytes().to_vec()],
+                32,
+                None,
+                Some(0x2200),
+            )
+            .is_err(),
+            "RV32 不应放行 0x{rv64_only:08x}"
+        );
+    }
+
+    for rv32_valid in [
+        0x01f0_9013u32, // slli x0, x1, 31
+        0x01f0_d013u32, // srli x0, x1, 31
+        0x41f0_d013u32, // srai x0, x1, 31
+        0xe200_1053u32, // fclass.d x0, f0 (RV32D 合法)
+    ] {
+        assert!(
+            crate::isarch::isa::riscv::fuzz_support::validate_riscv_prelude_with_state(
+                &sample,
+                &[rv32_valid.to_le_bytes().to_vec()],
+                32,
+                None,
+                Some(0x2200),
+            )
+            .is_ok(),
+            "RV32D 应放行 0x{rv32_valid:08x}"
+        );
+    }
+}
+
+#[cfg(feature = "fuzz-prelude")]
+#[test]
+fn 透明前导候选不将rvv向量访存误判为浮点目标且attach正路径可发射() {
+    let platform = Platform::from_config(config("boom"), &CliOverrides::default()).unwrap();
+    let isa = platform.isa();
+    let fclass_s = 0xe000_1053u32.to_le_bytes().to_vec();
+
+    // 1. vle32.v (opcode=0x07, funct3=0x6) 是向量访存，不应优先产出浮点前导；flw (funct3=0x2) 才优先浮点。
+    let mut vec_load = addi();
+    vec_load.pre_registers.insert("$encoding".into(), json!({"bits": format!("{:032b}", 0x0200_6007u32)}));
+    vec_load.pre_registers.insert("mstatus".into(), json!({"bits": format!("{:064b}", 0x2200u64)}));
+    assert_ne!(isa.transparent_prelude_candidates(&vec_load, 3)[0], fclass_s);
+
+    let mut fp_load = vec_load;
+    fp_load.pre_registers.insert("$encoding".into(), json!({"bits": format!("{:032b}", 0x0000_2007u32)})); // flw
+    assert_eq!(isa.transparent_prelude_candidates(&fp_load, 3)[0], fclass_s);
+
+    // 2. attach_transparent_prelude 正向附着（奇数首值进入透明分支）产出 1..=3 条合法前导并可完整发射。
+    let mut sample = addi();
+    let mut rng = rand::rngs::mock::StepRng::new(1, 2);
+    crate::isarch::fuzz::prelude::attach_transparent_prelude(&mut sample, isa, &mut rng);
+    let spec = sample.shadow.as_ref().expect("应附着透明前导");
+    assert_eq!(spec.topology, "prelude_transparent");
+    assert!((1..=3).contains(&spec.prelude.len()));
+    let case = isa.generate_case(&sample).unwrap();
+    assert_eq!(case.prelude, spec.prelude);
+    assert!(platform.runner.emit_case(&case).is_ok());
+}
+
 #[test]
 fn blank_pmp_never_overrides_pmp_csr_access_or_fetch_fault() {
     let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();

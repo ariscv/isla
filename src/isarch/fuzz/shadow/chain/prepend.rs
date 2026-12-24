@@ -213,8 +213,12 @@ impl<B: BV> ShadowCatalog<B> {
         let mut checked_lengths = BTreeSet::new();
         let mut attempt = 0;
         for &index in indices {
-            if program_control::stopping() {
-                return CancelledOrError(CertifyFatal::Stopped);
+            if let Err(err) = isla_lib::smt::check_interruptible_query() {
+                return if matches!(err, ExecError::ProgramStopped) || program_control::stopping() {
+                    CancelledOrError(CertifyFatal::Stopped)
+                } else {
+                    Unknown(UnknownReason::SoftTimeout)
+                };
             }
             if !self.signatures[index].can_retire {
                 continue;
@@ -269,6 +273,13 @@ impl<B: BV> ShadowCatalog<B> {
                     Ok(tail) => tail,
                     Err(error) => return CancelledOrError(error),
                 };
+                if let Err(err) = isla_lib::smt::check_interruptible_query() {
+                    return if matches!(err, ExecError::ProgramStopped) || program_control::stopping() {
+                        CancelledOrError(CertifyFatal::Stopped)
+                    } else {
+                        Unknown(UnknownReason::SoftTimeout)
+                    };
+                }
                 let generated = if let Some((q, solver)) = &mut joint {
                     let tx = solver.start_transaction();
                     let result = symbolic::generate(candidate, q, &tail, view, solver);
@@ -280,6 +291,15 @@ impl<B: BV> ShadowCatalog<B> {
                 let (result, classes) = match generated {
                     Ok(CertifyOutcome::Rejected(_)) => continue,
                     Ok(CertifyOutcome::Unknown(reason)) => {
+                        if matches!(reason, UnknownReason::SoftTimeout) {
+                            if let Err(err) = isla_lib::smt::check_interruptible_query() {
+                                return if matches!(err, ExecError::ProgramStopped) || program_control::stopping() {
+                                    CancelledOrError(CertifyFatal::Stopped)
+                                } else {
+                                    Unknown(reason)
+                                };
+                            }
+                        }
                         unknown = Some(reason);
                         continue;
                     }
@@ -325,7 +345,18 @@ impl<B: BV> ShadowCatalog<B> {
                         proof.judged.sample.class_id = directory.classes.get(&id).map(|pair| pair.0);
                         return Sat(proof);
                     }
-                    Ok(CertifyOutcome::Unknown(r)) => unknown = Some(r),
+                    Ok(CertifyOutcome::Unknown(r)) => {
+                        if matches!(r, UnknownReason::SoftTimeout) {
+                            if let Err(err) = isla_lib::smt::check_interruptible_query() {
+                                return if matches!(err, ExecError::ProgramStopped) || program_control::stopping() {
+                                    CancelledOrError(CertifyFatal::Stopped)
+                                } else {
+                                    Unknown(r)
+                                };
+                            }
+                        }
+                        unknown = Some(r);
+                    }
                     Ok(CertifyOutcome::Rejected(JudgeReject::UninstallableLayout)) => {
                         unknown = Some(UnknownReason::AddressConflict)
                     }

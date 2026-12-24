@@ -113,16 +113,18 @@ impl<'a, 'ir, B: BV> ChainQuery<'a, 'ir, B> {
         if !symbolic {
             return search(&mut self.context, None);
         }
-        if isla_lib::executor::program_control::stopping() {
-            return BackwardChainOutcome::CancelledOrError(CertifyFatal::Stopped);
-        }
-        let Some(sig) = self.catalog.signature_for(&anchor.clause_id, anchor.path_signature) else {
-            return BackwardChainOutcome::Unknown(UnknownReason::IncompleteCoverage);
-        };
-        let q = &self.paths[sig.path_index];
-        // 生成求解器在整个搜索中持有 Q。认证使用原始路径和独立的托管上下文。
-        let generation = ManagedContext::new(isla_lib::smt::Config::for_model());
-        generation.with_isolated_solver(&q.checkpoint, |solver| search(&mut self.context, Some((q, solver))))
+        self.catalog.prepend_with_symbolic(
+            clause,
+            anchor,
+            budget,
+            ResidentView { paths: &self.paths, facts: &self.facts, clauses: &self.clauses },
+            self.shared,
+            self.target,
+            self.isa,
+            self.directory,
+            self.scenario,
+            &mut self.context,
+        )
     }
 
     /// 模式 B 固定锚点路径、编码和入口位置，重新求解寄存器、内存和标签。
@@ -200,6 +202,8 @@ pub struct ChainMetrics {
     pub step_unsat_truncations: usize,
     pub step_unknown_truncations: usize,
     pub addr_conflict_rejects: usize,
+    pub prepend_concrete_attempts: usize,
+    pub prepend_symbolic_attempts: usize,
 }
 
 impl ChainMetrics {
@@ -219,7 +223,185 @@ impl ChainMetrics {
         self.step_unsat_truncations += other.step_unsat_truncations;
         self.step_unknown_truncations += other.step_unknown_truncations;
         self.addr_conflict_rejects += other.addr_conflict_rejects;
+        self.prepend_concrete_attempts += other.prepend_concrete_attempts;
+        self.prepend_symbolic_attempts += other.prepend_symbolic_attempts;
     }
+}
+
+/// 倒接执行与回退策略：先尝试快速具体态倒接，仅在 `ProvenUnsat` 时回退到联合符号倒接（模式 B），
+/// 并分别精确记账 `prepend_concrete_attempts` / `prepend_symbolic_attempts`。
+pub(in crate::isarch::fuzz) fn try_prepend_with_fallback<C, T>(
+    ctx: &mut C,
+    metrics: &mut ChainMetrics,
+    concrete: impl FnOnce(&mut C) -> BackwardChainOutcome<T>,
+    symbolic: impl FnOnce(&mut C) -> BackwardChainOutcome<T>,
+) -> (BackwardChainOutcome<T>, bool) {
+    metrics.prepend_concrete_attempts += 1;
+    match concrete(ctx) {
+        BackwardChainOutcome::ProvenUnsat => {
+            metrics.prepend_symbolic_attempts += 1;
+            (symbolic(ctx), true)
+        }
+        other => (other, false),
+    }
+}
+
+/// 读取当前线程实际消耗的 CPU 时间（`CLOCK_THREAD_CPUTIME_ID`），避免多核争用未被调度时
+/// 墙钟时间误触发降级。
+pub(in crate::isarch::fuzz) fn thread_cpu_time() -> Option<Duration> {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `ts` 为栈上有效可写结构，`CLOCK_THREAD_CPUTIME_ID` 仅读取当前线程 CPU 时钟。
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+            return Some(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32));
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// 前后多指令堆叠共用同一套对称机制（簇策略 + 线程 CPU 限时降级到 Fast/Medium），
+/// 方向上偏向触发前缀问题（70% 前缀 / 30% 后缀）。
+pub(in crate::isarch::fuzz) const DEFAULT_PREFIX_CHAIN_PERCENT: u64 = 70;
+
+pub(in crate::isarch::fuzz) fn choose_chain_is_prepend(
+    rng_u64: u64,
+    has_leading_clauses: bool,
+    prepend_percent: u64,
+) -> bool {
+    has_leading_clauses && (rng_u64 % 100) < prepend_percent.min(100)
+}
+
+/// 当倒接候选因线程实际 CPU 时间耗尽返回 `Unknown`，或明确返回 `BudgetExhausted` 时，
+/// 后续重试降级为仅尝试 Fast/Medium 子句（`clause_cost_tier <= 1`）。
+/// 若 `budget_cpu` 为 `None`（TOML 配置 `chain_fast_fallback_cpu_ms = 0`），则禁用自动降级。
+pub(in crate::isarch::fuzz) fn should_downgrade_prepend_to_fast<T>(
+    outcome: &BackwardChainOutcome<T>,
+    elapsed_cpu: Duration,
+    budget_cpu: Option<Duration>,
+) -> bool {
+    let Some(budget) = budget_cpu else {
+        return false;
+    };
+    match outcome {
+        BackwardChainOutcome::BudgetExhausted { .. } => true,
+        BackwardChainOutcome::Unknown(_) => elapsed_cpu >= budget,
+        _ => false,
+    }
+}
+
+/// 计算前向链初始墙钟上限：至少为 `2 * smt_timeout`；启用线程 CPU 降级预算时，
+/// 在 `cpu_budget` 之上预留一个 `smt_timeout` 余量（上限 `5 * smt_timeout`），
+/// 避免单线程 `accumulated_cpu <= total_wall` 导致 `chain_wall == cpu_budget` 时降级不可达，
+/// 同时保持 `smt_timeout == Duration::ZERO` 时严格返回 `Duration::ZERO`。
+pub(in crate::isarch::fuzz) fn forward_chain_wall_budget(
+    smt_timeout: Duration,
+    fallback_cpu: Option<Duration>,
+) -> Duration {
+    let base_wall = smt_timeout.saturating_mul(2);
+    match fallback_cpu {
+        Some(cpu_budget) => base_wall.max(cpu_budget.saturating_add(smt_timeout).min(smt_timeout.saturating_mul(5))),
+        None => base_wall,
+    }
+}
+
+/// 前向链超时降级状态机：仅在首次达到累计线程 CPU 预算时置 `fast_only = true` 并授予一次 `smt_timeout` 宽限窗口。
+pub(in crate::isarch::fuzz) fn maybe_downgrade_forward_to_fast(
+    fast_only: &mut bool,
+    accumulated_cpu: Duration,
+    fallback_cpu: Option<Duration>,
+    chain_deadline: &mut Instant,
+    now: Instant,
+    smt_timeout: Duration,
+) -> bool {
+    if !*fast_only && fallback_cpu.is_some_and(|budget| accumulated_cpu >= budget) {
+        *fast_only = true;
+        *chain_deadline = (*chain_deadline).max(now + smt_timeout);
+        true
+    } else {
+        false
+    }
+}
+
+pub(in crate::isarch::fuzz) struct PrependLoopResult<T> {
+    pub accepted: Option<(T, bool, bool)>,
+    pub saw_unknown: bool,
+    pub cancelled: bool,
+}
+
+/// 在排好序的前缀倒接候选队列上执行最多 `max_attempts` 次实际求解尝试：
+/// - 每次先试具体态，仅在 `ProvenUnsat` 时回退到符号联合倒接；
+/// - 跨候选累计当前线程真实 CPU 时间，仅在 `Unknown` 且累计 CPU 达到独立预算（或显式 `BudgetExhausted`
+///   且未禁用降级）时置 `fast_only = true`；
+/// - 降级后跳过 `clause_cost_tier > 1` 的慢子句且不消耗求解配额，确保能扫描到队列中的 Fast/Medium 子句；
+/// - 一旦某个候选被 `try_accept` 接受，即使此前曾遇到 `Unknown`，也会返回 `accepted: Some(...)` 且清零 `saw_unknown`。
+#[allow(clippy::too_many_arguments)]
+pub(in crate::isarch::fuzz) fn execute_prepend_attempts<'a, C, P, T>(
+    ranked_clauses: &[&'a str],
+    max_attempts: usize,
+    fallback_cpu: Option<Duration>,
+    ctx: &mut C,
+    metrics: &mut ChainMetrics,
+    mut cost_tier: impl FnMut(&str) -> u8,
+    mut measure_cpu: impl FnMut() -> Option<Duration>,
+    mut try_concrete: impl FnMut(&str, &mut C) -> BackwardChainOutcome<P>,
+    mut try_symbolic: impl FnMut(&str, &mut C) -> BackwardChainOutcome<P>,
+    mut try_accept: impl FnMut(P) -> Option<T>,
+    is_stopping: impl Fn() -> bool,
+) -> PrependLoopResult<T> {
+    let mut attempts = 0usize;
+    let mut fast_only = false;
+    let mut accumulated_cpu = Duration::ZERO;
+    let mut saw_unknown = false;
+    for &clause in ranked_clauses {
+        if attempts >= max_attempts {
+            break;
+        }
+        if fast_only && cost_tier(clause) > 1 {
+            continue;
+        }
+        attempts += 1;
+        metrics.attempts += 1;
+        let cpu_start = measure_cpu();
+        let (outcome, used_symbolic) =
+            try_prepend_with_fallback(ctx, metrics, |c| try_concrete(clause, c), |c| try_symbolic(clause, c));
+        let step_cpu = cpu_start.zip(measure_cpu()).map_or(Duration::ZERO, |(start, end)| end.saturating_sub(start));
+        accumulated_cpu = accumulated_cpu.saturating_add(step_cpu);
+        if should_downgrade_prepend_to_fast(&outcome, accumulated_cpu, fallback_cpu) {
+            saw_unknown = true;
+            fast_only = true;
+            continue;
+        }
+        match outcome {
+            BackwardChainOutcome::Sat(proof) => {
+                if let Some(item) = try_accept(proof) {
+                    return PrependLoopResult {
+                        accepted: Some((item, used_symbolic, fast_only)),
+                        saw_unknown: false,
+                        cancelled: false,
+                    };
+                }
+            }
+            BackwardChainOutcome::Unknown(_) | BackwardChainOutcome::BudgetExhausted { .. } => {
+                saw_unknown = true;
+            }
+            BackwardChainOutcome::CancelledOrError(CertifyFatal::Stopped) => {
+                if is_stopping() {
+                    return PrependLoopResult { accepted: None, saw_unknown, cancelled: true };
+                }
+                saw_unknown = true;
+                break;
+            }
+            BackwardChainOutcome::CancelledOrError(error) => panic!("倒接求解失败 {error:?}"),
+            BackwardChainOutcome::ProvenUnsat => {}
+        }
+    }
+    PrependLoopResult { accepted: None, saw_unknown, cancelled: false }
 }
 
 /// 路径参与前向链式推进的静态摘要（完全模型无关）。
@@ -1231,6 +1413,35 @@ pub(in crate::isarch::fuzz) fn prove_chain<B: BV>(
 }
 
 impl<B: BV> ShadowCatalog<B> {
+    /// 模式 B 联合符号倒接公共入口：在隔离求解器上持有锚点路径 `Q`，联合重新求解前导与锚点状态，
+    /// 随后在独立托管上下文 `ctx` 中完成整链认证。供 `ChainCatalog` 与 `campaign` 主循环共同复用。
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::isarch::fuzz) fn prepend_with_symbolic(
+        &self,
+        clause: &str,
+        anchor: &Sample,
+        budget: Option<usize>,
+        view: ResidentView<'_, B>,
+        shared: &SharedState<B>,
+        target: &dyn Target<B>,
+        isa: &dyn Isa,
+        directory: &Directory,
+        scenario: &str,
+        ctx: &mut ManagedContext,
+    ) -> BackwardChainOutcome<ChainProof> {
+        if isla_lib::executor::program_control::stopping() {
+            return BackwardChainOutcome::CancelledOrError(CertifyFatal::Stopped);
+        }
+        let Some(sig) = self.signature_for(&anchor.clause_id, anchor.path_signature) else {
+            return BackwardChainOutcome::Unknown(UnknownReason::IncompleteCoverage);
+        };
+        let q = &view.paths[sig.path_index];
+        let generation = ManagedContext::new(isla_lib::smt::Config::for_model());
+        generation.with_isolated_solver(&q.checkpoint, |solver| {
+            self.prepend(clause, anchor, budget, view, shared, target, isa, directory, scenario, ctx, Some((q, solver)))
+        })
+    }
+
     /// 从已认证父样本（单指令或已有链）出发，前向追加 1..=(target-len) 条真实指令并维护精确状态推进。
     #[allow(clippy::too_many_arguments)]
     pub(in crate::isarch::fuzz) fn synthesize_chained_sequence(
@@ -1299,7 +1510,13 @@ impl<B: BV> ShadowCatalog<B> {
         let mut sts_hits = 0usize;
         let mut terminated_reason: Option<&'static str> = None;
         let mut saw_unknown = false;
-        let chain_deadline = Instant::now() + smt_timeout.saturating_mul(2);
+        let mut fast_only = false;
+        let mut accumulated_cpu = Duration::ZERO;
+        let chain_wall = forward_chain_wall_budget(smt_timeout, config.effective_chain_fast_fallback_cpu());
+        let mut chain_deadline = Instant::now() + chain_wall;
+        let strategy =
+            if rng.next_u64() & 1 == 0 { WindowStrategy::SameClusterBurst } else { WindowStrategy::CrossClusterMix };
+        let main_cluster = self.main_cluster(parent, isa);
 
         let mut order = self.chain_candidates.clone();
         while 1 + state.suffix.len() < target_len {
@@ -1339,8 +1556,30 @@ impl<B: BV> ShadowCatalog<B> {
                     0u8
                 };
                 let clause_used = u8::from(used_clauses.contains(&sig.clause_id));
-                // 优先顺序：访存冒险命中 -> RAW 寄存器命中 -> 新子句多样性。
-                (mem_priority, raw_priority, clause_used)
+                let cluster_key = sig.cluster_key(isa);
+                let cluster_priority = match (strategy, main_cluster) {
+                    (WindowStrategy::SameClusterBurst, Some(mc)) => {
+                        if cluster_key == mc && clause_used == 0 {
+                            0u8
+                        } else if cluster_key == mc {
+                            1u8
+                        } else {
+                            2u8
+                        }
+                    }
+                    (WindowStrategy::CrossClusterMix, Some(mc)) => {
+                        if cluster_key != mc && cluster_key.primary_dst_bank != mc.primary_dst_bank {
+                            0u8
+                        } else if cluster_key != mc {
+                            1u8
+                        } else {
+                            2u8
+                        }
+                    }
+                    _ => 0u8,
+                };
+                // 优先顺序：结构冒险簇策略 -> 访存冒险命中 -> RAW 寄存器命中 -> 新子句多样性。
+                (cluster_priority, mem_priority, raw_priority, clause_used)
             });
 
             let mut step_done = false;
@@ -1353,6 +1592,9 @@ impl<B: BV> ShadowCatalog<B> {
                 if !self.node_allowed(sig, &io, isa) {
                     continue;
                 }
+                if fast_only && sig.solve_cost_tier(self.chain_profiles[idx].has_mem_write) > 1 {
+                    continue;
+                }
                 if Instant::now() >= chain_deadline {
                     step_unknown = true;
                     saw_unknown = true;
@@ -1360,6 +1602,7 @@ impl<B: BV> ShadowCatalog<B> {
                     break;
                 }
 
+                let cpu_start = thread_cpu_time();
                 let solved = solve_next_step(
                     paths,
                     sig.path_index,
@@ -1379,6 +1622,9 @@ impl<B: BV> ShadowCatalog<B> {
                     smt_timeout,
                     chain_deadline,
                 );
+                let step_cpu =
+                    cpu_start.zip(thread_cpu_time()).map_or(Duration::ZERO, |(start, end)| end.saturating_sub(start));
+                accumulated_cpu = accumulated_cpu.saturating_add(step_cpu);
                 match solved {
                     StepSolveOutcome::Solved { sample: step_sample, bytes, raw_hit, stl_hit, sts_hit } => {
                         let step_pc = state.current_pc;
@@ -1437,7 +1683,17 @@ impl<B: BV> ShadowCatalog<B> {
                         metrics.step_timeout_skips += 1;
                         step_unknown = true;
                         saw_unknown = true;
-                        if Instant::now() >= chain_deadline {
+                        // 与前缀对称：仅在线程累计实际 CPU 时间耗尽独立预算时降级为 Fast/Medium，避免 OS 调度抖动误触发。
+                        let now = Instant::now();
+                        maybe_downgrade_forward_to_fast(
+                            &mut fast_only,
+                            accumulated_cpu,
+                            config.effective_chain_fast_fallback_cpu(),
+                            &mut chain_deadline,
+                            now,
+                            smt_timeout,
+                        );
+                        if now >= chain_deadline {
                             break;
                         }
                         continue;
@@ -1483,6 +1739,8 @@ impl<B: BV> ShadowCatalog<B> {
         let child = state.finalize(parent, pc_name, next_name);
         let spec = ShadowSpec { topology: "chained_sequence".into(), chained_suffix: suffix, ..Default::default() };
         let stats = json!({
+            "strategy": strategy,
+            "downgraded_fast_only": fast_only,
             "chain_len": total_len,
             "inherited_len": inherited_len,
             "added_steps": added_steps,
