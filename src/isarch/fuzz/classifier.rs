@@ -935,24 +935,22 @@ pub(super) fn classify_step<B: BV>(
     let ResidentView { paths, facts, clauses, decode_env } = view;
     assert_eq!(paths.len(), facts.len());
     let mut decoded_input = std::borrow::Cow::Borrowed(input);
-    if !input.pre_registers.contains_key("$instruction") {
-        if let Some(encoding_bits) =
-            input.pre_registers.get("$encoding").and_then(|v| v.get("bits")).and_then(Value::as_str)
-        {
-            let (base_regs, lets) = match decode_env {
-                Some(env) => (Some(env.regs), Some(env.lets)),
-                None => (None, None),
-            };
-            if let Some(decoded) = crate::isarch::exec::decode_concrete_instruction_json(
-                encoding_bits,
-                &input.pre_registers,
-                forbidden,
-                shared,
-                target,
-                base_regs,
-                lets,
-            )? {
-                decoded_input.to_mut().pre_registers.insert("$instruction".into(), decoded);
+    if let Some(env) = decode_env {
+        if !input.pre_registers.contains_key("$instruction") {
+            if let Some(encoding_bits) =
+                input.pre_registers.get("$encoding").and_then(|v| v.get("bits")).and_then(Value::as_str)
+            {
+                if let Some(decoded) = crate::isarch::exec::decode_concrete_instruction_json(
+                    encoding_bits,
+                    &input.pre_registers,
+                    forbidden,
+                    shared,
+                    target,
+                    env.regs,
+                    env.lets,
+                )? {
+                    decoded_input.to_mut().pre_registers.insert("$instruction".into(), decoded);
+                }
             }
         }
     }
@@ -2492,4 +2490,150 @@ fn classify_input_prunes_incompatible_sibling_paths_without_opening_solver() {
     assert_eq!(opened, 1);
     assert_eq!(row["path_signature"], json!(5));
     assert_eq!(row["clause_id"], json!("zTEST"));
+}
+
+#[cfg(test)]
+#[test]
+fn classify_step_skips_decode_when_decode_env_is_none_and_clears_forbidden_base_regs() {
+    use isla_lib::{
+        bitvector::b64::B64,
+        executor::samples::SamplePath,
+        ir::{Def, IRTypeInfo, Symtab, UVal},
+        smt::{checkpoint, Context},
+    };
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+
+    let ir_source = r#"
+union zinstruction {
+  zADD_X6: %bv32,
+  zILLEGAL: %bv32
+}
+
+register zPC : %bv64
+register zcfg_enable : %bv1
+
+let (zdecode_flag: %bv1) {
+  zdecode_flag = 0b1;
+  end;
+}
+
+val zext_decode : (%bv32) -> %union zinstruction
+fn zext_decode(zbits) {
+  jump @eq(zdecode_flag, 0b1) goto 3;
+  return = zILLEGAL(zbits);
+  end;
+  jump @eq(zcfg_enable, 0b1) goto 6;
+  return = zILLEGAL(zbits);
+  end;
+  return = zADD_X6(zbits);
+  end;
+}
+"#;
+    let mut symtab = Symtab::new();
+    let arch: &'static mut [Def<Name, B64>] = Box::leak(
+        isla_lib::ir_parser::IrParser::new()
+            .parse(&mut symtab, isla_lib::ir_lexer::new_ir_lexer(ir_source))
+            .expect("解析含全局 let 的译码 IR 失败")
+            .into_boxed_slice(),
+    );
+    let type_info = IRTypeInfo::new(arch);
+    let config_toml = include_str!("../../../test/linearize/base.toml").replace("pc = \"pc\"", "pc = \"PC\"");
+    let isa_config = isla_lib::config::ISAConfig::parse(&config_toml, None, &symtab, &type_info).unwrap();
+    let isla_lib::init::Initialized { mut regs, lets, shared_state } = isla_lib::init::initialize_architecture(
+        arch,
+        symtab,
+        type_info,
+        &isa_config,
+        isla_lib::ir::AssertionMode::Pessimistic,
+        false,
+    );
+    let cfg_reg_id = shared_state.symtab.lookup("zcfg_enable");
+    regs.insert(cfg_reg_id, false, UVal::Init(Val::Bits(B64::new(1, 1))));
+
+    let ctor_add_x6 = shared_state.symtab.lookup("zADD_X6");
+    let enc_word = 0x0202_8313u32;
+    let enc_bits = format!("{enc_word:032b}");
+
+    let ctx = Context::new(Config::for_model());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let enc_sym = solver.declare_bitvector(32, SourceLoc::unknown());
+    solver.assert(Exp::Eq(Box::new(Exp::Var(enc_sym)), Box::new(Exp::Bits64(B64::new(enc_word as u64, 32)))));
+    let cp = checkpoint(&mut solver);
+
+    let paths = vec![ResidentPath {
+        coverage: crate::isarch::resident::ClauseCoverage::complete(1),
+        clause_id: "zADD_X6".into(),
+        signature: 77,
+        path: SamplePath {
+            terminal: Default::default(),
+            pre: BTreeMap::from([
+                ("$instruction".into(), Val::Ctor(ctor_add_x6, Box::new(Val::Symbolic(enc_sym)))),
+                ("$encoding".into(), Val::Symbolic(enc_sym)),
+            ]),
+            post: BTreeMap::new(),
+            result: Val::Unit,
+            memory: Vec::new(),
+            memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
+        },
+        records: Default::default(),
+        pure_definitions: Default::default(),
+        checkpoint: cp,
+    }];
+    let facts = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
+    let target = crate::isarch::target::riscv::RV64::<B64>::default();
+    let clauses = live_clauses(&paths, &shared_state, &target);
+
+    let mut input = super::tests::example_sample();
+    input.clause_id = "zADD_X6".into();
+    input.pre_memory.clear();
+    input.pre_registers = BTreeMap::from([("$encoding".into(), json!({"bits": enc_bits}))]);
+
+    // 1. decode_env: None 且 codec.decoder 读取全局 let 时，直接跳过译码，绝不报 VariableNotFound。
+    let mut managed = ManagedContext::new(Config::for_model());
+    let view_none = ResidentView { paths: &paths, facts: &facts, clauses: &clauses, decode_env: None };
+    let outcome = classify_step(
+        &input,
+        Classification::Certified,
+        view_none,
+        Solvers::Scan(&mut managed),
+        &shared_state,
+        &target,
+        None,
+        None,
+    )
+    .expect("decode_env 为 None 时应跳过译码，不得触发 VariableNotFound");
+    let CertifyOutcome::Accepted((idx, judged, _)) = outcome else {
+        panic!("decode_env 为 None 时应正常接纳路径 0");
+    };
+    assert_eq!(idx, 0);
+    assert_eq!(judged.sample.clause_id, "zADD_X6");
+    assert_eq!(judged.sample.path_signature, 77);
+
+    // 2. base_regs 中 cfg_enable 有旧初值 1：非 forbidden 时译出 ADD_X6；
+    //    列入 forbidden 后必须置回 Uninit，译码器两条分支返回不同构造子，因此返回 Ok(None)。
+    let decoded_allowed = crate::isarch::exec::decode_concrete_instruction_json(
+        &enc_bits,
+        &BTreeMap::new(),
+        None,
+        &shared_state,
+        &target,
+        &regs,
+        &lets,
+    )
+    .unwrap();
+    assert_eq!(decoded_allowed, Some(json!({"ctor": "ADD_X6", "value": {"bits": enc_bits}})));
+
+    let forbidden = BTreeSet::from(["cfg_enable".to_owned()]);
+    let decoded_forbidden = crate::isarch::exec::decode_concrete_instruction_json(
+        &enc_bits,
+        &BTreeMap::new(),
+        Some(&forbidden),
+        &shared_state,
+        &target,
+        &regs,
+        &lets,
+    )
+    .unwrap();
+    assert_eq!(decoded_forbidden, None);
 }

@@ -344,10 +344,10 @@ pub(crate) fn decode_concrete_instruction_json<'ir, B: BV>(
     encoding_bits: &str,
     pre_registers: &BTreeMap<String, serde_json::Value>,
     forbidden: Option<&BTreeSet<String>>,
-    shared_state: &SharedState<'ir, B>,
+    shared_state: &'ir SharedState<'ir, B>,
     target: &dyn Target<B>,
-    base_regs: Option<&RegisterBindings<'ir, B>>,
-    lets: Option<&Bindings<'ir, B>>,
+    base_regs: &RegisterBindings<'ir, B>,
+    lets: &Bindings<'ir, B>,
 ) -> Result<Option<serde_json::Value>, ExecError> {
     let width = u32::try_from(encoding_bits.len()).ok();
     let Some(width) = width.filter(|&w| w > 0 && w <= B::MAX_WIDTH) else {
@@ -371,7 +371,20 @@ pub(crate) fn decode_concrete_instruction_json<'ir, B: BV>(
         };
         raw_bits = (raw_bits << B::new(1, width)) | B::new(bit, width);
     }
-    let mut decode_regs = base_regs.cloned().unwrap_or_default();
+    let mut decode_regs = base_regs.clone();
+    if let Some(forbidden_set) = forbidden {
+        for name in forbidden_set {
+            let Some(reg_id) = shared_state.symtab.get(&zencode::encode(name)) else {
+                continue;
+            };
+            let Some(ty) = shared_state.registers.get(&reg_id) else {
+                continue;
+            };
+            if decode_regs.get_last_if_initialized(reg_id).is_some() {
+                decode_regs.insert(reg_id, false, UVal::Uninit(ty));
+            }
+        }
+    }
     for (name, value_json) in pre_registers {
         if name.starts_with('$') || forbidden.is_some_and(|set| set.contains(name)) {
             continue;
@@ -386,8 +399,6 @@ pub(crate) fn decode_concrete_instruction_json<'ir, B: BV>(
             decode_regs.insert(reg_id, false, UVal::Init(val));
         }
     }
-    let empty_lets = Bindings::default();
-    let lets = lets.unwrap_or(&empty_lets);
     let collected: Arc<Mutex<Vec<Result<Option<Val<B>>, ExecError>>>> = Arc::new(Mutex::new(Vec::new()));
     {
         let sink = Arc::clone(&collected);

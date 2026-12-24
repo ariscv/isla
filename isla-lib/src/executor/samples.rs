@@ -3125,4 +3125,59 @@ mod tests {
             assert_eq!(solver.transaction_depth(), 0);
         }
     }
+
+    #[test]
+    fn try_decode_concrete_val_covers_struct_enum_ctor_and_wide_bits() {
+        let mut symtab = crate::ir::Symtab::new();
+        let mode_ty = symtab.intern("zMode");
+        let mode_m = symtab.intern("zMachine");
+        let mode_u = symtab.intern("zUser");
+        let field_bits = symtab.intern("zbits");
+        let field_mode = symtab.intern("zmode");
+        let ctor_load = symtab.intern("zLOAD");
+        let mut shared = SharedState::<B64>::empty(symtab);
+        shared.type_info.enums.insert(mode_ty, vec![mode_m, mode_u]);
+        shared.type_info.enum_members.insert(mode_m, (0, 2, mode_ty));
+        shared.type_info.enum_members.insert(mode_u, (1, 2, mode_ty));
+
+        // 1. enum
+        let enum_json = json!({"enum": "User"});
+        let expected_enum =
+            Val::Enum(crate::smt::EnumMember { enum_id: crate::smt::EnumId::from_name(mode_ty), member: 1 });
+        assert_eq!(try_decode_concrete_val(&enum_json, &shared), Some(expected_enum.clone()));
+        assert_eq!(encode_concrete_val(&expected_enum, &shared), enum_json);
+        assert_eq!(try_decode_concrete_val(&json!({"enum": "UnknownMode"}), &shared), None);
+
+        // 2. struct
+        let struct_json = json!({"struct": {"bits": {"bits": "1010"}, "mode": {"enum": "Machine"}}});
+        let expected_struct = Val::Struct(
+            [
+                (field_bits, Val::Bits(B64::new(0b1010, 4))),
+                (
+                    field_mode,
+                    Val::Enum(crate::smt::EnumMember { enum_id: crate::smt::EnumId::from_name(mode_ty), member: 0 }),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq!(try_decode_concrete_val(&struct_json, &shared), Some(expected_struct.clone()));
+        assert_eq!(encode_concrete_val(&expected_struct, &shared), struct_json);
+        assert_eq!(try_decode_concrete_val(&json!({"struct": {"unknown_field": {"bits": "1"}}}), &shared), None);
+
+        // 3. ctor
+        let ctor_json = json!({"ctor": "LOAD", "value": struct_json});
+        let expected_ctor = Val::Ctor(ctor_load, Box::new(expected_struct));
+        assert_eq!(try_decode_concrete_val(&ctor_json, &shared), Some(expected_ctor.clone()));
+        assert_eq!(encode_concrete_val(&expected_ctor, &shared), ctor_json);
+        assert_eq!(try_decode_concrete_val(&json!({"ctor": "NO_SUCH_CTOR", "value": {"unit": true}}), &shared), None);
+
+        // 4. bits：0 位、64 位合法；超宽 65 位（>64 位）或非法位字符返回 None。
+        assert_eq!(try_decode_concrete_val(&json!({"bits": ""}), &shared), Some(Val::Bits(B64::zeros(0))));
+        let bits64 = "1".repeat(64);
+        assert_eq!(try_decode_concrete_val(&json!({"bits": bits64}), &shared), Some(Val::Bits(B64::new(u64::MAX, 64))));
+        let bits65 = "1".repeat(65);
+        assert_eq!(try_decode_concrete_val(&json!({"bits": bits65}), &shared), None);
+        assert_eq!(try_decode_concrete_val(&json!({"bits": "01x0"}), &shared), None);
+    }
 }
