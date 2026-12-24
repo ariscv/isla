@@ -329,6 +329,7 @@ pub(super) struct CampaignOutput<'a> {
     pub(super) attempts: usize,
     pub(super) certified: usize,
     last_emitted_scores: Option<Vec<f64>>,
+    feedback_diagnostics: Option<Value>,
 }
 
 impl<'a> CampaignOutput<'a> {
@@ -520,6 +521,7 @@ impl<'a> CampaignOutput<'a> {
             attempts: 0,
             certified: 0,
             last_emitted_scores: None,
+            feedback_diagnostics: None,
         };
 
         let mut checkpoint = false;
@@ -1193,6 +1195,10 @@ impl<'a> CampaignOutput<'a> {
         }
     }
 
+    pub(super) fn set_feedback_diagnostics(&mut self, diagnostics: Value) {
+        self.feedback_diagnostics = Some(diagnostics);
+    }
+
     pub(super) fn outcome_execution_summary(&self) -> Value {
         self.outcome_execution.summary_json()
     }
@@ -1219,6 +1225,9 @@ impl<'a> CampaignOutput<'a> {
             "corpus_added":state.admitted,"rounds":state.rounds.completed,
             "stages":stages,"attempts":self.attempts,"completed_samples":state.progress.completed,"stalled":state.progress.stalled,
         });
+        if let Some(diag) = &self.feedback_diagnostics {
+            feedback_summary["feedback_diagnostics"] = diag.clone();
+        }
         if state.prior_tracker.is_enabled() {
             feedback_summary["semantic_prior"] = state.prior_tracker.telemetry_json();
         }

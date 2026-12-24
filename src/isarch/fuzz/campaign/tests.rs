@@ -25,6 +25,126 @@ fn budget_warning_requires_less_than_the_initial_corpus_size() {
 }
 
 #[test]
+fn feedback_channel_diagnostics_warns_without_silent_downgrade() {
+    // 1. Runner 支持 dut_native_perf 时，所有反馈模式与显式选择均不产生告警。
+    let supported_with_perf = ["dut_native_perf", "model_semantic", "data_diversity"];
+    for mode in [
+        FeedbackMode::Scalar,
+        FeedbackMode::VectorUarch,
+        FeedbackMode::FcovIsa,
+        FeedbackMode::DataDiversity,
+        FeedbackMode::FcovData,
+    ] {
+        let diag = feedback_channel_diagnostics(&FeedbackSelection::All, mode, Some("cva6"), &supported_with_perf);
+        assert!(diag.is_empty(), "mode={mode:?} diag={diag:?}");
+        assert!(!diag.missing_dut_native_perf);
+        assert!(diag.dropped_explicit.is_empty());
+    }
+
+    // 2. Runner 不支持 dut_native_perf 时，依赖它的模式在默认 FeedbackSelection::All 下必须产生降级告警。
+    let supported_no_perf = ["model_semantic", "data_diversity"];
+    for mode in [FeedbackMode::VectorUarch, FeedbackMode::FcovIsa, FeedbackMode::FcovData] {
+        let diag = feedback_channel_diagnostics(&FeedbackSelection::All, mode, Some("vexriscv"), &supported_no_perf);
+        assert!(!diag.is_empty(), "mode={mode:?} 应产生降级告警");
+        assert!(diag.missing_dut_native_perf);
+        assert!(diag.dropped_explicit.is_empty());
+        assert_eq!(diag.warnings.len(), 1);
+        assert!(diag.warnings[0].contains("[FUZZ_WARNING]"));
+        assert!(diag.warnings[0].contains("vexriscv"));
+        assert!(diag.warnings[0].contains("dut_native_perf"));
+        assert!(diag.warnings[0].contains(mode.as_str()));
+        let meta = diag.metadata_json(mode, Some("vexriscv"), &supported_no_perf);
+        assert_eq!(meta["runner"], json!("vexriscv"));
+        assert_eq!(meta["feedback_mode"], json!(mode));
+        assert_eq!(meta["missing_dut_native_perf"], json!(true));
+        assert_eq!(meta["supported"], json!(["model_semantic", "data_diversity"]));
+        assert_eq!(meta["dropped_explicit"], json!([]));
+    }
+
+    // 3. 不依赖 dut_native_perf 的模式（Scalar / DataDiversity）或用户主动禁用时，不误报。
+    for (sel, mode, runner) in [
+        (FeedbackSelection::All, FeedbackMode::Scalar, Some("vexriscv")),
+        (FeedbackSelection::All, FeedbackMode::DataDiversity, Some("vexriscv")),
+        (FeedbackSelection::None, FeedbackMode::FcovData, Some("vexriscv")),
+        ("model_semantic".parse().unwrap(), FeedbackMode::FcovData, Some("vexriscv")),
+        (FeedbackSelection::All, FeedbackMode::FcovData, None),
+    ] {
+        let diag = feedback_channel_diagnostics(&sel, mode, runner, &supported_no_perf);
+        assert!(diag.is_empty(), "sel={sel:?} mode={mode:?} runner={runner:?} diag={diag:?}");
+    }
+
+    // 4. 用户显式请求不被支持的通道（dut_native_perf 或 verilator_cov）时，任何模式下都必须告警。
+    let explicit_perf: FeedbackSelection = "model_semantic,dut_native_perf".parse().unwrap();
+    let diag_scalar =
+        feedback_channel_diagnostics(&explicit_perf, FeedbackMode::Scalar, Some("vexriscv"), &supported_no_perf);
+    assert_eq!(diag_scalar.dropped_explicit, vec!["dut_native_perf"]);
+    assert!(diag_scalar.missing_dut_native_perf);
+    assert_eq!(diag_scalar.warnings.len(), 1);
+    assert!(diag_scalar.warnings[0].contains("反馈通道裁剪告警"));
+    assert!(diag_scalar.warnings[0].contains("dut_native_perf"));
+
+    let diag_model_only = feedback_channel_diagnostics(&explicit_perf, FeedbackMode::Scalar, None, &["model_semantic"]);
+    assert_eq!(diag_model_only.dropped_explicit, vec!["dut_native_perf"]);
+    assert!(diag_model_only.missing_dut_native_perf);
+    assert!(diag_model_only.warnings[0].contains("纯模型模式"));
+
+    let diag_fcov =
+        feedback_channel_diagnostics(&explicit_perf, FeedbackMode::FcovData, Some("vexriscv"), &supported_no_perf);
+    assert_eq!(diag_fcov.dropped_explicit, vec!["dut_native_perf"]);
+    assert!(diag_fcov.missing_dut_native_perf);
+    assert_eq!(diag_fcov.warnings.len(), 2);
+
+    let explicit_cov: FeedbackSelection = "verilator_cov".parse().unwrap();
+    let diag_cov =
+        feedback_channel_diagnostics(&explicit_cov, FeedbackMode::Scalar, Some("cva6"), &["dut_native_perf"]);
+    assert_eq!(diag_cov.dropped_explicit, vec!["verilator_cov"]);
+    assert!(!diag_cov.missing_dut_native_perf);
+    assert_eq!(diag_cov.warnings.len(), 1);
+    assert!(diag_cov.warnings[0].contains("verilator_cov"));
+
+    // 5. write_stop 与 CampaignOutput::finish 元数据落盘验证。
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("isla-feedback-diag-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let opts = test_options(&root);
+    let diag_meta = diag_fcov.metadata_json(FeedbackMode::FcovData, Some("vexriscv"), &supported_no_perf);
+    let empty_dir = Directory { classes: BTreeMap::new(), entries: BTreeMap::new() };
+    let effective_sel = explicit_perf.supported(&supported_no_perf);
+    let (mut writer, state, _) = CampaignOutput::open(
+        &opts,
+        None,
+        &empty_dir,
+        &[],
+        &[],
+        FeedbackState::with_mode(&effective_sel, FeedbackMode::FcovData),
+        &effective_sel,
+        (None, false),
+        Instant::now(),
+        false,
+    );
+    writer.set_feedback_diagnostics(diag_meta.clone());
+    let _ = writer.finish(&opts, &effective_sel, &json!({}), &state);
+    write_stop(
+        &opts,
+        &json!({
+            "stages": {},
+            "outcome_execution": output::OutcomeExecutionStats::default().summary_json(),
+            "feedback_diagnostics": diag_meta,
+        }),
+    );
+    let summary: Value =
+        serde_json::from_reader(std::fs::File::open(root.join("feedback-summary.json")).unwrap()).unwrap();
+    let stop: Value = serde_json::from_reader(std::fs::File::open(root.join("campaign-stop.json")).unwrap()).unwrap();
+    let manifest: Value =
+        serde_json::from_reader(std::fs::File::open(root.join("run-manifest.json")).unwrap()).unwrap();
+    assert_eq!(stop["feedback_diagnostics"]["missing_dut_native_perf"], json!(true));
+    assert_eq!(stop["feedback_diagnostics"]["dropped_explicit"], json!(["dut_native_perf"]));
+    assert_eq!(manifest["feedback_diagnostics"], stop["feedback_diagnostics"]);
+    assert_eq!(summary["feedback_diagnostics"], stop["feedback_diagnostics"]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn outcome_execution_zero_generated_emits_no_warning() {
     let summary = output::OutcomeExecutionStats::default().summary_json();
     assert_eq!(

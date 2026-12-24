@@ -55,6 +55,13 @@ impl FeedbackSelection {
         matches!(self, Self::Only(names) if names.contains(name))
     }
 
+    pub fn unsupported_explicit(&self, supported: &[&str]) -> Vec<String> {
+        match self {
+            Self::Only(names) => names.iter().filter(|name| !supported.contains(&name.as_str())).cloned().collect(),
+            Self::All | Self::None => Vec::new(),
+        }
+    }
+
     pub(super) fn supported(&self, supported: &[&str]) -> Self {
         let names: BTreeSet<_> =
             supported.iter().filter(|name| self.enabled(name)).map(|name| (*name).to_owned()).collect();
@@ -88,6 +95,20 @@ impl FeedbackMode {
 
     pub fn uses_data_diversity(self) -> bool {
         matches!(self, Self::DataDiversity | Self::FcovData)
+    }
+
+    pub fn uses_dut_native_perf(self) -> bool {
+        matches!(self, Self::VectorUarch | Self::FcovIsa | Self::FcovData)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scalar => "scalar",
+            Self::VectorUarch => "vector_uarch",
+            Self::FcovIsa => "fcov_isa",
+            Self::DataDiversity => "data_diversity",
+            Self::FcovData => "fcov_data",
+        }
     }
 }
 
