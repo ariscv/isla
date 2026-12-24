@@ -11,8 +11,8 @@ pub(super) use chain::prove_chain;
 pub(super) use chain::prove_chain_with_context;
 pub(super) use chain::prove_chain_with_steps_and_context;
 pub(in crate::isarch::fuzz) use chain::{
-    can_extend_chain, can_prepend_anchor, choose_chain_is_prepend, execute_prepend_attempts,
-    should_downgrade_prepend_to_fast, thread_cpu_time, try_prepend_with_fallback,
+    adaptive_prefix_chain_percent, can_extend_chain, can_prepend_anchor, choose_chain_is_prepend,
+    execute_prepend_attempts, should_downgrade_prepend_to_fast, thread_cpu_time, try_prepend_with_fallback,
 };
 pub use chain::{ChainMetrics, ChainQuery};
 use isla_lib::{

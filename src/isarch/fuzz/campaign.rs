@@ -894,6 +894,14 @@ struct Schedule {
     prepend_enabled: bool,
     #[cfg(feature = "fuzz-shadow")]
     prefix_chain_percent: u64,
+    #[cfg(feature = "fuzz-shadow")]
+    prepend_attempts: usize,
+    #[cfg(feature = "fuzz-shadow")]
+    prepend_successes: usize,
+    #[cfg(feature = "fuzz-shadow")]
+    forward_attempts: usize,
+    #[cfg(feature = "fuzz-shadow")]
+    forward_successes: usize,
     #[cfg(feature = "fuzz-drvfuzz")]
     drvfuzz_mode: super::drvfuzz::DrvFuzzMode,
     #[cfg(feature = "fuzz-drvfuzz")]
@@ -977,6 +985,14 @@ impl Schedule {
             prepend_enabled: false,
             #[cfg(feature = "fuzz-shadow")]
             prefix_chain_percent: 0,
+            #[cfg(feature = "fuzz-shadow")]
+            prepend_attempts: 0,
+            #[cfg(feature = "fuzz-shadow")]
+            prepend_successes: 0,
+            #[cfg(feature = "fuzz-shadow")]
+            forward_attempts: 0,
+            #[cfg(feature = "fuzz-shadow")]
+            forward_successes: 0,
             #[cfg(feature = "fuzz-drvfuzz")]
             drvfuzz_mode: super::drvfuzz::DrvFuzzMode::Off,
             #[cfg(feature = "fuzz-drvfuzz")]
@@ -1485,6 +1501,22 @@ impl Schedule {
         self.rank_parent_candidates(parent, candidates, feedback_none, false)
     }
 
+    /// 记录一次链式合成尝试（倒接或前向）的完成结果，用于自适应调整链方向配比。
+    #[cfg(feature = "fuzz-shadow")]
+    fn record_chain_direction_outcome(&mut self, prepend: bool, succeeded: bool) {
+        if prepend {
+            self.prepend_attempts += 1;
+            if succeeded {
+                self.prepend_successes += 1;
+            }
+        } else {
+            self.forward_attempts += 1;
+            if succeeded {
+                self.forward_successes += 1;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn schedule_shadow(
         &mut self,
@@ -1505,7 +1537,13 @@ impl Schedule {
                 let want_prepend = super::shadow::choose_chain_is_prepend(
                     rng.next_u64(),
                     self.prepend_enabled,
-                    self.prefix_chain_percent,
+                    super::shadow::adaptive_prefix_chain_percent(
+                        self.prefix_chain_percent,
+                        self.prepend_attempts,
+                        self.prepend_successes,
+                        self.forward_attempts,
+                        self.forward_successes,
+                    ),
                 );
                 #[cfg(not(feature = "fuzz-shadow"))]
                 let want_prepend = false;
@@ -4077,6 +4115,10 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 break 'produce;
                             }
                             if claimed.is_none() && synth_unknown {
+                                #[cfg(feature = "fuzz-shadow")]
+                                if matches!(slots, ShadowAttempt::Chained) {
+                                    schedule.state.lock().unwrap().record_chain_direction_outcome(prepend, false);
+                                }
                                 // UNKNOWN 为暂时性求解未决，不计入确定耗尽或重复。
                                 preparation.shadow_unknown += 1;
                                 isla_lib::log!(
@@ -4091,6 +4133,10 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             let Some((submission, spec, rematerialized, window)) = claimed else {
                                 {
                                     let mut state = schedule.state.lock().unwrap();
+                                    #[cfg(feature = "fuzz-shadow")]
+                                    if matches!(slots, ShadowAttempt::Chained) {
+                                        state.record_chain_direction_outcome(prepend, false);
+                                    }
                                     let (p_idx, e_idx) = parent_entry;
                                     *state.entries[p_idx][e_idx].failures(slots) += 1;
                                     if *state.entries[p_idx][e_idx].failures(slots) >= SHADOW_EXHAUST_LIMIT {
@@ -4103,6 +4149,10 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             };
                             {
                                 let mut state = schedule.state.lock().unwrap();
+                                #[cfg(feature = "fuzz-shadow")]
+                                if matches!(slots, ShadowAttempt::Chained) {
+                                    state.record_chain_direction_outcome(prepend, true);
+                                }
                                 *state.entries[parent_entry.0][parent_entry.1].failures(slots) = 0;
                             }
                             let ChainSubmission {

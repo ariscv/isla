@@ -996,6 +996,27 @@ fn choose_chain_is_prepend按配置比例选择且无候选时关闭() {
 }
 
 #[test]
+fn adaptive_prefix_chain_percent尊重显式开关与冷启动并按实测成功率自适应钳制() {
+    // 1. 显式 0 / 100 边界开关严格生效，不受实测计数影响。
+    assert_eq!(super::adaptive_prefix_chain_percent(0, 50, 50, 50, 0), 0);
+    assert_eq!(super::adaptive_prefix_chain_percent(100, 68, 0, 12, 5), 100);
+    assert_eq!(super::adaptive_prefix_chain_percent(150, 68, 0, 12, 5), 100);
+
+    // 2. 冷启动（总尝试 < 8）严格维持初始先验。
+    assert_eq!(super::adaptive_prefix_chain_percent(70, 0, 0, 0, 0), 70);
+    assert_eq!(super::adaptive_prefix_chain_percent(70, 5, 0, 2, 2), 70);
+
+    // 3. 倒接 0/68 + 前向 5/12 时精确钳制到下界 20。
+    assert_eq!(super::adaptive_prefix_chain_percent(70, 68, 0, 12, 5), 20);
+
+    // 4. 倒接 50/100 + 前向 0/20 时精确钳制到上界 80。
+    assert_eq!(super::adaptive_prefix_chain_percent(70, 100, 50, 20, 0), 80);
+
+    // 5. 双方成功率相等（20/40 vs 20/40）时精确保持先验 70。
+    assert_eq!(super::adaptive_prefix_chain_percent(70, 40, 20, 40, 20), 70);
+}
+
+#[test]
 fn shadow_growth_config读取前缀链占比和快指令降级预算toml() {
     let default_cfg = ShadowGrowthConfig::default();
     assert_eq!(default_cfg.prefix_chain_percent, 70);
