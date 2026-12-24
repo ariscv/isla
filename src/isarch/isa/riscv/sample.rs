@@ -1042,7 +1042,8 @@ pub(super) fn generate_case(
     }
     let vector = if requires_vector_configuration {
         let vector = vector::prestate(pre)?;
-        if !vector::has_valid_state(&vector) {
+        let allow_vill = matches!(expected, ExpectedOutcome::SyncTrap { .. });
+        if !(vector::has_valid_state(&vector) || allow_vill && vector::is_valid_vill_state(&vector)) {
             return Err(CaseGenerationError::UnobservableState("有效向量配置".into()));
         }
         Some(vector)
@@ -1410,5 +1411,114 @@ fn compressed_float_and_doubleword_offsets_follow_xlen() {
             let access = scalar_access(&word.to_le_bytes(), &pre, xlen).unwrap().unwrap();
             assert_eq!((access.va, access.width, access.store), (va, width, store));
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn vector_case_generation_allows_vstart_gt_vl_and_vill_on_sync_trap() {
+    use isla_lib::executor::samples::Sample;
+    use serde_json::json;
+
+    let platform = Arc::new(RiscvReplayConfig {
+        xlen: 64,
+        regions: vec![Region {
+            base: 0x8000_0000,
+            size: 0x10_0000,
+            attributes: pma::PmaAttributes::permissive_for_excluded(),
+            backing: Some(pma::PmaBacking::Memory),
+            forbidden: false,
+        }],
+        harness: Harness {
+            reserved: [0x8000_0000, 0x8001_0000],
+            payload_addr: Some(0x8000_1000),
+            leaf_ppn_bits: None,
+            vlen_bits: Some(128),
+        },
+        pmp: None,
+        paging: None,
+        csr_init: Value::Null,
+        writable_misa_mask: 0,
+        m_trap_mstatus_set_mask: 0,
+        mstatus_clear_mask: 0,
+        menvcfg_reset_zero: false,
+        misaligned_access: true,
+        zifencei: true,
+        zmmul: false,
+    });
+
+    let base_sample = |vtype: u64, vl: u64, vstart: u64, trap: bool| -> Sample {
+        let result = if trap {
+            json!({"ctor": "Illegal_Instruction", "value": {"unit": true}})
+        } else {
+            json!({"ctor": "Retire_Success", "value": {"unit": true}})
+        };
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "sample_id": 1,
+            "mode": "test",
+            "path_signature": 0,
+            "class_id": null,
+            "truncated": false,
+            "pre_registers": {
+                "$encoding": {"bits": format!("{:032b}", 0x0220_81d7u32)},
+                "PC": {"bits": format!("{:064b}", 0x8000_1000u64)},
+                "nextPC": {"bits": format!("{:064b}", 0x8000_1004u64)},
+                "satp": {"bits": "0".repeat(64)},
+                "mstatus": {"struct": {"bits": {"bits": format!("{:064b}", 0x600u64)}}},
+                "menvcfg": {"struct": {"bits": {"bits": "0".repeat(64)}}},
+                "cur_privilege": {"enum": "Machine"},
+                "pmpcfg_n": {"vector": []},
+                "pmpaddr_n": {"vector": []},
+                "vlenb": {"bits": format!("{:064b}", 16u64)},
+                "vcsr": {"bits": "0".repeat(64)},
+                "vstart": {"bits": format!("{vstart:064b}")},
+                "vtype": {"struct": {"bits": {"bits": format!("{vtype:064b}")}}},
+                "vl": {"bits": format!("{vl:064b}")},
+                "vr1": {"bits": "0".repeat(128)},
+                "vr2": {"bits": "0".repeat(128)},
+                "vr3": {"bits": "0".repeat(128)}
+            },
+            "post_registers": {
+                "nextPC": {"bits": format!("{:064b}", 0x8000_1004u64)},
+                "cur_privilege": {"enum": "Machine"}
+            },
+            "checks": {"written_registers": []},
+            "isa_state": {"$instruction": "vadd.vv v3, v2, v1"},
+            "pre_memory": [],
+            "post_memory": [],
+            "result": result,
+            "ret_val": ""
+        }))
+        .unwrap()
+    };
+
+    // vstart > vl (< vlen_bits) 在退休用例中可生成。
+    let case = generate_case(&base_sample(0x18, 1, 5, false), &platform, false).unwrap();
+    let vec_state = case.riscv().vector.as_ref().unwrap();
+    assert_eq!((vec_state.vtype, vec_state.vl, vec_state.vstart), (0x18, 1, 5));
+
+    // vstart >= vlen_bits 仍被拒绝。
+    assert_eq!(
+        generate_case(&base_sample(0x18, 1, 128, false), &platform, false).err(),
+        Some(CaseGenerationError::UnobservableState("有效向量配置".into()))
+    );
+
+    // SyncTrap / Illegal_Instruction 允许标准 vill = 1 (vtype = 1 << 63, vl = 0)。
+    let vill_case = generate_case(&base_sample(1u64 << 63, 0, 3, true), &platform, false).unwrap();
+    let vill_state = vill_case.riscv().vector.as_ref().unwrap();
+    assert_eq!((vill_state.vtype, vill_state.vl, vill_state.vstart), (1u64 << 63, 0, 3));
+
+    // 退休用例仍拒绝 vill = 1；SyncTrap 也拒绝非零 vtype[62:0]、vl != 0 或 vstart >= vlen_bits。
+    for (vtype, vl, vstart, trap) in [
+        (1u64 << 63, 0, 0, false),
+        ((1u64 << 63) | 1, 0, 0, true),
+        (1u64 << 63, 1, 0, true),
+        (1u64 << 63, 0, 128, true),
+    ] {
+        assert_eq!(
+            generate_case(&base_sample(vtype, vl, vstart, trap), &platform, false).err(),
+            Some(CaseGenerationError::UnobservableState("有效向量配置".into()))
+        );
     }
 }
