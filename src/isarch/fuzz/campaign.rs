@@ -3766,11 +3766,11 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         &ranked_prepend,
                                         4,
                                         shadow_growth.effective_chain_fast_fallback_cpu(),
-                                        &mut context,
+                                        &mut certification,
                                         &mut preparation.chain_metrics,
                                         |clause| shadow_catalog.clause_cost_tier(clause),
                                         super::shadow::thread_cpu_time,
-                                        |clause, ctx| {
+                                        |clause, cert_cache| {
                                             isla_lib::smt::with_interruptible_timeout(concrete_timeout, || {
                                                 shadow_catalog.prepend(
                                                     clause,
@@ -3782,12 +3782,12 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                     isa.unwrap(),
                                                     directory,
                                                     &options.scenario,
-                                                    ctx,
+                                                    Solvers::Cached(ctx, cert_cache),
                                                     None,
                                                 )
                                             })
                                         },
-                                        |clause, ctx| {
+                                        |clause, cert_cache| {
                                             isla_lib::smt::with_interruptible_timeout(smt_timeout, || {
                                                 shadow_catalog.prepend_with_symbolic(
                                                     clause,
@@ -3799,7 +3799,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                     isa.unwrap(),
                                                     directory,
                                                     &options.scenario,
-                                                    ctx,
+                                                    Solvers::Cached(ctx, cert_cache),
                                                 )
                                             })
                                         },
@@ -3949,7 +3949,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 target,
                                                 isa.unwrap(),
                                                 replay_isa,
-                                                &mut context,
+                                                Solvers::Cached(ctx, &mut certification),
                                             )
                                         });
                                         let result = match result {

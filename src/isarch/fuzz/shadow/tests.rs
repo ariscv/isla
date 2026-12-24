@@ -3544,3 +3544,160 @@ fn 前向链式单步求解在退休臂不可满足时回落无约束产出异�
     let (proved, _) = prove_chain(&child, &all_paths, &shared, &target, &isa, None).unwrap().unwrap();
     assert_eq!(proved.sample.result, json!({"ctor": "Memory_Exception", "value": {"unit": true}}));
 }
+
+#[test]
+fn 整链认证复用求解器缓存与冷扫描完全一致并命中缓存() {
+    use super::super::classifier::{classify_with, live_clauses, Classification, ResidentView, Solvers, TEST_SCAN};
+    use super::super::solver_cache::SolverCache;
+    use isla_lib::executor::samples::CertifyOutcome;
+    use isla_lib::smt::Context;
+
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let target = crate::isarch::target::riscv::RV64::<B64>::default();
+    let (shared, paths) = build_chain_raw_paths();
+    let two_paths = paths[..2].to_vec();
+    let clauses = live_clauses(&two_paths, &shared, &target);
+    let facts = crate::isarch::path_cache::analyze(&two_paths, &mut Default::default()).unwrap();
+    let view = ResidentView { paths: &two_paths, facts: &facts, clauses: &clauses };
+
+    let bits64 = |v: u64| json!({"bits": format!("{v:064b}")});
+    let chained = Sample {
+        terminal: Terminal::Normal,
+        schema_version: 1,
+        sample_id: 1,
+        mode: "fork".into(),
+        path_signature: 101,
+        clause_id: "zADD_X5".into(),
+        class_id: Some(0),
+        truncated: false,
+        pre_registers: BTreeMap::from([
+            ("$encoding".into(), json!({"bits": format!("{:032b}", 0x0100_8293u32)})),
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x0)),
+            ("x6".into(), bits64(0x0)),
+            ("x7".into(), bits64(0x0)),
+        ]),
+        post_registers: BTreeMap::from([
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1008)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x110)),
+            ("x6".into(), bits64(0x130)),
+            ("x7".into(), bits64(0x0)),
+        ]),
+        checks: isla_lib::executor::samples::ExpectedStateChecks {
+            written_registers: BTreeSet::from(["x5".into(), "x6".into()]),
+            preserved_registers: BTreeSet::from(["x1".into(), "x7".into()]),
+            written_memory: BTreeSet::new(),
+            nondeterministic_registers: BTreeSet::new(),
+        },
+        isa_state: BTreeMap::new(),
+        pre_tags: Default::default(),
+        post_tags: Default::default(),
+        pre_memory: Vec::new(),
+        post_memory: Vec::new(),
+        result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+        ret_val: "Retire_Success(())".into(),
+        shadow: Some(ShadowSpec {
+            topology: "chained_sequence".into(),
+            chained_suffix: vec![0x0202_8313u32.to_le_bytes().to_vec()],
+            ..Default::default()
+        }),
+    };
+
+    let mut managed = ManagedContext::new(Config::for_model());
+    let CertifyOutcome::Accepted(scan_proof) = prove_chain_with_steps_and_context(
+        &chained,
+        false,
+        view,
+        &shared,
+        &target,
+        &isa,
+        None,
+        Solvers::Scan(&mut managed),
+    )
+    .unwrap() else {
+        panic!("冷扫描整链认证应接纳两步 RAW 链");
+    };
+    assert_eq!(scan_proof.judged.path_signature, 101);
+    assert_eq!(scan_proof.judged.guard_vector, "");
+    assert_eq!(scan_proof.steps.len(), 2);
+    assert_eq!(scan_proof.steps[0].clause_id, "zADD_X5");
+    assert_eq!(scan_proof.steps[1].clause_id, "zADD_X6");
+    assert_eq!(scan_proof.judged.sample.post_registers["x5"], bits64(0x110));
+    assert_eq!(scan_proof.judged.sample.post_registers["x6"], bits64(0x130));
+    assert_eq!(scan_proof.judged.sample.post_registers["nextPC"], bits64(0x8000_1008));
+
+    let assert_same_proof = |actual: &super::super::backward::ChainProof| {
+        assert_eq!(actual.judged.path_signature, scan_proof.judged.path_signature);
+        assert_eq!(actual.judged.guard_vector, scan_proof.judged.guard_vector);
+        assert_eq!(
+            serde_json::to_value(&actual.judged.sample).unwrap(),
+            serde_json::to_value(&scan_proof.judged.sample).unwrap()
+        );
+        assert_eq!(
+            actual.judged.sample.shadow.as_ref().unwrap().chain_certified,
+            scan_proof.judged.sample.shadow.as_ref().unwrap().chain_certified
+        );
+        assert_eq!(serde_json::to_value(&actual.steps).unwrap(), serde_json::to_value(&scan_proof.steps).unwrap());
+        assert_eq!(actual.chain_step_classes, scan_proof.chain_step_classes);
+    };
+
+    let smt_ctx = Context::new(Config::for_model());
+    let mut cache = SolverCache::for_scan();
+    TEST_SCAN.set((0, 0, 0));
+
+    let CertifyOutcome::Accepted(cached_first) = prove_chain_with_steps_and_context(
+        &chained,
+        false,
+        view,
+        &shared,
+        &target,
+        &isa,
+        None,
+        Solvers::Cached(&smt_ctx, &mut cache),
+    )
+    .unwrap() else {
+        panic!("缓存模式首次整链认证应接纳两步 RAW 链");
+    };
+    assert_same_proof(&cached_first);
+    assert_eq!(cache.len(), 2);
+    assert_eq!(TEST_SCAN.get(), (2, 2, 2));
+
+    let CertifyOutcome::Accepted(cached_second) = prove_chain_with_steps_and_context(
+        &chained,
+        false,
+        view,
+        &shared,
+        &target,
+        &isa,
+        None,
+        Solvers::Cached(&smt_ctx, &mut cache),
+    )
+    .unwrap() else {
+        panic!("缓存模式二次整链认证应接纳两步 RAW 链");
+    };
+    assert_same_proof(&cached_second);
+    assert_eq!(cache.len(), 2);
+    assert_eq!(TEST_SCAN.get(), (2, 2, 2));
+
+    // classify_with 入口也应直接透传 Solvers::Cached，不重新打开任何求解器。
+    let classified = classify_with(
+        &chained,
+        Classification::Certified,
+        view,
+        Solvers::Cached(&smt_ctx, &mut cache),
+        &shared,
+        &target,
+        None,
+    )
+    .unwrap()
+    .expect("classify_with 缓存模式整链认证应接纳两步 RAW 链");
+    assert_eq!(classified["clause_id"], json!("zADD_X5"));
+    assert_eq!(classified["path_signature"], json!(101));
+    assert_eq!(classified["guard_vector"], json!(""));
+    assert_eq!(cache.len(), 2);
+    assert_eq!(TEST_SCAN.get(), (2, 2, 2));
+}

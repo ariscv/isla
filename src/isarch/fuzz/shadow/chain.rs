@@ -106,7 +106,7 @@ impl<'a, 'ir, B: BV> ChainQuery<'a, 'ir, B> {
                 self.isa,
                 self.directory,
                 self.scenario,
-                ctx,
+                Solvers::Scan(ctx),
                 joint,
             )
         };
@@ -123,7 +123,7 @@ impl<'a, 'ir, B: BV> ChainQuery<'a, 'ir, B> {
             self.isa,
             self.directory,
             self.scenario,
-            &mut self.context,
+            Solvers::Scan(&mut self.context),
         )
     }
 
@@ -1259,7 +1259,7 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
     target: &dyn Target<B>,
     isa: &dyn Isa,
     replay: Option<&dyn Isa>,
-    ctx: &mut ManagedContext,
+    mut solvers: Solvers<'_, '_, B>,
 ) -> Result<CertifyOutcome<ChainProof>, ExecError> {
     use CertifyOutcome::*;
     let paths = view.paths;
@@ -1285,7 +1285,7 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
         &installed,
         Classification::Certified,
         view,
-        Solvers::Scan(ctx),
+        solvers.reborrow(),
         shared,
         target,
         Some(isa),
@@ -1342,7 +1342,7 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
             &step,
             Classification::Certified,
             view,
-            Solvers::Scan(ctx),
+            solvers.reborrow(),
             shared,
             target,
             Some(isa),
@@ -1441,9 +1441,11 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_steps_and_context<B: BV>(
         for (step_id, values) in by_step {
             let (path_idx, base_step_input) = &nondet_steps[step_id];
             let resident = &paths[*path_idx];
-            let valid = ctx.with_solver(&resident.checkpoint, |solver| {
-                resident.path.check_witness_values(solver, shared, base_step_input, &values)
-            })?;
+            let valid = solvers.with_path_solver(
+                resident,
+                |solver| resident.path.check_witness_values(solver, shared, base_step_input, &values),
+                |_| true,
+            )?;
             if !valid {
                 return Ok(CertifyOutcome::Rejected(JudgeReject::PostStateMismatch));
             }
@@ -1488,7 +1490,16 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
     let clauses = super::super::classifier::live_clauses(paths, shared, target);
     let facts = crate::isarch::path_cache::analyze(paths, &mut Default::default())?;
     let view = ResidentView { paths, facts: &facts, clauses: &clauses };
-    match prove_chain_with_steps_and_context(input, external_corpus, view, shared, target, isa, replay, ctx)? {
+    match prove_chain_with_steps_and_context(
+        input,
+        external_corpus,
+        view,
+        shared,
+        target,
+        isa,
+        replay,
+        Solvers::Scan(ctx),
+    )? {
         CertifyOutcome::Accepted(proof) => {
             let clause = proof.judged.sample.clause_id.clone();
             Ok(Some((proof.judged, clause)))
@@ -1515,7 +1526,7 @@ pub(in crate::isarch::fuzz) fn prove_chain<B: BV>(
 
 impl<B: BV> ShadowCatalog<B> {
     /// 模式 B 联合符号倒接公共入口：在隔离求解器上持有锚点路径 `Q`，联合重新求解前导与锚点状态，
-    /// 随后在独立托管上下文 `ctx` 中完成整链认证。供 `ChainCatalog` 与 `campaign` 主循环共同复用。
+    /// 随后通过 `solvers` 完成整链认证。供 `ChainQuery` 与 `campaign` 主循环共同复用。
     #[allow(clippy::too_many_arguments)]
     pub(in crate::isarch::fuzz) fn prepend_with_symbolic(
         &self,
@@ -1528,7 +1539,7 @@ impl<B: BV> ShadowCatalog<B> {
         isa: &dyn Isa,
         directory: &Directory,
         scenario: &str,
-        ctx: &mut ManagedContext,
+        solvers: Solvers<'_, '_, B>,
     ) -> BackwardChainOutcome<ChainProof> {
         if isla_lib::executor::program_control::stopping() {
             return BackwardChainOutcome::CancelledOrError(CertifyFatal::Stopped);
@@ -1539,7 +1550,19 @@ impl<B: BV> ShadowCatalog<B> {
         let q = &view.paths[sig.path_index];
         let generation = ManagedContext::new(isla_lib::smt::Config::for_model());
         generation.with_isolated_solver(&q.checkpoint, |solver| {
-            self.prepend(clause, anchor, budget, view, shared, target, isa, directory, scenario, ctx, Some((q, solver)))
+            self.prepend(
+                clause,
+                anchor,
+                budget,
+                view,
+                shared,
+                target,
+                isa,
+                directory,
+                scenario,
+                solvers,
+                Some((q, solver)),
+            )
         })
     }
 

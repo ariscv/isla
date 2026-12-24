@@ -447,6 +447,48 @@ pub(super) enum Solvers<'a, 'ctx, B: BV> {
     Cached(&'ctx Context, &'a mut SolverCache<ScanSolver<'ctx, B>>),
 }
 
+impl<'ctx, B: BV> Solvers<'_, 'ctx, B> {
+    pub(super) fn reborrow(&mut self) -> Solvers<'_, 'ctx, B> {
+        match self {
+            Solvers::Scan(context) => Solvers::Scan(context),
+            Solvers::Cached(ctx, cache) => Solvers::Cached(ctx, cache),
+        }
+    }
+
+    pub(super) fn with_path_solver<R>(
+        &mut self,
+        path: &ResidentPath<B>,
+        visit: impl FnOnce(&mut Solver<B>) -> Result<R, ExecError>,
+        can_reuse: impl FnOnce(&R) -> bool,
+    ) -> Result<R, ExecError> {
+        match self {
+            Solvers::Scan(context) => context.with_context(|ctx| visit(&mut ScanSolver::open(ctx, path)?.0)),
+            Solvers::Cached(ctx, cache) => cache.with(
+                (&path.clause_id, path.signature),
+                || ScanSolver::open(ctx, path),
+                |ScanSolver(solver)| {
+                    let outcome = visit(solver)?;
+                    assert_eq!(solver.transaction_depth(), 0, "竞争认证遗留了未关闭的事务");
+                    Ok(outcome)
+                },
+                can_reuse,
+            ),
+        }
+    }
+
+    #[cfg(feature = "fuzz-shadow")]
+    pub(super) fn with_checkpoint_solver<R>(
+        &mut self,
+        checkpoint: &isla_lib::smt::Checkpoint<B>,
+        run: impl FnOnce(&mut Solver<B>) -> R,
+    ) -> R {
+        match self {
+            Solvers::Scan(context) => context.with_solver(checkpoint, run),
+            Solvers::Cached(ctx, _) => run(&mut Solver::from_checkpoint(ctx, checkpoint.clone())),
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn classify_input<B: BV>(
     input: &Sample,
@@ -780,31 +822,16 @@ fn classify_paths<B: BV>(
         #[cfg(feature = "fuzz-shadow")]
         {
             let Some(isa) = isa else { return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch)) };
-            let proved = match &mut solvers {
-                Solvers::Scan(context) => super::shadow::prove_chain_with_steps_and_context(
-                    input,
-                    mode == Classification::ExternalCorpus,
-                    view,
-                    shared,
-                    target,
-                    isa,
-                    replay,
-                    context,
-                )?,
-                Solvers::Cached(..) => {
-                    let mut ctx = ManagedContext::new(Config::for_model());
-                    super::shadow::prove_chain_with_steps_and_context(
-                        input,
-                        mode == Classification::ExternalCorpus,
-                        view,
-                        shared,
-                        target,
-                        isa,
-                        replay,
-                        &mut ctx,
-                    )?
-                }
-            };
+            let proved = super::shadow::prove_chain_with_steps_and_context(
+                input,
+                mode == Classification::ExternalCorpus,
+                view,
+                shared,
+                target,
+                isa,
+                replay,
+                solvers.reborrow(),
+            )?;
             return Ok(match proved {
                 CertifyOutcome::Accepted(proof) => {
                     let clause = proof.judged.sample.clause_id.clone();
@@ -819,13 +846,7 @@ fn classify_paths<B: BV>(
             .map_err(|error| ExecError::Type(error, SourceLoc::unknown()))?;
     }
     let mut expanded = installed_input(input, isa);
-    let mut classify = |entry: &Sample| {
-        let borrowed = match &mut solvers {
-            Solvers::Scan(context) => Solvers::Scan(context),
-            Solvers::Cached(ctx, cache) => Solvers::Cached(ctx, cache),
-        };
-        classify_step(entry, mode, view, borrowed, shared, target, isa, None)
-    };
+    let mut classify = |entry: &Sample| classify_step(entry, mode, view, solvers.reborrow(), shared, target, isa, None);
     let mut outcome = classify(&expanded)?;
     // 生成父样本时可以只给寄存器。若首次发现纯写足迹，用它建立安装入口，再独立扫描完整路径池。
     // 已声明的内存（包括显式空初值）绝不能用此次见证改写。
@@ -990,7 +1011,7 @@ pub(super) fn classify_step<B: BV>(
             }
         }
         let mut preserved = PreservedFields::new();
-        let mut visit = |solver: &mut Solver<B>| {
+        let visit = |solver: &mut Solver<B>| {
             if let Some(names) = forbidden.filter(|set| !set.is_empty()) {
                 let (read, partial) = path.register_access_conditions(shared, names);
                 if read != Exp::Bool(false) || !partial.is_empty() {
@@ -1067,19 +1088,7 @@ pub(super) fn classify_step<B: BV>(
             }
             Ok::<_, ExecError>(outcome)
         };
-        let outcome = match &mut solvers {
-            Solvers::Scan(context) => context.with_context(|ctx| visit(&mut ScanSolver::open(ctx, path)?.0)),
-            Solvers::Cached(ctx, cache) => cache.with(
-                (&path.clause_id, path.signature),
-                || ScanSolver::open(ctx, path),
-                |ScanSolver(solver)| {
-                    let outcome = visit(solver)?;
-                    assert_eq!(solver.transaction_depth(), 0, "竞争认证遗留了未关闭的事务");
-                    Ok(outcome)
-                },
-                |outcome| !matches!(outcome, Unknown(_)),
-            ),
-        }?;
+        let outcome = solvers.with_path_solver(path, visit, |outcome| !matches!(outcome, Unknown(_)))?;
         match outcome {
             Accepted(row) => {
                 if accepted.is_some() {
