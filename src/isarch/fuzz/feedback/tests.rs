@@ -1051,3 +1051,65 @@ fn context_bucket_distinguishes_entry_mode_and_priv_outcome_on_same_path() {
         ])
     );
 }
+
+#[test]
+fn record_cycle_delta_全零与混零输入状态等价() {
+    let mut with_zeros = PerfMetrics::default();
+    let mut filtered_nonzero = PerfMetrics::default();
+    let path_key = Some(("zDIV", 99u64));
+
+    let zero_strict = [0usize; CORE_SUBSPACE_COUNT];
+    let zero_gain = [0.0f64; CORE_SUBSPACE_COUNT];
+    let mut stall_strict = [0usize; CORE_SUBSPACE_COUNT];
+    let mut stall_gain = [0.0f64; CORE_SUBSPACE_COUNT];
+    stall_strict[UarchSubspace::RenameDispatchRob as usize] = 1;
+    stall_gain[UarchSubspace::RenameDispatchRob as usize] = 0.75;
+
+    let steps: Vec<(BTreeMap<String, u64>, [usize; CORE_SUBSPACE_COUNT], [f64; CORE_SUBSPACE_COUNT], u64, u64)> = vec![
+        // 1. 全零输入不增加观测次数、不建立基线
+        (
+            BTreeMap::from([("hardware_cycles".into(), 0), ("simulation_cycles".into(), 0), ("zero_a".into(), 0)]),
+            zero_strict,
+            zero_gain,
+            0,
+            0,
+        ),
+        // 2. 混零基线输入：hardware_cycles=100 建立基线，零值键被忽略
+        (
+            BTreeMap::from([("hardware_cycles".into(), 100), ("simulation_cycles".into(), 0), ("zero_a".into(), 0)]),
+            zero_strict,
+            zero_gain,
+            1,
+            0,
+        ),
+        // 3. 中途插入全零输入：观测次数与档位保持不变
+        (BTreeMap::from([("simulation_cycles".into(), 0), ("zero_b".into(), 0)]), zero_strict, zero_gain, 1, 0),
+        // 4. 混零跃升输入：hardware_cycles=0 回退到 simulation_cycles=140（excess=5 -> tier=2）
+        (
+            BTreeMap::from([("hardware_cycles".into(), 0), ("simulation_cycles".into(), 140), ("zero_c".into(), 0)]),
+            stall_strict,
+            stall_gain,
+            2,
+            1,
+        ),
+        // 5. 混零重复档位输入：仅累加非零计数，不重复产生新颖度
+        (BTreeMap::from([("hardware_cycles".into(), 140), ("zero_d".into(), 0)]), zero_strict, zero_gain, 3, 1),
+    ];
+
+    for (raw, expected_strict, expected_gain, expected_obs, expected_stalls) in steps {
+        let stripped: BTreeMap<String, u64> =
+            raw.iter().filter(|(_, &v)| v != 0).map(|(k, &v)| (k.clone(), v)).collect();
+        let out_raw = with_zeros.record_cycle_delta(&raw, path_key);
+        let out_stripped = filtered_nonzero.record_cycle_delta(&stripped, path_key);
+        assert_eq!(out_raw, (expected_strict, expected_gain));
+        assert_eq!(out_stripped, (expected_strict, expected_gain));
+        assert_eq!(with_zeros.total_observations, expected_obs);
+        assert_eq!(filtered_nonzero.total_observations, expected_obs);
+        assert_eq!(with_zeros.stall_tiers_discovered, expected_stalls);
+        assert_eq!(filtered_nonzero.stall_tiers_discovered, expected_stalls);
+    }
+
+    let expected_snapshot = json!({"counters": {"hardware_cycles": 240, "simulation_cycles": 140}});
+    assert_eq!(with_zeros.snapshot(), expected_snapshot);
+    assert_eq!(filtered_nonzero.snapshot(), expected_snapshot);
+}

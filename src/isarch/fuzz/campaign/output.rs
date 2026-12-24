@@ -619,6 +619,7 @@ impl<'a> CampaignOutput<'a> {
                     record.rows.clear();
                     record.stream_ends.clear();
                     record.rows_sha256 = None;
+                    record.perf.retain(|_, value| *value != 0);
                     output.journal.import(record, points.as_ref());
                 }
             }
@@ -675,7 +676,7 @@ impl<'a> CampaignOutput<'a> {
         let PreparedFields {
             model,
             points,
-            perf,
+            mut perf,
             observed,
             finding,
             new_bug,
@@ -1143,6 +1144,8 @@ impl<'a> CampaignOutput<'a> {
         if let Some(finding) = &finding {
             rows.insert("findings.jsonl", finding.clone());
         }
+        // 零值性能计数器不携带有效观测信号，落盘前过滤以避免长跑日志膨胀。
+        perf.retain(|_, value| *value != 0);
         let record = FeedbackRecord {
             chain_gain,
             sample_id: Some(input.sample.sample_id),
@@ -1736,4 +1739,190 @@ fn dag_coverage_incremental_chain_preserves_full_payload_classes_in_journal_and_
     assert_eq!(imported.dag_coverage.report().percentage(), 75.0);
 
     let _ = std::fs::remove_dir_all(&tmp_base);
+}
+
+#[cfg(test)]
+#[test]
+fn 反馈日志过滤零值性能计数器且恢复后状态一致() {
+    let root = std::env::temp_dir().join(format!("isla-output-perf-zero-filter-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let id = ClassIdentity {
+        scenario_config_id: "S".into(),
+        clause_id: "C0".into(),
+        path_signature: 10,
+        guard_vector: "0".into(),
+    };
+    let mut parent = crate::isarch::fuzz::tests::example_sample();
+    parent.sample_id = 1;
+    parent.clause_id = "C0".into();
+    parent.path_signature = 10;
+
+    let directory =
+        Directory { classes: BTreeMap::from([(id.clone(), (0, 1))]), entries: BTreeMap::from([(1, id.clone())]) };
+    let classes: Vec<_> = directory.classes.keys().cloned().collect();
+    let mut options = crate::isarch::fuzz::campaign::tests::test_options(&root);
+    options.scenario = "S".into();
+    let selection: FeedbackSelection = "dut_native_perf".parse().unwrap();
+
+    let (mut writer, mut state, _) = CampaignOutput::open(
+        &options,
+        None,
+        &directory,
+        std::slice::from_ref(&parent),
+        &classes,
+        FeedbackState::with_mode(&selection, feedback::FeedbackMode::VectorUarch),
+        &selection,
+        (None, false),
+        Instant::now(),
+        false,
+    );
+    state.pending = 2;
+    state.rounds.in_flight[0] = 2;
+    let schedule = std::sync::Arc::new(CampaignSchedule {
+        state: std::sync::Mutex::new(state),
+        changed: std::sync::Condvar::new(),
+        producer_stop: super::ProducerStop::default(),
+        deadline_reached: std::sync::atomic::AtomicBool::new(false),
+        campaign_started: Instant::now(),
+    });
+
+    let make_submission = |sample_id: u64| {
+        let mut mutant = parent.clone();
+        mutant.sample_id = sample_id;
+        let judged_row = json!({
+            "sample_id": sample_id,
+            "path_signature": 10,
+            "guard_vector": "0",
+            "sample": &mutant,
+        });
+        let input = super::Prepared {
+            judged_sample: Some(mutant.clone()),
+            sample: mutant,
+            record: json!({
+                "sample_id": sample_id,
+                "operator": "M",
+                "actual_certified": true,
+                "actual_identity": &id,
+                "parent_corpus_entry": {"identity": &id, "input_id": "initial:1"},
+            }),
+            judged: Some(judged_row.clone()),
+            certificate: Some(judged_row),
+            payload_chain_classes: Vec::new(),
+            hardware_only: false,
+            feature: None,
+            extraction: std::time::Duration::ZERO,
+            parent_entry: Some((0, 0)),
+            #[cfg(feature = "fuzz-mab")]
+            mab_arm: None,
+        };
+        Submission {
+            input,
+            cluster_id: Some(0),
+            reservation: super::Reservation {
+                schedule: schedule.clone(),
+                class: Some(0),
+                is_lazy_retry: false,
+                mutation: None,
+            },
+        }
+    };
+
+    let exec_result_mixed = super::ExecutionResult {
+        submit_index: 2,
+        observation: crate::isarch::fuzz::difftest::tests::mock_comparison(2, 2, "agree"),
+        coverage_file: None,
+        parsed_coverage: None,
+        execution_time: std::time::Duration::from_millis(5),
+        perf_counters: BTreeMap::from([
+            ("hardware_cycles".into(), 120),
+            ("core.backend.rob_full_stall".into(), 17),
+            ("core.frontend.icache_miss".into(), 0),
+            ("core.lsu.store_forward_fail".into(), 0),
+            ("simulation_cycles".into(), 0),
+        ]),
+        dut_cpu_secs: None,
+        dut_wall_secs: None,
+        entry_mode: None,
+    };
+    writer.record(&options, &classes, &schedule, make_submission(2), Some(exec_result_mixed));
+
+    let exec_result_all_zero = super::ExecutionResult {
+        submit_index: 3,
+        observation: crate::isarch::fuzz::difftest::tests::mock_comparison(3, 3, "agree"),
+        coverage_file: None,
+        parsed_coverage: None,
+        execution_time: std::time::Duration::from_millis(5),
+        perf_counters: BTreeMap::from([("simulation_cycles".into(), 0), ("zero_a".into(), 0)]),
+        dut_cpu_secs: None,
+        dut_wall_secs: None,
+        entry_mode: None,
+    };
+    writer.record(&options, &classes, &schedule, make_submission(3), Some(exec_result_all_zero));
+    writer.journal.sync();
+    drop(writer);
+
+    let mut expected_subspace = [0u64; feedback::CORE_SUBSPACE_COUNT];
+    expected_subspace[feedback::UarchSubspace::RenameDispatchRob as usize] = 1;
+
+    let live_snapshot = schedule.state.lock().unwrap().feedback.snapshot();
+    {
+        let guard = schedule.state.lock().unwrap();
+        let live_perf = guard.feedback.dut_perf.as_ref().unwrap();
+        assert_eq!(live_perf.total_observations, 1);
+        assert_eq!(live_perf.hazard_tiers_discovered, 1);
+        assert_eq!(live_perf.subspace_hazard_tiers, expected_subspace);
+        assert_eq!(live_perf.stall_tiers_discovered, 0);
+    }
+
+    // 校验 feedback-state.jsonl 仅落盘非零键，全零样本的 perf 为 {}
+    let persisted: Vec<FeedbackRecord> = read_lines(&root.join(JOURNAL)).collect();
+    assert_eq!(persisted.len(), 3);
+    assert!(persisted[0].is_checkpoint());
+    assert_eq!(persisted[1].sample_id, Some(2));
+    assert_eq!(
+        persisted[1].perf,
+        BTreeMap::from([("core.backend.rob_full_stall".into(), 17), ("hardware_cycles".into(), 120)])
+    );
+    assert_eq!(persisted[2].sample_id, Some(3));
+    assert_eq!(persisted[2].perf, BTreeMap::new());
+
+    // 校验 hardware-timing.jsonl 保留全零样本的 simulation_cycles == 0，未被抹成 null
+    let timing_rows: Vec<Value> = read_lines(&root.join("hardware-timing.jsonl")).collect();
+    assert_eq!(timing_rows.len(), 2);
+    assert_eq!(timing_rows[0]["sample_id"], json!(2));
+    assert_eq!(timing_rows[0]["simulation_cycles"], json!(0));
+    assert_eq!(timing_rows[0]["hardware_cycles"], json!(120));
+    assert_eq!(timing_rows[1]["sample_id"], json!(3));
+    assert_eq!(timing_rows[1]["simulation_cycles"], json!(0));
+    assert_eq!(timing_rows[1]["hardware_cycles"], Value::Null);
+
+    // 校验 resume 恢复后的 FeedbackState 与实时状态 100% 一致
+    let (_resumed_writer, resumed_state, last_id) = CampaignOutput::open(
+        &options,
+        None,
+        &directory,
+        std::slice::from_ref(&parent),
+        &classes,
+        FeedbackState::with_mode(&selection, feedback::FeedbackMode::VectorUarch),
+        &selection,
+        (Some(&root), true),
+        Instant::now(),
+        false,
+    );
+    assert_eq!(last_id, Some(3));
+    assert_eq!(resumed_state.feedback.snapshot(), live_snapshot);
+    let resumed_perf = resumed_state.feedback.dut_perf.as_ref().unwrap();
+    assert_eq!(resumed_perf.total_observations, 1);
+    assert_eq!(resumed_perf.hazard_tiers_discovered, 1);
+    assert_eq!(resumed_perf.subspace_hazard_tiers, expected_subspace);
+    assert_eq!(resumed_perf.stall_tiers_discovered, 0);
+    assert_eq!(
+        resumed_state.feedback.snapshot()["dut_native_perf"]["counters"],
+        json!({"core.backend.rob_full_stall": 17, "hardware_cycles": 120})
+    );
+    assert_eq!(resumed_state.feedback.snapshot()["vector_uarch"]["hazard_tiers_discovered"], json!(1));
+
+    let _ = std::fs::remove_dir_all(&root);
 }

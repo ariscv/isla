@@ -24,7 +24,7 @@ impl<T> SolverCache<T> {
     /// 竞争认证按固定顺序扫描，普通 LRU 在路径数大于容量时每轮都会全部失效。
     /// 保留恢复耗时最长的路径，计时不含查询，避免把单次求解慢误当作重建慢。
     pub(super) fn for_scan() -> Self {
-        Self { scan: true, ..Self::new(8) }
+        Self { scan: true, ..Self::new(4) }
     }
 
     #[cfg(test)]
@@ -158,9 +158,9 @@ mod tests {
     }
 
     #[test]
-    fn 全池扫描保留恢复最慢的八条路径() {
+    fn 全池扫描保留恢复最慢的四条路径() {
         let mut cache = SolverCache::for_scan();
-        assert_eq!(cache.capacity, 8);
+        assert_eq!(cache.capacity, 4);
         let entry = |signature, cost| Entry {
             key: ("类".into(), signature),
             restore_time: Duration::from_millis(cost),
@@ -171,13 +171,13 @@ mod tests {
             keys.sort_unstable();
             keys
         };
-        for (signature, cost) in [(1, 80), (2, 60), (3, 10), (4, 40), (5, 20), (6, 70), (7, 30), (8, 50)] {
+        for (signature, cost) in [(1, 80), (2, 60), (3, 10), (4, 40)] {
             cache.insert(entry(signature, cost));
         }
-        cache.insert(entry(9, 5));
-        assert_eq!(keys(&cache), [1, 2, 3, 4, 5, 6, 7, 8]);
-        cache.insert(entry(10, 15));
-        assert_eq!(keys(&cache), [1, 2, 4, 5, 6, 7, 8, 10]);
+        cache.insert(entry(5, 5));
+        assert_eq!(keys(&cache), [1, 2, 3, 4]);
+        cache.insert(entry(6, 15));
+        assert_eq!(keys(&cache), [1, 2, 4, 6]);
     }
 
     #[test]
