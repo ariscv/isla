@@ -36,7 +36,7 @@ pub(super) const FAILURES: &[(&str, u64)] = &[
 ];
 // x0..x31、mstatus 与检查标记各占一个 XLEN 槽。
 pub(super) const RV32_SNAPSHOT_BYTES: u64 = 34 * 4;
-const MPRV: u64 = 1 << 17;
+pub(super) const MPRV: u64 = 1 << 17;
 
 pub(in crate::isarch::fuzz) struct Harness {
     pub init: String,
@@ -159,7 +159,12 @@ fn trap_source(privilege: Privilege) -> u64 {
     }
 }
 
-fn mstatus_after_ecall(status: u64, source: Privilege, set_mask: u64) -> u64 {
+pub(super) fn mstatus_after_mret(status: u64) -> u64 {
+    // 入口 mret 恢复 MIE、置 MPIE，进入 S/U 态时清除 MPP 和 MPRV。
+    (status & !((3 << 11) | (1 << 3) | MPRV)) | ((status >> 4) & 8) | (1 << 7)
+}
+
+pub(super) fn mstatus_after_ecall(status: u64, source: Privilege, set_mask: u64) -> u64 {
     // 取证 ecall 将原 MIE 压入 MPIE，清 MIE，记录来源特权级，并置平台要求的位。
     let mie = status & (1 << 3);
     (status & !((3 << 11) | (1 << 7) | (1 << 3))) | (trap_source(source) << 11) | (mie << 4) | set_mask
@@ -1089,8 +1094,11 @@ pub(in crate::isarch::fuzz) fn prepare(
                     if !written {
                         value = status;
                         if uses_mret {
-                            value = (value & !((3 << 11) | (1 << 3) | MPRV)) | ((value >> 4) & 8) | (1 << 7);
+                            value = mstatus_after_mret(value);
                         }
+                    } else if uses_mret {
+                        // 入口 mret 进入 S/U 态会清除 MPRV，而 Sail 后态仍保留前态中的 MPRV。
+                        value &= !MPRV;
                     }
                     if exit_traps {
                         if !matches!(case.expected, ExpectedOutcome::Retired { .. })
@@ -1621,6 +1629,109 @@ mod tests {
             prepare(&case, EntryMode::Mprv, None, true).err(),
             Some(CaseGenerationError::UnobservableState("S 态测试桩取指映射".into()))
         );
+    }
+
+    #[test]
+    fn written_mstatus_after_mret_entry_clears_stale_mprv_and_preserves_dirty_bits() {
+        // 复现 VexiiRiscv 7m 跑（entry_mode = "mprv"）中非代理指令走 mret 入口且写入 mstatus（如 FS=Dirty）时的期望构造：
+        // 入口 mret 进入 U/S 态已清零 MPRV，因此即便 Sail 后态仍保留前态 MPRV=1，回放检查也必须清零 MPRV。
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_vexiiriscv.toml");
+        let config = PlatformConfig::load(&path, None).unwrap().unwrap();
+        let platform = Platform::from_config(config, &Default::default()).unwrap();
+
+        let mut pre = BTreeMap::new();
+        // fcvt / fsgnj 类 RV64D 指令（非代理），在 User 态执行并使 FS: Initial(01) -> Dirty(11), SD: 0 -> 1。
+        pre.insert("$encoding".into(), json!({"bits": format!("{:032b}", 0x4012_1053u32)}));
+        pre.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)}));
+        pre.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)}));
+        pre.insert("cur_privilege".into(), json!({"enum": "User"}));
+        pre.insert(
+            "mstatus".into(),
+            json!({"struct": {"bits": {"bits": format!("{:064b}", 0x0000_000a_0002_2000u64)}}}),
+        );
+        pre.insert("misa".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0x8000_0000_0014_112du64)}}}));
+        pre.insert("satp".into(), json!({"bits": format!("{:064b}", 0xffu64)}));
+        pre.insert("f0".into(), json!({"bits": format!("{:064b}", 0u64)}));
+        pre.insert("f4".into(), json!({"bits": format!("{:064b}", 0u64)}));
+        pre.insert("__isla_use_extra_ops".into(), json!({"bool": false}));
+        let mut post = pre.clone();
+        post.insert(
+            "mstatus".into(),
+            json!({"struct": {"bits": {"bits": format!("{:064b}", 0x8000_000a_0002_6000u64)}}}),
+        );
+        let mut sample = Sample {
+            terminal: Terminal::Normal,
+            schema_version: 1,
+            sample_id: 70,
+            mode: "fast".into(),
+            path_signature: 0,
+            clause_id: "zF_UN_RM_FF_TYPE_D".into(),
+            class_id: Some(0),
+            truncated: false,
+            pre_registers: pre,
+            post_registers: post,
+            checks: Default::default(),
+            isa_state: BTreeMap::from([("$instruction".into(), "fsgnjn.d f0, f4, f4".into())]),
+            pre_tags: Default::default(),
+            post_tags: Default::default(),
+            pre_memory: Vec::new(),
+            post_memory: Vec::new(),
+            result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+            ret_val: "Retire_Success(())".into(),
+            shadow: None,
+        };
+        sample.checks.written_registers.insert("mstatus".into());
+        sample.checks.written_registers.insert("f0".into());
+
+        let case = platform.isa().generate_case(&sample).unwrap();
+        let harness = prepare(&case, EntryMode::Mprv, None, true).unwrap();
+        // 入口安装保留前态 MPRV=1 供 mret 前检查，但 mret 进入 User 态后清除 MPRV，
+        // 随后 s_return: ecall（User->Machine）写入 MPP=0、MPIE=0、MIE=0，最终快照期望必须为 0x8000000a00006000。
+        assert!(harness.init.contains("li t0, 0xa00022000\n    csrw sscratch, t0"));
+        assert!(harness.init.contains("    mret\n"));
+        assert!(harness.fallthrough.contains("s_return:\n    ecall\n"));
+        assert!(harness.checks.contains("ld t1, 256(t0)\n    li t2, 0x8000000a00006000\n    bne t1, t2, fail_csr"));
+        assert!(!harness.checks.contains("0x8000000a00026000"));
+
+        // M 态载荷执行 mret 返回 U 态时，Sail 自身已清零 MPRV，加上 s_return: ecall 后也必须保持 MPRV=0。
+        let mut mret_case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0x3020_0073u32.to_le_bytes());
+        mret_case.riscv_mut().privilege = Privilege::Machine;
+        mret_case.riscv_mut().status = 0x0000_000a_0002_0080; // MPP=User, MPIE=1, MPRV=1
+        mret_case.riscv_mut().pmp_entries =
+            vec![crate::isarch::isa::riscv::PmpEntry { address: 0x2003_ffff, cfg: 0x1f }];
+        mret_case.riscv_mut().post_values.insert(
+            "mstatus".into(),
+            json!({"struct": {"bits": {"bits": format!("{:064b}", 0x0000_000a_0000_0088u64)}}}), // Sail mret 清 MPRV, MIE=1, MPIE=1
+        );
+        let mut checks = isla_lib::executor::samples::ExpectedStateChecks::default();
+        checks.written_registers.insert("mstatus".into());
+        mret_case.expected = ExpectedOutcome::Retired { next_pc: 0x8000_1004, post_privilege: Privilege::User, checks };
+        let xs_harness = prepare(&mret_case, EntryMode::Mprv, None, true).unwrap();
+        assert!(xs_harness.init.contains("    j payload_ins\n"));
+        assert!(xs_harness.fallthrough.contains("s_return:\n    ecall\n"));
+        // ecall 从 User 陷入 M 态：MPP=0, MPIE=1(原 MIE=1), MIE=0, MDT=1(0x400_0000_0000), MPRV=0 -> 0x0000_040a_0000_0080
+        assert!(xs_harness.checks.contains("ld t1, 256(t0)\n    li t2, 0x40a00000080\n    bne t1, t2, fail_csr"));
+
+        // S 态入口走 mret 且 csrrw sstatus 改写 mstatus（Sail 保留 MPRV=1）时，同样必须清零 MPRV 并保留写后 sstatus 位。
+        let mut s_case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0x1000_9173u32.to_le_bytes()); // csrrw x2, sstatus, x1
+        s_case.riscv_mut().privilege = Privilege::Supervisor;
+        s_case.riscv_mut().status = 0x0000_000a_0002_0808; // MPP=S(1), MPRV=1, MIE=1
+        s_case.riscv_mut().pmp_entries = vec![crate::isarch::isa::riscv::PmpEntry { address: 0x2003_ffff, cfg: 0x1f }];
+        s_case.riscv_mut().post_values.insert(
+            "mstatus".into(),
+            json!({"struct": {"bits": {"bits": format!("{:064b}", 0x0000_000a_0006_080au64)}}}), // Sail 置 SUM(bit 18)|SIE(bit 1) 并保留 MPRV=1
+        );
+        s_case.riscv_mut().post_values.insert("x2".into(), json!({"bits": format!("{:064b}", 0u64)}));
+        let mut s_checks = isla_lib::executor::samples::ExpectedStateChecks::default();
+        s_checks.written_registers.insert("mstatus".into());
+        s_checks.written_registers.insert("x2".into());
+        s_case.expected =
+            ExpectedOutcome::Retired { next_pc: 0x8000_1004, post_privilege: Privilege::Supervisor, checks: s_checks };
+        let s_harness = prepare(&s_case, EntryMode::Mprv, None, true).unwrap();
+        assert!(s_harness.init.contains("    mret\n"));
+        assert!(s_harness.fallthrough.contains("s_return:\n    ecall\n"));
+        // 期望值：SUM=1(0x40000), SIE=1(0x2), MPP=S(0x800), MPIE=1(0x80), MIE=0, MDT=1(0x400_0000_0000), MPRV=0 -> 0x40a00040882
+        assert!(s_harness.checks.contains("ld t1, 256(t0)\n    li t2, 0x40a00040882\n    bne t1, t2, fail_csr"));
     }
 }
 

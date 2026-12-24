@@ -387,30 +387,57 @@ fn fault_rules_require_synchronous_exceptions_without_extra_check_failures() {
         post_privilege: crate::isarch::isa::Privilege::Machine,
         checks: Default::default(),
     };
+    case.riscv_mut().privilege = crate::isarch::isa::Privilege::Machine;
     case.riscv_mut().status = pre_clean;
-    let fs_check = |dut_status: u64, ref_status: Option<u64>, failure: Option<&str>| {
-        let mut dut = SideObservation::new("香山", ObservedSideOutcome::Retired);
-        dut.failed_check = failure.map(str::to_owned);
-        dut.evidence.insert("registers".into(), json!({"mstatus": dut_status}));
-        let mut reference = SideObservation::new("NEMU", ObservedSideOutcome::Retired);
-        if let Some(status) = ref_status {
-            reference.evidence.insert("registers".into(), json!({"mstatus": status}));
-        }
-        let mut observation = DifftestObservation::from_sides(
-            0,
-            "dut!=expected".into(),
-            Some(&case.expected),
-            dut,
-            reference,
-            RunStatus::Completed,
-        );
-        rules.apply(&case, &mut observation);
-        observation.mismatch.rule_id
-    };
-    assert_eq!(fs_check(dirty_sd, Some(dirty_sd), Some("csr")).as_deref(), Some("R-DIFF-002"));
-    assert_eq!(fs_check(dirty_sd | 0x8, Some(dirty_sd | 0x8), Some("csr")), None);
-    assert_eq!(fs_check(dirty_sd, Some(pre_clean), Some("csr")), None);
-    assert_eq!(fs_check(dirty_sd, Some(dirty_sd), Some("gpr")), None);
+    let fs_check =
+        |case: &crate::isarch::isa::GeneratedCase, dut_status: u64, ref_status: Option<u64>, failure: Option<&str>| {
+            let mut dut = SideObservation::new("香山", ObservedSideOutcome::Retired);
+            dut.failed_check = failure.map(str::to_owned);
+            dut.evidence.insert("registers".into(), json!({"mstatus": dut_status}));
+            let mut reference = SideObservation::new("NEMU", ObservedSideOutcome::Retired);
+            if let Some(status) = ref_status {
+                reference.evidence.insert("registers".into(), json!({"mstatus": status}));
+            }
+            let mut observation = DifftestObservation::from_sides(
+                0,
+                "dut!=expected".into(),
+                Some(&case.expected),
+                dut,
+                reference,
+                RunStatus::Completed,
+            );
+            rules.apply(case, &mut observation);
+            observation.mismatch.rule_id
+        };
+    assert_eq!(fs_check(&case, dirty_sd, Some(dirty_sd), Some("csr")).as_deref(), Some("R-DIFF-002"));
+    assert_eq!(fs_check(&case, dirty_sd | 0x8, Some(dirty_sd | 0x8), Some("csr")), None);
+    assert_eq!(fs_check(&case, dirty_sd, Some(pre_clean), Some("csr")), None);
+    assert_eq!(fs_check(&case, dirty_sd, Some(dirty_sd), Some("gpr")), None);
+
+    // S/U 态浮点指令经 mret 进入并通过 s_return: ecall 陷入 trap_handler 时，
+    // 观察点寄存器的 mstatus 携带 MPP=S/U、MPIE=原MIE、MIE=0、MDT=1、MPRV=0。
+    let mut fp_case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0x4012_1053u32.to_le_bytes());
+    for (priv_level, pre_status, expected_obs) in [
+        (
+            crate::isarch::isa::Privilege::User,
+            0x0000_000a_0002_4008u64, // User, MPRV=1, FS=Clean, MIE=1
+            0x8000_040a_0000_6080u64, // FS=Dirty, SD=1, MDT=1, MPP=User(0), MPIE=1, MIE=0, MPRV=0
+        ),
+        (
+            crate::isarch::isa::Privilege::Supervisor,
+            0x0000_000a_0000_4800u64, // Supervisor, MPP=S, FS=Clean, MIE=0
+            0x8000_040a_0000_6800u64, // FS=Dirty, SD=1, MDT=1, MPP=Supervisor(1), MPIE=0, MIE=0, MPRV=0
+        ),
+    ] {
+        fp_case.riscv_mut().privilege = priv_level;
+        fp_case.riscv_mut().status = pre_status;
+        fp_case.expected =
+            ExpectedOutcome::Retired { next_pc: 0x8000_1004, post_privilege: priv_level, checks: Default::default() };
+        assert_eq!(fs_check(&fp_case, expected_obs, Some(expected_obs), Some("csr")).as_deref(), Some("R-DIFF-002"));
+        // 缺少 MDT 位或额外改写 MIE 都不能误匹配 R-DIFF-002。
+        assert_eq!(fs_check(&fp_case, expected_obs & !(1 << 42), Some(expected_obs & !(1 << 42)), Some("csr")), None);
+        assert_eq!(fs_check(&fp_case, expected_obs | 0x8, Some(expected_obs | 0x8), Some("csr")), None);
+    }
     for pte in [bad_leaf & !1, bad_leaf | (1 << 54), RiscvPte::new(0x82400, 3).bits, bad_leaf | 0xc0] {
         set_leaf(&mut case, pte);
         assert_eq!(comparison(&case, dut.clone(), reference.clone(), None), None, "{pte:#x}");
