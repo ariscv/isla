@@ -809,29 +809,42 @@ fn fork_child_exit_parses_and_decodes_waitpid_status() {
 
     assert_eq!(parse_fork_child_exit("FORK_READY cycles=1083 uptime_ms=1557\n").unwrap(), None);
     assert_eq!(parse_fork_child_exit("random log line\n").unwrap(), None);
-    assert_eq!(parse_fork_child_exit("FORK_CHILD_EXIT pid=4321 status=0\n").unwrap(), Some((4321, 0)));
-    assert_eq!(parse_fork_child_exit("FORK_CHILD_EXIT pid=4321 status=256\r\n").unwrap(), Some((4321, 256)));
+    assert_eq!(parse_fork_child_exit("FORK_CHILD_EXIT pid=123 status=0").unwrap(), Some((123, 0, None)));
+    assert_eq!(
+        parse_fork_child_exit("FORK_CHILD_EXIT pid=123 status=0 cpu_us=4250000\n").unwrap(),
+        Some((123, 0, Some(4.25)))
+    );
+    assert_eq!(parse_fork_child_exit("FORK_CHILD_EXIT pid=4321 status=0\n").unwrap(), Some((4321, 0, None)));
+    assert_eq!(parse_fork_child_exit("FORK_CHILD_EXIT pid=4321 status=256\r\n").unwrap(), Some((4321, 256, None)));
     assert!(parse_fork_child_exit("FORK_CHILD_EXIT pid=0 status=0").is_err());
     assert!(parse_fork_child_exit("FORK_CHILD_EXIT pid=12").is_err());
+    assert!(parse_fork_child_exit("FORK_CHILD_EXIT pid=12 status=0 cpu_us=bad").is_err());
+    assert!(parse_fork_child_exit("FORK_CHILD_EXIT pid=12 status=0 cpu_us=1 cpu_us=2").is_err());
     assert!(parse_fork_child_exit("FORK_CHILD_EXITfoo").is_err());
 
-    let ok = fork_exit_to_outcome(0);
+    let ok = fork_exit_to_outcome(0, Some(4.25));
     assert_eq!(ok.code(), Some(0));
+    assert_eq!(ok.cpu_secs, Some(4.25));
     assert_eq!(ok.evidence()["exit_code"], 0);
     assert_eq!(ok.evidence()["terminated"], false);
 
-    let exit_one = fork_exit_to_outcome(1 << 8);
+    let legacy_ok = fork_exit_to_outcome(0, None);
+    assert_eq!(legacy_ok.code(), Some(0));
+    assert_eq!(legacy_ok.cpu_secs, None);
+
+    let exit_one = fork_exit_to_outcome(1 << 8, None);
     assert_eq!(exit_one.code(), Some(1));
+    assert_eq!(exit_one.cpu_secs, None);
     assert_eq!(exit_one.evidence()["exit_code"], 1);
     assert_eq!(exit_one.evidence()["terminated"], false);
 
-    let sigabrt = fork_exit_to_outcome(libc::SIGABRT);
+    let sigabrt = fork_exit_to_outcome(libc::SIGABRT, None);
     assert_eq!(sigabrt.code(), Some(-i64::from(libc::SIGABRT)));
     assert_eq!(sigabrt.evidence()["exit_code"], Value::Null);
     assert_eq!(sigabrt.evidence()["signal"], libc::SIGABRT);
     assert_eq!(sigabrt.evidence()["terminated"], true);
 
-    let sigterm = fork_exit_to_outcome(libc::SIGTERM);
+    let sigterm = fork_exit_to_outcome(libc::SIGTERM, None);
     assert_eq!(sigterm.code(), Some(-i64::from(libc::SIGTERM)));
     assert_eq!(sigterm.evidence()["signal"], libc::SIGTERM);
 }

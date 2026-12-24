@@ -830,7 +830,10 @@ mod host {
                 stop,
                 Duration::from_secs(config.timeout),
                 "emu-fork 进程提前退出，未返回 FORK_CHILD_EXIT",
-                |line| Ok(parse_fork_child_exit(line)?.map(|(_, raw_status)| fork_exit_to_outcome(raw_status))),
+                |line| {
+                    Ok(parse_fork_child_exit(line)?
+                        .map(|(_, raw_status, cpu_secs)| fork_exit_to_outcome(raw_status, cpu_secs)))
+                },
             )? {
                 WaitOutcome::Matched(outcome) => {
                     self.release_idle(server);
@@ -874,7 +877,7 @@ mod host {
         trimmed == "FORK_READY" || trimmed.starts_with("FORK_READY ")
     }
 
-    pub(super) fn parse_fork_child_exit(line: &str) -> Result<Option<(i32, i32)>, String> {
+    pub(super) fn parse_fork_child_exit(line: &str) -> Result<Option<(i32, i32, Option<f64>)>, String> {
         let trimmed = line.trim_end_matches(['\r', '\n']);
         let Some(rest) = trimmed.strip_prefix("FORK_CHILD_EXIT") else {
             return Ok(None);
@@ -884,6 +887,7 @@ mod host {
         }
         let mut pid = None;
         let mut status = None;
+        let mut cpu_secs = None;
         for token in rest.split_whitespace() {
             if let Some(val) = token.strip_prefix("pid=") {
                 let parsed = val.parse::<i32>().map_err(|_| format!("FORK_CHILD_EXIT pid 无效：{trimmed}"))?;
@@ -895,21 +899,26 @@ mod host {
                 if status.replace(parsed).is_some() {
                     return Err(format!("FORK_CHILD_EXIT 重复 status：{trimmed}"));
                 }
+            } else if let Some(val) = token.strip_prefix("cpu_us=") {
+                let parsed = val.parse::<u64>().map_err(|_| format!("FORK_CHILD_EXIT cpu_us 无效：{trimmed}"))?;
+                if cpu_secs.replace(parsed as f64 / 1_000_000.0).is_some() {
+                    return Err(format!("FORK_CHILD_EXIT 重复 cpu_us：{trimmed}"));
+                }
             }
         }
         match (pid, status) {
-            (Some(p), Some(s)) if p > 0 => Ok(Some((p, s))),
+            (Some(p), Some(s)) if p > 0 => Ok(Some((p, s, cpu_secs))),
             _ => Err(format!("FORK_CHILD_EXIT 缺少有效 pid/status：{trimmed}")),
         }
     }
 
-    pub(super) fn fork_exit_to_outcome(raw_status: i32) -> ProcessOutcome {
+    pub(super) fn fork_exit_to_outcome(raw_status: i32, cpu_secs: Option<f64>) -> ProcessOutcome {
         let exit_status = ExitStatus::from_raw(raw_status);
         ProcessOutcome {
             status: Some(ProcessOutcome::signed_status(exit_status)),
             cancelled: false,
             timed_out: false,
-            cpu_secs: None,
+            cpu_secs,
         }
     }
 

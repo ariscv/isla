@@ -11,7 +11,7 @@ index f2f450a36..96bea37be 100644
  #ifndef CONFIG_NO_DIFFTEST
  #include "difftest.h"
  #include "goldenmem.h"
-@@ -589,6 +591,110 @@ int Emulator::tick() {
+@@ -589,6 +591,113 @@ int Emulator::tick() {
  #endif // !CONFIG_NO_DIFFTEST && CONFIG_DIFFTEST_AMUCTRLEVENT
      }
    }
@@ -110,8 +110,11 @@ index f2f450a36..96bea37be 100644
 +            return 0;
 +          }
 +          int status = 0;
-+          waitpid(pid, &status, 0);
-+          fprintf(stdout, "FORK_CHILD_EXIT pid=%d status=%d\n", pid, status);
++          struct rusage ru{};
++          wait4(pid, &status, 0, &ru);
++          uint64_t cpu_us = (uint64_t)ru.ru_utime.tv_sec * 1000000ULL + (uint64_t)ru.ru_utime.tv_usec
++                          + (uint64_t)ru.ru_stime.tv_sec * 1000000ULL + (uint64_t)ru.ru_stime.tv_usec;
++          fprintf(stdout, "FORK_CHILD_EXIT pid=%d status=%d cpu_us=%" PRIu64 "\n", pid, status, cpu_us);
 +          fflush(stdout);
 +        }
 +        trapCode = STATE_GOODTRAP;
