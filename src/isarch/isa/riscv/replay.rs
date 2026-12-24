@@ -160,12 +160,19 @@ pub(crate) fn validate_fetch(
             let mut table = (satp & PPN) << 12;
             for level in (0..levels).rev() {
                 let a = pte_address(table, va, level);
-                if !config.ram(a)
-                    || config
-                        .pmp
-                        .as_ref()
-                        .is_some_and(|p| !pmp_allows_s_access(entries, p.address_bits, p.grain, a, 8, 1))
+                let out_of_pa = a >> (12 + config.harness.leaf_ppn_bits()) != 0;
+                let pmp_denied = config
+                    .pmp
+                    .as_ref()
+                    .is_some_and(|p| !pmp_allows_s_access(entries, p.address_bits, p.grain, a, 8, 1));
+                if landing
+                    && (out_of_pa
+                        || (config.ram(a) && pmp_denied)
+                        || config.region(a, 8).is_some_and(|r| !r.attributes.readable))
                 {
+                    return Ok((FetchOutcome::Fault(1), visited));
+                }
+                if out_of_pa || !config.ram(a) || pmp_denied {
                     return Err(error());
                 }
                 let slot = writes.iter().find(|w| w.address == a).ok_or_else(error)?;
@@ -175,9 +182,6 @@ pub(crate) fn validate_fetch(
                 let (invalid, nonleaf) = paging.pte_kind(&pte, level, menvcfg);
                 if invalid || nonleaf && level == 0 {
                     return page_fault(visited);
-                }
-                if pte.ppn() >> config.harness.leaf_ppn_bits() != 0 {
-                    return Err(error());
                 }
                 if nonleaf {
                     table = pte.ppn() << 12;
@@ -195,7 +199,7 @@ pub(crate) fn validate_fetch(
                 let Some(translated) = leaf_physical_address(&pte, va, level) else { return page_fault(visited) };
                 if landing {
                     physical = translated;
-                } else if translated != va {
+                } else if translated != va || translated >> (12 + config.harness.leaf_ppn_bits()) != 0 {
                     return Err(error());
                 }
                 break;
@@ -203,6 +207,9 @@ pub(crate) fn validate_fetch(
         }
     }
     if landing {
+        if physical >> (12 + config.harness.leaf_ppn_bits()) != 0 {
+            return Ok((FetchOutcome::Fault(1), visited));
+        }
         let region = config.region(physical, bytes).ok_or_else(error)?;
         if !region.attributes.executable || !allowed(physical, 2) {
             return Ok((FetchOutcome::Fault(1), visited));
@@ -737,13 +744,12 @@ impl State {
                     ),
                 );
                 let leaf = and(flags, and(identity, pbmt_ok));
-                let reserved = (0x1f << 54)
-                    | (if paging.svrsw60t59b.platform && paging.svrsw60t59b.model { 0 } else { 3 << 59 })
-                    | ((PPN & (u64::MAX << config.harness.leaf_ppn_bits())) << 10);
+                let reserved =
+                    (0x1f << 54) | (if paging.svrsw60t59b.platform && paging.svrsw60t59b.model { 0 } else { 3 << 59 });
                 let legal = and(field(&pte, reserved | 1, 1), not(field(&pte, 6, 4)));
                 assertions.push(or(not(visit.clone()), and(legal, ite(nonleaf.clone(), directory, leaf))));
                 // 空槽可直接建立超级页，也可下钻到独占的 RAM 页。已存在的目录可与数据翻译共享。
-                let pointer = (((1u64 << config.harness.leaf_ppn_bits()) - 1) << 10) | 15;
+                let pointer = (PPN << 10) | 15;
                 let existing =
                     and(field(&observed, pointer, pointer), eq(mask(&initial, pointer), mask(&pte, pointer)));
                 let new_page = define(solver, and(and(visit.clone(), nonleaf.clone()), not(existing)));

@@ -117,10 +117,6 @@ impl Dut for VexiiRiscv {
     }
 
     fn check_case(&self, case: &GeneratedCase, _: [u64; 2], _: u64) -> Result<(), CaseGenerationError> {
-        // 默认 32 位物理地址、零位 ASID 的 Sv39 实现仅保留 MODE[3] 和 20 位 PPN。
-        if case.riscv().satp & !0x8000_0000_000f_ffff != 0 {
-            return Err(CaseGenerationError::UnobservableState("VexiiRiscv 的 satp".into()));
-        }
         // RTL 忽略 misa 写入，Spike 可改写扩展位。Sail 后态不变也不能证明两侧一致。
         if riscv::instruction_csr(&case.instruction_bytes) == Some((0x301, true)) {
             return Err(CaseGenerationError::UnobservableState("misa".into()));
@@ -290,11 +286,13 @@ mod tests {
         assert!(assembly.contains("    mret\n"));
         assert!(assembly.contains("    li s9, 0x10000000\n"));
         assert!(assembly.contains("3:  li s5, 35\n"));
-        generated.riscv_mut().satp = 0x9000000000000000;
-        assert_eq!(
-            runner.emit_case(&generated).err(),
-            Some(CaseGenerationError::UnobservableState("VexiiRiscv 的 satp".into()))
-        );
+        for bad_satp in [0x9000000000000000u64, 0x8000_1000_0000_0000, 0x8000_0000_0010_0000] {
+            generated.riscv_mut().satp = bad_satp;
+            assert_eq!(
+                runner.emit_case(&generated).err(),
+                Some(CaseGenerationError::Invalid(format!("satp {bad_satp:#x} 的 MODE、ASID 或 PPN 无法原值安装")))
+            );
+        }
     }
 
     #[test]
@@ -526,6 +524,54 @@ mod tests {
         );
         assert_eq!(wrong.failed_check.as_deref(), Some("tval"));
         assert_eq!(compare(&bare.expected, &wrong, &good), (ComparisonScope::ThreeWay, SideStatus::Ref, false));
+    }
+
+    #[test]
+    fn nonleaf_pte_above_leaf_ppn_bits_preserves_access_fault_witness() {
+        let platform = Platform::from_config(config("vexiiriscv"), &Default::default()).unwrap();
+        let isa = platform.isa();
+        let va = 0x2000_3000u64;
+        let nonleaf_high = RiscvPte::new(0x10_0000, 0x01).bits;
+        let mut sample = load_sample(va, Some(0x200c_0cd3), Some("E_Load_Access_Fault"));
+        // 替换 L2 非叶项 (0x8020_0000) 为 PPN=0x10_0000 (>= 2^20)，移除后续 L1/L0 字节以模拟根表之后直接触发访问异常。
+        sample.pre_memory.retain(|cell| (0x8020_0000..0x8020_0008).contains(&cell.address));
+        for (offset, byte) in nonleaf_high.to_le_bytes().into_iter().enumerate() {
+            assert_eq!(sample.pre_memory[offset].address, 0x8020_0000 + offset as u64);
+            sample.pre_memory[offset].value = Some(byte);
+        }
+        sample.post_memory = sample.pre_memory.clone();
+
+        let generated = isa.generate_case(&sample).unwrap();
+        assert_eq!(
+            generated.expected,
+            ExpectedOutcome::SyncTrap { cause: 5, tval: Some(va), partial_checks: Default::default() }
+        );
+        let asm = platform.runner.emit_case(&generated).unwrap().assembly;
+        assert!(asm.contains("    li t1, 0x20003000\n    xor t1, t1, s1\n"));
+
+        // S 态分支跳转到该高 PPN 非叶 PTE 覆盖的地址时，Landing 应识别为取指访问异常 (cause=1)。
+        let mut jump_case = case("vexiiriscv", &[0x67, 0x80, 0, 0]);
+        jump_case.riscv_mut().privilege = Privilege::Supervisor;
+        jump_case.riscv_mut().satp = (8u64 << 60) | 0x80200;
+        let l2_fetch_slot = 0x8020_0000u64;
+        jump_case.memory_writes = vec![
+            crate::isarch::isa::MemoryWrite {
+                address: l2_fetch_slot,
+                value: nonleaf_high,
+                expected_value: nonleaf_high,
+            },
+            crate::isarch::isa::MemoryWrite {
+                address: 0x8020_0010,
+                value: RiscvPte::new(0x80000, 0xcb).bits,
+                expected_value: RiscvPte::new(0x80000, 0xcb).bits,
+            },
+        ];
+        jump_case.expected =
+            ExpectedOutcome::Retired { next_pc: va, post_privilege: Privilege::Supervisor, checks: Default::default() };
+        let jump_asm = platform.runner.emit_case(&jump_case).unwrap().assembly;
+        assert!(
+            jump_asm.contains("    li t1, 0x20003000\n    bne s2, t1, fail_observation\n    li a0, 64\n    li t1, 1\n")
+        );
     }
 
     #[test]
