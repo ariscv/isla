@@ -936,20 +936,27 @@ pub(super) fn classify_step<B: BV>(
     assert_eq!(paths.len(), facts.len());
     let mut decoded_input = std::borrow::Cow::Borrowed(input);
     if let Some(env) = decode_env {
-        if !input.pre_registers.contains_key("$instruction") {
-            if let Some(encoding_bits) =
-                input.pre_registers.get("$encoding").and_then(|v| v.get("bits")).and_then(Value::as_str)
-            {
-                if let Some(decoded) = crate::isarch::exec::decode_concrete_instruction_json(
-                    encoding_bits,
-                    &input.pre_registers,
-                    forbidden,
-                    shared,
-                    target,
-                    env.regs,
-                    env.lets,
-                )? {
-                    decoded_input.to_mut().pre_registers.insert("$instruction".into(), decoded);
+        if let Some(encoding_bits) =
+            input.pre_registers.get("$encoding").and_then(|v| v.get("bits")).and_then(Value::as_str)
+        {
+            if let Some(decoded) = crate::isarch::exec::decode_concrete_instruction_json(
+                encoding_bits,
+                &input.pre_registers,
+                forbidden,
+                shared,
+                target,
+                env.regs,
+                env.lets,
+            )? {
+                match input.pre_registers.get("$instruction") {
+                    Some(existing) => {
+                        if *existing != decoded {
+                            return Ok(Rejected(JudgeReject::NoMatch));
+                        }
+                    }
+                    None => {
+                        decoded_input.to_mut().pre_registers.insert("$instruction".into(), decoded);
+                    }
                 }
             }
         }
@@ -2636,4 +2643,183 @@ fn zext_decode(zbits) {
     )
     .unwrap();
     assert_eq!(decoded_forbidden, None);
+}
+
+#[cfg(test)]
+#[test]
+fn classify_step_rejects_mismatched_existing_instruction_against_canonical_decode() {
+    use isla_lib::{
+        bitvector::b64::B64,
+        executor::samples::SamplePath,
+        ir::{Def, IRTypeInfo, Symtab},
+        smt::{checkpoint, Context},
+    };
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+
+    let ir_source = r#"
+union zinstruction {
+  zADD_X6: %bv32,
+  zILLEGAL: %bv32
+}
+
+register zPC : %bv64
+
+val zext_decode : (%bv32) -> %union zinstruction
+fn zext_decode(zbits) {
+  jump @eq(zbits, 0x02028313) goto 3;
+  return = zILLEGAL(zbits);
+  end;
+  return = zADD_X6(zbits);
+  end;
+}
+"#;
+    let mut symtab = Symtab::new();
+    let arch: &'static mut [Def<Name, B64>] = Box::leak(
+        isla_lib::ir_parser::IrParser::new()
+            .parse(&mut symtab, isla_lib::ir_lexer::new_ir_lexer(ir_source))
+            .expect("解析有序译码 IR 失败")
+            .into_boxed_slice(),
+    );
+    let type_info = IRTypeInfo::new(arch);
+    let config_toml = include_str!("../../../test/linearize/base.toml").replace("pc = \"pc\"", "pc = \"PC\"");
+    let isa_config = isla_lib::config::ISAConfig::parse(&config_toml, None, &symtab, &type_info).unwrap();
+    let isla_lib::init::Initialized { regs, lets, shared_state } = isla_lib::init::initialize_architecture(
+        arch,
+        symtab,
+        type_info,
+        &isa_config,
+        isla_lib::ir::AssertionMode::Pessimistic,
+        false,
+    );
+
+    let ctor_add_x6 = shared_state.symtab.lookup("zADD_X6");
+    let ctor_illegal = shared_state.symtab.lookup("zILLEGAL");
+    let add_word = 0x0202_8313u32;
+    let illegal_word = 0x0000_0003u32;
+    let add_bits = format!("{add_word:032b}");
+    let illegal_bits = format!("{illegal_word:032b}");
+
+    let build_path = |clause_id: &str, signature: u64, ctor: Name, fixed_enc: Option<u32>| {
+        let ctx = Context::new(Config::for_model());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let enc_sym = solver.declare_bitvector(32, SourceLoc::unknown());
+        if let Some(word) = fixed_enc {
+            solver.assert(Exp::Eq(Box::new(Exp::Var(enc_sym)), Box::new(Exp::Bits64(B64::new(word as u64, 32)))));
+        }
+        ResidentPath {
+            coverage: crate::isarch::resident::ClauseCoverage::complete(1),
+            clause_id: clause_id.into(),
+            signature,
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: BTreeMap::from([
+                    ("$instruction".into(), Val::Ctor(ctor, Box::new(Val::Symbolic(enc_sym)))),
+                    ("$encoding".into(), Val::Symbolic(enc_sym)),
+                ]),
+                post: BTreeMap::new(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::new(),
+            },
+            records: Default::default(),
+            pure_definitions: Default::default(),
+            checkpoint: checkpoint(&mut solver),
+        }
+    };
+
+    let paths =
+        vec![build_path("zADD_X6", 101, ctor_add_x6, Some(add_word)), build_path("zILLEGAL", 199, ctor_illegal, None)];
+    let facts = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
+    let target = crate::isarch::target::riscv::RV64::<B64>::default();
+    let clauses = live_clauses(&paths, &shared_state, &target);
+    let view = ResidentView {
+        paths: &paths,
+        facts: &facts,
+        clauses: &clauses,
+        decode_env: Some(DecodeEnv { regs: &regs, lets: &lets }),
+    };
+
+    let mut managed = ManagedContext::new(Config::for_model());
+
+    // 1. 合法 ADD_X6 编码但 $instruction 错标为 ILLEGAL：规范译码不一致，精准拒绝 NoMatch。
+    let mut wrong_illegal = super::tests::example_sample();
+    wrong_illegal.clause_id = "zILLEGAL".into();
+    wrong_illegal.pre_memory.clear();
+    wrong_illegal.pre_registers = BTreeMap::from([
+        ("$encoding".into(), json!({"bits": add_bits})),
+        ("$instruction".into(), json!({"ctor": "ILLEGAL", "value": {"bits": add_bits}})),
+    ]);
+    let outcome = classify_step(
+        &wrong_illegal,
+        Classification::Certified,
+        view,
+        Solvers::Scan(&mut managed),
+        &shared_state,
+        &target,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        matches!(outcome, CertifyOutcome::Rejected(JudgeReject::NoMatch)),
+        "合法编码错标 ILLEGAL 应被规范译码拒绝为 NoMatch"
+    );
+
+    // 2. 合法 ADD_X6 编码且 $instruction 正确标为 ADD_X6：接纳路径 0。
+    let mut valid_add = super::tests::example_sample();
+    valid_add.clause_id = "zADD_X6".into();
+    valid_add.pre_memory.clear();
+    valid_add.pre_registers = BTreeMap::from([
+        ("$encoding".into(), json!({"bits": add_bits})),
+        ("$instruction".into(), json!({"ctor": "ADD_X6", "value": {"bits": add_bits}})),
+    ]);
+    let outcome = classify_step(
+        &valid_add,
+        Classification::Certified,
+        view,
+        Solvers::Scan(&mut managed),
+        &shared_state,
+        &target,
+        None,
+        None,
+    )
+    .unwrap();
+    let CertifyOutcome::Accepted((idx, judged, _)) = outcome else {
+        panic!("合法 ADD_X6 样本应被接纳");
+    };
+    assert_eq!(idx, 0);
+    assert_eq!(judged.sample.clause_id, "zADD_X6");
+    assert_eq!(judged.sample.path_signature, 101);
+    assert_eq!(judged.sample.pre_registers["$instruction"], json!({"ctor": "ADD_X6", "value": {"bits": add_bits}}));
+
+    // 3. 真正非法编码 0x0000_0003 且 $instruction 标为 ILLEGAL：接纳路径 1。
+    let mut valid_illegal = super::tests::example_sample();
+    valid_illegal.clause_id = "zILLEGAL".into();
+    valid_illegal.pre_memory.clear();
+    valid_illegal.pre_registers = BTreeMap::from([
+        ("$encoding".into(), json!({"bits": illegal_bits})),
+        ("$instruction".into(), json!({"ctor": "ILLEGAL", "value": {"bits": illegal_bits}})),
+    ]);
+    let outcome = classify_step(
+        &valid_illegal,
+        Classification::Certified,
+        view,
+        Solvers::Scan(&mut managed),
+        &shared_state,
+        &target,
+        None,
+        None,
+    )
+    .unwrap();
+    let CertifyOutcome::Accepted((idx, judged, _)) = outcome else {
+        panic!("真正非法编码的 ILLEGAL 样本应被接纳");
+    };
+    assert_eq!(idx, 1);
+    assert_eq!(judged.sample.clause_id, "zILLEGAL");
+    assert_eq!(judged.sample.path_signature, 199);
+    assert_eq!(
+        judged.sample.pre_registers["$instruction"],
+        json!({"ctor": "ILLEGAL", "value": {"bits": illegal_bits}})
+    );
 }
