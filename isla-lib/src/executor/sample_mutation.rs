@@ -193,9 +193,89 @@ pub struct PathMutationSchema<B: BV> {
     fields_by_name: Vec<Vec<usize>>,
     records: Vec<super::super::RegionMergeRecord<B>>,
     order: Vec<usize>,
+    /// 直接控制 `path.result` 分支或构造子的守卫坐标（按 `order` 排序去重）。
+    outcome_guards: Vec<usize>,
+}
+
+/// 从 `path.result` 显式栈遍历提取直接控制结果分支/构造子的守卫坐标。
+fn collect_outcome_guards<B: BV>(
+    result: &Val<B>,
+    records: &[super::super::RegionMergeRecord<B>],
+    order: &[usize],
+    definitions: &HashMap<Sym, Exp<Sym>>,
+) -> Result<Vec<usize>, ExecError> {
+    if order.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut condition_to_positions: HashMap<Sym, Vec<usize>> = HashMap::with_capacity(order.len());
+    for (pos, &rec_idx) in order.iter().enumerate() {
+        check_interruptible_query()?;
+        condition_to_positions.entry(records[rec_idx].condition).or_default().push(pos);
+    }
+
+    let mut control_syms = Vec::new();
+    let mut seen_control = HashSet::new();
+    let mut stack = vec![result];
+    while let Some(value) = stack.pop() {
+        check_interruptible_query()?;
+        match value {
+            Val::Guarded(guard, values) => {
+                if seen_control.insert(*guard) {
+                    control_syms.push(*guard);
+                }
+                stack.push(&values.0);
+                stack.push(&values.1);
+            }
+            Val::SymbolicCtor(tag, possibilities) => {
+                if seen_control.insert(*tag) {
+                    control_syms.push(*tag);
+                }
+                for payload in possibilities.values() {
+                    stack.push(payload);
+                }
+            }
+            Val::Struct(fields) => {
+                for field_val in fields.values() {
+                    stack.push(field_val);
+                }
+            }
+            Val::Ctor(_, inner) => {
+                stack.push(inner.as_ref());
+            }
+            Val::Vector(items) | Val::List(items) => {
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            _ => (),
+        }
+    }
+
+    let mut outcome_guards = Vec::new();
+    let mut vars = HashSet::with_hasher(ahash::RandomState::new());
+    for sym in control_syms {
+        check_interruptible_query()?;
+        if let Some(positions) = condition_to_positions.get(&sym) {
+            outcome_guards.extend_from_slice(positions);
+        } else if let Some(exp) = definitions.get(&sym) {
+            vars.clear();
+            exp.collect_variables(&mut vars);
+            for var in &vars {
+                if let Some(positions) = condition_to_positions.get(var) {
+                    outcome_guards.extend_from_slice(positions);
+                }
+            }
+        }
+    }
+    outcome_guards.sort_unstable();
+    outcome_guards.dedup();
+    Ok(outcome_guards)
 }
 
 impl<B: BV> PathMutationSchema<B> {
+    pub fn outcome_guards(&self) -> &[usize] {
+        &self.outcome_guards
+    }
     pub fn new(
         path: &SamplePath<B>,
         solver: &Solver<B>,
@@ -232,6 +312,8 @@ impl<B: BV> PathMutationSchema<B> {
                 }
             }
         }
+        let order = guard_order(records);
+        let outcome_guards = collect_outcome_guards(&path.result, records, &order, &definitions)?;
         let mut support = Support::new(definitions, declared_types);
         let mut by_id = HashMap::new();
         for record in records {
@@ -240,7 +322,6 @@ impl<B: BV> PathMutationSchema<B> {
         }
         let mut contexts = HashMap::new();
         let mut visiting = HashSet::new();
-        let order = guard_order(records);
         let mut guards = Vec::with_capacity(order.len());
         let mut guard_atoms = Vec::with_capacity(order.len());
         let mut relevant = Atoms::new();
@@ -433,6 +514,7 @@ impl<B: BV> PathMutationSchema<B> {
             fields_by_name,
             records: records.to_vec(),
             order,
+            outcome_guards,
         };
         check_interruptible_query()?;
         Ok(schema)
@@ -1356,14 +1438,32 @@ impl<B: BV> PathMutator<B> {
         for _ in 0..4 {
             let exhausted: Vec<String> = self.persistent.0.lock().unwrap().exhausted_targets.iter().cloned().collect();
             let remaining = conjunction([range.clone(), self.exclude_guard_vectors(solver, &exhausted)]);
-            let guards = self.ensure_guard_syms(solver);
             let preferred = if let Some((reference, frontier, exact_min)) = &preference {
-                let k = frontier[random() as usize % frontier.len()];
+                let k = if !self.schema.outcome_guards.is_empty() && (random() & 1) == 0 {
+                    let overlap: Vec<usize> = self
+                        .schema
+                        .outcome_guards
+                        .iter()
+                        .copied()
+                        .filter(|g| frontier.binary_search(g).is_ok())
+                        .collect();
+                    let pool = if overlap.is_empty() { &self.schema.outcome_guards } else { &overlap };
+                    pool[random() as usize % pool.len()]
+                } else {
+                    frontier[random() as usize % frontier.len()]
+                };
+                let guards = self.ensure_guard_syms(solver);
                 let bit = Exp::Var(guards[k]);
                 let flip = if reference.as_bytes()[k] == b'1' { Exp::Not(Box::new(bit)) } else { bit };
                 conjunction([exact_min.clone(), flip])
             } else {
-                let bit = Exp::Var(guards[random() as usize % num_guards]);
+                let k = if !self.schema.outcome_guards.is_empty() && (random() & 1) == 0 {
+                    self.schema.outcome_guards[random() as usize % self.schema.outcome_guards.len()]
+                } else {
+                    random() as usize % num_guards
+                };
+                let guards = self.ensure_guard_syms(solver);
+                let bit = Exp::Var(guards[k]);
                 if random() & 1 != 0 {
                     bit
                 } else {

@@ -1720,3 +1720,125 @@ fn cross_path_无多余被动冻结与重复最终查询() {
     // 1次 resolve_guard_target + 1次 soft_order(all_trial, 全部接受) = 2次查询；无 passive_unfixed 和重复 final query
     assert_eq!(m.profile.queries, 2);
 }
+
+#[test]
+fn outcome_guards_精确提取结果守卫并在跨路径翻转中优先命中() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let mut shared = SharedState::empty(crate::ir::Symtab::new());
+    let ctor_a = shared.symtab.intern("zRetire");
+    let ctor_b = shared.symtab.intern("zTrap");
+    let loc = SourceLoc::unknown();
+
+    // 场景 1：32 个守卫中仅有第 25 号守卫直接控制 Val::Guarded 结果分支。
+    {
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let mut pre = BTreeMap::new();
+        let mut records = Vec::new();
+        let mut guard_syms = Vec::new();
+        for i in 0..32usize {
+            let sym = solver.declare_const(Ty::Bool, loc);
+            pre.insert(format!("g{i:02}"), Val::Symbolic(sym));
+            records.push(super::tests::judge_record(i, sym));
+            guard_syms.push(sym);
+        }
+        let outcome_idx = 25usize;
+        let path = SamplePath {
+            terminal: Default::default(),
+            pre,
+            post: BTreeMap::new(),
+            result: Val::Guarded(
+                guard_syms[outcome_idx],
+                Box::new((Val::Ctor(ctor_a, Box::new(Val::Unit)), Val::Ctor(ctor_b, Box::new(Val::Unit)))),
+            ),
+            memory: Vec::new(),
+            memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
+        };
+        assert!(solver.check_sat(loc).is_sat().unwrap());
+        let schema = std::sync::Arc::new(mutation::PathMutationSchema::new(&path, &solver, &records).unwrap());
+        assert_eq!(schema.outcome_guards(), &[outcome_idx]);
+
+        let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
+        for i in 0..32usize {
+            parent.pre_registers.insert(format!("g{i:02}"), json!({"bool": false}));
+        }
+        let reference = "0".repeat(32);
+        let mut expected_gv = vec![b'0'; 32];
+        expected_gv[outcome_idx] = b'1';
+        let expected_gv = String::from_utf8(expected_gv).unwrap();
+
+        let mut mutator = mutation::PathMutator::from_schema(schema, &solver, mutation::MutationHistory::default());
+        // random() 恒返回 0：首轮 (random() & 1) == 0 走 outcome_guards 优先分支，精准翻转第 25 位。
+        let res = mutator
+            .generate_cross_path(
+                &path,
+                &mut solver,
+                &shared,
+                &parent,
+                mutation::GuardTarget::HammingRange {
+                    reference: &reference,
+                    min_dist: 1,
+                    max_dist: 1,
+                    avoid: std::slice::from_ref(&reference),
+                    only_unvisited: true,
+                },
+                &mut || 0,
+            )
+            .unwrap()
+            .expect("结果守卫翻转必须可满足");
+        assert_eq!(res.guard_vector, expected_gv);
+    }
+
+    // 场景 2：Val::SymbolicCtor 的 tag 通过 DefineConst 间接引用第 19 号守卫，一步展开也能精确提取。
+    {
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let mut pre = BTreeMap::new();
+        let mut records = Vec::new();
+        let mut guard_syms = Vec::new();
+        for i in 0..32usize {
+            let sym = solver.declare_const(Ty::Bool, loc);
+            pre.insert(format!("g{i:02}"), Val::Symbolic(sym));
+            records.push(super::tests::judge_record(i, sym));
+            guard_syms.push(sym);
+        }
+        let outcome_idx = 19usize;
+        let tag = solver.define_const(
+            Exp::Ite(Box::new(Exp::Var(guard_syms[outcome_idx])), Box::new(ctor_a.to_smt()), Box::new(ctor_b.to_smt())),
+            loc,
+        );
+        let path = SamplePath {
+            terminal: Default::default(),
+            pre,
+            post: BTreeMap::new(),
+            result: Val::SymbolicCtor(tag, [(ctor_a, Val::Unit), (ctor_b, Val::Unit)].into_iter().collect()),
+            memory: Vec::new(),
+            memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
+        };
+        assert!(solver.check_sat(loc).is_sat().unwrap());
+        let schema = std::sync::Arc::new(mutation::PathMutationSchema::new(&path, &solver, &records).unwrap());
+        assert_eq!(schema.outcome_guards(), &[outcome_idx]);
+
+        let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
+        for i in 0..32usize {
+            parent.pre_registers.insert(format!("g{i:02}"), json!({"bool": true}));
+        }
+        let reference = "1".repeat(32);
+        let mut mutator = mutation::PathMutator::from_schema(schema, &solver, mutation::MutationHistory::default());
+        // GuardTarget::Any 下 random() 恒为 0：优先命中 outcome_guards[0]=19 并偏好翻转至 '0'。
+        let res = mutator
+            .generate_cross_path(
+                &path,
+                &mut solver,
+                &shared,
+                &parent,
+                mutation::GuardTarget::Any { avoid: std::slice::from_ref(&reference) },
+                &mut || 0,
+            )
+            .unwrap()
+            .expect("GuardTarget::Any 优先翻转结果守卫必须可满足");
+        assert_eq!(res.guard_vector.as_bytes()[outcome_idx], b'0');
+    }
+}

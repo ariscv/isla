@@ -3675,9 +3675,9 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
     let (fb_guided, stats_guided, _) = run_fixture(PathJumpMode::Near75Far25Guided, "path-jump-near75-far25-guided");
     assert_eq!(fb_guided["path_jump"]["mode"], "near75_far25_guided");
     assert_eq!(fb_guided["path_jump"]["visited_paths_total"], 3);
-    assert_eq!(fb_guided["path_jump"]["hscheduler_throttled_pulls"], 49);
-    assert_eq!(stats_guided["dag-jump-test/near_jump"]["total"], 36);
-    assert_eq!(stats_guided["dag-jump-test/far_jump"]["total"], 24);
+    assert_eq!(fb_guided["path_jump"]["hscheduler_throttled_pulls"], 45);
+    assert_eq!(stats_guided["dag-jump-test/near_jump"]["total"], 37);
+    assert_eq!(stats_guided["dag-jump-test/far_jump"]["total"], 23);
 }
 
 #[test]
@@ -6816,4 +6816,75 @@ fn 前向链父本只从可顺序退休样本中选择且不破坏死路径阴�
         enabled_ops: &[MutationOperator::Smt],
     };
     assert!(!state.class_active(1, &eligibility));
+}
+
+#[test]
+fn 父本调度权重按路径签名次线性阻尼防止单路径守卫膨胀滚雪球() {
+    let mut classes = Vec::with_capacity(101);
+    let mut entries = Vec::with_capacity(101);
+    let mut dir_classes = BTreeMap::new();
+    for i in 0..100usize {
+        let class = ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "shared_clause".into(),
+            path_signature: 1001,
+            guard_vector: format!("{i:07b}"),
+        };
+        dir_classes.insert(class.clone(), (i, i as u64));
+        classes.push(class);
+        entries.push(vec![CorpusEntry::new(
+            super::super::tests::example_sample(),
+            format!("a:{i}"),
+            "initial",
+            ShadowSlots::Unreplayable,
+            true,
+        )]);
+    }
+    let path_b = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "shared_clause".into(),
+        path_signature: 2002,
+        guard_vector: "0".into(),
+    };
+    dir_classes.insert(path_b.clone(), (0, 100));
+    classes.push(path_b);
+    entries.push(vec![CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "b:0".into(),
+        "initial",
+        ShadowSlots::Unreplayable,
+        true,
+    )]);
+
+    let mut state = Schedule::new(entries, FeedbackState::new(&FeedbackSelection::None), true, Instant::now());
+    let directory = Directory { classes: dir_classes, entries: BTreeMap::new() };
+    state.init_classes(&classes, &directory);
+    state.update_scores(&classes);
+
+    // 路径 A 有 100 个同分 class，每类除以 sqrt(100) = 10 得 0.1，总权重 10.0；
+    // 路径 B 有 1 个同分 class，权重 1.0；总权重比为 10:1（而非 100:1 滚雪球）。
+    let scores = &state.weighted.as_ref().unwrap().scores;
+    assert_eq!(scores.len(), 101);
+    for &s in &scores[..100] {
+        assert_eq!(s, 0.1);
+    }
+    assert_eq!(scores[100], 1.0);
+    assert_eq!(scores[0] * 100.0, 10.0 * scores[100]);
+
+    // 路径内保留相对反馈权重，同时单类更新与动态扩类保持 sqrt(N) 阻尼口径一致。
+    state.entries[0][0].children_novel_buckets = 8; // reward_mult = 2.0
+    state.update_class_score(0, &classes);
+    let scores = &state.weighted.as_ref().unwrap().scores;
+    assert_eq!(scores[0], 0.2);
+    assert_eq!(scores[1], 0.1);
+
+    let path_a_extra = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "shared_clause".into(),
+        path_signature: 1001,
+        guard_vector: "1111111".into(),
+    };
+    let (new_idx, newly_registered) = state.ensure_class(&path_a_extra);
+    assert_eq!((new_idx, newly_registered), (101, true));
+    assert_eq!(state.weighted.as_ref().unwrap().scores[101], 2.0 / 101.0_f64.sqrt());
 }
