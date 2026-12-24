@@ -917,6 +917,203 @@ fn 序列化前导只生成一条屏障() {
     assert_eq!(sample.shadow.unwrap().prelude, vec![0x0000_100fu32.to_le_bytes().to_vec()]);
 }
 
+#[cfg(feature = "fuzz-prelude")]
+#[test]
+fn 纯x0整数前导放行基础算术移位与高低位立即数() {
+    use isla_lib::executor::samples::ShadowSpec;
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let isa = platform.isa();
+
+    let seq = vec![
+        0x0010_8013u32.to_le_bytes().to_vec(), // addi x0, x1, 1
+        0x0010_9013u32.to_le_bytes().to_vec(), // slli x0, x1, 1
+        0x4010_d013u32.to_le_bytes().to_vec(), // srai x0, x1, 1
+        0x0020_8033u32.to_le_bytes().to_vec(), // add x0, x1, x2
+        0x4020_8033u32.to_le_bytes().to_vec(), // sub x0, x1, x2
+        0x0020_803bu32.to_le_bytes().to_vec(), // addw x0, x1, x2 (RV64)
+    ];
+    let mut sample = addi();
+    sample.shadow = Some(ShadowSpec {
+        topology: "prelude_transparent".into(),
+        prelude: seq.clone(),
+        fallthrough: Vec::new(),
+        untaken_target: Vec::new(),
+        ..Default::default()
+    });
+    assert_eq!(isa.generate_case(&sample).unwrap().prelude, seq);
+
+    // 单独验证高位立即数（LUI / AUIPC x0, 0）
+    let upper = vec![
+        0x0000_0017u32.to_le_bytes().to_vec(), // auipc x0, 0
+        0x0000_0037u32.to_le_bytes().to_vec(), // lui x0, 0
+    ];
+    sample.shadow.as_mut().unwrap().prelude = upper.clone();
+    assert_eq!(isa.generate_case(&sample).unwrap().prelude, upper);
+}
+
+#[cfg(feature = "fuzz-prelude")]
+#[test]
+fn m扩展x0前导按misa开关放行或拒绝() {
+    use isla_lib::executor::samples::ShadowSpec;
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let isa = platform.isa();
+    let mul_x0 = vec![0x0220_8033u32.to_le_bytes().to_vec()]; // mul x0, x1, x2
+    let div_x0 = vec![0x0220_c033u32.to_le_bytes().to_vec()]; // div x0, x1, x2
+
+    let mut m_on = addi();
+    m_on.pre_registers.insert("misa".into(), json!({"bits": format!("{:064b}", 1u64 << 12)}));
+    m_on.shadow = Some(ShadowSpec {
+        topology: "prelude_transparent".into(),
+        prelude: mul_x0.clone(),
+        fallthrough: Vec::new(),
+        untaken_target: Vec::new(),
+        ..Default::default()
+    });
+    assert_eq!(isa.generate_case(&m_on).unwrap().prelude, mul_x0);
+
+    m_on.shadow.as_mut().unwrap().prelude = div_x0.clone();
+    assert_eq!(isa.generate_case(&m_on).unwrap().prelude, div_x0);
+
+    let mut m_off = m_on;
+    m_off.pre_registers.insert("misa".into(), json!({"bits": format!("{:064b}", 0u64)}));
+    assert!(isa.generate_case(&m_off).is_err());
+}
+
+#[cfg(feature = "fuzz-prelude")]
+#[test]
+fn 无标志fp_to_int前导按fs和fd扩展及xlen严格校验() {
+    use isla_lib::executor::samples::ShadowSpec;
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let isa = platform.isa();
+    let fclass_s = 0xe000_1053u32.to_le_bytes().to_vec();
+    let fmv_x_w = 0xe000_0053u32.to_le_bytes().to_vec();
+    let fclass_d = 0xe200_1053u32.to_le_bytes().to_vec();
+    let fmv_x_d = 0xe200_0053u32.to_le_bytes().to_vec();
+
+    let mut fp = addi();
+    fp.pre_registers.insert("$encoding".into(), json!({"bits": format!("{:032b}", 0x0031_00d3u32)}));
+    fp.pre_registers.insert("mstatus".into(), json!({"bits": format!("{:064b}", 0x2200u64)})); // FS != Off
+    fp.pre_registers.insert("misa".into(), json!({"bits": format!("{:064b}", 0x28u64)})); // F | D
+    fp.shadow = Some(ShadowSpec {
+        topology: "prelude_transparent".into(),
+        prelude: vec![fclass_s.clone(), fmv_x_w.clone(), fclass_d.clone(), fmv_x_d.clone()],
+        fallthrough: Vec::new(),
+        untaken_target: Vec::new(),
+        ..Default::default()
+    });
+    assert_eq!(
+        isa.generate_case(&fp).unwrap().prelude,
+        vec![fclass_s.clone(), fmv_x_w, fclass_d.clone(), fmv_x_d.clone()]
+    );
+
+    // 仅 F 未开 D 时，必须拒绝 fclass.d / fmv.x.d
+    let mut f_only = fp.clone();
+    f_only.pre_registers.insert("misa".into(), json!({"bits": format!("{:064b}", 0x20u64)}));
+    f_only.shadow.as_mut().unwrap().prelude = vec![fclass_d];
+    assert!(isa.generate_case(&f_only).is_err());
+
+    // FS=Off 时，必须拒绝 fclass.s
+    let mut fs_off = fp.clone();
+    fs_off.pre_registers.insert("mstatus".into(), json!({"bits": format!("{:064b}", 0u64)}));
+    fs_off.shadow.as_mut().unwrap().prelude = vec![fclass_s];
+    assert!(isa.generate_case(&fs_off).is_err());
+
+    // RV32 上必须拒绝 fmv.x.d
+    let mut rv32_sample = fp;
+    rv32_sample.shadow.as_mut().unwrap().prelude = vec![fmv_x_d];
+    assert!(crate::isarch::isa::riscv::fuzz_support::validate_riscv_prelude_with_state(
+        &rv32_sample,
+        &rv32_sample.shadow.as_ref().unwrap().prelude,
+        32,
+        None,
+        Some(0x2200),
+    )
+    .is_err());
+}
+
+#[cfg(feature = "fuzz-prelude")]
+#[test]
+fn 透明前导拒绝非x0目标和带副作用编码() {
+    use isla_lib::executor::samples::ShadowSpec;
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let isa = platform.isa();
+
+    for bad_word in [
+        0x0010_8093u32, // addi x1, x1, 1 (写非 x0)
+        0x0031_0053u32, // fadd.s f0, f2, f3 (会写浮点寄存器与 fflags)
+        0xe000_2053u32, // 非法 OP-FP funct3
+        0xe010_1053u32, // rs2 != 0 的 OP-FP
+        0xfe20_8033u32, // 非法 funct7 的 OP
+    ] {
+        let mut sample = addi();
+        sample.pre_registers.insert("mstatus".into(), json!({"bits": format!("{:064b}", 0x2200u64)}));
+        sample.pre_registers.insert("misa".into(), json!({"bits": format!("{:064b}", 0x1028u64)}));
+        sample.shadow = Some(ShadowSpec {
+            topology: "prelude_transparent".into(),
+            prelude: vec![bad_word.to_le_bytes().to_vec()],
+            fallthrough: Vec::new(),
+            untaken_target: Vec::new(),
+            ..Default::default()
+        });
+        assert!(isa.generate_case(&sample).is_err(), "编码 0x{bad_word:08x} 不应通过透明前导校验");
+    }
+}
+
+#[cfg(feature = "fuzz-prelude")]
+#[test]
+fn 透明前导候选按目标指令语义优先同类结构争用() {
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let isa = platform.isa();
+
+    // 1. 浮点目标（FS=On, F|D）优先给出 fclass.s x0, f0
+    let mut fp = addi();
+    fp.pre_registers.insert("$encoding".into(), json!({"bits": format!("{:032b}", 0x0031_00d3u32)}));
+    fp.pre_registers.insert("mstatus".into(), json!({"bits": format!("{:064b}", 0x2200u64)}));
+    fp.pre_registers.insert("misa".into(), json!({"bits": format!("{:064b}", 0x28u64)}));
+    assert_eq!(isa.transparent_prelude_candidates(&fp, 3)[0], 0xe000_1053u32.to_le_bytes().to_vec());
+
+    // 2. M 扩展整数目标优先给出 mul x0, x1, x2
+    let mut mul = addi();
+    mul.pre_registers.insert("$encoding".into(), json!({"bits": format!("{:032b}", 0x0220_81b3u32)}));
+    mul.pre_registers.insert("misa".into(), json!({"bits": format!("{:064b}", 1u64 << 12)}));
+    assert_eq!(isa.transparent_prelude_candidates(&mul, 3)[0], 0x0220_8033u32.to_le_bytes().to_vec());
+
+    // 3. 立即数目标优先给出 addi x0, x1, 1
+    let mut imm = addi();
+    imm.pre_registers.insert("$encoding".into(), json!({"bits": format!("{:032b}", 0x0010_8193u32)}));
+    assert_eq!(isa.transparent_prelude_candidates(&imm, 3)[0], 0x0010_8013u32.to_le_bytes().to_vec());
+}
+
+#[cfg(feature = "fuzz-prelude")]
+#[test]
+fn attach_transparent_prelude不覆盖已有前导或链式样本() {
+    use isla_lib::executor::samples::ShadowSpec;
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let isa = platform.isa();
+
+    let existing = vec![0x0330_000fu32.to_le_bytes().to_vec()];
+    let mut with_prelude = addi();
+    with_prelude.shadow = Some(ShadowSpec {
+        topology: "prelude_barrier".into(),
+        prelude: existing.clone(),
+        fallthrough: Vec::new(),
+        untaken_target: Vec::new(),
+        ..Default::default()
+    });
+    let mut rng = rand::rngs::mock::StepRng::new(1, 0);
+    crate::isarch::fuzz::prelude::attach_transparent_prelude(&mut with_prelude, isa, &mut rng);
+    assert_eq!(with_prelude.shadow.unwrap().prelude, existing);
+
+    let mut chained = addi();
+    chained.shadow = Some(ShadowSpec {
+        topology: "chained_sequence".into(),
+        chained_suffix: vec![0x0000_0013u32.to_le_bytes().to_vec()],
+        ..Default::default()
+    });
+    crate::isarch::fuzz::prelude::attach_transparent_prelude(&mut chained, isa, &mut rng);
+    assert!(chained.shadow.unwrap().prelude.is_empty());
+}
+
 #[test]
 fn blank_pmp_never_overrides_pmp_csr_access_or_fetch_fault() {
     let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();

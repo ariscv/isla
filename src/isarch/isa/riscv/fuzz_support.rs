@@ -299,18 +299,189 @@ pub(crate) fn serialization_prelude_candidates(sample: &Sample, replay: Option<&
     choices
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RiscvPreludeKind {
+    Barrier,
+    PureZeroInt { needs_m: bool, needs_rv64: bool },
+    PureZeroFpToInt { needs_d: bool, needs_rv64: bool },
+}
+
+fn classify_riscv_prelude_word(word: u32) -> Option<RiscvPreludeKind> {
+    let is_fence_i = word == 0x0000_100f;
+    // fence pred, succ (fm=0, rs1=0, funct3=0, rd=0, opcode=0x0f)
+    let is_fence = (word & 0xf00f_ffff) == 0x0000_000f;
+    let is_sfence_vma = word == 0x1200_0073;
+    if is_fence_i || is_fence || is_sfence_vma {
+        return Some(RiscvPreludeKind::Barrier);
+    }
+
+    let opcode = word & 0x7f;
+    let rd = (word >> 7) & 0x1f;
+    let funct3 = (word >> 12) & 0x7;
+    let rs2 = (word >> 20) & 0x1f;
+    let funct7 = (word >> 25) & 0x7f;
+    let funct6 = (word >> 26) & 0x3f;
+    // 非屏障前导必须写入 x0，确保不改变任何软件可见通用寄存器。
+    if rd != 0 {
+        return None;
+    }
+
+    match opcode {
+        // LUI / AUIPC x0, imm
+        0x37 | 0x17 => Some(RiscvPreludeKind::PureZeroInt { needs_m: false, needs_rv64: false }),
+        // OP-IMM (rd=x0)
+        0x13 => match funct3 {
+            0x1 => {
+                // SLLI: RV32 requires funct7==0, RV64 allows funct6==0
+                if funct7 == 0x00 {
+                    Some(RiscvPreludeKind::PureZeroInt { needs_m: false, needs_rv64: false })
+                } else if funct6 == 0x00 {
+                    Some(RiscvPreludeKind::PureZeroInt { needs_m: false, needs_rv64: true })
+                } else {
+                    None
+                }
+            }
+            0x5 => {
+                // SRLI / SRAI
+                if funct7 == 0x00 || funct7 == 0x20 {
+                    Some(RiscvPreludeKind::PureZeroInt { needs_m: false, needs_rv64: false })
+                } else if funct6 == 0x00 || funct6 == 0x10 {
+                    Some(RiscvPreludeKind::PureZeroInt { needs_m: false, needs_rv64: true })
+                } else {
+                    None
+                }
+            }
+            _ => Some(RiscvPreludeKind::PureZeroInt { needs_m: false, needs_rv64: false }),
+        },
+        // OP (rd=x0): 基础整数 ALU 或 M 扩展（RISC-V div/rem 不触发异常）
+        0x33 => match funct7 {
+            0x00 => Some(RiscvPreludeKind::PureZeroInt { needs_m: false, needs_rv64: false }),
+            0x20 if funct3 == 0x0 || funct3 == 0x5 => {
+                Some(RiscvPreludeKind::PureZeroInt { needs_m: false, needs_rv64: false })
+            }
+            0x01 => Some(RiscvPreludeKind::PureZeroInt { needs_m: true, needs_rv64: false }),
+            _ => None,
+        },
+        // OP-IMM-32 (rd=x0, RV64)
+        0x1b => match funct3 {
+            0x0 => Some(RiscvPreludeKind::PureZeroInt { needs_m: false, needs_rv64: true }),
+            0x1 if funct7 == 0x00 => Some(RiscvPreludeKind::PureZeroInt { needs_m: false, needs_rv64: true }),
+            0x5 if funct7 == 0x00 || funct7 == 0x20 => {
+                Some(RiscvPreludeKind::PureZeroInt { needs_m: false, needs_rv64: true })
+            }
+            _ => None,
+        },
+        // OP-32 (rd=x0, RV64)
+        0x3b => match funct7 {
+            0x00 if matches!(funct3, 0x0 | 0x1 | 0x5) => {
+                Some(RiscvPreludeKind::PureZeroInt { needs_m: false, needs_rv64: true })
+            }
+            0x20 if funct3 == 0x0 || funct3 == 0x5 => {
+                Some(RiscvPreludeKind::PureZeroInt { needs_m: false, needs_rv64: true })
+            }
+            0x01 if matches!(funct3, 0x0 | 0x4 | 0x5 | 0x6 | 0x7) => {
+                Some(RiscvPreludeKind::PureZeroInt { needs_m: true, needs_rv64: true })
+            }
+            _ => None,
+        },
+        // OP-FP: fmv.x.w / fclass.s / fmv.x.d / fclass.d (rd=x0, rs2=0, 不置 fflags)
+        0x53 if rs2 == 0 => match (funct7, funct3) {
+            (0x70, 0x0 | 0x1) => Some(RiscvPreludeKind::PureZeroFpToInt { needs_d: false, needs_rv64: false }),
+            (0x71, 0x0) => Some(RiscvPreludeKind::PureZeroFpToInt { needs_d: true, needs_rv64: true }),
+            (0x71, 0x1) => Some(RiscvPreludeKind::PureZeroFpToInt { needs_d: true, needs_rv64: false }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(crate) fn transparent_prelude_candidates(
+    sample: &Sample,
+    xlen: usize,
+    replay: Option<&RiscvReplayConfig>,
+    max_len: usize,
+) -> Vec<Vec<u8>> {
+    if max_len == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let target_word = sample.pre_registers.get("$encoding").and_then(parse_register_u64).unwrap_or(0) as u32;
+    let target_opcode = target_word & 0x7f;
+    let misa = sample.pre_registers.get("misa").and_then(parse_register_u64);
+    let has_ext = |bit: u64| misa.is_some_and(|v| (v & (1 << bit)) != 0);
+    let has_m = has_ext(12); // M
+    let has_f = has_ext(5); // F
+    let has_d = has_ext(3); // D
+    let fs_on = sample.pre_registers.get("mstatus").and_then(parse_register_u64).is_some_and(|v| ((v >> 13) & 3) != 0);
+
+    let push_word = |buf: &mut Vec<Vec<u8>>, word: u32| {
+        let bytes = word.to_le_bytes().to_vec();
+        if !buf.contains(&bytes) {
+            buf.push(bytes);
+        }
+    };
+
+    // 1. 与目标指令语义相近、但对 prestate 严格无副作用的结构争用指令（优先放置）
+    match target_opcode {
+        // 浮点算术/访存/转换：fclass/fmv.x.* 写 x0 且不修改 fflags，进入浮点流水线制造争用。
+        0x53 | 0x43 | 0x47 | 0x4b | 0x4f | 0x07 | 0x27 if fs_on && has_f => {
+            push_word(&mut out, 0xe000_1053); // fclass.s x0, f0
+            push_word(&mut out, 0xe000_0053); // fmv.x.w x0, f0
+            if has_d {
+                push_word(&mut out, 0xe200_1053); // fclass.d x0, f0
+                if xlen == 64 {
+                    push_word(&mut out, 0xe200_0053); // fmv.x.d x0, f0
+                }
+            }
+        }
+        // 整数寄存器算术 / 乘除
+        0x33 | 0x3b => {
+            if has_m {
+                push_word(&mut out, 0x0220_8033); // mul x0, x1, x2
+                push_word(&mut out, 0x0220_c033); // div x0, x1, x2 (never traps)
+            }
+            push_word(&mut out, 0x0020_8033); // add x0, x1, x2
+            push_word(&mut out, 0x4020_8033); // sub x0, x1, x2
+            if xlen == 64 {
+                push_word(&mut out, 0x0020_803b); // addw x0, x1, x2
+            }
+        }
+        // 立即数算术 / 移位 / 上高位立即数
+        0x13 | 0x1b | 0x37 | 0x17 => {
+            push_word(&mut out, 0x0010_8013); // addi x0, x1, 1
+            push_word(&mut out, 0x0010_9013); // slli x0, x1, 1
+            push_word(&mut out, 0x0000_0017); // auipc x0, 0
+            push_word(&mut out, 0x0000_0037); // lui x0, 0
+        }
+        _ => {}
+    }
+
+    // 2. 通用无副作用纯 x0 整数前导指令（为前端与发射队列施加背景压力）
+    push_word(&mut out, 0x0000_0013); // addi x0, x0, 0 (nop)
+    push_word(&mut out, 0x0020_8033); // add x0, x1, x2
+    push_word(&mut out, 0x0010_c013); // xori x0, x1, 1
+    push_word(&mut out, 0x0000_0017); // auipc x0, 0
+    if has_m {
+        push_word(&mut out, 0x0220_8033); // mul x0, x1, x2
+    }
+
+    // 3. 合法序列化屏障候选
+    for barrier in serialization_prelude_candidates(sample, replay) {
+        if !out.contains(&barrier) {
+            out.push(barrier);
+        }
+    }
+    out
+}
+
 pub(crate) fn validate_riscv_prelude_instructions(seq: &[Vec<u8>]) -> Result<(), String> {
     for insn in seq {
         if insn.len() != 4 {
-            return Err("前导指令必须为 4 字节架构透明序列化屏障".into());
+            return Err("前导指令必须为 4 字节架构透明指令".into());
         }
         let word = u32::from_le_bytes([insn[0], insn[1], insn[2], insn[3]]);
-        let is_fence_i = word == 0x0000_100f;
-        // fence pred, succ (fm=0, rs1=0, funct3=0, rd=0, opcode=0x0f)
-        let is_fence = (word & 0xf00f_ffff) == 0x0000_000f;
-        let is_sfence_vma = word == 0x1200_0073;
-        if !is_fence_i && !is_fence && !is_sfence_vma {
-            return Err(format!("前导指令 0x{word:08x} 非架构透明序列化屏障，禁止进入认证或回放"));
+        if classify_riscv_prelude_word(word).is_none() {
+            return Err(format!("前导指令 0x{word:08x} 非架构透明前导（屏障或无副作用 x0 指令），禁止进入认证或回放"));
         }
     }
     Ok(())
@@ -319,7 +490,7 @@ pub(crate) fn validate_riscv_prelude_instructions(seq: &[Vec<u8>]) -> Result<(),
 pub(crate) fn validate_riscv_prelude_with_state(
     sample: &Sample,
     seq: &[Vec<u8>],
-    _xlen: usize,
+    xlen: usize,
     replay: Option<&RiscvReplayConfig>,
     parsed_mstatus: Option<u64>,
 ) -> Result<(), String> {
@@ -327,33 +498,59 @@ pub(crate) fn validate_riscv_prelude_with_state(
     let zifencei = replay.is_none_or(|p| p.zifencei);
     let paging_enabled = replay.is_none_or(|p| p.paging.is_some());
     let cur_priv = sample.pre_registers.get("cur_privilege").and_then(|v| super::sample::privilege(v).ok());
+    let misa = sample.pre_registers.get("misa").and_then(parse_register_u64);
+    let resolve_mstatus = || -> Result<u64, String> {
+        match parsed_mstatus {
+            Some(status) => Ok(status),
+            None => {
+                let raw = sample
+                    .pre_registers
+                    .get("mstatus")
+                    .ok_or_else(|| "检查前导指令权限/扩展状态时缺少 mstatus".to_owned())?;
+                super::sample::csr_value(raw).map_err(|e| format!("检查前导指令权限/扩展状态时解析 mstatus 失败：{e}"))
+            }
+        }
+    };
     for insn in seq {
         let word = u32::from_le_bytes([insn[0], insn[1], insn[2], insn[3]]);
-        if word == 0x0000_100f && !zifencei {
-            return Err("当前平台未启用 Zifencei 扩展，禁止使用 fence.i 前导".into());
-        }
-        if word == 0x1200_0073 {
-            let priv_ok = match cur_priv {
-                Some(crate::isarch::isa::Privilege::Machine) => true,
-                Some(crate::isarch::isa::Privilege::Supervisor) => {
-                    let mstatus = match parsed_mstatus {
-                        Some(status) => status,
-                        None => {
-                            let raw = sample
-                                .pre_registers
-                                .get("mstatus")
-                                .ok_or_else(|| "检查 sfence.vma 前导 TVM 位时缺少 mstatus".to_owned())?;
-                            super::sample::csr_value(raw)
-                                .map_err(|e| format!("检查 sfence.vma 前导 TVM 位时解析 mstatus 失败：{e}"))?
-                        }
-                    };
-                    (mstatus & (1 << 20)) == 0
+        match classify_riscv_prelude_word(word) {
+            Some(RiscvPreludeKind::Barrier) => {
+                if word == 0x0000_100f && !zifencei {
+                    return Err("当前平台未启用 Zifencei 扩展，禁止使用 fence.i 前导".into());
                 }
-                Some(crate::isarch::isa::Privilege::User) | None => false,
-            };
-            if !paging_enabled || !priv_ok {
-                return Err("当前特权级或分页扩展配置下不允许 sfence.vma 前导".into());
+                if word == 0x1200_0073 {
+                    let priv_ok = match cur_priv {
+                        Some(crate::isarch::isa::Privilege::Machine) => true,
+                        Some(crate::isarch::isa::Privilege::Supervisor) => (resolve_mstatus()? & (1 << 20)) == 0,
+                        Some(crate::isarch::isa::Privilege::User) | None => false,
+                    };
+                    if !paging_enabled || !priv_ok {
+                        return Err("当前特权级或分页扩展配置下不允许 sfence.vma 前导".into());
+                    }
+                }
             }
+            Some(RiscvPreludeKind::PureZeroInt { needs_m, needs_rv64 }) => {
+                if needs_rv64 && xlen != 64 {
+                    return Err(format!("前导指令 0x{word:08x} 仅支持 RV64"));
+                }
+                if needs_m && !misa.is_some_and(|v| (v & (1 << 12)) != 0) {
+                    return Err(format!("当前未启用 M 扩展，禁止使用前导指令 0x{word:08x}"));
+                }
+            }
+            Some(RiscvPreludeKind::PureZeroFpToInt { needs_d, needs_rv64 }) => {
+                if needs_rv64 && xlen != 64 {
+                    return Err(format!("前导指令 0x{word:08x} 仅支持 RV64"));
+                }
+                let fs_on = (resolve_mstatus()? >> 13) & 3 != 0;
+                if !fs_on {
+                    return Err(format!("mstatus.FS 为 Off，禁止使用浮点前导指令 0x{word:08x}"));
+                }
+                let ext_bit = if needs_d { 3 } else { 5 };
+                if !misa.is_some_and(|v| (v & (1 << ext_bit)) != 0) {
+                    return Err(format!("当前未启用对应浮点扩展，禁止使用前导指令 0x{word:08x}"));
+                }
+            }
+            None => return Err(format!("前导指令 0x{word:08x} 非架构透明前导")),
         }
     }
     Ok(())
@@ -1085,6 +1282,10 @@ impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
 
     fn serialization_prelude_candidates(&self, sample: &Sample) -> Vec<Vec<u8>> {
         serialization_prelude_candidates(sample, self.replay.as_deref())
+    }
+
+    fn transparent_prelude_candidates(&self, sample: &Sample, max_len: usize) -> Vec<Vec<u8>> {
+        transparent_prelude_candidates(sample, XLEN, self.replay.as_deref(), max_len)
     }
 
     fn validate_prelude(&self, sample: &Sample, prelude: &[Vec<u8>]) -> Result<(), String> {

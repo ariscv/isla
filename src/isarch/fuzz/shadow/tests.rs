@@ -593,6 +593,278 @@ fn 固定种子同簇轮换子句和路径且跨堆混排不虚构依赖() {
 }
 
 #[test]
+fn ranked_leading_clauses按同类突发和跨簇混合对称排序() {
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let (shared, mut paths) = build_fixture_paths();
+    paths.truncate(1);
+    let mut fixed = |name: &str, signature, word, dst: &str| {
+        let mut path = paths[0].path.clone();
+        path.pre =
+            BTreeMap::from([("$instruction".into(), Val::Unit), ("$encoding".into(), Val::Bits(B64::new(word, 32)))]);
+        path.post.clear();
+        path.register_write_guards = BTreeMap::from([(dst.into(), Exp::Bool(true))]);
+        paths.push(ResidentPath {
+            coverage: Default::default(),
+            clause_id: name.into(),
+            signature,
+            path,
+            checkpoint: paths[0].checkpoint.clone(),
+            records: Default::default(),
+            pure_definitions: vec![],
+        });
+    };
+    fixed("zRTYPE_PEER", 201, 0x0020_81b3, "x3");
+    fixed("zFADD_PEER", 202, 0x0031_00d3, "f1");
+    let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+
+    let mut parent = crate::isarch::fuzz::tests::example_sample();
+    parent.clause_id = "zRTYPE".into();
+    parent.path_signature = paths[0].signature;
+
+    let candidates = ["zRTYPE", "zRTYPE_PEER", "zFADD_PEER"];
+    let burst = catalog.ranked_leading_clauses(
+        &parent,
+        &candidates,
+        WindowStrategy::SameClusterBurst,
+        &isa,
+        &mut ChaCha8Rng::seed_from_u64(42),
+    );
+    assert_eq!(burst, vec!["zRTYPE_PEER", "zRTYPE", "zFADD_PEER"]);
+
+    let mix = catalog.ranked_leading_clauses(
+        &parent,
+        &candidates,
+        WindowStrategy::CrossClusterMix,
+        &isa,
+        &mut ChaCha8Rng::seed_from_u64(42),
+    );
+    assert_eq!(mix[0], "zFADD_PEER");
+}
+
+#[test]
+fn prepend回退_具体态命中时不调用符号倒接() {
+    use crate::isarch::fuzz::backward::BackwardChainOutcome;
+    let mut metrics = ChainMetrics::default();
+    let mut sym_called = false;
+    let mut dummy_ctx = ();
+    let (outcome, used_symbolic) = super::try_prepend_with_fallback(
+        &mut dummy_ctx,
+        &mut metrics,
+        |_| BackwardChainOutcome::Sat(7u8),
+        |_| {
+            sym_called = true;
+            BackwardChainOutcome::Sat(9u8)
+        },
+    );
+    assert!(matches!(outcome, BackwardChainOutcome::Sat(7)));
+    assert!(!used_symbolic);
+    assert!(!sym_called);
+    assert_eq!(metrics.prepend_concrete_attempts, 1);
+    assert_eq!(metrics.prepend_symbolic_attempts, 0);
+}
+
+#[test]
+fn prepend回退_具体态unsat时回退符号倒接并准确计数() {
+    use crate::isarch::fuzz::backward::BackwardChainOutcome;
+    let mut metrics = ChainMetrics::default();
+    let mut dummy_ctx = ();
+    let (outcome, used_symbolic) = super::try_prepend_with_fallback(
+        &mut dummy_ctx,
+        &mut metrics,
+        |_| BackwardChainOutcome::<u8>::ProvenUnsat,
+        |_| BackwardChainOutcome::Sat(42u8),
+    );
+    assert!(matches!(outcome, BackwardChainOutcome::Sat(42)));
+    assert!(used_symbolic);
+    assert_eq!(metrics.prepend_concrete_attempts, 1);
+    assert_eq!(metrics.prepend_symbolic_attempts, 1);
+}
+
+#[test]
+fn prepend回退_具体态unknown或取消时不回退符号倒接() {
+    use crate::isarch::fuzz::backward::BackwardChainOutcome;
+    use isla_lib::executor::samples::{CertifyFatal, UnknownReason};
+    let mut metrics = ChainMetrics::default();
+    let mut sym_called = false;
+    let mut dummy_ctx = ();
+    let (outcome, used_symbolic) = super::try_prepend_with_fallback(
+        &mut dummy_ctx,
+        &mut metrics,
+        |_| BackwardChainOutcome::<u8>::Unknown(UnknownReason::StateConflict),
+        |_| {
+            sym_called = true;
+            BackwardChainOutcome::Sat(1u8)
+        },
+    );
+    assert!(matches!(outcome, BackwardChainOutcome::Unknown(UnknownReason::StateConflict)));
+    assert!(!used_symbolic);
+    assert!(!sym_called);
+
+    let (outcome2, used_symbolic2) = super::try_prepend_with_fallback(
+        &mut dummy_ctx,
+        &mut metrics,
+        |_| BackwardChainOutcome::<u8>::CancelledOrError(CertifyFatal::Stopped),
+        |_| {
+            sym_called = true;
+            BackwardChainOutcome::Sat(2u8)
+        },
+    );
+    assert!(matches!(outcome2, BackwardChainOutcome::CancelledOrError(CertifyFatal::Stopped)));
+    assert!(!used_symbolic2);
+    assert!(!sym_called);
+    assert_eq!(metrics.prepend_concrete_attempts, 2);
+    assert_eq!(metrics.prepend_symbolic_attempts, 0);
+}
+
+#[test]
+fn chain_metrics_merge正确累加前导具体态和符号态计数() {
+    let mut a = ChainMetrics { prepend_concrete_attempts: 3, prepend_symbolic_attempts: 1, ..Default::default() };
+    let b = ChainMetrics { prepend_concrete_attempts: 5, prepend_symbolic_attempts: 4, ..Default::default() };
+    a.merge(&b);
+    assert_eq!(a.prepend_concrete_attempts, 8);
+    assert_eq!(a.prepend_symbolic_attempts, 5);
+}
+
+#[test]
+fn clause_cost_tier正确区分fast_medium_slow三档() {
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let (shared, mut paths) = build_fixture_paths();
+    paths.truncate(1);
+    let mut catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+    let base_sig = catalog.signatures[0].clone();
+    let base_prof = catalog.chain_profiles[0].clone();
+    let push_tier = |cat: &mut ShadowCatalog<B64>, name: &str, mem: bool, cf: bool, sys: bool, mem_write: bool| {
+        let idx = cat.signatures.len();
+        let mut sig = base_sig.clone();
+        sig.path_index = 0;
+        sig.clause_id = name.into();
+        sig.can_retire = true;
+        sig.has_memory = mem;
+        sig.is_control_flow = cf;
+        sig.has_system_effects = sys;
+        let mut prof = base_prof.clone();
+        prof.has_mem_write = mem_write;
+        cat.signatures.push(sig);
+        cat.chain_profiles.push(prof);
+        cat.by_clause.insert(name.into(), vec![idx]);
+    };
+    push_tier(&mut catalog, "SLOW_STORE", true, false, false, true);
+    push_tier(&mut catalog, "MEDIUM_CF", false, true, false, false);
+    push_tier(&mut catalog, "FAST_ALU", false, false, false, false);
+
+    assert_eq!(catalog.clause_cost_tier("FAST_ALU"), 0);
+    assert_eq!(catalog.clause_cost_tier("MEDIUM_CF"), 1);
+    assert_eq!(catalog.clause_cost_tier("SLOW_STORE"), 2);
+    assert_eq!(catalog.clause_cost_tier("UNKNOWN_CLAUSE"), 2);
+}
+
+#[test]
+fn prepend超时降级判断_按线程cpu时间而非墙钟决定是否切到fast_medium() {
+    use crate::isarch::fuzz::backward::BackwardChainOutcome;
+    use isla_lib::executor::samples::{CertifyFatal, UnknownReason};
+    let budget = Some(Duration::from_millis(500));
+
+    // Sat / ProvenUnsat / CancelledOrError 均不降级
+    assert!(!super::should_downgrade_prepend_to_fast(&BackwardChainOutcome::Sat(1u8), Duration::from_millis(500), budget));
+    assert!(!super::should_downgrade_prepend_to_fast(
+        &BackwardChainOutcome::<u8>::ProvenUnsat,
+        Duration::from_millis(500),
+        budget
+    ));
+    assert!(!super::should_downgrade_prepend_to_fast(
+        &BackwardChainOutcome::<u8>::CancelledOrError(CertifyFatal::Stopped),
+        Duration::from_millis(500),
+        budget,
+    ));
+
+    // Unknown 但线程 CPU 时间未达预算（如未被调度到）时，不误降级
+    assert!(!super::should_downgrade_prepend_to_fast(
+        &BackwardChainOutcome::<u8>::Unknown(UnknownReason::StateConflict),
+        Duration::from_millis(120),
+        budget,
+    ));
+
+    // Unknown 且线程 CPU 时间达到或超过预算时，降级到 Fast/Medium
+    assert!(super::should_downgrade_prepend_to_fast(
+        &BackwardChainOutcome::<u8>::Unknown(UnknownReason::StateConflict),
+        Duration::from_millis(500),
+        budget,
+    ));
+
+    // 配置禁用降级（None）时，Unknown 不降级
+    assert!(!super::should_downgrade_prepend_to_fast(
+        &BackwardChainOutcome::<u8>::Unknown(UnknownReason::StateConflict),
+        Duration::from_secs(10),
+        None,
+    ));
+
+    // 显式 BudgetExhausted 始终降级
+    assert!(super::should_downgrade_prepend_to_fast(
+        &BackwardChainOutcome::<u8>::BudgetExhausted { had_unknown: false },
+        Duration::ZERO,
+        budget,
+    ));
+}
+
+#[test]
+fn thread_cpu_time在unix下单调非递减() {
+    let t0 = super::thread_cpu_time().expect("unix 应支持 CLOCK_THREAD_CPUTIME_ID");
+    let mut acc = 0u64;
+    for i in 0..10_000 {
+        acc = acc.wrapping_add(i);
+    }
+    std::hint::black_box(acc);
+    let t1 = super::thread_cpu_time().expect("unix 应支持 CLOCK_THREAD_CPUTIME_ID");
+    assert!(t1 >= t0);
+}
+
+#[test]
+fn choose_chain_is_prepend按配置比例选择且无候选时关闭() {
+    assert!(super::choose_chain_is_prepend(0, true, 70));
+    assert!(super::choose_chain_is_prepend(69, true, 70));
+    assert!(!super::choose_chain_is_prepend(70, true, 70));
+    assert!(!super::choose_chain_is_prepend(99, true, 70));
+    assert!(super::choose_chain_is_prepend(100, true, 70));
+    assert!(!super::choose_chain_is_prepend(0, false, 70));
+    assert!(!super::choose_chain_is_prepend(0, true, 0));
+    assert!(super::choose_chain_is_prepend(99, true, 100));
+}
+
+#[test]
+fn shadow_growth_config读取前缀链占比和快指令降级预算toml() {
+    let default_cfg = ShadowGrowthConfig::default();
+    assert_eq!(default_cfg.prefix_chain_percent, 70);
+    assert_eq!(default_cfg.chain_fast_fallback_cpu_ms, DEFAULT_CHAIN_FAST_FALLBACK_CPU_MS);
+    assert_eq!(default_cfg.effective_chain_fast_fallback_cpu(), Some(Duration::from_millis(5000)));
+
+    let custom: toml::Value = toml::from_str(
+        r#"
+[shadow]
+prefix_chain_percent = 85
+chain_fast_fallback_cpu_ms = 1200
+"#,
+    )
+    .unwrap();
+    let cfg = ShadowGrowthConfig::from_harness(&custom);
+    assert_eq!(cfg.prefix_chain_percent, 85);
+    assert_eq!(cfg.chain_fast_fallback_cpu_ms, 1200);
+    assert_eq!(cfg.effective_chain_fast_fallback_cpu(), Some(Duration::from_millis(1200)));
+
+    let disabled: toml::Value = toml::from_str(
+        r#"
+[shadow]
+prefix_chain_percent = 150
+chain_fast_fallback_cpu_ms = 0
+"#,
+    )
+    .unwrap();
+    let dis_cfg = ShadowGrowthConfig::from_harness(&disabled);
+    assert_eq!(dis_cfg.prefix_chain_percent, 100);
+    assert_eq!(dis_cfg.chain_fast_fallback_cpu_ms, 0);
+    assert_eq!(dis_cfg.effective_chain_fast_fallback_cpu(), None);
+}
+
+#[test]
 fn native_operand_analysis_covers_bv5_compressed_bv3_implicit_x1_and_trap_dst_inheritance() {
     let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
     let (shared, paths) = build_fixture_paths();

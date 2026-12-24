@@ -337,6 +337,12 @@ pub trait FuzzIsa {
         Vec::new()
     }
 
+    /// 返回对目标指令 `prestate` 无副作用、且不会触发异常的架构透明前导指令候选（可含序列化屏障、
+    /// 纯 `x0` 整数指令与无标志副作用的同类语义结构争用指令）。默认退回序列化屏障候选。
+    fn transparent_prelude_candidates(&self, sample: &Sample, _max_len: usize) -> Vec<Vec<u8>> {
+        self.serialization_prelude_candidates(sample)
+    }
+
     /// 在正式认证前校验样本携带的前导指令序列是否均为架构透明序列化屏障，并校验平台扩展与样本状态。
     fn validate_prelude(&self, _sample: &Sample, prelude: &[Vec<u8>]) -> Result<(), String> {
         if prelude.is_empty() {

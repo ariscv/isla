@@ -11,6 +11,9 @@ pub(super) use chain::prove_chain;
 pub(super) use chain::prove_chain_with_context;
 pub(super) use chain::prove_chain_with_steps_and_context;
 pub use chain::{ChainMetrics, ChainQuery};
+pub(in crate::isarch::fuzz) use chain::{
+    choose_chain_is_prepend, should_downgrade_prepend_to_fast, thread_cpu_time, try_prepend_with_fallback,
+};
 use isla_lib::{
     bitvector::{b64::B64, BV},
     executor::samples::{Sample, SamplePath, ShadowSpec, Terminal},
@@ -98,6 +101,18 @@ impl ClauseIoSignature {
     fn has_mem_or_control(&self) -> bool {
         self.has_memory || self.is_control_flow || self.has_system_effects
     }
+
+    /// 模型无关的多指令堆叠求解开销分档：0=Fast（纯计算/无访存/无系统副作用），
+    /// 1=Medium（控制流或只读访存），2=Slow（访存写如 STORE/AMO 或系统副作用）。
+    fn solve_cost_tier(&self, has_mem_write: bool) -> u8 {
+        if has_mem_write || self.has_system_effects {
+            2
+        } else if self.has_memory || self.is_control_flow {
+            1
+        } else {
+            0
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -136,6 +151,10 @@ impl Window {
     }
 }
 
+/// 多指令堆叠（前缀倒接 / 后缀前向链）降级到快指令（Fast/Medium）前的默认线程 CPU 时间预算（毫秒，5 秒）。
+/// 独立于 `smt_timeout`；线程实际消耗的 CPU 时间达到该值后，后续重试只挑 Fast/Medium 子句。
+pub const DEFAULT_CHAIN_FAST_FALLBACK_CPU_MS: u64 = 5000;
+
 /// 阴影前导间距与依赖链长度的可配置自动生长参数，避免写死固定拍数窗口。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShadowGrowthConfig {
@@ -145,6 +164,11 @@ pub struct ShadowGrowthConfig {
     pub max_prefix: usize,
     pub initial_chain_len: usize,
     pub max_chain_len: usize,
+    /// 前缀链占比（0..=100，默认 70，即 70% 拼在目标指令前、30% 拼在后）。
+    pub prefix_chain_percent: u64,
+    /// 多指令堆叠降级到 Fast/Medium 快指令前的线程 CPU 时间预算（毫秒，默认 5000ms）：
+    /// `0` 表示禁用自动降级；`>0` 表示线程实际 CPU 时间达到该值后只挑 Fast/Medium 子句。
+    pub chain_fast_fallback_cpu_ms: u64,
     pub allow_incremental_grow: bool,
 }
 
@@ -157,6 +181,8 @@ impl Default for ShadowGrowthConfig {
             max_prefix: 16,
             initial_chain_len: 2,
             max_chain_len: 6,
+            prefix_chain_percent: chain::DEFAULT_PREFIX_CHAIN_PERCENT,
+            chain_fast_fallback_cpu_ms: DEFAULT_CHAIN_FAST_FALLBACK_CPU_MS,
             allow_incremental_grow: true,
         }
     }
@@ -172,6 +198,8 @@ impl ShadowGrowthConfig {
             max_prefix: self.initial_max_prefix,
             initial_chain_len: self.initial_chain_len,
             max_chain_len: self.initial_chain_len,
+            prefix_chain_percent: self.prefix_chain_percent,
+            chain_fast_fallback_cpu_ms: self.chain_fast_fallback_cpu_ms,
             allow_incremental_grow: false,
         }
     }
@@ -199,7 +227,18 @@ impl ShadowGrowthConfig {
         if let Some(v) = table.get("max_chain_len").and_then(toml::Value::as_integer) {
             cfg.max_chain_len = usize::try_from(v).expect("链式序列上限不能为负").clamp(cfg.initial_chain_len, 6);
         }
+        if let Some(v) = table.get("prefix_chain_percent").and_then(toml::Value::as_integer) {
+            cfg.prefix_chain_percent = u64::try_from(v).expect("前缀链占比不能为负").min(100);
+        }
+        if let Some(v) = table.get("chain_fast_fallback_cpu_ms").and_then(toml::Value::as_integer) {
+            cfg.chain_fast_fallback_cpu_ms = u64::try_from(v).expect("快指令降级 CPU 预算不能为负");
+        }
         cfg
+    }
+
+    /// 解析独立于 `smt_timeout` 的线程 CPU 降级阈值；`0` 表示禁用自动降级。
+    pub fn effective_chain_fast_fallback_cpu(self) -> Option<Duration> {
+        (self.chain_fast_fallback_cpu_ms > 0).then(|| Duration::from_millis(self.chain_fast_fallback_cpu_ms))
     }
 }
 
@@ -1779,6 +1818,75 @@ impl<B: BV> ShadowCatalog<B> {
 
     pub fn signature_for(&self, clause_id: &str, path_signature: u64) -> Option<&ClauseIoSignature> {
         self.by_key.get(&(clause_id.to_owned(), path_signature)).map(|&idx| &self.signatures[idx])
+    }
+
+    pub(in crate::isarch::fuzz) fn main_cluster(&self, sample: &Sample, isa: &dyn Isa) -> Option<SemanticClusterKey> {
+        self.signature_for(&sample.clause_id, sample.path_signature).map(|sig| sig.cluster_key(isa))
+    }
+
+    /// 返回子句在可退休路径中的最低求解开销档位：0=Fast，1=Medium，2=Slow。
+    pub(in crate::isarch::fuzz) fn clause_cost_tier(&self, clause: &str) -> u8 {
+        self.by_clause
+            .get(clause)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter(|&&idx| self.signatures[idx].can_retire)
+            .map(|&idx| {
+                let has_mem_write = self.chain_profiles.get(idx).is_some_and(|prof| prof.has_mem_write);
+                self.signatures[idx].solve_cost_tier(has_mem_write)
+            })
+            .min()
+            .unwrap_or(2)
+    }
+
+    /// 按窗口策略（同类结构争用突发 vs 跨簇混合）对称地排序前缀倒接候选子句。
+    /// 同簇优先级内保持随机顺序（避免饿死 STORE/AMO 等慢前导）；若前置尝试超时，调用方按
+    /// `clause_cost_tier <= 1` 切换为仅尝试 Fast/Medium 子句。
+    pub(in crate::isarch::fuzz) fn ranked_leading_clauses<'a>(
+        &self,
+        parent: &Sample,
+        candidates: &[&'a str],
+        strategy: WindowStrategy,
+        isa: &dyn Isa,
+        rng: &mut (impl RngCore + ?Sized),
+    ) -> Vec<&'a str> {
+        let main_cluster = self.main_cluster(parent, isa);
+        let mut ranked: Vec<&'a str> = candidates.to_vec();
+        ranked.shuffle(rng);
+        ranked.sort_by_key(|&clause| {
+            let indices = self.by_clause.get(clause).map(Vec::as_slice).unwrap_or_default();
+            let same_cluster = main_cluster.is_some_and(|mc| {
+                indices
+                    .iter()
+                    .any(|&idx| self.signatures[idx].can_retire && self.signatures[idx].cluster_key(isa) == mc)
+            });
+            let same_bank = main_cluster.and_then(|mc| mc.primary_dst_bank).is_some_and(|bank| {
+                indices.iter().any(|&idx| {
+                    self.signatures[idx].can_retire
+                        && self.signatures[idx].cluster_key(isa).primary_dst_bank == Some(bank)
+                })
+            });
+            let same_clause = clause == parent.clause_id;
+            match strategy {
+                WindowStrategy::SameClusterBurst => match (same_cluster, same_clause) {
+                    // 优先选择同簇且不同子句，与后缀死路径/前向链对称地构造结构资源争用。
+                    (true, false) => 0u8,
+                    (true, true) => 1u8,
+                    (false, _) => 2u8,
+                },
+                WindowStrategy::CrossClusterMix => {
+                    if !same_cluster && !same_bank {
+                        0u8
+                    } else if !same_cluster {
+                        1u8
+                    } else {
+                        2u8
+                    }
+                }
+            }
+        });
+        ranked
     }
 }
 

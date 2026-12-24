@@ -2282,9 +2282,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
         .by_clause
         .iter()
         .filter_map(|(name, indices)| {
-            (options.target_scope.matches_clause(name)
-                && indices.iter().any(|&index| shadow_catalog.signatures[index].can_retire))
-            .then_some(name.as_str())
+            // 前导倒接候选覆盖所有可退休子句（目标指令集 + 辅助指令集），不再受 target_scope 限制。
+            indices.iter().any(|&index| shadow_catalog.signatures[index].can_retire).then_some(name.as_str())
         })
         .collect::<Vec<_>>();
     let shadow_enabled = want_shadow && (shadow_catalog.has_candidates() || chain_limit > 0);
@@ -3368,32 +3367,100 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             let mut claimed = None;
                             let mut synth_unknown = false;
                             let mut synth_cancelled = false;
-                            // 每项链任务独立选择方向。倒接未命中时直接结束本项任务。
+                            // 前后多指令堆叠机制对称，前缀链占比由 [harness.shadow].prefix_chain_percent 配置（默认 70）。
                             #[cfg(feature = "fuzz-shadow")]
                             let prepend = matches!(slots, ShadowAttempt::Chained)
-                                && !leading_clauses.is_empty()
-                                && job.rng.next_u64() % 2 == 0;
-                            for _ in 0..4 {
+                                && super::shadow::choose_chain_is_prepend(
+                                    job.rng.next_u64(),
+                                    !leading_clauses.is_empty(),
+                                    shadow_growth.prefix_chain_percent,
+                                );
+                            #[cfg(feature = "fuzz-shadow")]
+                            let prepend_strategy = if job.rng.next_u64() & 1 == 0 {
+                                super::shadow::WindowStrategy::SameClusterBurst
+                            } else {
+                                super::shadow::WindowStrategy::CrossClusterMix
+                            };
+                            #[cfg(feature = "fuzz-shadow")]
+                            let ranked_prepend = if prepend {
+                                shadow_catalog.ranked_leading_clauses(
+                                    &job.parent,
+                                    leading_clauses,
+                                    prepend_strategy,
+                                    isa.unwrap(),
+                                    &mut job.rng,
+                                )
+                            } else {
+                                Vec::new()
+                            };
+                            #[cfg(feature = "fuzz-shadow")]
+                            let mut prepend_fast_only = false;
+                            for attempt_idx in 0..4 {
                                 #[cfg(feature = "fuzz-shadow")]
                                 if prepend {
                                     use super::backward::BackwardChainOutcome::*;
-                                    let clause = leading_clauses[job.rng.next_u64() as usize % leading_clauses.len()];
+                                    let Some(&clause) = ranked_prepend.get(attempt_idx) else {
+                                        break;
+                                    };
+                                    if prepend_fast_only && shadow_catalog.clause_cost_tier(clause) > 1 {
+                                        continue;
+                                    }
                                     preparation.chain_metrics.attempts += 1;
-                                    let outcome = isla_lib::smt::with_interruptible_timeout(smt_timeout, || {
-                                        shadow_catalog.prepend(
-                                            clause,
-                                            &job.parent,
-                                            None,
-                                            view,
-                                            shared,
-                                            target,
-                                            isa.unwrap(),
-                                            directory,
-                                            &options.scenario,
-                                            &mut context,
-                                            None,
-                                        )
-                                    });
+                                    let cpu_start = super::shadow::thread_cpu_time();
+                                    let (outcome, used_symbolic) = super::shadow::try_prepend_with_fallback(
+                                        &mut context,
+                                        &mut preparation.chain_metrics,
+                                        |ctx| {
+                                            isla_lib::smt::with_interruptible_timeout(smt_timeout, || {
+                                                shadow_catalog.prepend(
+                                                    clause,
+                                                    &job.parent,
+                                                    None,
+                                                    view,
+                                                    shared,
+                                                    target,
+                                                    isa.unwrap(),
+                                                    directory,
+                                                    &options.scenario,
+                                                    ctx,
+                                                    None,
+                                                )
+                                            })
+                                        },
+                                        |ctx| {
+                                            isla_lib::smt::with_interruptible_timeout(smt_timeout, || {
+                                                shadow_catalog.prepend_with_symbolic(
+                                                    clause,
+                                                    &job.parent,
+                                                    None,
+                                                    view,
+                                                    shared,
+                                                    target,
+                                                    isa.unwrap(),
+                                                    directory,
+                                                    &options.scenario,
+                                                    ctx,
+                                                )
+                                            })
+                                        },
+                                    );
+                                    let elapsed_cpu = cpu_start
+                                        .zip(super::shadow::thread_cpu_time())
+                                        .map_or(Duration::ZERO, |(start, end)| end.saturating_sub(start));
+                                    if super::shadow::should_downgrade_prepend_to_fast(
+                                        &outcome,
+                                        elapsed_cpu,
+                                        shadow_growth.effective_chain_fast_fallback_cpu(),
+                                    ) {
+                                        synth_unknown = true;
+                                        prepend_fast_only = true;
+                                        continue;
+                                    }
+                                    if matches!(outcome, Unknown(_)) {
+                                        // 墙钟未决但线程 CPU 时间未达预算（如未被调度），不误降级。
+                                        synth_unknown = true;
+                                        continue;
+                                    }
                                     match outcome {
                                         Sat(proof) => {
                                             let spec = proof.judged.sample.shadow.clone().unwrap();
@@ -3417,22 +3484,34 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 .entry(proof.steps.len())
                                                 .or_default() += 1;
                                             job.record["target_identity"] = json!(&submission.identity);
-                                            job.record["form"] = json!("chain_prepend");
-                                            let window = json!({"direction":"prepend","chain_len":proof.steps.len(),"steps":proof.chain_step_classes});
+                                            job.record["form"] = json!(if used_symbolic {
+                                                "chain_prepend_symbolic"
+                                            } else {
+                                                "chain_prepend"
+                                            });
+                                            let window = json!({
+                                                "direction": "prepend",
+                                                "symbolic": used_symbolic,
+                                                "strategy": prepend_strategy,
+                                                "downgraded_fast_only": prepend_fast_only,
+                                                "chain_len": proof.steps.len(),
+                                                "steps": proof.chain_step_classes,
+                                            });
                                             claimed = Some((submission, spec, false, window));
+                                            break;
                                         }
-                                        Unknown(_) | BudgetExhausted { .. } => synth_unknown = true,
+                                        Unknown(_) | BudgetExhausted { .. } => unreachable!("handled above"),
                                         CancelledOrError(CertifyFatal::Stopped) => {
                                             if program_control::stopping() {
                                                 synth_cancelled = true;
                                             } else {
                                                 synth_unknown = true;
                                             }
+                                            break;
                                         }
                                         CancelledOrError(error) => panic!("倒接求解失败 {error:?}"),
-                                        ProvenUnsat => (),
+                                        ProvenUnsat => continue,
                                     }
-                                    break;
                                 }
                                 let synthesized = match slots {
                                     ShadowAttempt::Chained => {
@@ -4252,7 +4331,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                         && options.difftest.is_some()
                                                         && job.rng.next_u64() % 5 == 0
                                                     {
-                                                        super::prelude::attach_serialization_prelude(
+                                                        super::prelude::attach_transparent_prelude(
                                                             &mut sample,
                                                             isa.expect("前导指令需要 ISA 能力实现"),
                                                             &mut job.rng,
@@ -4433,7 +4512,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 && job.rng.next_u64() % 5 == 0;
                                             if attach_prelude {
                                                 if let Some(prelude_isa) = isa {
-                                                    super::prelude::attach_serialization_prelude(
+                                                    super::prelude::attach_transparent_prelude(
                                                         &mut sample,
                                                         prelude_isa,
                                                         &mut job.rng,
