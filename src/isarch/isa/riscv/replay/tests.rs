@@ -735,3 +735,102 @@ fn 回放构建到期返回未决() {
     .unwrap();
     assert!(result.is_none(), "超时不能返回可用的回放计划");
 }
+
+#[test]
+fn 非叶页表项高物理页号不视为保留位且按落点与载荷区分() {
+    use crate::isarch::isa::riscv::RiscvPte;
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let arch = isla_lib::config::read_merged_config(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_vexiiriscv.toml"),
+    )
+    .unwrap();
+    let cfg = Riscv64Isa::replay_config(&arch, &arch["platform"]["harness"]).unwrap();
+    assert_eq!(cfg.harness.leaf_ppn_bits(), 20);
+
+    // 1. validate_fetch: 非叶 PTE PPN = 0x10_0000 (>= 2^20) 在 Landing 触发取指访问异常 (cause=1)，
+    //    在 Payload / Exit 仍因下一级页表不在 RAM 而被拒绝。
+    let satp = (8u64 << 60) | 0x80200;
+    let l2_slot = 0x8020_0000;
+    let nonleaf_high = RiscvPte::new(0x10_0000, 0x01).bits;
+    let writes = [MemoryWrite { address: l2_slot, value: nonleaf_high, expected_value: nonleaf_high }];
+    assert_eq!(
+        validate_fetch(&cfg, &[], satp, 0, Privilege::Supervisor, 0x2000_3000, 4, &writes, FetchStage::Landing)
+            .unwrap(),
+        (FetchOutcome::Fault(1), vec![l2_slot])
+    );
+    for stage in [FetchStage::Payload, FetchStage::Exit] {
+        assert!(validate_fetch(&cfg, &[], satp, 0, Privilege::Supervisor, PC, 4, &writes, stage).is_err());
+    }
+
+    // 叶 PTE PPN = 0x10_0000 在 Landing 先检查权限/A 位再检查物理地址宽度。
+    let leaf_no_x = RiscvPte::new(0x10_0000, 0x43).bits;
+    let writes_no_x = [MemoryWrite { address: l2_slot, value: leaf_no_x, expected_value: leaf_no_x }];
+    assert_eq!(
+        validate_fetch(&cfg, &[], satp, 0, Privilege::Supervisor, 0x2000_3000, 4, &writes_no_x, FetchStage::Landing)
+            .unwrap(),
+        (FetchOutcome::Fault(12), vec![l2_slot])
+    );
+    let leaf_exec = RiscvPte::new(0x10_0000, 0x49).bits;
+    let writes_exec = [MemoryWrite { address: l2_slot, value: leaf_exec, expected_value: leaf_exec }];
+    assert_eq!(
+        validate_fetch(&cfg, &[], satp, 0, Privilege::Supervisor, 0x2000_3000, 4, &writes_exec, FetchStage::Landing)
+            .unwrap(),
+        (FetchOutcome::Fault(1), vec![l2_slot])
+    );
+
+    // 2. State::fetch: reserved 不再包含 PPN[43:leaf_ppn_bits]，仅靠 installation_range(is_ram) 约束目录页位置。
+    //    首先在无高位 RAM 的配置下，强制使用 PPN=0x10_0000 的非叶目录走 Payload 取指应无解。
+    let ctx = Context::new(Config::for_model());
+    let l2_pc_slot = sample::pte_address(0x8020_0000, PC, 2);
+    let check_state_fetch = |cfg: &RiscvReplayConfig, extra_access: Option<(u64, u64)>| {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let state = State {
+            hardware_only: Exp::Bool(false),
+            misa_reads: [Exp::Bool(false), Exp::Bool(false)],
+            privilege: bits64(1, 2),
+            status: word(0),
+            satp: word(satp),
+            menvcfg: word(0),
+            pmp: vec![],
+        };
+        let mut accesses: Vec<MemoryAccess> = nonleaf_high
+            .to_le_bytes()
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| (word(l2_pc_slot + i as u64), bits64(b as u64, 8), Exp::Bool(true), true))
+            .collect();
+        if let Some((addr, val)) = extra_access {
+            accesses.extend(
+                val.to_le_bytes()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, b)| (word(addr + i as u64), bits64(b as u64, 8), Exp::Bool(true), true)),
+            );
+        }
+        state
+            .constrain(
+                cfg,
+                &mut solver,
+                &accesses,
+                Exp::Bool(false),
+                &[(word(PC), 4, 0)],
+                bits64(1, 2),
+                Exp::Bool(true),
+                word(PC + 4),
+            )
+            .unwrap();
+        solver.check_sat_for_witness(None).unwrap()
+    };
+    assert!(!check_state_fetch(&cfg, None));
+
+    // 若平台存在 >= 2^(12+leaf_ppn_bits) 的合法 RAM 区，State::fetch 不因 leaf_ppn_bits 将高 PPN 判作保留位，
+    // 且 pointer 使用完整 44 位 PPN 匹配已有目录页。
+    let mut extended_ram_cfg = cfg.clone();
+    let mut high_ram = extended_ram_cfg.regions.iter().find(|r| r.is_ram()).unwrap().clone();
+    high_ram.base = 0x1_0000_0000;
+    high_ram.size = 0x0020_0000;
+    extended_ram_cfg.regions.push(high_ram);
+    let l1_high_slot = sample::pte_address(0x1_0000_0000, PC, 1);
+    let leaf_pc = RiscvPte::new((PC & !((1 << 21) - 1)) >> 12, 0xc9).bits;
+    assert!(check_state_fetch(&extended_ram_cfg, Some((l1_high_slot, leaf_pc))));
+}
