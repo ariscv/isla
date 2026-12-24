@@ -100,7 +100,7 @@ impl<'a, 'ir, B: BV> ChainQuery<'a, 'ir, B> {
                 clause,
                 anchor,
                 budget,
-                ResidentView { paths: &self.paths, facts: &self.facts, clauses: &self.clauses },
+                ResidentView { paths: &self.paths, facts: &self.facts, clauses: &self.clauses, decode_env: None },
                 self.shared,
                 self.target,
                 self.isa,
@@ -117,7 +117,7 @@ impl<'a, 'ir, B: BV> ChainQuery<'a, 'ir, B> {
             clause,
             anchor,
             budget,
-            ResidentView { paths: &self.paths, facts: &self.facts, clauses: &self.clauses },
+            ResidentView { paths: &self.paths, facts: &self.facts, clauses: &self.clauses, decode_env: None },
             self.shared,
             self.target,
             self.isa,
@@ -163,7 +163,7 @@ impl<'a, 'ir, B: BV> ChainQuery<'a, 'ir, B> {
         let mut step = installed_input(input, Some(self.isa));
         step.pre_registers.insert(name.into(), u64_to_json_bits(pc, width));
         step.pre_registers.insert(next.into(), u64_to_json_bits(end, width));
-        let view = ResidentView { paths: &self.paths, facts: &self.facts, clauses: &self.clauses };
+        let view = ResidentView { paths: &self.paths, facts: &self.facts, clauses: &self.clauses, decode_env: None };
         let result = match classify_step(
             &step,
             Classification::Certified,
@@ -1489,7 +1489,7 @@ pub(in crate::isarch::fuzz) fn prove_chain_with_context<B: BV>(
 ) -> Result<Option<(JudgedSample, String)>, ExecError> {
     let clauses = super::super::classifier::live_clauses(paths, shared, target);
     let facts = crate::isarch::path_cache::analyze(paths, &mut Default::default())?;
-    let view = ResidentView { paths, facts: &facts, clauses: &clauses };
+    let view = ResidentView { paths, facts: &facts, clauses: &clauses, decode_env: None };
     match prove_chain_with_steps_and_context(
         input,
         external_corpus,

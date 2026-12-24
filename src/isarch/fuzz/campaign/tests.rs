@@ -951,7 +951,7 @@ fn 竞争证明复用保留本次阴影窗口与样本编号() {
     let shared = SharedState::empty(Symtab::new());
     let target = crate::isarch::target::RV64::default();
     let clauses = live_clauses(&paths, &shared, &target);
-    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses, decode_env: None };
     let certifier = CandidateCertifier::new(view, &shared, &target, None);
     let ctx = Context::new(Config::for_model());
     let mut cache = SolverCache::for_scan();
@@ -1018,7 +1018,7 @@ fn 竞争证明复用区分安装输入与入口配置() {
     let shared = SharedState::empty(Symtab::new());
     let target = RV64::default();
     let clauses = live_clauses(&paths, &shared, &target);
-    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses, decode_env: None };
     let ctx = Context::new(Config::for_model());
     let mut base = super::super::tests::example_sample();
     base.pre_memory.clear();
@@ -1072,7 +1072,7 @@ fn 竞争证明复用不保留未决和拒绝() {
     let shared = SharedState::empty(Symtab::new());
     let target = crate::isarch::target::RV64::default();
     let clauses = live_clauses(&paths, &shared, &target);
-    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses, decode_env: None };
     let certifier = CandidateCertifier::new(view, &shared, &target, None);
     let ctx = Context::new(Config::for_model());
     let mut cache = SolverCache::for_scan();
@@ -1107,7 +1107,7 @@ fn 竞争认证局部软超时不打开求解器且不签发证书() {
     let target = crate::isarch::target::RV64::default();
     let ctx = Context::new(Config::for_model());
     let clauses = live_clauses(&paths, &shared, &target);
-    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses, decode_env: None };
     let certifier = CandidateCertifier::new(view, &shared, &target, None);
     let mut cache = SolverCache::for_scan();
     let mut sample = super::super::tests::example_sample();
@@ -1151,7 +1151,7 @@ fn 末条路径证伪期间软超时不得签发先前见证() {
     let shared = SharedState::empty(Symtab::new());
     let target = crate::isarch::input_plan_tests::TestTarget::default();
     let clauses = live_clauses(&paths, &shared, &target);
-    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses, decode_env: None };
     let certifier = CandidateCertifier::new(view, &shared, &target, None);
     let ctx = Context::new(Config::for_model());
     let mut cache = SolverCache::for_scan();
@@ -1225,7 +1225,8 @@ fn 默认调度拒绝懒生成和原地变异的双路径见证() {
     });
     let facts = [fact.clone(), fact.clone()];
     let clauses = super::super::classifier::live_clauses(&paths, &shared, &target);
-    let view = super::super::classifier::ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let view =
+        super::super::classifier::ResidentView { paths: &paths, facts: &facts, clauses: &clauses, decode_env: None };
     let certifier = CandidateCertifier::new(view, &shared, &target, None);
     let mut cache = SolverCache::for_scan();
     for lazy in [true, false] {
@@ -1262,8 +1263,12 @@ fn 默认调度拒绝懒生成和原地变异的双路径见证() {
         single.get_mut("C").unwrap().coverage.path_count = 1;
         for filtered in [false, true] {
             single.get_mut("C").unwrap().coverage.filtered = filtered;
-            let pool =
-                super::super::classifier::ResidentView { paths: &paths[..1], facts: &facts[..1], clauses: &single };
+            let pool = super::super::classifier::ResidentView {
+                paths: &paths[..1],
+                facts: &facts[..1],
+                clauses: &single,
+                decode_env: None,
+            };
             let proof = CandidateCertifier::new(pool, &shared, &target, None)
                 .certify_candidate(&sample, &mut record, Solvers::Cached(&ctx, &mut cache), Duration::from_secs(3))
                 .unwrap();
@@ -6550,7 +6555,9 @@ fn 初始语料跳过仅后缀可达的路径并保留下一条路径() {
         }
         let paths = std::mem::take(&mut loaded.paths);
         cache.loaded = Some(loaded);
-        fuzz::run(&session, paths, &shared, &target, 1, 0.0, cache, &Default::default(), None).unwrap();
+        let regs = isla_lib::register::RegisterBindings::new();
+        let lets = isla_lib::ir::Bindings::default();
+        fuzz::run(&session, paths, &shared, &regs, &lets, &target, 1, 0.0, cache, &Default::default(), None).unwrap();
         let rows = lines(&output.join("initial-corpus.jsonl"));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["path_signature"], 2);

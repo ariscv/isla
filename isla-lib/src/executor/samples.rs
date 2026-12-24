@@ -41,6 +41,10 @@ fn concrete_bits<B: BV>(value: B) -> Value {
 }
 
 /// 使用解码后的名字传递复合值，禁止把跨路径 SMT 变量编号当成输入。
+pub fn encode_concrete_val<B: BV>(value: &Val<B>, shared: &SharedState<B>) -> Value {
+    encode(value, shared)
+}
+
 fn encode<B: BV>(value: &Val<B>, shared: &SharedState<B>) -> Value {
     let name = |id| zencode::decode(shared.symtab.to_str(id));
     match value {
@@ -96,6 +100,72 @@ fn materialized<B: BV>(value: &Val<B>, model: &mut Model<B>, shared: &SharedStat
         }
         Val::Poison => Err(ExecError::Type("样本包含活动的 Poison".into(), SourceLoc::unknown())),
         _ => Ok(encode(value, shared)),
+    }
+}
+
+/// 尝试将样本 JSON 值反序列化为具体 `Val<B>`；遇到超出 `B::MAX_WIDTH` 的位串、
+/// 当前符号表未知的名字或不支持的结构时返回 `None` 而不 panic。
+pub fn try_decode_concrete_val<B: BV>(value: &Value, shared: &SharedState<B>) -> Option<Val<B>> {
+    let object = value.as_object()?;
+    if let Some(ctor_name) = object.get("ctor").and_then(Value::as_str) {
+        let id = shared.symtab.get(&zencode::encode(ctor_name))?;
+        let inner = try_decode_concrete_val(object.get("value")?, shared)?;
+        return Some(Val::Ctor(id, Box::new(inner)));
+    }
+    let (kind, payload) = object.iter().next()?;
+    match kind.as_str() {
+        "unit" => payload.as_bool().filter(|&b| b).map(|_| Val::Unit),
+        "bool" => payload.as_bool().map(Val::Bool),
+        "bits" => {
+            let text = payload.as_str()?;
+            if text.len() > B::MAX_WIDTH as usize {
+                return None;
+            }
+            if text.is_empty() {
+                return Some(Val::Bits(B::zeros(0)));
+            }
+            let width = text.len() as u32;
+            let mut bits = B::zeros(width);
+            for byte in text.bytes() {
+                let bit = match byte {
+                    b'0' => 0u64,
+                    b'1' => 1u64,
+                    _ => return None,
+                };
+                bits = (bits << B::new(1, width)) | B::new(bit, width);
+            }
+            Some(Val::Bits(bits))
+        }
+        "i64" => payload.as_str()?.parse().ok().map(Val::I64),
+        "i128" => payload.as_str()?.parse().ok().map(Val::I128),
+        "string" => payload.as_str().map(|s| Val::String(s.into())),
+        "enum" => {
+            let member = shared.symtab.get(&zencode::encode(payload.as_str()?))?;
+            let (index, _, id) = *shared.type_info.enum_members.get(&member)?;
+            Some(Val::Enum(crate::smt::EnumMember { enum_id: crate::smt::EnumId::from_name(id), member: index }))
+        }
+        "struct" => payload
+            .as_object()?
+            .iter()
+            .map(|(key, field_val)| {
+                let field_id = shared.symtab.get(&zencode::encode(key))?;
+                Some((field_id, try_decode_concrete_val(field_val, shared)?))
+            })
+            .collect::<Option<_>>()
+            .map(Val::Struct),
+        "vector" => payload
+            .as_array()?
+            .iter()
+            .map(|v| try_decode_concrete_val(v, shared))
+            .collect::<Option<Vec<_>>>()
+            .map(Val::Vector),
+        "list" => payload
+            .as_array()?
+            .iter()
+            .map(|v| try_decode_concrete_val(v, shared))
+            .collect::<Option<Vec<_>>>()
+            .map(Val::List),
+        _ => None,
     }
 }
 
@@ -3054,5 +3124,60 @@ mod tests {
             assert!(matches!(err, ExecError::Type(msg, _) if msg.contains("后态不唯一")));
             assert_eq!(solver.transaction_depth(), 0);
         }
+    }
+
+    #[test]
+    fn try_decode_concrete_val_covers_struct_enum_ctor_and_wide_bits() {
+        let mut symtab = crate::ir::Symtab::new();
+        let mode_ty = symtab.intern("zMode");
+        let mode_m = symtab.intern("zMachine");
+        let mode_u = symtab.intern("zUser");
+        let field_bits = symtab.intern("zbits");
+        let field_mode = symtab.intern("zmode");
+        let ctor_load = symtab.intern("zLOAD");
+        let mut shared = SharedState::<B64>::empty(symtab);
+        shared.type_info.enums.insert(mode_ty, vec![mode_m, mode_u]);
+        shared.type_info.enum_members.insert(mode_m, (0, 2, mode_ty));
+        shared.type_info.enum_members.insert(mode_u, (1, 2, mode_ty));
+
+        // 1. enum
+        let enum_json = json!({"enum": "User"});
+        let expected_enum =
+            Val::Enum(crate::smt::EnumMember { enum_id: crate::smt::EnumId::from_name(mode_ty), member: 1 });
+        assert_eq!(try_decode_concrete_val(&enum_json, &shared), Some(expected_enum.clone()));
+        assert_eq!(encode_concrete_val(&expected_enum, &shared), enum_json);
+        assert_eq!(try_decode_concrete_val(&json!({"enum": "UnknownMode"}), &shared), None);
+
+        // 2. struct
+        let struct_json = json!({"struct": {"bits": {"bits": "1010"}, "mode": {"enum": "Machine"}}});
+        let expected_struct = Val::Struct(
+            [
+                (field_bits, Val::Bits(B64::new(0b1010, 4))),
+                (
+                    field_mode,
+                    Val::Enum(crate::smt::EnumMember { enum_id: crate::smt::EnumId::from_name(mode_ty), member: 0 }),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq!(try_decode_concrete_val(&struct_json, &shared), Some(expected_struct.clone()));
+        assert_eq!(encode_concrete_val(&expected_struct, &shared), struct_json);
+        assert_eq!(try_decode_concrete_val(&json!({"struct": {"unknown_field": {"bits": "1"}}}), &shared), None);
+
+        // 3. ctor
+        let ctor_json = json!({"ctor": "LOAD", "value": struct_json});
+        let expected_ctor = Val::Ctor(ctor_load, Box::new(expected_struct));
+        assert_eq!(try_decode_concrete_val(&ctor_json, &shared), Some(expected_ctor.clone()));
+        assert_eq!(encode_concrete_val(&expected_ctor, &shared), ctor_json);
+        assert_eq!(try_decode_concrete_val(&json!({"ctor": "NO_SUCH_CTOR", "value": {"unit": true}}), &shared), None);
+
+        // 4. bits：0 位、64 位合法；超宽 65 位（>64 位）或非法位字符返回 None。
+        assert_eq!(try_decode_concrete_val(&json!({"bits": ""}), &shared), Some(Val::Bits(B64::zeros(0))));
+        let bits64 = "1".repeat(64);
+        assert_eq!(try_decode_concrete_val(&json!({"bits": bits64}), &shared), Some(Val::Bits(B64::new(u64::MAX, 64))));
+        let bits65 = "1".repeat(65);
+        assert_eq!(try_decode_concrete_val(&json!({"bits": bits65}), &shared), None);
+        assert_eq!(try_decode_concrete_val(&json!({"bits": "01x0"}), &shared), None);
     }
 }

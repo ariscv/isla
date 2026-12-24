@@ -370,10 +370,17 @@ pub(super) type Classify<'a> = dyn FnMut(&Sample, Classification) -> Result<Opti
 
 /// 路径和快档证明按下标配对。子句目录独立保存，也包括没有驻留路径的子句。
 #[derive(Clone, Copy)]
+pub(super) struct DecodeEnv<'a, B: BV> {
+    pub regs: &'a isla_lib::register::RegisterBindings<'a, B>,
+    pub lets: &'a isla_lib::ir::Bindings<'a, B>,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct ResidentView<'a, B: BV> {
     pub paths: &'a [ResidentPath<B>],
     pub facts: &'a [FastFacts],
     pub clauses: &'a BTreeMap<String, ClausePositionCoverage<B>>,
+    pub decode_env: Option<DecodeEnv<'a, B>>,
 }
 
 impl<B: BV> ResidentView<'_, B> {
@@ -433,7 +440,7 @@ pub(super) fn with_campaign_classifier<B: BV, R>(
     run: impl FnOnce(&mut Classify<'_>) -> R,
 ) -> R {
     let clauses = live_clauses(paths, shared, target);
-    let view = ResidentView { paths, facts, clauses: &clauses };
+    let view = ResidentView { paths, facts, clauses: &clauses, decode_env: None };
     ManagedContext::new(Config::for_model()).with_context(|ctx| {
         let mut cache = SolverCache::for_scan();
         run(&mut |input, mode| {
@@ -501,7 +508,7 @@ pub(super) fn classify_input<B: BV>(
     replay: Option<&dyn Isa>,
 ) -> Result<Option<Value>, ExecError> {
     let clauses = live_clauses(paths, shared, target);
-    let view = ResidentView { paths, facts, clauses: &clauses };
+    let view = ResidentView { paths, facts, clauses: &clauses, decode_env: None };
     classify_with(input, mode, view, Solvers::Scan(context), shared, target, replay)
 }
 
@@ -778,7 +785,7 @@ impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
         certify_input(
             input,
             mode,
-            ResidentView { paths: &self.paths, facts: &self.facts, clauses: &self.clauses },
+            ResidentView { paths: &self.paths, facts: &self.facts, clauses: &self.clauses, decode_env: None },
             Solvers::Scan(&mut self.context),
             self.shared,
             self.target,
@@ -925,8 +932,29 @@ pub(super) fn classify_step<B: BV>(
 ) -> Result<CertifyOutcome<(usize, JudgedSample, PreservedFields)>, ExecError> {
     use crate::isarch::resident::PathPositionSemantics as Position;
     use CertifyOutcome::*;
-    let ResidentView { paths, facts, clauses } = view;
+    let ResidentView { paths, facts, clauses, decode_env } = view;
     assert_eq!(paths.len(), facts.len());
+    let mut decoded_input = std::borrow::Cow::Borrowed(input);
+    if let Some(env) = decode_env {
+        if !input.pre_registers.contains_key("$instruction") {
+            if let Some(encoding_bits) =
+                input.pre_registers.get("$encoding").and_then(|v| v.get("bits")).and_then(Value::as_str)
+            {
+                if let Some(decoded) = crate::isarch::exec::decode_concrete_instruction_json(
+                    encoding_bits,
+                    &input.pre_registers,
+                    forbidden,
+                    shared,
+                    target,
+                    env.regs,
+                    env.lets,
+                )? {
+                    decoded_input.to_mut().pre_registers.insert("$instruction".into(), decoded);
+                }
+            }
+        }
+    }
+    let input = decoded_input.as_ref();
     let slot = isa.and_then(|isa| Some((isa.chain_start_pc(input)?, isa.chain_entry_registers()?.0)));
     // 无编码的通用样本只选择自身子句。有无具体位置都必须检查该语义域的覆盖。
     let scope = (!input.pre_registers.contains_key("$encoding") && !input.clause_id.is_empty())
@@ -1271,6 +1299,8 @@ pub fn run<B: BV>(
     session: &Session,
     mut paths: Vec<ResidentPath<B>>,
     shared: &SharedState<B>,
+    regs: &isla_lib::register::RegisterBindings<B>,
+    lets: &isla_lib::ir::Bindings<B>,
     target: &dyn Target<B>,
     threads: usize,
     exploration_seconds: f64,
@@ -1525,7 +1555,7 @@ pub fn run<B: BV>(
         live = live_clauses(&paths, shared, target);
         &live
     };
-    let view = ResidentView { paths: &paths, facts: &facts, clauses };
+    let view = ResidentView { paths: &paths, facts: &facts, clauses, decode_env: Some(DecodeEnv { regs, lets }) };
     cache.stages.record("fast_facts", facts_started.elapsed().as_secs_f64(), json!({"paths":paths.len(),"recomputed":cache.loaded.is_none() || cache.options.recompute_facts,"z3_replay_seconds":cache_timing.facts_replay_seconds,"analysis_seconds":cache_timing.facts_seconds}));
     if cache.options.enabled() {
         let source = crate::isarch::path_cache::current_source(&cache.options);
@@ -2180,7 +2210,7 @@ fn 竞争认证只跳过前态已证伪的断言() {
     let shared = SharedState::empty(isla_lib::ir::Symtab::new());
     let target = crate::isarch::input_plan_tests::TestTarget::default();
     let clauses = live_clauses(&paths, &shared, &target);
-    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses, decode_env: None };
     let mut input = super::tests::example_sample();
     input.pre_memory.clear();
     let mut ctx = ManagedContext::new(Config::for_model());
@@ -2229,7 +2259,7 @@ fn 竞争认证前态证伪停止时不打开或缓存求解器() {
     let shared = SharedState::empty(isla_lib::ir::Symtab::new());
     let target = crate::isarch::input_plan_tests::TestTarget::default();
     let clauses = live_clauses(&paths, &shared, &target);
-    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses, decode_env: None };
     let ctx = Context::new(Config::for_model());
     let mut cache = SolverCache::for_scan();
     let mut input = super::tests::example_sample();
@@ -2271,7 +2301,7 @@ fn 竞争认证缺失输入后重建并继续复用() {
     let shared = SharedState::empty(isla_lib::ir::Symtab::new());
     let target = crate::isarch::input_plan_tests::TestTarget::default();
     let clauses = live_clauses(&paths, &shared, &target);
-    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses, decode_env: None };
     let ctx = Context::new(Config::for_model());
     let mut cache = SolverCache::for_scan();
     let mut input = super::tests::example_sample();
@@ -2441,7 +2471,7 @@ fn classify_input_prunes_incompatible_sibling_paths_without_opening_solver() {
         classify_paths(
             &input,
             Classification::Certified,
-            ResidentView { paths: &paths, facts: &facts, clauses: &clauses },
+            ResidentView { paths: &paths, facts: &facts, clauses: &clauses, decode_env: None },
             Solvers::Scan(&mut managed),
             &shared,
             &target,
@@ -2460,4 +2490,150 @@ fn classify_input_prunes_incompatible_sibling_paths_without_opening_solver() {
     assert_eq!(opened, 1);
     assert_eq!(row["path_signature"], json!(5));
     assert_eq!(row["clause_id"], json!("zTEST"));
+}
+
+#[cfg(test)]
+#[test]
+fn classify_step_skips_decode_when_decode_env_is_none_and_clears_forbidden_base_regs() {
+    use isla_lib::{
+        bitvector::b64::B64,
+        executor::samples::SamplePath,
+        ir::{Def, IRTypeInfo, Symtab, UVal},
+        smt::{checkpoint, Context},
+    };
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+
+    let ir_source = r#"
+union zinstruction {
+  zADD_X6: %bv32,
+  zILLEGAL: %bv32
+}
+
+register zPC : %bv64
+register zcfg_enable : %bv1
+
+let (zdecode_flag: %bv1) {
+  zdecode_flag = 0b1;
+  end;
+}
+
+val zext_decode : (%bv32) -> %union zinstruction
+fn zext_decode(zbits) {
+  jump @eq(zdecode_flag, 0b1) goto 3;
+  return = zILLEGAL(zbits);
+  end;
+  jump @eq(zcfg_enable, 0b1) goto 6;
+  return = zILLEGAL(zbits);
+  end;
+  return = zADD_X6(zbits);
+  end;
+}
+"#;
+    let mut symtab = Symtab::new();
+    let arch: &'static mut [Def<Name, B64>] = Box::leak(
+        isla_lib::ir_parser::IrParser::new()
+            .parse(&mut symtab, isla_lib::ir_lexer::new_ir_lexer(ir_source))
+            .expect("解析含全局 let 的译码 IR 失败")
+            .into_boxed_slice(),
+    );
+    let type_info = IRTypeInfo::new(arch);
+    let config_toml = include_str!("../../../test/linearize/base.toml").replace("pc = \"pc\"", "pc = \"PC\"");
+    let isa_config = isla_lib::config::ISAConfig::parse(&config_toml, None, &symtab, &type_info).unwrap();
+    let isla_lib::init::Initialized { mut regs, lets, shared_state } = isla_lib::init::initialize_architecture(
+        arch,
+        symtab,
+        type_info,
+        &isa_config,
+        isla_lib::ir::AssertionMode::Pessimistic,
+        false,
+    );
+    let cfg_reg_id = shared_state.symtab.lookup("zcfg_enable");
+    regs.insert(cfg_reg_id, false, UVal::Init(Val::Bits(B64::new(1, 1))));
+
+    let ctor_add_x6 = shared_state.symtab.lookup("zADD_X6");
+    let enc_word = 0x0202_8313u32;
+    let enc_bits = format!("{enc_word:032b}");
+
+    let ctx = Context::new(Config::for_model());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let enc_sym = solver.declare_bitvector(32, SourceLoc::unknown());
+    solver.assert(Exp::Eq(Box::new(Exp::Var(enc_sym)), Box::new(Exp::Bits64(B64::new(enc_word as u64, 32)))));
+    let cp = checkpoint(&mut solver);
+
+    let paths = vec![ResidentPath {
+        coverage: crate::isarch::resident::ClauseCoverage::complete(1),
+        clause_id: "zADD_X6".into(),
+        signature: 77,
+        path: SamplePath {
+            terminal: Default::default(),
+            pre: BTreeMap::from([
+                ("$instruction".into(), Val::Ctor(ctor_add_x6, Box::new(Val::Symbolic(enc_sym)))),
+                ("$encoding".into(), Val::Symbolic(enc_sym)),
+            ]),
+            post: BTreeMap::new(),
+            result: Val::Unit,
+            memory: Vec::new(),
+            memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
+        },
+        records: Default::default(),
+        pure_definitions: Default::default(),
+        checkpoint: cp,
+    }];
+    let facts = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
+    let target = crate::isarch::target::riscv::RV64::<B64>::default();
+    let clauses = live_clauses(&paths, &shared_state, &target);
+
+    let mut input = super::tests::example_sample();
+    input.clause_id = "zADD_X6".into();
+    input.pre_memory.clear();
+    input.pre_registers = BTreeMap::from([("$encoding".into(), json!({"bits": enc_bits}))]);
+
+    // 1. decode_env: None 且 codec.decoder 读取全局 let 时，直接跳过译码，绝不报 VariableNotFound。
+    let mut managed = ManagedContext::new(Config::for_model());
+    let view_none = ResidentView { paths: &paths, facts: &facts, clauses: &clauses, decode_env: None };
+    let outcome = classify_step(
+        &input,
+        Classification::Certified,
+        view_none,
+        Solvers::Scan(&mut managed),
+        &shared_state,
+        &target,
+        None,
+        None,
+    )
+    .expect("decode_env 为 None 时应跳过译码，不得触发 VariableNotFound");
+    let CertifyOutcome::Accepted((idx, judged, _)) = outcome else {
+        panic!("decode_env 为 None 时应正常接纳路径 0");
+    };
+    assert_eq!(idx, 0);
+    assert_eq!(judged.sample.clause_id, "zADD_X6");
+    assert_eq!(judged.sample.path_signature, 77);
+
+    // 2. base_regs 中 cfg_enable 有旧初值 1：非 forbidden 时译出 ADD_X6；
+    //    列入 forbidden 后必须置回 Uninit，译码器两条分支返回不同构造子，因此返回 Ok(None)。
+    let decoded_allowed = crate::isarch::exec::decode_concrete_instruction_json(
+        &enc_bits,
+        &BTreeMap::new(),
+        None,
+        &shared_state,
+        &target,
+        &regs,
+        &lets,
+    )
+    .unwrap();
+    assert_eq!(decoded_allowed, Some(json!({"ctor": "ADD_X6", "value": {"bits": enc_bits}})));
+
+    let forbidden = BTreeSet::from(["cfg_enable".to_owned()]);
+    let decoded_forbidden = crate::isarch::exec::decode_concrete_instruction_json(
+        &enc_bits,
+        &BTreeMap::new(),
+        Some(&forbidden),
+        &shared_state,
+        &target,
+        &regs,
+        &lets,
+    )
+    .unwrap();
+    assert_eq!(decoded_forbidden, None);
 }

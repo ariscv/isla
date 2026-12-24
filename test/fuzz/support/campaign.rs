@@ -224,5 +224,7 @@ pub fn run_real_campaign(
     let cache_opts = path_cache::Options::default();
     let cache = path_cache::Run::new(&cache_opts, "ext-behavioral", &options.output);
     let exec_opts = ExecutionOptions::default();
-    fuzz::run(&session, paths, shared, &RV64::default(), threads, 0.0, cache, &exec_opts, None)
+    let regs = isla_lib::register::RegisterBindings::new();
+    let lets = isla_lib::ir::Bindings::default();
+    fuzz::run(&session, paths, shared, &regs, &lets, &RV64::default(), threads, 0.0, cache, &exec_opts, None)
 }
