@@ -370,10 +370,17 @@ pub(super) type Classify<'a> = dyn FnMut(&Sample, Classification) -> Result<Opti
 
 /// 路径和快档证明按下标配对。子句目录独立保存，也包括没有驻留路径的子句。
 #[derive(Clone, Copy)]
+pub(super) struct DecodeEnv<'a, B: BV> {
+    pub regs: &'a isla_lib::register::RegisterBindings<'a, B>,
+    pub lets: &'a isla_lib::ir::Bindings<'a, B>,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct ResidentView<'a, B: BV> {
     pub paths: &'a [ResidentPath<B>],
     pub facts: &'a [FastFacts],
     pub clauses: &'a BTreeMap<String, ClausePositionCoverage<B>>,
+    pub decode_env: Option<DecodeEnv<'a, B>>,
 }
 
 impl<B: BV> ResidentView<'_, B> {
@@ -433,7 +440,7 @@ pub(super) fn with_campaign_classifier<B: BV, R>(
     run: impl FnOnce(&mut Classify<'_>) -> R,
 ) -> R {
     let clauses = live_clauses(paths, shared, target);
-    let view = ResidentView { paths, facts, clauses: &clauses };
+    let view = ResidentView { paths, facts, clauses: &clauses, decode_env: None };
     ManagedContext::new(Config::for_model()).with_context(|ctx| {
         let mut cache = SolverCache::for_scan();
         run(&mut |input, mode| {
@@ -501,7 +508,7 @@ pub(super) fn classify_input<B: BV>(
     replay: Option<&dyn Isa>,
 ) -> Result<Option<Value>, ExecError> {
     let clauses = live_clauses(paths, shared, target);
-    let view = ResidentView { paths, facts, clauses: &clauses };
+    let view = ResidentView { paths, facts, clauses: &clauses, decode_env: None };
     classify_with(input, mode, view, Solvers::Scan(context), shared, target, replay)
 }
 
@@ -778,7 +785,7 @@ impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
         certify_input(
             input,
             mode,
-            ResidentView { paths: &self.paths, facts: &self.facts, clauses: &self.clauses },
+            ResidentView { paths: &self.paths, facts: &self.facts, clauses: &self.clauses, decode_env: None },
             Solvers::Scan(&mut self.context),
             self.shared,
             self.target,
@@ -925,8 +932,31 @@ pub(super) fn classify_step<B: BV>(
 ) -> Result<CertifyOutcome<(usize, JudgedSample, PreservedFields)>, ExecError> {
     use crate::isarch::resident::PathPositionSemantics as Position;
     use CertifyOutcome::*;
-    let ResidentView { paths, facts, clauses } = view;
+    let ResidentView { paths, facts, clauses, decode_env } = view;
     assert_eq!(paths.len(), facts.len());
+    let mut decoded_input = std::borrow::Cow::Borrowed(input);
+    if !input.pre_registers.contains_key("$instruction") {
+        if let Some(encoding_bits) =
+            input.pre_registers.get("$encoding").and_then(|v| v.get("bits")).and_then(Value::as_str)
+        {
+            let (base_regs, lets) = match decode_env {
+                Some(env) => (Some(env.regs), Some(env.lets)),
+                None => (None, None),
+            };
+            if let Some(decoded) = crate::isarch::exec::decode_concrete_instruction_json(
+                encoding_bits,
+                &input.pre_registers,
+                forbidden,
+                shared,
+                target,
+                base_regs,
+                lets,
+            )? {
+                decoded_input.to_mut().pre_registers.insert("$instruction".into(), decoded);
+            }
+        }
+    }
+    let input = decoded_input.as_ref();
     let slot = isa.and_then(|isa| Some((isa.chain_start_pc(input)?, isa.chain_entry_registers()?.0)));
     // 无编码的通用样本只选择自身子句。有无具体位置都必须检查该语义域的覆盖。
     let scope = (!input.pre_registers.contains_key("$encoding") && !input.clause_id.is_empty())
@@ -1271,6 +1301,8 @@ pub fn run<B: BV>(
     session: &Session,
     mut paths: Vec<ResidentPath<B>>,
     shared: &SharedState<B>,
+    regs: &isla_lib::register::RegisterBindings<B>,
+    lets: &isla_lib::ir::Bindings<B>,
     target: &dyn Target<B>,
     threads: usize,
     exploration_seconds: f64,
@@ -1525,7 +1557,7 @@ pub fn run<B: BV>(
         live = live_clauses(&paths, shared, target);
         &live
     };
-    let view = ResidentView { paths: &paths, facts: &facts, clauses };
+    let view = ResidentView { paths: &paths, facts: &facts, clauses, decode_env: Some(DecodeEnv { regs, lets }) };
     cache.stages.record("fast_facts", facts_started.elapsed().as_secs_f64(), json!({"paths":paths.len(),"recomputed":cache.loaded.is_none() || cache.options.recompute_facts,"z3_replay_seconds":cache_timing.facts_replay_seconds,"analysis_seconds":cache_timing.facts_seconds}));
     if cache.options.enabled() {
         let source = crate::isarch::path_cache::current_source(&cache.options);
@@ -2180,7 +2212,7 @@ fn 竞争认证只跳过前态已证伪的断言() {
     let shared = SharedState::empty(isla_lib::ir::Symtab::new());
     let target = crate::isarch::input_plan_tests::TestTarget::default();
     let clauses = live_clauses(&paths, &shared, &target);
-    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses, decode_env: None };
     let mut input = super::tests::example_sample();
     input.pre_memory.clear();
     let mut ctx = ManagedContext::new(Config::for_model());
@@ -2229,7 +2261,7 @@ fn 竞争认证前态证伪停止时不打开或缓存求解器() {
     let shared = SharedState::empty(isla_lib::ir::Symtab::new());
     let target = crate::isarch::input_plan_tests::TestTarget::default();
     let clauses = live_clauses(&paths, &shared, &target);
-    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses, decode_env: None };
     let ctx = Context::new(Config::for_model());
     let mut cache = SolverCache::for_scan();
     let mut input = super::tests::example_sample();
@@ -2271,7 +2303,7 @@ fn 竞争认证缺失输入后重建并继续复用() {
     let shared = SharedState::empty(isla_lib::ir::Symtab::new());
     let target = crate::isarch::input_plan_tests::TestTarget::default();
     let clauses = live_clauses(&paths, &shared, &target);
-    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses, decode_env: None };
     let ctx = Context::new(Config::for_model());
     let mut cache = SolverCache::for_scan();
     let mut input = super::tests::example_sample();
@@ -2441,7 +2473,7 @@ fn classify_input_prunes_incompatible_sibling_paths_without_opening_solver() {
         classify_paths(
             &input,
             Classification::Certified,
-            ResidentView { paths: &paths, facts: &facts, clauses: &clauses },
+            ResidentView { paths: &paths, facts: &facts, clauses: &clauses, decode_env: None },
             Solvers::Scan(&mut managed),
             &shared,
             &target,

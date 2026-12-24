@@ -41,6 +41,10 @@ fn concrete_bits<B: BV>(value: B) -> Value {
 }
 
 /// 使用解码后的名字传递复合值，禁止把跨路径 SMT 变量编号当成输入。
+pub fn encode_concrete_val<B: BV>(value: &Val<B>, shared: &SharedState<B>) -> Value {
+    encode(value, shared)
+}
+
 fn encode<B: BV>(value: &Val<B>, shared: &SharedState<B>) -> Value {
     let name = |id| zencode::decode(shared.symtab.to_str(id));
     match value {
@@ -96,6 +100,72 @@ fn materialized<B: BV>(value: &Val<B>, model: &mut Model<B>, shared: &SharedStat
         }
         Val::Poison => Err(ExecError::Type("样本包含活动的 Poison".into(), SourceLoc::unknown())),
         _ => Ok(encode(value, shared)),
+    }
+}
+
+/// 尝试将样本 JSON 值反序列化为具体 `Val<B>`；遇到超出 `B::MAX_WIDTH` 的位串、
+/// 当前符号表未知的名字或不支持的结构时返回 `None` 而不 panic。
+pub fn try_decode_concrete_val<B: BV>(value: &Value, shared: &SharedState<B>) -> Option<Val<B>> {
+    let object = value.as_object()?;
+    if let Some(ctor_name) = object.get("ctor").and_then(Value::as_str) {
+        let id = shared.symtab.get(&zencode::encode(ctor_name))?;
+        let inner = try_decode_concrete_val(object.get("value")?, shared)?;
+        return Some(Val::Ctor(id, Box::new(inner)));
+    }
+    let (kind, payload) = object.iter().next()?;
+    match kind.as_str() {
+        "unit" => payload.as_bool().filter(|&b| b).map(|_| Val::Unit),
+        "bool" => payload.as_bool().map(Val::Bool),
+        "bits" => {
+            let text = payload.as_str()?;
+            if text.len() > B::MAX_WIDTH as usize {
+                return None;
+            }
+            if text.is_empty() {
+                return Some(Val::Bits(B::zeros(0)));
+            }
+            let width = text.len() as u32;
+            let mut bits = B::zeros(width);
+            for byte in text.bytes() {
+                let bit = match byte {
+                    b'0' => 0u64,
+                    b'1' => 1u64,
+                    _ => return None,
+                };
+                bits = (bits << B::new(1, width)) | B::new(bit, width);
+            }
+            Some(Val::Bits(bits))
+        }
+        "i64" => payload.as_str()?.parse().ok().map(Val::I64),
+        "i128" => payload.as_str()?.parse().ok().map(Val::I128),
+        "string" => payload.as_str().map(|s| Val::String(s.into())),
+        "enum" => {
+            let member = shared.symtab.get(&zencode::encode(payload.as_str()?))?;
+            let (index, _, id) = *shared.type_info.enum_members.get(&member)?;
+            Some(Val::Enum(crate::smt::EnumMember { enum_id: crate::smt::EnumId::from_name(id), member: index }))
+        }
+        "struct" => payload
+            .as_object()?
+            .iter()
+            .map(|(key, field_val)| {
+                let field_id = shared.symtab.get(&zencode::encode(key))?;
+                Some((field_id, try_decode_concrete_val(field_val, shared)?))
+            })
+            .collect::<Option<_>>()
+            .map(Val::Struct),
+        "vector" => payload
+            .as_array()?
+            .iter()
+            .map(|v| try_decode_concrete_val(v, shared))
+            .collect::<Option<Vec<_>>>()
+            .map(Val::Vector),
+        "list" => payload
+            .as_array()?
+            .iter()
+            .map(|v| try_decode_concrete_val(v, shared))
+            .collect::<Option<Vec<_>>>()
+            .map(Val::List),
+        _ => None,
     }
 }
 

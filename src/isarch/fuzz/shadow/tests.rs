@@ -3558,7 +3558,7 @@ fn 整链认证复用求解器缓存与冷扫描完全一致并命中缓存() {
     let two_paths = paths[..2].to_vec();
     let clauses = live_clauses(&two_paths, &shared, &target);
     let facts = crate::isarch::path_cache::analyze(&two_paths, &mut Default::default()).unwrap();
-    let view = ResidentView { paths: &two_paths, facts: &facts, clauses: &clauses };
+    let view = ResidentView { paths: &two_paths, facts: &facts, clauses: &clauses, decode_env: None };
 
     let bits64 = |v: u64| json!({"bits": format!("{v:064b}")});
     let chained = Sample {
@@ -3700,4 +3700,295 @@ fn 整链认证复用求解器缓存与冷扫描完全一致并命中缓存() {
     assert_eq!(classified["guard_vector"], json!(""));
     assert_eq!(cache.len(), 2);
     assert_eq!(TEST_SCAN.get(), (2, 2, 2));
+}
+
+#[test]
+fn 链式认证通过通用译码消歧消除catch_all非法子句歧义并忠实注入前态寄存器() {
+    use super::super::classifier::{live_clauses, DecodeEnv, ResidentView, Solvers};
+    use isla_lib::executor::samples::{CertifyOutcome, JudgeReject};
+
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let ir_source = r#"
+union zinstruction {
+  zADD_X5: %bv32,
+  zADD_X6: %bv32,
+  zILLEGAL: %bv32
+}
+
+union zretire {
+  zRetire_Success: %unit,
+  zMemory_Exception: %unit
+}
+
+register zPC : %bv64
+register znextPC : %bv64
+register zcfg_enable : %bv1
+
+val zext_decode : (%bv32) -> %union zinstruction
+fn zext_decode(zbits) {
+  jump @eq(zbits, 0x01008293) goto 4;
+  jump @eq(zbits, 0x02028313) goto 6;
+  return = zILLEGAL(zbits);
+  end;
+  return = zADD_X5(zbits);
+  end;
+  jump @eq(zcfg_enable, 0b1) goto 9;
+  return = zILLEGAL(zbits);
+  end;
+  return = zADD_X6(zbits);
+  end;
+}
+"#;
+    let mut symtab = Symtab::new();
+    let arch: &'static mut [isla_lib::ir::Def<Name, B64>] = Box::leak(
+        isla_lib::ir_parser::IrParser::new()
+            .parse(&mut symtab, isla_lib::ir_lexer::new_ir_lexer(ir_source))
+            .expect("解析最小有序译码 IR 失败")
+            .into_boxed_slice(),
+    );
+    let type_info = isla_lib::ir::IRTypeInfo::new(arch);
+    let config_toml = include_str!("../../../../test/linearize/base.toml").replace("pc = \"pc\"", "pc = \"PC\"");
+    let isa_config = isla_lib::config::ISAConfig::parse(&config_toml, None, &symtab, &type_info).unwrap();
+    let isla_lib::init::Initialized { regs, lets, mut shared_state } = isla_lib::init::initialize_architecture(
+        arch,
+        symtab,
+        type_info,
+        &isa_config,
+        isla_lib::ir::AssertionMode::Pessimistic,
+        false,
+    );
+
+    let ctor_add_x5 = shared_state.symtab.lookup("zADD_X5");
+    let ctor_add_x6 = shared_state.symtab.lookup("zADD_X6");
+    let ctor_illegal = shared_state.symtab.lookup("zILLEGAL");
+    let ctor_retire = shared_state.symtab.lookup("zRetire_Success");
+    let ctor_mem_exc = shared_state.symtab.lookup("zMemory_Exception");
+
+    let ctx = Context::new(Config::new());
+    let build_step_path = |clause_id: &str,
+                           sig: u64,
+                           inst_ctor: Name,
+                           fixed_enc: Option<u32>,
+                           dst: Option<(&str, &str, u64)>,
+                           result_ctor: Name|
+     -> ResidentPath<B64> {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let pc = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let next_pc = solver.define_const(
+            Exp::Bvadd(Box::new(Exp::Var(pc)), Box::new(Exp::Bits64(B64::new(4, 64)))),
+            SourceLoc::unknown(),
+        );
+        let enc = solver.declare_const(Ty::BitVec(32), SourceLoc::unknown());
+        if let Some(word) = fixed_enc {
+            solver.assert(Exp::Eq(Box::new(Exp::Var(enc)), Box::new(Exp::Bits64(B64::new(word as u64, 32)))));
+        }
+        let cfg_enable = solver.declare_const(Ty::BitVec(1), SourceLoc::unknown());
+        let x1 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let x5 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let x6 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let pre = BTreeMap::from([
+            ("$instruction".into(), Val::Ctor(inst_ctor, Box::new(Val::Symbolic(enc)))),
+            ("$encoding".into(), Val::Symbolic(enc)),
+            ("PC".into(), Val::Symbolic(pc)),
+            ("nextPC".into(), Val::Symbolic(next_pc)),
+            ("cfg_enable".into(), Val::Symbolic(cfg_enable)),
+            ("x1".into(), Val::Symbolic(x1)),
+            ("x5".into(), Val::Symbolic(x5)),
+            ("x6".into(), Val::Symbolic(x6)),
+        ]);
+        let mut post = BTreeMap::from([
+            ("PC".into(), Val::Symbolic(pc)),
+            ("nextPC".into(), Val::Symbolic(next_pc)),
+            ("cfg_enable".into(), Val::Symbolic(cfg_enable)),
+            ("x1".into(), Val::Symbolic(x1)),
+            ("x5".into(), Val::Symbolic(x5)),
+            ("x6".into(), Val::Symbolic(x6)),
+        ]);
+        let mut guards = BTreeMap::from([
+            ("cfg_enable".into(), Exp::Bool(false)),
+            ("x1".into(), Exp::Bool(false)),
+            ("x5".into(), Exp::Bool(false)),
+            ("x6".into(), Exp::Bool(false)),
+        ]);
+        if let Some((src_name, dst_name, imm)) = dst {
+            let src_sym = match pre[src_name] {
+                Val::Symbolic(sym) => sym,
+                _ => unreachable!(),
+            };
+            let sum = solver.define_const(
+                Exp::Bvadd(Box::new(Exp::Var(src_sym)), Box::new(Exp::Bits64(B64::new(imm, 64)))),
+                SourceLoc::unknown(),
+            );
+            post.insert(dst_name.into(), Val::Symbolic(sum));
+            guards.insert(dst_name.into(), Exp::Bool(true));
+        }
+        ResidentPath {
+            coverage: crate::isarch::resident::ClauseCoverage {
+                position: crate::isarch::resident::PathPositionSemantics::Independent,
+                ..crate::isarch::resident::ClauseCoverage::complete(1)
+            },
+            clause_id: clause_id.into(),
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Terminal::Normal,
+                pre,
+                post,
+                result: Val::Ctor(result_ctor, Box::new(Val::Unit)),
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: guards,
+            },
+            records: Vec::new().into(),
+            signature: sig,
+            pure_definitions: Vec::new(),
+        }
+    };
+
+    let paths = vec![
+        build_step_path("zADD_X5", 101, ctor_add_x5, Some(0x0100_8293), Some(("x1", "x5", 0x10)), ctor_retire),
+        build_step_path("zADD_X6", 102, ctor_add_x6, Some(0x0202_8313), Some(("x5", "x6", 0x20)), ctor_retire),
+        // catch-all ILLEGAL 子句：$encoding 无任何位约束，任意 32 位编码都会在缺少 $instruction 时与其重叠。
+        build_step_path("zILLEGAL", 199, ctor_illegal, None, None, ctor_mem_exc),
+    ];
+
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let target = crate::isarch::target::riscv::RV64::<B64>::default();
+    let clauses = live_clauses(&paths, &shared_state, &target);
+    let facts = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
+    let view = ResidentView {
+        paths: &paths,
+        facts: &facts,
+        clauses: &clauses,
+        decode_env: Some(DecodeEnv { regs: &regs, lets: &lets }),
+    };
+
+    let bits64 = |v: u64| json!({"bits": format!("{v:064b}")});
+    let mk_chain = |cfg_enable_bit: &str, step2_word: u32| Sample {
+        terminal: Terminal::Normal,
+        schema_version: 1,
+        sample_id: 1,
+        mode: "fork".into(),
+        path_signature: 101,
+        clause_id: "zADD_X5".into(),
+        class_id: Some(0),
+        truncated: false,
+        pre_registers: BTreeMap::from([
+            ("$instruction".into(), json!({"ctor": "ADD_X5", "value": {"bits": format!("{:032b}", 0x0100_8293u32)}})),
+            ("$encoding".into(), json!({"bits": format!("{:032b}", 0x0100_8293u32)})),
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("cfg_enable".into(), json!({"bits": cfg_enable_bit})),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x0)),
+            ("x6".into(), bits64(0x0)),
+        ]),
+        post_registers: BTreeMap::new(),
+        checks: isla_lib::executor::samples::ExpectedStateChecks::default(),
+        isa_state: BTreeMap::new(),
+        pre_tags: Default::default(),
+        post_tags: Default::default(),
+        pre_memory: Vec::new(),
+        post_memory: Vec::new(),
+        result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+        ret_val: "Retire_Success(())".into(),
+        shadow: Some(ShadowSpec {
+            topology: "chained_sequence".into(),
+            chained_suffix: vec![step2_word.to_le_bytes().to_vec()],
+            ..Default::default()
+        }),
+    };
+
+    let mut managed = ManagedContext::new(Config::for_model());
+
+    // 1. 合法 Step 2 编码（0x0202_8313）+ cfg_enable=1：精准译码为 ADD_X6，通过认证而非 AmbiguousCrossPath。
+    let valid_chain = mk_chain("1", 0x0202_8313);
+    let valid_outcome = prove_chain_with_steps_and_context(
+        &valid_chain,
+        false,
+        view,
+        &shared_state,
+        &target,
+        &isa,
+        None,
+        Solvers::Scan(&mut managed),
+    )
+    .unwrap();
+    let valid_proof = match valid_outcome {
+        CertifyOutcome::Accepted(proof) => proof,
+        CertifyOutcome::Rejected(r) => panic!("合法 Step 2 应接纳，实际 Rejected({r:?})"),
+        CertifyOutcome::Unknown(u) => panic!("合法 Step 2 应接纳，实际 Unknown({u:?})"),
+    };
+    assert_eq!(valid_proof.steps.len(), 2);
+    assert_eq!(valid_proof.steps[0].clause_id, "zADD_X5");
+    assert_eq!(valid_proof.steps[1].clause_id, "zADD_X6");
+    assert_eq!(valid_proof.judged.sample.post_registers["x5"], bits64(0x110));
+    assert_eq!(valid_proof.judged.sample.post_registers["x6"], bits64(0x130));
+    assert_eq!(valid_proof.judged.sample.result, json!({"ctor": "Retire_Success", "value": {"unit": true}}));
+
+    // 2. 真正非法 Step 2 编码（0x0000_0003，32 位指令长度但不匹配任何合法指令）：精准译码为 ILLEGAL，命中 zILLEGAL 子句并接纳。
+    let illegal_chain = mk_chain("1", 0x0000_0003);
+    let illegal_proof = match prove_chain_with_steps_and_context(
+        &illegal_chain,
+        false,
+        view,
+        &shared_state,
+        &target,
+        &isa,
+        None,
+        Solvers::Scan(&mut managed),
+    )
+    .unwrap()
+    {
+        CertifyOutcome::Accepted(proof) => proof,
+        CertifyOutcome::Rejected(r) => panic!("真正非法 Step 2 编码应接纳，实际 Rejected({r:?})"),
+        CertifyOutcome::Unknown(u) => panic!("真正非法 Step 2 编码应接纳，实际 Unknown({u:?})"),
+    };
+    assert_eq!(illegal_proof.steps.len(), 2);
+    assert_eq!(illegal_proof.steps[0].clause_id, "zADD_X5");
+    assert_eq!(illegal_proof.steps[1].clause_id, "zILLEGAL");
+    assert_eq!(illegal_proof.judged.sample.post_registers["x5"], bits64(0x110));
+    assert_eq!(illegal_proof.judged.sample.post_registers["x6"], bits64(0x0));
+    assert_eq!(illegal_proof.judged.sample.result, json!({"ctor": "Memory_Exception", "value": {"unit": true}}));
+
+    // 3. 前态控制寄存器 cfg_enable=0 改变译码结果：同一编码 0x0202_8313 应译码为 ILLEGAL 而非 ADD_X6。
+    let gated_chain = mk_chain("0", 0x0202_8313);
+    let gated_proof = match prove_chain_with_steps_and_context(
+        &gated_chain,
+        false,
+        view,
+        &shared_state,
+        &target,
+        &isa,
+        None,
+        Solvers::Scan(&mut managed),
+    )
+    .unwrap()
+    {
+        CertifyOutcome::Accepted(proof) => proof,
+        CertifyOutcome::Rejected(r) => panic!("cfg_enable=0 时 0x0202_8313 应接纳，实际 Rejected({r:?})"),
+        CertifyOutcome::Unknown(u) => panic!("cfg_enable=0 时 0x0202_8313 应接纳，实际 Unknown({u:?})"),
+    };
+    assert_eq!(gated_proof.steps.len(), 2);
+    assert_eq!(gated_proof.steps[0].clause_id, "zADD_X5");
+    assert_eq!(gated_proof.steps[1].clause_id, "zILLEGAL");
+    assert_eq!(gated_proof.judged.sample.result, json!({"ctor": "Memory_Exception", "value": {"unit": true}}));
+
+    // 4. 负对照：当 shared_state.functions 不含 codec.decoder 时不 panic、回退原行为（触发 AmbiguousCrossPath）。
+    let decoder_id = shared_state.symtab.lookup("zext_decode");
+    shared_state.functions.remove(&decoder_id);
+    let without_decoder = prove_chain_with_steps_and_context(
+        &valid_chain,
+        false,
+        view,
+        &shared_state,
+        &target,
+        &isa,
+        None,
+        Solvers::Scan(&mut managed),
+    )
+    .unwrap();
+    assert!(
+        matches!(without_decoder, CertifyOutcome::Rejected(JudgeReject::AmbiguousCrossPath)),
+        "无 codec.decoder 时应保持原行为并暴露 zADD_X6 与 zILLEGAL 的跨路径歧义"
+    );
 }

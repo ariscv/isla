@@ -334,6 +334,118 @@ pub(crate) fn encdec_guard_roundtrip_ok<B: BV>(
     Ok(decoded.is_some_and(|ctor| ctor == instruction_ctor))
 }
 
+/// 按目标声明的 `instruction_codecs()` 与当前具体寄存器前态，用 Sail IR 译码器
+/// 将具体 `$encoding` 位串规范译码为唯一 `"$instruction"` JSON 值。
+///
+/// 当目标未声明匹配位宽的 `InstructionCodec`、或 `shared_state.functions` 中不含
+/// 对应 `codec.decoder`（如手造最小 `SharedState` 单测）、或译码无匹配/返回非具体值/
+/// 多路径返回不同值时返回 `Ok(None)`；译码器自身执行或 SMT 内部错误原样向上传播。
+pub(crate) fn decode_concrete_instruction_json<'ir, B: BV>(
+    encoding_bits: &str,
+    pre_registers: &BTreeMap<String, serde_json::Value>,
+    forbidden: Option<&BTreeSet<String>>,
+    shared_state: &SharedState<'ir, B>,
+    target: &dyn Target<B>,
+    base_regs: Option<&RegisterBindings<'ir, B>>,
+    lets: Option<&Bindings<'ir, B>>,
+) -> Result<Option<serde_json::Value>, ExecError> {
+    let width = u32::try_from(encoding_bits.len()).ok();
+    let Some(width) = width.filter(|&w| w > 0 && w <= B::MAX_WIDTH) else {
+        return Ok(None);
+    };
+    let Some(codec) = target.instruction_codecs().iter().find(|codec| codec.width == width) else {
+        return Ok(None);
+    };
+    let Some(decoder_id) = shared_state.symtab.get(codec.decoder) else {
+        return Ok(None);
+    };
+    if !shared_state.functions.contains_key(&decoder_id) {
+        return Ok(None);
+    }
+    let mut raw_bits = B::zeros(width);
+    for byte in encoding_bits.bytes() {
+        let bit = match byte {
+            b'0' => 0u64,
+            b'1' => 1u64,
+            _ => return Ok(None),
+        };
+        raw_bits = (raw_bits << B::new(1, width)) | B::new(bit, width);
+    }
+    let mut decode_regs = base_regs.cloned().unwrap_or_default();
+    for (name, value_json) in pre_registers {
+        if name.starts_with('$') || forbidden.is_some_and(|set| set.contains(name)) {
+            continue;
+        }
+        let Some(reg_id) = shared_state.symtab.get(&zencode::encode(name)) else {
+            continue;
+        };
+        if !shared_state.registers.contains_key(&reg_id) {
+            continue;
+        }
+        if let Some(val) = isla_lib::executor::samples::try_decode_concrete_val(value_json, shared_state) {
+            decode_regs.insert(reg_id, false, UVal::Init(val));
+        }
+    }
+    let empty_lets = Bindings::default();
+    let lets = lets.unwrap_or(&empty_lets);
+    let collected: Arc<Mutex<Vec<Result<Option<Val<B>>, ExecError>>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let sink = Arc::clone(&collected);
+        execute_ir_function_with_limits(
+            codec.decoder,
+            &[Val::Bits(raw_bits)],
+            shared_state,
+            &decode_regs,
+            lets,
+            &sink,
+            &move |_, _, exec_result, shared_state, mut solver, sink| match exec_result {
+                Err((ExecError::MatchFailure(_), _)) | Ok((Run::Dead, _)) => {
+                    sink.lock().expect("规范译码收集器 mutex poisoned").push(Ok(None));
+                }
+                Err((error, _)) => {
+                    sink.lock().expect("规范译码收集器 mutex poisoned").push(Err(error));
+                }
+                Ok((Run::Finished(Val::Poison), frame)) => {
+                    sink.lock()
+                        .expect("规范译码收集器 mutex poisoned")
+                        .push(Err(ExecError::Unreachable(super::poison_diagnostic(&frame, shared_state))));
+                }
+                Ok((Run::Finished(ret), _)) => {
+                    let outcome = match solver.check_sat(SourceLoc::unknown()) {
+                        isla_lib::smt::SmtResult::Sat => Ok(Some(ret)),
+                        isla_lib::smt::SmtResult::Unsat => Ok(None),
+                        isla_lib::smt::SmtResult::Unproven(error) => Err(ExecError::Unproven(error)),
+                        isla_lib::smt::SmtResult::Error(error) => Err(ExecError::Smt(error)),
+                    };
+                    sink.lock().expect("规范译码收集器 mutex poisoned").push(outcome);
+                }
+                Ok((_, _)) => sink
+                    .lock()
+                    .expect("规范译码收集器 mutex poisoned")
+                    .push(Err(ExecError::Unreachable(format!("{} 规范译码未完成", codec.decoder)))),
+            },
+            TaskState::new().for_validation(),
+        );
+    }
+    let mut decoded: Option<Val<B>> = None;
+    for outcome in collected.lock().expect("规范译码收集器 mutex poisoned").drain(..) {
+        let Some(value) = outcome? else {
+            continue;
+        };
+        if !fixed_value_is_concrete(&value) {
+            return Ok(None);
+        }
+        if let Some(previous) = &decoded {
+            if *previous != value {
+                return Ok(None);
+            }
+        } else {
+            decoded = Some(value);
+        }
+    }
+    Ok(decoded.map(|value| isla_lib::executor::samples::encode_concrete_val(&value, shared_state)))
+}
+
 /// 执行轨迹中访存事件（Event::ReadMem/WriteMem）的物化结果。
 /// 地址、读值、写数据和写入结果必须由同一最终求解模型取得；失败时整例拒绝。
 /// 同一事件可能跨路径重复，按 trace 顺序原样输出，不去重。
@@ -1576,6 +1688,8 @@ pub fn solve_state_main<'ir, B: BV>(
             session,
             paths,
             shared_state,
+            regs,
+            lets,
             target,
             num_threads,
             0.0,
@@ -1981,6 +2095,8 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                 session,
                 paths,
                 shared_state,
+                regs,
+                lets,
                 target,
                 num_threads,
                 0.0,
@@ -3606,6 +3722,8 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             session,
             paths,
             shared_state,
+            regs,
+            lets,
             target,
             num_threads,
             exploration_seconds,

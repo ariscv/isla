@@ -566,7 +566,7 @@ fn prepend_有界预算下确定性打乱候选且不超过预算() {
         ("ANCHOR".into(), ClausePositionCoverage { coverage: independent_coverage(1), entry: BTreeMap::new() }),
     ]);
     let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
-    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses, decode_env: None };
     let directory = Directory { classes: BTreeMap::new(), entries: BTreeMap::new() };
     let mut managed = ManagedContext::new(Config::for_model());
 

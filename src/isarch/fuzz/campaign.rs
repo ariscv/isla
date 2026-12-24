@@ -2547,7 +2547,7 @@ pub(super) fn run<B: BV>(
         source_corpus,
         directory,
         &empty_chain_classes,
-        super::classifier::ResidentView { paths, facts, clauses: &clauses },
+        super::classifier::ResidentView { paths, facts, clauses: &clauses, decode_env: None },
         shared,
         target,
         lazy_seed_paths,
