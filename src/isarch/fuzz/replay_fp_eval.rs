@@ -30,7 +30,7 @@ fn mask_u64(w: u32) -> u64 {
 
 #[inline]
 fn valid_fp_format(ebits: u32, sbits: u32) -> bool {
-    ebits >= 2 && sbits >= 2 && ebits.checked_add(sbits).is_some_and(|w| w <= 64)
+    ebits >= 2 && ebits <= 15 && sbits >= 2 && sbits <= 53 && ebits.checked_add(sbits).is_some_and(|w| w <= 64)
 }
 
 impl ConcreteFp {
@@ -588,9 +588,9 @@ fn eval_fp_rem(a: ConcreteFp, b: ConcreteFp) -> Result<ConcreteFp, &'static str>
     // 将 a 与 b 对齐到共同最低指数 min_e，执行精确模约简。
     let mut rem = u128::from(ma);
     let div = u128::from(mb);
-    let mut exp = ea;
-    if ea > eb {
-        // 用二进长除快速约简 rem * 2^(ea - eb) mod (2 * div) 以保留商的奇偶性
+    let exp = eb;
+    if ea >= eb {
+        // 用二进长除快速约简 rem * 2^(ea - eb) mod (2 * div) 以保留商的奇偶性（含 ea == eb 且 ma >= 2*mb 的同指数次正规数）
         let two_div = div << 1;
         rem %= two_div;
         let mut steps = (ea - eb) as u32;
@@ -599,8 +599,7 @@ fn eval_fp_rem(a: ConcreteFp, b: ConcreteFp) -> Result<ConcreteFp, &'static str>
             rem = (rem << chunk) % two_div;
             steps -= chunk;
         }
-        exp = eb;
-    } else if eb > ea {
+    } else {
         // a < b * 2^(eb - ea)；若 eb - ea > 64 则 |a| < |b|/2 直接返回 a
         let shift = (eb - ea) as u32;
         if shift > 64 {

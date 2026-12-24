@@ -16382,7 +16382,9 @@ impl<B: BV> CompiledResidentPath<B> {
                     };
                     if let Some((sym, other)) = pair {
                         if let ConcreteEvalResult::Value(Exp::Enum(member)) = const_eval.eval_exp(other) {
-                            if self.sym_enums.get(&sym) == Some(&member.enum_id) {
+                            if self.sym_enums.get(&sym) == Some(&member.enum_id)
+                                && self.enum_member_counts.get(&member.enum_id).is_some_and(|&total| member.member < total)
+                            {
                                 excluded_enums.entry(sym).or_default().insert(member.member);
                             }
                         }
@@ -27242,6 +27244,17 @@ core   0: 3 0x0000000080000200 (0x00100093) x1 0x0000000000000001
         let nz = Exp::FPConstant(FPConstant::Zero { negative: true }, 11, 53);
         assert_eq!(eval.eval_bool(&Exp::FPBinary(FPBinary::Eq, Box::new(pz.clone()), Box::new(nz.clone()))), Ok(true));
         assert_eq!(eval.eval_bool(&Exp::Eq(Box::new(pz), Box::new(nz))), Ok(false));
+
+        // 5. 同指数次正规数 FPBinary::Rem 回归（5*2^-1074 % 2*2^-1074 = +1*2^-1074；7*2^-1074 % 2*2^-1074 = -1*2^-1074；
+        //    最小正规数 2^-1022 % 最小次正规数 2^-1074 = +0.0）
+        let f64_raw = |bits: u64| Exp::FPUnary(FPUnary::FromIEEE(11, 53), Box::new(bits64(bits, 64)));
+        let rem_5_2 = to_f64(Exp::FPBinary(FPBinary::Rem, Box::new(f64_raw(5)), Box::new(f64_raw(2))));
+        assert_eq!(eval.eval_exp(&rem_5_2), ConcreteEvalResult::Value(bits64(1, 64)));
+        let rem_7_2 = to_f64(Exp::FPBinary(FPBinary::Rem, Box::new(f64_raw(7)), Box::new(f64_raw(2))));
+        assert_eq!(eval.eval_exp(&rem_7_2), ConcreteEvalResult::Value(bits64((1u64 << 63) | 1, 64)));
+        let min_normal = 1u64 << 52;
+        let rem_norm_sub = to_f64(Exp::FPBinary(FPBinary::Rem, Box::new(f64_raw(min_normal)), Box::new(f64_raw(1))));
+        assert_eq!(eval.eval_exp(&rem_norm_sub), ConcreteEvalResult::Value(bits64(0, 64)));
     }
 
     #[test]
