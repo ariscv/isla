@@ -1412,18 +1412,34 @@ impl<B: BV> PathMutator<B> {
                     assert!(!query(solver, &Exp::Bool(false))?);
                     return Ok(None);
                 }
-                // 按守卫总数确定位宽，最大距离也不能回绕。所有偏好和最终证明共用同一硬约束。
-                let width = usize::BITS - num_guards.leading_zeros();
-                let count = self.hamming_distance_exp(solver, reference, width);
-                let distance = Exp::Var(solver.define_const(count, SourceLoc::unknown()));
-                let min = bits64(min_dist as u64, width);
-                let range = conjunction([
-                    Exp::Bvuge(Box::new(distance.clone()), Box::new(min.clone())),
-                    Exp::Bvule(Box::new(distance.clone()), Box::new(bits64(max_dist.min(num_guards) as u64, width))),
-                ]);
                 let frontier =
                     if num_guards > 24 { self.frontier_guard_indices(reference) } else { (0..num_guards).collect() };
-                (avoid, only_unvisited, range, Some((reference, frontier, Exp::Eq(Box::new(distance), Box::new(min)))))
+                if min_dist == 1 && max_dist >= num_guards {
+                    // 1 <= hamming(gv, reference) <= num_guards 严格等价于 gv != reference，
+                    // 省去高守卫路径的加法器树编码，并允许下游耦合守卫随单守卫翻转偏好自由重求。
+                    let ref_sym = self.guard_class_sym(solver, reference);
+                    let range = Exp::Not(Box::new(Exp::Var(ref_sym)));
+                    (avoid, only_unvisited, range, Some((reference, frontier, Exp::Bool(true))))
+                } else {
+                    // 按守卫总数确定位宽，最大距离也不能回绕。所有偏好和最终证明共用同一硬约束。
+                    let width = usize::BITS - num_guards.leading_zeros();
+                    let count = self.hamming_distance_exp(solver, reference, width);
+                    let distance = Exp::Var(solver.define_const(count, SourceLoc::unknown()));
+                    let min = bits64(min_dist as u64, width);
+                    let range = conjunction([
+                        Exp::Bvuge(Box::new(distance.clone()), Box::new(min.clone())),
+                        Exp::Bvule(
+                            Box::new(distance.clone()),
+                            Box::new(bits64(max_dist.min(num_guards) as u64, width)),
+                        ),
+                    ]);
+                    (
+                        avoid,
+                        only_unvisited,
+                        range,
+                        Some((reference, frontier, Exp::Eq(Box::new(distance), Box::new(min)))),
+                    )
+                }
             }
             GuardTarget::Any { avoid } => {
                 if num_guards == 0 {

@@ -158,7 +158,10 @@ impl DagCatalog {
             })
             .unwrap_or((parent.guard_vector.len(), true, fallback_family.as_str()));
 
-        // 1. 同 ResidentPath 上翻转 1..=2 个守卫发现全新 guard_vector。
+        // 高守卫合并路径（> 24）放宽至全守卫上限以触发 gv != reference 短路，允许耦合守卫联合跃迁。
+        let near_max_dist = if parent_guards > 24 { parent_guards } else { 2 };
+
+        // 1. 同 ResidentPath 上翻转守卫发现全新 guard_vector。
         if let Some(pidx) = parent_pidx {
             if self.paths[pidx].executable
                 && parent_guards >= 1
@@ -168,7 +171,7 @@ impl DagCatalog {
                 plan.push(PathJumpStep::SamePathGuardFlip {
                     path_index: pidx,
                     min_dist: 1,
-                    max_dist: 2,
+                    max_dist: near_max_dist,
                     only_unvisited: true,
                     kind: "same_path_guard_flip_1_2_new",
                 });
@@ -260,7 +263,7 @@ impl DagCatalog {
                 plan.push(PathJumpStep::SamePathGuardFlip {
                     path_index: pidx,
                     min_dist: 1,
-                    max_dist: 2,
+                    max_dist: near_max_dist,
                     only_unvisited: false,
                     kind: "same_path_guard_flip_1_2",
                 });
@@ -527,7 +530,6 @@ pub fn inherit_compatible_shadow(parent: &Sample, child: &mut Sample, isa: Optio
     true
 }
 
-
 /// 回放需要完整的执行结局和后态。校验通过后再同步提交输入与两档判定。
 pub(super) fn inherit_judged_shadow(
     parent: &Sample,
@@ -697,8 +699,7 @@ mod tests {
         let mut only_128_129_exhausted = vec![true; paths.len()];
         only_128_129_exhausted[5] = false;
         only_128_129_exhausted[6] = false;
-        let far_boundary =
-            catalog.plan_far_jump(&parent, &path_hits, &only_128_129_exhausted, &empty, &mut rng);
+        let far_boundary = catalog.plan_far_jump(&parent, &path_hits, &only_128_129_exhausted, &empty, &mut rng);
         assert!(
             matches!(far_boundary[0], PathJumpStep::CrossResidentPath { path_index: 6, .. }),
             "128 守卫轻路径 (idx=6) 必须严格优先于 129 守卫重路径 (idx=5)：{far_boundary:?}"
@@ -713,5 +714,52 @@ mod tests {
             .iter()
             .any(|s| matches!(s, PathJumpStep::SamePathGuardFlip { path_index: 0, only_unvisited: true, .. })));
         assert!(!near_filtered.iter().any(|s| matches!(s, PathJumpStep::CrossResidentPath { path_index: 3, .. })));
+    }
+
+    #[test]
+    fn plan_near_jump_24与25守卫边界切换同路径翻守卫max_dist() {
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let paths = vec![make_path("zSMALL", 1, Terminal::Normal, 24), make_path("zLARGE", 2, Terminal::Normal, 25)];
+        let catalog = DagCatalog::from_paths_with_scope(&paths, &TargetScope::default());
+        let path_hits = vec![1, 1];
+        let path_exhausted = vec![false, false];
+        let empty = BTreeSet::new();
+        let mut rng = crate::isarch::fuzz::random_stream(7, "path-jump-max-dist", 0);
+
+        let small_parent = ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "zSMALL".into(),
+            path_signature: 1,
+            guard_vector: "0".repeat(24),
+        };
+        let near_small = catalog.plan_near_jump(&small_parent, &path_hits, &path_exhausted, &empty, &empty, &mut rng);
+        let small_flips: Vec<(usize, usize, bool)> = near_small
+            .iter()
+            .filter_map(|step| match *step {
+                PathJumpStep::SamePathGuardFlip { min_dist, max_dist, only_unvisited, .. } => {
+                    Some((min_dist, max_dist, only_unvisited))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(small_flips, vec![(1, 2, true), (1, 2, false)]);
+
+        let large_parent = ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "zLARGE".into(),
+            path_signature: 2,
+            guard_vector: "0".repeat(25),
+        };
+        let near_large = catalog.plan_near_jump(&large_parent, &path_hits, &path_exhausted, &empty, &empty, &mut rng);
+        let large_flips: Vec<(usize, usize, bool)> = near_large
+            .iter()
+            .filter_map(|step| match *step {
+                PathJumpStep::SamePathGuardFlip { min_dist, max_dist, only_unvisited, .. } => {
+                    Some((min_dist, max_dist, only_unvisited))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(large_flips, vec![(1, 25, true), (1, 25, false)]);
     }
 }

@@ -1939,3 +1939,91 @@ fn outcome_guards_多步展开反相包装与多层嵌套构造子且不拉入�
         assert_eq!(schema.outcome_guards(), &[1, 2, 3]);
     }
 }
+
+#[test]
+fn hamming_range_高守卫路径放宽上限至全守卫可一步解出耦合守卫跃迁() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    let loc = SourceLoc::unknown();
+    const NUM_GUARDS: usize = 28;
+
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let mut pre = BTreeMap::new();
+    let mut records = Vec::new();
+    let mut guard_syms = Vec::with_capacity(NUM_GUARDS);
+    for i in 0..NUM_GUARDS {
+        let sym = solver.declare_const(Ty::Bool, loc);
+        if i == 0 {
+            pre.insert(format!("g{i:02}"), Val::Symbolic(sym));
+        }
+        records.push(super::tests::judge_record(i, sym));
+        guard_syms.push(sym);
+    }
+    // 翻转主守卫 g0 必须同时联动翻转 g1、g2、g3（共 4 个耦合守卫），其余 24 个守卫固定为 false。
+    for i in 1..4 {
+        solver.assert_eq(Exp::Var(guard_syms[i]), Exp::Var(guard_syms[0]));
+    }
+    for i in 4..NUM_GUARDS {
+        solver.assert(Exp::Not(Box::new(Exp::Var(guard_syms[i]))));
+    }
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre,
+        post: BTreeMap::new(),
+        result: Val::Unit,
+        memory: Vec::new(),
+        memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
+    };
+    assert!(solver.check_sat(loc).is_sat().unwrap());
+
+    let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
+    parent.pre_registers.insert("g00".into(), json!({"bool": false}));
+    let reference = "0".repeat(NUM_GUARDS);
+    let expected_gv = format!("1111{}", "0".repeat(NUM_GUARDS - 4));
+
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records).unwrap();
+    // 1. max_dist == 2 无法跨越 4 个耦合守卫，必须返回 None（UNSAT）。
+    let narrow = mutator
+        .generate_cross_path(
+            &path,
+            &mut solver,
+            &shared,
+            &parent,
+            mutation::GuardTarget::HammingRange {
+                reference: &reference,
+                min_dist: 1,
+                max_dist: 2,
+                avoid: std::slice::from_ref(&reference),
+                only_unvisited: true,
+            },
+            &mut || 0,
+        )
+        .unwrap();
+    assert!(narrow.is_none(), "4 守卫耦合路径在 max_dist=2 下必须 UNSAT");
+
+    // 2. max_dist == num_guards 触发 gv != reference 短路，允许下游耦合守卫自由重求，一步解出目标向量。
+    let free = mutator
+        .generate_cross_path(
+            &path,
+            &mut solver,
+            &shared,
+            &parent,
+            mutation::GuardTarget::HammingRange {
+                reference: &reference,
+                min_dist: 1,
+                max_dist: NUM_GUARDS,
+                avoid: std::slice::from_ref(&reference),
+                only_unvisited: true,
+            },
+            &mut || 0,
+        )
+        .unwrap()
+        .expect("max_dist == num_guards 必须解出 4 守卫耦合跃迁");
+    assert_eq!(free.guard_vector, expected_gv);
+    assert_eq!(free.sample.pre_registers["g00"], json!({"bool": true}));
+    // 短路路径省略 exact_min (distance == 1) 束缚，resolve_guard_target 首轮 preferred 直接命中（总查询 7 次，
+    // 较未短路路径因 exact_min UNSAT 触发回退的 8 次少 1 次）。
+    assert_eq!(mutator.profile.queries, 7);
+}

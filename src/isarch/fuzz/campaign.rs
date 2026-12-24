@@ -4625,7 +4625,6 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                     super::path_jump::PathJumpStep::SamePathGuardFlip {
                                                         path_index,
                                                         min_dist: 1,
-                                                        max_dist: 2,
                                                         only_unvisited: true,
                                                         ..
                                                     } => {
@@ -4636,7 +4635,6 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                     super::path_jump::PathJumpStep::SamePathGuardFlip {
                                                         path_index,
                                                         min_dist: 1,
-                                                        max_dist: 2,
                                                         only_unvisited: false,
                                                         ..
                                                     } => {
