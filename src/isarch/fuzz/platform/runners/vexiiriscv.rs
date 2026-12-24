@@ -422,10 +422,26 @@ mod tests {
     fn svrsw60t59b_mismatch_blocks_walked_ptes_but_keeps_reserved_page_faults_when_both_disabled() {
         let tb_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_vexiiriscv_testbench.toml");
         let tb_cfg = PlatformConfig::load(&tb_path, Some(Path::new("/platforms"))).unwrap().unwrap();
-        assert_eq!(tb_cfg.harness["paging"]["svrsw60t59b"]["model"].as_bool(), Some(true));
-        assert_eq!(tb_cfg.harness["paging"]["svrsw60t59b"]["platform"].as_bool(), Some(false));
-        let tb_platform = Platform::from_config(tb_cfg, &Default::default()).unwrap();
-        let tb_isa = tb_platform.isa();
+        assert_eq!(
+            tb_cfg.harness["disabled_extensions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["Svrsw60t59b", "Svnapot", "Svpbmt"]
+        );
+        assert_eq!(tb_cfg.harness["paging"]["svrsw60t59b"].as_bool(), Some(false));
+        assert_eq!(tb_cfg.harness["paging"]["svnapot"].as_bool(), Some(false));
+        assert_eq!(tb_cfg.harness["paging"]["svpbmt"].as_bool(), Some(false));
+
+        let mut mismatch_cfg = PlatformConfig::load(&tb_path, Some(Path::new("/platforms"))).unwrap().unwrap();
+        let mut svrsw_mismatch = toml::value::Table::new();
+        svrsw_mismatch.insert("platform".into(), false.into());
+        svrsw_mismatch.insert("model".into(), true.into());
+        mismatch_cfg.harness["paging"]["svrsw60t59b"] = toml::Value::Table(svrsw_mismatch);
+        let mismatch_platform = Platform::from_config(mismatch_cfg, &Default::default()).unwrap();
+        let mismatch_isa = mismatch_platform.isa();
         let va = 0x2000_3000;
         let valid_leaf = 0x200c_0cd3;
 
@@ -436,7 +452,7 @@ mod tests {
         ] {
             let sample = load_sample(va, Some(pte), exception);
             assert_eq!(
-                tb_isa.generate_case(&sample).unwrap_err(),
+                mismatch_isa.generate_case(&sample).unwrap_err(),
                 CaseGenerationError::UnobservableState("Svrsw60t59b".into())
             );
         }
@@ -449,23 +465,21 @@ mod tests {
             nonleaf_sample.post_memory[offset].value = Some(byte);
         }
         assert_eq!(
-            tb_isa.generate_case(&nonleaf_sample).unwrap_err(),
+            mismatch_isa.generate_case(&nonleaf_sample).unwrap_err(),
             CaseGenerationError::UnobservableState("Svrsw60t59b".into())
         );
-        assert!(tb_isa.generate_case(&load_sample(va, Some(valid_leaf), None)).is_ok());
+        assert!(mismatch_isa.generate_case(&load_sample(va, Some(valid_leaf), None)).is_ok());
 
-        let mut disabled_cfg = config("vexiiriscv");
-        disabled_cfg.harness["paging"]["svrsw60t59b"] = false.into();
-        let disabled_platform = Platform::from_config(disabled_cfg, &Default::default()).unwrap();
-        let disabled_isa = disabled_platform.isa();
+        let tb_platform = Platform::from_config(tb_cfg, &Default::default()).unwrap();
+        let tb_isa = tb_platform.isa();
         for pte in [valid_leaf | (1 << 59), valid_leaf | (3 << 59)] {
             let sample = load_sample(va, Some(pte), Some("E_Load_Page_Fault"));
-            let generated = disabled_isa.generate_case(&sample).unwrap();
+            let generated = tb_isa.generate_case(&sample).unwrap();
             assert_eq!(
                 generated.expected,
                 ExpectedOutcome::SyncTrap { cause: 13, tval: Some(va), partial_checks: Default::default() }
             );
-            assert!(disabled_platform.runner.emit_case(&generated).is_ok());
+            assert!(tb_platform.runner.emit_case(&generated).is_ok());
         }
     }
 
