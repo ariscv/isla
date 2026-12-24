@@ -2188,6 +2188,114 @@ fn write_stop(options: &Options, timing: &Value) {
     eprintln!("[FUZZ_CAMPAIGN_STOP] {timing}");
 }
 
+/// 校验在线 `--fuzz-dag-cov-output` 不与 campaign 保留文件或任何跨目录输入文件发生路径碰撞（含符号链接与 `..`）。
+fn validate_dag_cov_output_path(options: &Options, dag_cov_output: &Path) -> Result<(), String> {
+    const RESERVED_FILES: &[&str] = &[
+        "feedback-state.jsonl",
+        "coverage-points.dict.jsonl",
+        "corpus.jsonl",
+        "hardware-only-corpus.jsonl",
+        "corpus-added.jsonl",
+        "corpus-judged.jsonl",
+        "corpus-lineage.json",
+        "initial-corpus.jsonl",
+        "initial-corpus-enumeration.json",
+        "feedback-observations.jsonl",
+        "feedback-summary.json",
+        "difftest-results.jsonl",
+        "findings.jsonl",
+        "findings-summary.json",
+        "hardware-timing.jsonl",
+        "schedule-scores.jsonl",
+        "run-manifest.json",
+        "dag-manifest.json",
+        "dag-coverage.json",
+        "campaign-stop.json",
+        "summary.json",
+        "report.json",
+        "ledger.json",
+        "statistics.json",
+        "transitions.json",
+        "coverage.json",
+        "rejected-chained-sequence.json",
+        "provenance.json",
+        "path-index.json",
+        "reconfirm.json",
+        "seed-map.json",
+        "path-cache-timing.json",
+        "path-cache-stages.jsonl",
+        "runtime-control.toml",
+        "timing.json",
+        "control-input-audit.json",
+        "input-audit.json",
+        "judge-batches.json",
+        "done.json",
+        "samples.manifest.json",
+        "difftest",
+        "dag",
+    ];
+    super::replay_dag_cov::reject_multi_hardlink_output(dag_cov_output, "--fuzz-dag-cov-output")?;
+    let mut dirs_to_protect: Vec<&Path> = vec![options.output.as_path()];
+    if let Some(corpus_dir) = options.corpus.as_deref().and_then(Path::parent) {
+        if !corpus_dir.as_os_str().is_empty() {
+            dirs_to_protect.push(corpus_dir);
+        }
+    }
+    for dir in dirs_to_protect {
+        for name in RESERVED_FILES.iter().chain(super::report::STREAMS.iter()) {
+            let reserved = dir.join(name);
+            let tmp_reserved = super::io::temporary_path(&reserved);
+            if super::replay_dag_cov::path_collides_or_descends(dag_cov_output, &reserved)
+                || super::replay_dag_cov::path_collides_or_descends(dag_cov_output, &tmp_reserved)
+            {
+                return Err(format!(
+                    "--fuzz-dag-cov-output（{}）不得与 campaign 保留文件/目录或其临时文件 {} 冲突",
+                    dag_cov_output.display(),
+                    reserved.display()
+                ));
+            }
+        }
+    }
+    for (label, input_path) in [
+        ("--fuzz-corpus", options.corpus.as_deref()),
+        ("--fuzz-inputs", options.inputs.as_deref()),
+        ("--fuzz-mutations", options.mutations.as_deref()),
+        ("--fuzz-control-file", options.fuzz_control_file.as_deref()),
+    ] {
+        if let Some(p) = input_path {
+            if super::replay_dag_cov::path_collides_or_descends(dag_cov_output, p) {
+                return Err(format!(
+                    "--fuzz-dag-cov-output（{}）不得与输入文件 {label}（{}）冲突",
+                    dag_cov_output.display(),
+                    p.display()
+                ));
+            }
+        }
+    }
+    for protected in &options.dag_cov_protected_paths {
+        if super::replay_dag_cov::path_collides_or_descends(dag_cov_output, protected) {
+            return Err(format!(
+                "--fuzz-dag-cov-output（{}）不得与受保护的输入/缓存路径 {} 冲突",
+                dag_cov_output.display(),
+                protected.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 在创建父目录前与创建父目录后、打开采样输出文件前均校验路径身份（防止通过新建子目录 + 符号链接 + `..` 污染 campaign 保留文件或输入文件）。
+fn prepare_and_validate_dag_cov_output_path(options: &Options, dag_cov_output: &Path) -> Result<(), String> {
+    validate_dag_cov_output_path(options, dag_cov_output)?;
+    if let Some(parent) = dag_cov_output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建在线 DAG 覆盖率采样目录 {} 失败：{e}", parent.display()))?;
+        }
+    }
+    validate_dag_cov_output_path(options, dag_cov_output)
+}
+
 pub(super) fn finish_empty<B: BV>(
     options: &Options,
     summary: &crate::isarch::solve_summary::SolveSummary,
@@ -2208,9 +2316,19 @@ pub(super) fn finish_empty<B: BV>(
     let mut stages = timing::Stages::default();
     stages.initial_corpus_solve.total = initial_solve;
     let min_cpu_percent = options.difftest.as_ref().and_then(|sel| sel.platform.config().dut.min_cpu_percent);
-    let dag_coverage = super::dag_coverage::DagCoverageTracker::from_resident_paths(paths)
-        .expect("常驻路径 DAG 守卫结构非法")
-        .to_json();
+    let tracker =
+        super::dag_coverage::DagCoverageTracker::from_resident_paths(paths).expect("常驻路径 DAG 守卫结构非法");
+    if options.dag_cov_enabled {
+        prepare_and_validate_dag_cov_output_path(options, &options.dag_cov_output_path())?;
+        let report = tracker.report();
+        let sampler = super::dag_coverage::DagCovTimeseriesSampler::start(
+            options.dag_cov_output_path(),
+            Duration::from_secs(options.dag_cov_interval_secs),
+            move || super::dag_coverage::DagCovLiveSnapshot { report: report.clone(), samples: 0, core_hours: 0.0 },
+        )?;
+        sampler.finish()?;
+    }
+    let dag_coverage = tracker.to_json();
     write_stop(
         options,
         &json!({
@@ -2544,11 +2662,52 @@ pub(super) fn run_with_chain_classes<B: BV>(
     } else {
         prepared_capacity(workers, producer_threads)
     };
+    // 先完成在线采样输出路径的目录准备、二次碰撞校验与历史尾行修复，避免文件校验/修复消耗 campaign 执行预算或导致 t=0 核时漂移。
+    let dag_cov_out_opt = if options.dag_cov_enabled {
+        let dag_cov_out = options.dag_cov_output_path();
+        prepare_and_validate_dag_cov_output_path(options, &dag_cov_out)?;
+        super::dag_coverage::repair_timeseries_jsonl(&dag_cov_out)?;
+        Some(dag_cov_out)
+    } else {
+        None
+    };
     // Start the campaign timer right before the producer/consumer fuzzing loop so every arm
     // receives its full `--fuzz-time-limit` budget regardless of ShadowCatalog/corpus startup.
     let started = Instant::now();
+    if let Some(balancer) = &auto_balancer {
+        balancer.reset_core_hours_clock(started);
+    }
     writer.reset_campaign_started(started);
     state.progress.last_progress = started;
+    let dag_cov_live = options
+        .dag_cov_enabled
+        .then(|| Arc::new(Mutex::new((state.dag_coverage.report(), state.progress.completed as u64))));
+    let dag_cov_sampler = if let (Some(live), Some(dag_cov_out)) = (&dag_cov_live, dag_cov_out_opt) {
+        writer.attach_dag_cov_live(Arc::clone(live));
+        let is_difftest = options.difftest.is_some();
+        let static_active_cores =
+            if is_difftest { options.fuzz_core_budget.unwrap_or(producer_threads + workers) } else { producer_threads }
+                .max(1) as f64;
+        let balancer_for_sampler = auto_balancer.clone();
+        let live_reader = Arc::clone(live);
+        let sampler = super::dag_coverage::DagCovTimeseriesSampler::start_with_origin(
+            dag_cov_out,
+            Duration::from_secs(options.dag_cov_interval_secs),
+            started,
+            false,
+            move || {
+                let (report, samples) = live_reader.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let core_hours = balancer_for_sampler.as_ref().map_or_else(
+                    || started.elapsed().as_secs_f64() * static_active_cores / 3600.0,
+                    |b| if is_difftest { b.elapsed_core_hours() } else { b.elapsed_producer_core_hours() },
+                );
+                super::dag_coverage::DagCovLiveSnapshot { report, samples, core_hours }
+            },
+        )?;
+        Some(sampler)
+    } else {
+        None
+    };
     let schedule = Arc::new(CampaignSchedule {
         state: Mutex::new(state),
         changed: Condvar::new(),
@@ -4948,11 +5107,25 @@ pub(super) fn run_with_chain_classes<B: BV>(
     if let Some(err) = &fatal_error {
         timing["fatal_error"] = json!(err);
     }
+    if let Some(live) = &dag_cov_live {
+        *live.lock().unwrap_or_else(|e| e.into_inner()) =
+            (state.dag_coverage.report(), state.progress.completed as u64);
+    }
+    let mut sampler_err: Option<String> = None;
+    if let Some(sampler) = dag_cov_sampler {
+        if let Err(err) = sampler.finish() {
+            eprintln!("警告：结束在线 DAG 覆盖率采样器失败：{err}");
+            sampler_err = Some(err);
+        }
+    }
     write_stop(options, &timing);
     if let Some(payload) = panic {
         std::panic::resume_unwind(payload);
     }
     if let Some(err) = fatal_error {
+        return Err(err);
+    }
+    if let Some(err) = sampler_err {
         return Err(err);
     }
     Ok(timing)

@@ -2867,7 +2867,423 @@ pub fn load<B: BV>(
     load_checked(dir, options, shared, Some(clause), current_layout, stages, false)
 }
 
-/// 按缓存清单自身的子句加载已认证缓存，用于多子句合并 fuzz。
+/// 读取路径缓存目录的 `manifest.json` 声明的位宽（64 或 129），供离线命令按位宽分派（对齐 `dag_export.rs:12-15`）。
+pub fn peek_cache_bit_width(dir: &Path) -> Result<u64, String> {
+    let manifest_path = dir.join("manifest.json");
+    let text = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("读取缓存清单 {} 失败：{e}", manifest_path.display()))?;
+    let val: Value =
+        serde_json::from_str(&text).map_err(|e| format!("解析缓存清单 {} 失败：{e}", manifest_path.display()))?;
+    val["bit_width"].as_u64().ok_or_else(|| format!("缓存清单 {} 缺少有效的 bit_width 字段", manifest_path.display()))
+}
+
+/// 离线零 Z3 加载全部缓存目录的路径与符号表，校验多缓存跨目录一致性，并把只读引用交给回调（专供 `replay-dag-cov` 使用，绝不初始化 Z3）。
+pub fn with_offline_replay_cache<B: BV, R>(
+    dirs: &[PathBuf],
+    encoding: Encoding,
+    crosscheck: bool,
+    stages: &Stages,
+    f: impl FnOnce(&[ResidentPath<B>], &SharedState<'_, B>, Option<u32>, bool) -> Result<R, String>,
+) -> Result<R, String> {
+    if dirs.is_empty() {
+        return Err("路径缓存目录为空，无法执行 replay-dag-cov".into());
+    }
+    let mut resident_paths = Vec::new();
+    let mut first_manifest: Option<Manifest<B>> = None;
+    let mut first_names_json: Option<String> = None;
+    let mut first_pre_state_json: Option<String> = None;
+    let mut layouts: Vec<(String, Option<ManifestMemoryLayout>)> = Vec::with_capacity(dirs.len());
+    let mut detected_xlen: Option<(u32, String)> = None;
+    let mut first_model_bindings: Option<(String, String)> = None;
+
+    fn infer_pc_sym_width(
+        root: isla_lib::smt::Sym,
+        decl_widths: &std::collections::HashMap<isla_lib::smt::Sym, u32>,
+        array_val_widths: &std::collections::HashMap<isla_lib::smt::Sym, u32>,
+        defs: &std::collections::HashMap<isla_lib::smt::Sym, isla_lib::smt::smtlib::Exp<isla_lib::smt::Sym>>,
+    ) -> Option<u32> {
+        use isla_lib::smt::smtlib::Exp;
+        enum Frame<'a> {
+            Enter(&'a Exp<isla_lib::smt::Sym>),
+            AddExt(u32),
+            ConcatSecond(&'a Exp<isla_lib::smt::Sym>),
+            ConcatFinish,
+            FallbackSecond(&'a Exp<isla_lib::smt::Sym>),
+            LeaveSym(isla_lib::smt::Sym),
+        }
+        let root_exp = Exp::Var(root);
+        let mut stack = vec![Frame::Enter(&root_exp)];
+        let mut results: Vec<Option<u32>> = Vec::new();
+        let mut visiting = std::collections::HashSet::new();
+        let mut memo: std::collections::HashMap<isla_lib::smt::Sym, Option<u32>> = std::collections::HashMap::new();
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(e) => match e {
+                    Exp::Bits64(bv) => results.push(Some(bv.len())),
+                    Exp::Bits(bits) => results.push(u32::try_from(bits.len()).ok()),
+                    Exp::Extract(hi, lo, _) => results.push(hi.checked_sub(*lo).and_then(|d| d.checked_add(1))),
+                    Exp::ZeroExtend(ext, inner) | Exp::SignExtend(ext, inner) => {
+                        stack.push(Frame::AddExt(*ext));
+                        stack.push(Frame::Enter(inner));
+                    }
+                    Exp::Concat(a, b) => {
+                        stack.push(Frame::ConcatSecond(b));
+                        stack.push(Frame::Enter(a));
+                    }
+                    Exp::Bvnot(a) | Exp::Bvneg(a) => stack.push(Frame::Enter(a)),
+                    Exp::Bvand(a, b)
+                    | Exp::Bvor(a, b)
+                    | Exp::Bvxor(a, b)
+                    | Exp::Bvnand(a, b)
+                    | Exp::Bvnor(a, b)
+                    | Exp::Bvxnor(a, b)
+                    | Exp::Bvadd(a, b)
+                    | Exp::Bvsub(a, b)
+                    | Exp::Bvmul(a, b)
+                    | Exp::Bvudiv(a, b)
+                    | Exp::Bvsdiv(a, b)
+                    | Exp::Bvurem(a, b)
+                    | Exp::Bvsrem(a, b)
+                    | Exp::Bvsmod(a, b)
+                    | Exp::Bvshl(a, b)
+                    | Exp::Bvlshr(a, b)
+                    | Exp::Bvashr(a, b)
+                    | Exp::Ite(_, a, b) => {
+                        stack.push(Frame::FallbackSecond(b));
+                        stack.push(Frame::Enter(a));
+                    }
+                    Exp::Select(arr, _) => {
+                        let mut cur = arr.as_ref();
+                        let mut seen_arr = std::collections::HashSet::new();
+                        let mut found = None;
+                        loop {
+                            match cur {
+                                Exp::Store(prev, _, _) => cur = prev,
+                                Exp::Var(s) => {
+                                    if !seen_arr.insert(*s) {
+                                        break;
+                                    }
+                                    if let Some(def) = defs.get(s) {
+                                        cur = def;
+                                    } else {
+                                        found = array_val_widths.get(s).copied();
+                                        break;
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        results.push(found);
+                    }
+                    Exp::Var(s) => {
+                        if let Some(&w) = decl_widths.get(s) {
+                            results.push(Some(w));
+                        } else if let Some(&cached) = memo.get(s) {
+                            results.push(cached);
+                        } else if !visiting.insert(*s) {
+                            results.push(None);
+                        } else if let Some(def) = defs.get(s) {
+                            stack.push(Frame::LeaveSym(*s));
+                            stack.push(Frame::Enter(def));
+                        } else {
+                            visiting.remove(s);
+                            results.push(None);
+                        }
+                    }
+                    _ => results.push(None),
+                },
+                Frame::AddExt(ext) => {
+                    let w = results.pop().flatten().and_then(|v| v.checked_add(ext));
+                    results.push(w);
+                }
+                Frame::ConcatSecond(b) => {
+                    if results.last().copied().flatten().is_none() {
+                        // 首段未知则整体未知
+                    } else {
+                        stack.push(Frame::ConcatFinish);
+                        stack.push(Frame::Enter(b));
+                    }
+                }
+                Frame::ConcatFinish => {
+                    let wb = results.pop().flatten();
+                    let wa = results.pop().flatten();
+                    results.push(wa.and_then(|a| wb.and_then(|b| a.checked_add(b))));
+                }
+                Frame::FallbackSecond(b) => {
+                    if results.last().copied().flatten().is_none() {
+                        results.pop();
+                        stack.push(Frame::Enter(b));
+                    }
+                }
+                Frame::LeaveSym(s) => {
+                    visiting.remove(&s);
+                    let w = results.last().copied().flatten();
+                    memo.insert(s, w);
+                }
+            }
+        }
+        results.pop().flatten()
+    }
+
+    for dir in dirs {
+        let raw = read_manifest(dir);
+        let loaded = load_inner::<B>(dir, encoding, crosscheck, None, stages, false, raw);
+        let dir_label = dir.display().to_string();
+        let mut cache_xlen: Option<u32> = None;
+        let cache_shared = loaded.manifest.names.restore::<B>();
+        let mut manifest_pc_vals: Vec<isla_lib::ir::Val<B>> = Vec::new();
+        for (name_id, val) in &loaded.manifest.pre_state {
+            let decoded = isla_lib::zencode::decode(cache_shared.symtab.to_str(*name_id));
+            if decoded == "PC" || decoded == "pc" {
+                manifest_pc_vals.push(val.clone().into());
+            }
+        }
+        fn collect_pc_val_widths<B: BV>(
+            root_val: &isla_lib::ir::Val<B>,
+            decl_widths: &std::collections::HashMap<isla_lib::smt::Sym, u32>,
+            array_val_widths: &std::collections::HashMap<isla_lib::smt::Sym, u32>,
+            defs: &std::collections::HashMap<isla_lib::smt::Sym, isla_lib::smt::smtlib::Exp<isla_lib::smt::Sym>>,
+        ) -> Result<Vec<u32>, ()> {
+            let mut out = Vec::new();
+            let mut stack = vec![root_val];
+            while let Some(v) = stack.pop() {
+                match v {
+                    isla_lib::ir::Val::Poison => {}
+                    isla_lib::ir::Val::Struct(fields) if fields.len() == 1 => {
+                        if let Some(inner) = fields.values().next() {
+                            stack.push(inner);
+                        }
+                    }
+                    isla_lib::ir::Val::Bits(bv) => out.push(bv.len()),
+                    isla_lib::ir::Val::Symbolic(sym) => {
+                        match infer_pc_sym_width(*sym, decl_widths, array_val_widths, defs) {
+                            Some(w) => out.push(w),
+                            None => return Err(()),
+                        }
+                    }
+                    isla_lib::ir::Val::MixedBits(segments) => {
+                        let mut total = 0u32;
+                        for seg in segments {
+                            let seg_w = match seg {
+                                isla_lib::ir::BitsSegment::Concrete(bv) => bv.len(),
+                                isla_lib::ir::BitsSegment::Symbolic(sym) => {
+                                    infer_pc_sym_width(*sym, decl_widths, array_val_widths, defs).ok_or(())?
+                                }
+                            };
+                            total = total.checked_add(seg_w).ok_or(())?;
+                        }
+                        if total == 0 {
+                            return Err(());
+                        }
+                        out.push(total);
+                    }
+                    isla_lib::ir::Val::Guarded(_, branches) => {
+                        stack.push(&branches.0);
+                        stack.push(&branches.1);
+                    }
+                    _ => return Err(()),
+                }
+            }
+            Ok(out)
+        }
+
+        for p in &loaded.paths {
+            let mut record_pc_width = |w: u32| -> Result<(), String> {
+                if let Some(prev_cache_w) = cache_xlen {
+                    if prev_cache_w != w {
+                        return Err(format!(
+                            "多缓存 PC/XLEN 位宽不一致：{dir_label} 内部同时包含 {prev_cache_w} 位与 {w} 位 PC"
+                        ));
+                    }
+                } else {
+                    cache_xlen = Some(w);
+                }
+                if let Some((prev_w, prev_src)) = &detected_xlen {
+                    if *prev_w != w {
+                        return Err(format!(
+                            "多缓存 PC/XLEN 位宽不一致：{dir_label} 含 {w} 位 PC，而 {prev_src} 含 {prev_w} 位 PC"
+                        ));
+                    }
+                } else {
+                    detected_xlen = Some((w, dir_label.clone()));
+                }
+                Ok(())
+            };
+            let mut sym_env: Option<(
+                std::collections::HashMap<isla_lib::smt::Sym, u32>,
+                std::collections::HashMap<isla_lib::smt::Sym, u32>,
+                std::collections::HashMap<isla_lib::smt::Sym, isla_lib::smt::smtlib::Exp<isla_lib::smt::Sym>>,
+            )> = None;
+            for val in ["PC", "pc"].into_iter().filter_map(|k| p.path.pre.get(k)).chain(manifest_pc_vals.iter()) {
+                let (widths, array_val_widths, defs) = sym_env.get_or_insert_with(|| {
+                    let mut widths = std::collections::HashMap::new();
+                    let mut array_val_widths = std::collections::HashMap::new();
+                    let mut defs = std::collections::HashMap::new();
+                    if let Some(trace) = p.checkpoint.trace() {
+                        for event in trace.to_vec().into_iter().rev() {
+                            if let isla_lib::smt::Event::Smt(def, ..) = event {
+                                match def {
+                                    isla_lib::smt::smtlib::Def::DeclareConst(
+                                        s,
+                                        isla_lib::smt::smtlib::Ty::BitVec(w),
+                                    ) => {
+                                        widths.insert(*s, *w);
+                                    }
+                                    isla_lib::smt::smtlib::Def::DeclareConst(
+                                        s,
+                                        isla_lib::smt::smtlib::Ty::Array(_, val_ty),
+                                    ) => {
+                                        if let isla_lib::smt::smtlib::Ty::BitVec(w) = val_ty.as_ref() {
+                                            array_val_widths.insert(*s, *w);
+                                        }
+                                    }
+                                    isla_lib::smt::smtlib::Def::DefineConst(s, exp) => {
+                                        defs.insert(*s, exp.clone());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    (widths, array_val_widths, defs)
+                });
+                match collect_pc_val_widths(val, widths, array_val_widths, defs) {
+                    Ok(ws) => {
+                        for w in ws {
+                            if w == 32 || w == 64 {
+                                record_pc_width(w)?;
+                            } else if dirs.len() > 1 {
+                                return Err(format!("多缓存 PC/XLEN 位宽非法：{dir_label} 含非 32/64 位 PC（{w} 位）"));
+                            }
+                        }
+                    }
+                    Err(()) if dirs.len() > 1 => {
+                        return Err(format!("多缓存 PC/XLEN 校验失败：{dir_label} 含无法静态确定位宽的 PC 前态"));
+                    }
+                    Err(()) => {}
+                }
+            }
+        }
+        // 先独立核验 manifest.pre_state 中不依赖符号声明的复合具体 PC（含单字段结构体、MixedBits、Guarded），
+        // 确保零路径缓存与非空路径缓存对清单 PC 位宽证据的处理完全一致。
+        let empty_widths = std::collections::HashMap::new();
+        let empty_array_widths = std::collections::HashMap::new();
+        let empty_defs = std::collections::HashMap::new();
+        for val in &manifest_pc_vals {
+            if let Ok(ws) = collect_pc_val_widths(val, &empty_widths, &empty_array_widths, &empty_defs) {
+                for w in ws {
+                    if w == 32 || w == 64 {
+                        if let Some(prev_cache_w) = cache_xlen {
+                            if prev_cache_w != w {
+                                return Err(format!(
+                                    "多缓存 PC/XLEN 位宽不一致：{dir_label} 内部同时包含 {prev_cache_w} 位与 {w} 位 PC"
+                                ));
+                            }
+                        } else {
+                            cache_xlen = Some(w);
+                        }
+                        if let Some((prev_w, prev_src)) = &detected_xlen {
+                            if *prev_w != w {
+                                return Err(format!(
+                                    "多缓存 PC/XLEN 位宽不一致：{dir_label} 清单 pre_state 含 {w} 位 PC，而 {prev_src} 含 {prev_w} 位 PC"
+                                ));
+                            }
+                        } else {
+                            detected_xlen = Some((w, dir_label.clone()));
+                        }
+                    } else if dirs.len() > 1 {
+                        return Err(format!(
+                            "多缓存 PC/XLEN 位宽非法：{dir_label} 清单 pre_state 含非 32/64 位 PC（{w} 位）"
+                        ));
+                    }
+                }
+            }
+        }
+        if dirs.len() > 1 && cache_xlen.is_none() {
+            return Err(format!("多缓存 PC/XLEN 校验失败：{dir_label} 缺少可静态证明的 32/64 位 PC 前态证据"));
+        }
+        if !loaded.paths.is_empty() {
+            let model_bindings_json = serde_json::to_string(&loaded.manifest.model_bindings)
+                .map_err(|e| format!("序列化缓存 {} 的模型绑定失败：{e}", dir.display()))?;
+            if let Some((prev_dir, prev_json)) = &first_model_bindings {
+                if *prev_json != model_bindings_json {
+                    return Err(format!("多缓存模型绑定（model_bindings）不一致：{dir_label} 与 {prev_dir} 不匹配"));
+                }
+            } else {
+                first_model_bindings = Some((dir_label.clone(), model_bindings_json));
+            }
+        }
+        let names_json = serde_json::to_string(&loaded.manifest.names)
+            .map_err(|e| format!("序列化缓存 {} 的符号环境失败：{e}", dir.display()))?;
+        let pre_state_json = serde_json::to_string(&loaded.manifest.pre_state)
+            .map_err(|e| format!("序列化缓存 {} 的前态环境失败：{e}", dir.display()))?;
+        layouts.push((dir_label, loaded.manifest.memory_layout.clone()));
+
+        if let Some(first) = &first_manifest {
+            if loaded.manifest.bit_width != first.bit_width {
+                return Err(format!(
+                    "多缓存位宽不一致：{} 为 {}，首个缓存为 {}",
+                    dir.display(),
+                    loaded.manifest.bit_width,
+                    first.bit_width
+                ));
+            }
+            if first_names_json.as_deref() != Some(names_json.as_str()) {
+                return Err(format!("多缓存符号/枚举环境不一致：{} 与首个缓存不匹配", dir.display()));
+            }
+            if first_pre_state_json.as_deref() != Some(pre_state_json.as_str()) {
+                return Err(format!("多缓存前态环境不一致：{} 与首个缓存不匹配", dir.display()));
+            }
+        } else {
+            first_manifest = Some(loaded.manifest);
+            first_names_json = Some(names_json);
+            first_pre_state_json = Some(pre_state_json);
+        }
+        resident_paths.extend(loaded.paths);
+    }
+
+    if layouts.len() > 1 {
+        let (first_label, first_layout) = &layouts[0];
+        for (other_label, other_layout) in &layouts[1..] {
+            validate_multi_cache_memory_layouts(
+                first_label.as_str(),
+                first_layout.as_ref(),
+                true,
+                other_label.as_str(),
+                other_layout.as_ref(),
+                true,
+            )?;
+        }
+    }
+
+    let manifest = first_manifest.expect("非空缓存目录列表必须加载到至少一个清单");
+    let pc_tracking_verified = manifest.names.has_verified_untraced_registers();
+    let shared = manifest.names.restore::<B>();
+    for (name_id, val) in &manifest.pre_state {
+        let decoded = isla_lib::zencode::decode(shared.symtab.to_str(*name_id));
+        if decoded == "PC" || decoded == "pc" {
+            let ir_val: isla_lib::ir::Val<B> = val.clone().into();
+            if let isla_lib::ir::Val::Bits(bv) = ir_val {
+                if bv.len() == 32 || bv.len() == 64 {
+                    if let Some((prev_w, prev_src)) = &detected_xlen {
+                        if *prev_w != bv.len() {
+                            return Err(format!(
+                                "多缓存 PC/XLEN 位宽不一致：清单 pre_state 含 {} 位 PC，而 {prev_src} 含 {prev_w} 位 PC",
+                                bv.len()
+                            ));
+                        }
+                    } else {
+                        detected_xlen = Some((bv.len(), "manifest.pre_state".to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    let detected_xlen = detected_xlen.map(|(w, _)| w);
+    f(&resident_paths, &shared, detected_xlen, pc_tracking_verified)
+}
+
+/// 按缓存清单自身的 `clause` 字段加载已认证缓存（用于多子句合并 fuzz）。
 pub fn load_with_manifest_clause<B: BV>(
     dir: &Path,
     options: &Options,

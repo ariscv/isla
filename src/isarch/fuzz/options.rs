@@ -129,7 +129,9 @@ impl TargetScope {
         for raw in raw_values {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                return Err("--fuzz-target-scope 不能为空，请指定有效的子句名（例如 LOAD,STORE 或 zLOAD,zSTORE）".into());
+                return Err(
+                    "--fuzz-target-scope 不能为空，请指定有效的子句名（例如 LOAD,STORE 或 zLOAD,zSTORE）".into()
+                );
             }
             for part in trimmed.split(',') {
                 let item = part.trim();
@@ -256,9 +258,17 @@ pub struct Options {
     pub stall_seconds: Option<usize>,
     pub time_limit_seconds: Option<usize>,
     pub known_bug_policy: KnownBugPolicy,
+    pub dag_cov_enabled: bool,
+    pub dag_cov_interval_secs: u64,
+    pub dag_cov_output: Option<PathBuf>,
+    /// 在线 `--fuzz-dag-cov-output` 禁止碰撞的命令行输入文件与缓存目录文件（如 `-A`、`-C`、`--path-cache-read`）。
+    pub dag_cov_protected_paths: Vec<PathBuf>,
     pub difftest: Option<Selection>,
 }
 impl Options {
+    pub fn dag_cov_output_path(&self) -> PathBuf {
+        self.dag_cov_output.clone().unwrap_or_else(|| self.output.join("dag-coverage-timeseries.jsonl"))
+    }
     pub(super) fn effective_path_jump_mode(&self) -> super::path_jump::PathJumpMode {
         use super::path_jump::PathJumpMode;
         if !matches!(self.mode, Mode::Campaign) || self.control_percent == 100 {
@@ -480,6 +490,121 @@ impl Options {
             stall_seconds: threshold("fuzz-stall-seconds")?,
             time_limit_seconds: threshold("fuzz-time-limit")?,
             known_bug_policy,
+            dag_cov_enabled: {
+                let enabled = matches.opt_defined("fuzz-dag-cov") && matches.opt_present("fuzz-dag-cov");
+                if !enabled && (option("fuzz-dag-cov-interval").is_some() || option("fuzz-dag-cov-output").is_some()) {
+                    return Err(
+                        "指定 --fuzz-dag-cov-interval 或 --fuzz-dag-cov-output 时必须同时开启 --fuzz-dag-cov".into()
+                    );
+                }
+                enabled
+            },
+            dag_cov_interval_secs: match option("fuzz-dag-cov-interval") {
+                None => 120,
+                Some(value) => {
+                    let secs = value.parse::<u64>().map_err(|_| "--fuzz-dag-cov-interval 必须是正整数秒".to_owned())?;
+                    if secs == 0 {
+                        return Err("--fuzz-dag-cov-interval 必须大于 0".into());
+                    }
+                    if std::time::Instant::now().checked_add(std::time::Duration::from_secs(secs)).is_none() {
+                        return Err(format!("--fuzz-dag-cov-interval 过大（{secs} 秒），超出系统时钟范围"));
+                    }
+                    secs
+                }
+            },
+            dag_cov_output: option("fuzz-dag-cov-output").map(PathBuf::from),
+            dag_cov_protected_paths: if matches.opt_defined("fuzz-dag-cov") && matches.opt_present("fuzz-dag-cov") {
+                fn protect_executable_path(bin_path: &Path, out: &mut Vec<PathBuf>) {
+                    out.push(bin_path.to_path_buf());
+                    out.extend(super::replay_dag_cov::resolve_all_executables_in_path(bin_path));
+                    // 同步保护由 objdump / nm / gcc / cc 推导出的同目录/同前缀 objcopy（对齐 platform/runners/vexriscv.rs:23-33,98-108，保留路径中的空格）。
+                    if let Some(file_name) = bin_path.file_name().and_then(|s| s.to_str()) {
+                        for suffix in ["objdump", "nm", "gcc", "cc"] {
+                            if let Some(prefix) = file_name.strip_suffix(suffix) {
+                                let objcopy_name = format!("{prefix}objcopy");
+                                let objcopy_path = match bin_path.parent() {
+                                    Some(parent) if !parent.as_os_str().is_empty() => parent.join(&objcopy_name),
+                                    _ => PathBuf::from(&objcopy_name),
+                                };
+                                out.push(objcopy_path.clone());
+                                out.extend(super::replay_dag_cov::resolve_all_executables_in_path(&objcopy_path));
+                            }
+                        }
+                    }
+                }
+                fn protect_cmd_token(cmd: &str, out: &mut Vec<PathBuf>) {
+                    if let Some(bin) = cmd.split_whitespace().next() {
+                        protect_executable_path(Path::new(bin), out);
+                    }
+                }
+                let mut protected = Vec::new();
+                for flag in [
+                    "A",
+                    "S",
+                    "difftest-known-bugs",
+                    "difftest-allowed-mismatches",
+                    "testcase-compiler",
+                    "difftest-observer",
+                    "difftest-scheduler",
+                    "difftest-scheduler-config",
+                    "itrace",
+                    "ftrace",
+                    "btrace",
+                    "trace-output",
+                ] {
+                    if let Some(p) = option(flag) {
+                        protected.push(PathBuf::from(p));
+                    }
+                }
+                for flag in ["C", "path-merge-config", "execution-limits-config", "encoding-slices-config"] {
+                    if let Some(p) = option(flag) {
+                        super::replay_dag_cov::collect_toml_with_includes(Path::new(&p), &mut protected);
+                    }
+                }
+                if let Some(ref cfg) = unified {
+                    protected.push(cfg.path.clone());
+                    protected.push(cfg.dut.executable.clone());
+                    protected.push(cfg.reference.executable.clone());
+                    if let Some(p) = &cfg.rules.allowed_mismatches_path {
+                        protected.push(p.clone());
+                    }
+                    if let Some(p) = &cfg.rules.known_bugs_path {
+                        protected.push(p.clone());
+                    }
+                    if let Some(obs) = cfg.runner_config.get("observer").and_then(toml::Value::as_str) {
+                        protected.push(cfg.asset_dir.join(obs));
+                    }
+                    // 同时保护顶层工具链键与 [[toolchain]] 数组键（对齐 isla-lib/src/config.rs:821-828）。
+                    for key in ["assembler", "linker", "nm", "objdump", "objcopy", "gcc", "compiler"] {
+                        if let Some(cmd) = cfg.architecture.get(key).and_then(toml::Value::as_str) {
+                            protect_cmd_token(cmd, &mut protected);
+                        }
+                    }
+                    if let Some(toolchains) = cfg.architecture.get("toolchain").and_then(toml::Value::as_array) {
+                        for tc in toolchains {
+                            for key in ["assembler", "linker", "nm", "objdump", "objcopy", "gcc", "compiler"] {
+                                if let Some(cmd) = tc.get(key).and_then(toml::Value::as_str) {
+                                    protect_cmd_token(cmd, &mut protected);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(p) = option("testcase-compiler") {
+                    protect_executable_path(Path::new(&p), &mut protected);
+                }
+                if matches.opt_defined("path-cache-read") {
+                    for raw in matches.opt_strs("path-cache-read") {
+                        super::replay_dag_cov::collect_cache_protected_paths(Path::new(&raw), &mut protected);
+                    }
+                }
+                if let Some(raw) = option("path-cache-write") {
+                    super::replay_dag_cov::collect_cache_protected_paths(Path::new(&raw), &mut protected);
+                }
+                protected
+            } else {
+                Vec::new()
+            },
             difftest: match (executor.as_deref(), unified) {
                 (None | Some("difftest"), Some(config)) => {
                     let host = match option("difftest-host").as_deref() {
@@ -566,6 +691,9 @@ impl Options {
         }
         if options.difftest.is_some() && !matches!(options.mode, Mode::Campaign) {
             return Err("--executor difftest 仅用于 campaign".into());
+        }
+        if options.dag_cov_enabled && !matches!(options.mode, Mode::Campaign) {
+            return Err("--fuzz-dag-cov 仅用于 campaign 模式，不支持 judge-only 或 replay-log".into());
         }
         if options.scenario.is_empty() {
             return Err("场景 id 不得为空".into());

@@ -184,6 +184,10 @@ fn p1b_path_aliases_start_at_one() {
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
+        dag_cov_protected_paths: Vec::new(),
         difftest: None,
     };
     let record = json!({"sample_id":0,"operator":"M1","parent_path_signature":123,"parent_class_id":0});
@@ -585,6 +589,10 @@ fn replay_按源类号定位父样本后记录本地类号() {
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
+        dag_cov_protected_paths: Vec::new(),
         difftest: None,
     };
 
@@ -679,6 +687,10 @@ fn session_rejects_old_corpus_missing_isa_state() {
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
+        dag_cov_protected_paths: Vec::new(),
         difftest: None,
     };
     let error = Session::new(&options).err().unwrap();
@@ -767,6 +779,10 @@ fn mutation_metadata_identifies_current_corpus_entry() {
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
+        dag_cov_protected_paths: Vec::new(),
         difftest: None,
     };
     let mut record = record;
@@ -842,6 +858,10 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
+        dag_cov_protected_paths: Vec::new(),
         difftest: None,
     };
     let sample = example_sample();

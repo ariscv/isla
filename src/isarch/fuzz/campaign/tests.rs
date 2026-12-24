@@ -542,6 +542,10 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
+        dag_cov_protected_paths: Vec::new(),
         difftest: None,
     };
     let sample = super::super::tests::example_sample();
@@ -748,6 +752,10 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
+        dag_cov_protected_paths: Vec::new(),
         difftest: None,
     };
     let shared = SharedState::empty(Symtab::new());
@@ -1533,6 +1541,10 @@ pub(super) fn test_options(output: &Path) -> Options {
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
+        dag_cov_protected_paths: Vec::new(),
         difftest: None,
     }
 }
@@ -1874,6 +1886,10 @@ sys.exit(7)
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
+        dag_cov_protected_paths: Vec::new(),
         difftest: Some(Selection { platform: Arc::new(platform), workers: 2 }),
     };
     let identity = ClassIdentity {
@@ -4629,6 +4645,10 @@ fn campaign_lazy_prestate_zero_startup_smt_concurrent_producers_admit_corpus_and
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
+        dag_cov_protected_paths: Vec::new(),
         difftest: None,
     };
 
@@ -4829,6 +4849,10 @@ fn campaign_lazy_prestate_with_control_percent_terminates_without_deadlock() {
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
+        dag_cov_protected_paths: Vec::new(),
         difftest: None,
     };
     let timing50 = run(
@@ -4982,6 +5006,10 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
+        dag_cov_protected_paths: Vec::new(),
         difftest: None,
     };
 
@@ -5327,6 +5355,10 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
+        dag_cov_protected_paths: Vec::new(),
         difftest: Some(Selection { platform: Arc::new(platform), workers: 1 }),
     };
 
@@ -5538,6 +5570,10 @@ fn campaign_lazy_prestate_retries_deferred_once_and_stops_without_loop() {
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
+        dag_cov_protected_paths: Vec::new(),
         difftest: None,
     };
     let ok_timing = run(

@@ -575,7 +575,13 @@ mod tests {
     use crate::{bitvector::b64::B64, source_loc::SourceLoc};
 
     fn 校验父记录(parents: impl IntoIterator<Item = (u64, Option<u64>)>) {
-        let names = NameEnvironment { symbols: vec!["f".into()], mangled_names: vec![], enums: vec![], files: vec![] };
+        let names = NameEnvironment {
+            symbols: vec!["f".into()],
+            mangled_names: vec![],
+            enums: vec![],
+            files: vec![],
+            untraced_registers: None,
+        };
         let segment = LinkedSegment {
             id: 0,
             parent: None,
@@ -655,13 +661,25 @@ mod tests {
     #[test]
     #[should_panic(expected = "缓存引用未声明的常量 v19")]
     fn 零路径仍拒绝未声明的模型绑定() {
-        let names = NameEnvironment { symbols: vec![], mangled_names: vec![], enums: vec![], files: vec![] };
+        let names = NameEnvironment {
+            symbols: vec![],
+            mangled_names: vec![],
+            enums: vec![],
+            files: vec![],
+            untraced_registers: None,
+        };
         PathValidator::<B64>::validate_read(&names, &[], &[("devices.timer.limit".into(), 19)], &[], &[]);
     }
 
     #[test]
     fn rec94_validate_exp() {
-        let names = NameEnvironment { symbols: vec![], mangled_names: vec![], enums: vec![], files: vec![] };
+        let names = NameEnvironment {
+            symbols: vec![],
+            mangled_names: vec![],
+            enums: vec![],
+            files: vec![],
+            untraced_registers: None,
+        };
         let mut validator = PathValidator::<B64>::new(&names, &[], &[]);
         validator.state.constants.insert(7);
         let exp = (0..10_001).fold(Exp::Var(7), |node, _| Exp::Not(Box::new(node)));
@@ -671,7 +689,13 @@ mod tests {
 
     #[test]
     fn rec94_validate_assume_exp() {
-        let names = NameEnvironment { symbols: vec![], mangled_names: vec![], enums: vec![], files: vec![] };
+        let names = NameEnvironment {
+            symbols: vec![],
+            mangled_names: vec![],
+            enums: vec![],
+            files: vec![],
+            untraced_registers: None,
+        };
         let mut validator = PathValidator::<B64>::new(&names, &[], &[]);
         validator.state.functions.insert(7);
         let exp = (0..10_001).fold(AssumeExp::App(7, vec![]), |node, _| AssumeExp::Not(Box::new(node)));
@@ -681,7 +705,13 @@ mod tests {
 
     #[test]
     fn legacy_symbolic_length_checks_sorts_defined_in_trace() {
-        let names = NameEnvironment { symbols: vec!["f".into()], mangled_names: vec![], enums: vec![], files: vec![] };
+        let names = NameEnvironment {
+            symbols: vec!["f".into()],
+            mangled_names: vec![],
+            enums: vec![],
+            files: vec![],
+            untraced_registers: None,
+        };
         let smt = |def| Event::<B64>::Smt(def, DefAttrs { bits: 0 }, SourceLoc::unknown());
         let abstract_event = |cap| Event::Abstract {
             name: Name::from_u32(0),
@@ -740,7 +770,13 @@ mod tests {
 
     #[test]
     fn shared_prefix_scope_keeps_declarations_out_of_siblings() {
-        let names = NameEnvironment { symbols: vec![], mangled_names: vec![], enums: vec![], files: vec![] };
+        let names = NameEnvironment {
+            symbols: vec![],
+            mangled_names: vec![],
+            enums: vec![],
+            files: vec![],
+            untraced_registers: None,
+        };
         let mut validator = PathValidator::new(&names, &[], &[]);
         let smt = |def| Event::<B64>::Smt(def, DefAttrs { bits: 0 }, SourceLoc::unknown());
         let declare = |symbol| smt(Def::DeclareConst(symbol, Ty::Bool));

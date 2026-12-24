@@ -329,10 +329,17 @@ pub(super) struct CampaignOutput<'a> {
     pub(super) attempts: usize,
     pub(super) certified: usize,
     last_emitted_scores: Option<Vec<f64>>,
+    dag_cov_live: Option<std::sync::Arc<std::sync::Mutex<(crate::isarch::fuzz::dag_coverage::DagCoverageReport, u64)>>>,
     feedback_diagnostics: Option<Value>,
 }
 
 impl<'a> CampaignOutput<'a> {
+    pub(super) fn attach_dag_cov_live(
+        &mut self,
+        live: std::sync::Arc<std::sync::Mutex<(crate::isarch::fuzz::dag_coverage::DagCoverageReport, u64)>>,
+    ) {
+        self.dag_cov_live = Some(live);
+    }
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open(
@@ -521,6 +528,7 @@ impl<'a> CampaignOutput<'a> {
             attempts: 0,
             certified: 0,
             last_emitted_scores: None,
+            dag_cov_live: None,
             feedback_diagnostics: None,
         };
 
@@ -1048,6 +1056,10 @@ impl<'a> CampaignOutput<'a> {
                     None
                 }
             });
+            if let Some(live) = &self.dag_cov_live {
+                *live.lock().unwrap_or_else(|e| e.into_inner()) =
+                    (state.dag_coverage.report(), state.progress.completed as u64);
+            }
             schedule.stop_if_ready(&state, options, classes);
             (added, shadow_inspect, new_coverage, scores, data_obs, dag_payload_classes)
         };
@@ -1489,13 +1501,16 @@ fn dag_coverage_resume_and_import_never_lights_incomplete_difftest_and_restores_
             &BTreeMap::new(),
         );
         let report = resumed.dag_coverage.report();
-        assert_eq!(report.covered(), 3);
-        assert_eq!(report.total(), 4);
+        assert_eq!(report.covered_guards(), 3);
+        assert_eq!(report.total_guards(), 4);
         assert_eq!(report.fraction(), "3/4");
         assert_eq!(report.percentage(), 75.0);
-        // 确认 id_incomplete 确实未被点亮（手动点亮应返回 true）
+        // 逐项确认 3 个合法观测均已点亮（返回 Some(0)），且 id_incomplete 未点亮（返回 Some(1)）。
         let mut check = resumed.dag_coverage;
-        assert!(check.record_class(&DagClassKey::from_class_identity(&id_incomplete)));
+        assert_eq!(check.record_class(&DagClassKey::from_class_identity(&id_seed)), Some(0));
+        assert_eq!(check.record_class(&DagClassKey::from_class_identity(&id_completed)), Some(0));
+        assert_eq!(check.record_class(&DagClassKey::from_class_identity(&id_legacy_model)), Some(0));
+        assert_eq!(check.record_class(&DagClassKey::from_class_identity(&id_incomplete)), Some(1));
     }
 
     // 3. 跨目录导入（resume = false）：同样精确恢复 3/4！
@@ -1517,10 +1532,15 @@ fn dag_coverage_resume_and_import_never_lights_incomplete_difftest_and_restores_
             &BTreeMap::new(),
         );
         let report = imported.dag_coverage.report();
-        assert_eq!(report.covered(), 3);
-        assert_eq!(report.total(), 4);
+        assert_eq!(report.covered_guards(), 3);
+        assert_eq!(report.total_guards(), 4);
         assert_eq!(report.fraction(), "3/4");
         assert_eq!(report.percentage(), 75.0);
+        let mut check = imported.dag_coverage;
+        assert_eq!(check.record_class(&DagClassKey::from_class_identity(&id_seed)), Some(0));
+        assert_eq!(check.record_class(&DagClassKey::from_class_identity(&id_completed)), Some(0));
+        assert_eq!(check.record_class(&DagClassKey::from_class_identity(&id_legacy_model)), Some(0));
+        assert_eq!(check.record_class(&DagClassKey::from_class_identity(&id_incomplete)), Some(1));
     }
 
     let _ = std::fs::remove_dir_all(&tmp_base);

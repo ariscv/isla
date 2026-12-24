@@ -5,16 +5,27 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+use std::collections::HashSet;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NameEnvironment {
     pub symbols: Vec<String>,
     pub mangled_names: Vec<(Name, String)>,
     pub enums: Vec<(Name, Vec<(Name, String)>)>,
     pub files: Vec<String>,
+    /// 创建缓存时的 `SharedState::untraced_registers` 快照；旧 JSON 缓存缺失此字段时反序列化为 `None`。
+    /// 不使用 `skip_serializing_if`，保证 bincode 固定字段数往返编解码一致。
+    #[serde(default)]
+    pub untraced_registers: Option<Vec<Name>>,
 }
 
 impl NameEnvironment {
-    /// 恢复缓存导出所需的符号表和枚举类型。
+    /// 是否保存了完整的 `untraced_registers` 跟踪配置快照。
+    pub fn has_verified_untraced_registers(&self) -> bool {
+        self.untraced_registers.is_some()
+    }
+
+    /// 恢复缓存导出所需的符号表、枚举类型与寄存器跟踪配置。
     pub fn restore<B: BV>(&self) -> SharedState<'_, B> {
         let mut shared = SharedState::empty(Symtab::from_raw_table(&self.symbols, &self.files));
         for (name, text) in &self.mangled_names {
@@ -27,11 +38,24 @@ impl NameEnvironment {
                 assert!(shared.type_info.enum_members.insert(*member, (index, members.len(), *name)).is_none());
             }
         }
+        if let Some(untraced) = &self.untraced_registers {
+            shared.untraced_registers.extend(untraced.iter().copied());
+        }
         self.validate(&shared.symtab, &shared.type_info);
         shared
     }
 
     pub fn capture(symtab: &Symtab, types: &IRTypeInfo) -> Self {
+        Self::capture_inner(symtab, types, None)
+    }
+
+    pub fn capture_with_untraced(symtab: &Symtab, types: &IRTypeInfo, untraced: &HashSet<Name>) -> Self {
+        let mut sorted: Vec<Name> = untraced.iter().copied().collect();
+        sorted.sort_unstable();
+        Self::capture_inner(symtab, types, Some(sorted))
+    }
+
+    fn capture_inner(symtab: &Symtab, types: &IRTypeInfo, untraced_registers: Option<Vec<Name>>) -> Self {
         let (symbols, files) = symtab.to_raw_table();
         let mut mangled_names = symtab.mangled_names.iter().map(|(n, s)| (*n, s.to_string())).collect::<Vec<_>>();
         mangled_names.sort_by_key(|(n, _)| *n);
@@ -41,7 +65,7 @@ impl NameEnvironment {
             .map(|(n, members)| (*n, members.iter().map(|m| (*m, symbols[m.as_u32() as usize].clone())).collect()))
             .collect::<Vec<_>>();
         enums.sort_by_key(|(n, _)| *n);
-        let environment = Self { symbols, mangled_names, enums, files };
+        let environment = Self { symbols, mangled_names, enums, files, untraced_registers };
         environment.validate(symtab, types);
         environment
     }

@@ -58,6 +58,8 @@ enum Subcommand {
     Tree { instruction: String },
     /// 离线路径缓存导出。
     ExportDag { output: std::path::PathBuf },
+    /// 离线 ELF 重放与逐 ELF DAG Guard-Arm 打标器。
+    ReplayDagCov,
     /// 复用 solve-state 的探索条件，常驻判定或回放变异记录。
     Fuzz { clauses: Vec<String>, extensions: Vec<String>, instruction_names: Vec<String>, run_all: bool },
     /// 求解具体 ISA 状态值，支持通过 clause/扩展/指令名筛选。
@@ -100,6 +102,30 @@ fn parse_subcommand(matches: &getopts::Matches) -> Result<Subcommand, String> {
             }
             Ok(Subcommand::ExportDag { output: matches.free[1].clone().into() })
         }
+        "replay-dag-cov" => {
+            if !matches.opt_present("path-cache-read")
+                || !matches.opt_present("replay-manifest")
+                || !matches.opt_present("replay-output")
+            {
+                return Err(
+                    "用法：isarch -A <ir> -C <toml> --path-cache-read <缓存目录> --replay-manifest <清单> --replay-output <jsonl> [--interval <secs>] [--spike <path>] replay-dag-cov"
+                        .into(),
+                );
+            }
+            if matches.opt_defined("filter-model-exception") && matches.opt_present("filter-model-exception") {
+                return Err(
+                    "replay-dag-cov 不支持 --filter-model-exception（路径缓存已在探索阶段固化，离线重放不做二次异常过滤）"
+                        .into(),
+                );
+            }
+            if matches.opt_defined("replay-timeseries-output")
+                && matches.opt_present("replay-timeseries-output")
+                && !(matches.opt_defined("interval") && matches.opt_present("interval"))
+            {
+                return Err("指定 --replay-timeseries-output 时必须同时指定 --interval <secs>".into());
+            }
+            Ok(Subcommand::ReplayDagCov)
+        }
         "solve-state" | "fuzz" => {
             let clauses = matches.opt_strs("clause");
             let extensions = matches.opt_strs("extension");
@@ -128,7 +154,9 @@ fn main() {
         }
     }));
     let code = isla_main();
-    unsafe { isla_lib::smt::finalize_solver() };
+    if !OFFLINE_NO_Z3_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        unsafe { isla_lib::smt::finalize_solver() };
+    }
     exit(code)
 }
 
@@ -138,6 +166,7 @@ fn print_usage(opts: &getopts::Options, code: i32) -> ! {
                    list-instructions   列出可用指令\n\
                    tree <instruction>  显示指令路径树\n\
                    export-dag <目录>   用 --path-cache-read 指定离线缓存并导出 DAG\n\
+                   replay-dag-cov      离线重放 ELF 列表并输出逐 ELF DAG Guard-Arm JSONL\n\
                    solve-state         求解具体 ISA 状态\n\
                    fuzz                路径引导变异、常驻判定与变异记录回放\n\
                  solve-state / fuzz 共用筛选参数：\n\
@@ -509,6 +538,197 @@ fn program_timeout(cli: Option<String>, config: Option<&toml::Value>) -> Result<
     Ok(parse_duration_arg("--program-timeout", cli.or(configured).as_deref(), true)?.unwrap_or_default())
 }
 
+static OFFLINE_NO_Z3_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn run_replay_dag_cov_cli(matches: &getopts::Matches, program_started: std::time::Instant) -> i32 {
+    let cache_opts = isarch::path_cache::Options::parse(matches);
+    let encoding = cache_opts.encoding.unwrap_or(isarch::path_cache::Encoding::Bin);
+    let dirs = match isarch::path_cache::discover_cache_dirs(&cache_opts.read_roots(), encoding) {
+        Ok(dirs) => dirs,
+        Err(error) => {
+            eprintln!("路径缓存发现失败：{error}");
+            return 1;
+        }
+    };
+    let stages = isarch::path_cache::Stages::new(None, program_started);
+    let interval_secs = match matches.opt_str("interval") {
+        None => None,
+        Some(raw) => match raw.parse::<f64>() {
+            Ok(v) if v.is_finite() && v > 0.0 => Some(v),
+            _ => {
+                eprintln!("--interval 必须为有限正数秒，收到 {raw:?}");
+                return 1;
+            }
+        },
+    };
+    let spike_timeout_secs = match matches.opt_str("spike-timeout") {
+        None => 30u64,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(v) if v > 0 => v,
+            _ => {
+                eprintln!("--spike-timeout 必须为正整数秒，收到 {raw:?}");
+                return 1;
+            }
+        },
+    };
+    let max_steps_per_elf = match matches.opt_str("replay-max-steps") {
+        None => 100_000usize,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(v) if v > 0 => v,
+            _ => {
+                eprintln!("--replay-max-steps 必须为正整数，收到 {raw:?}");
+                return 1;
+            }
+        },
+    };
+    let cli_spike_isa = matches.opt_str("spike-isa");
+    let manifest_path: std::path::PathBuf = matches.opt_str("replay-manifest").unwrap().into();
+    let output_path: std::path::PathBuf = matches.opt_str("replay-output").unwrap().into();
+    let timeseries_output_path = matches.opt_str("replay-timeseries-output").map(Into::into);
+    let spike_bin: std::path::PathBuf = matches.opt_str("spike").unwrap_or_else(|| "spike".into()).into();
+
+    let mut protected_paths: Vec<std::path::PathBuf> = vec![spike_bin.clone()];
+    // 保护命令行传入的 IR/配置（含 TOML includes）/源目录等全部输入路径。
+    for flag in ["A", "S"] {
+        if let Some(p) = matches.opt_str(flag) {
+            protected_paths.push(p.into());
+        }
+    }
+    for flag in ["C", "path-merge-config", "execution-limits-config", "encoding-slices-config"] {
+        if let Some(p) = matches.opt_str(flag) {
+            isarch::fuzz::replay_dag_cov::collect_toml_with_includes(std::path::Path::new(&p), &mut protected_paths);
+        }
+    }
+    for root in cache_opts.read_roots() {
+        isarch::fuzz::replay_dag_cov::collect_cache_protected_paths(&root, &mut protected_paths);
+    }
+    for dir in &dirs {
+        isarch::fuzz::replay_dag_cov::collect_cache_protected_paths(dir, &mut protected_paths);
+    }
+
+    let bit_width = match isarch::path_cache::peek_cache_bit_width(&dirs[0]) {
+        Ok(w) => w,
+        Err(error) => {
+            eprintln!("replay-dag-cov 执行失败：{error}");
+            return 1;
+        }
+    };
+    let resolve_isa_and_xlen =
+        |detected_xlen: Option<u32>| -> Result<(String, u32), String> {
+            match &cli_spike_isa {
+                Some(isa) => {
+                    let isa_lower = isa.to_ascii_lowercase();
+                    let isa_xlen = if isa_lower.starts_with("rv32") {
+                        Some(32)
+                    } else if isa_lower.starts_with("rv64") {
+                        Some(64)
+                    } else {
+                        None
+                    };
+                    if let (Some(explicit_xlen), Some(cache_xlen)) = (isa_xlen, detected_xlen) {
+                        if explicit_xlen != cache_xlen {
+                            return Err(format!(
+                                "--spike-isa={isa}（XLEN={explicit_xlen}）与路径缓存检测到的 XLEN={cache_xlen} 不一致"
+                            ));
+                        }
+                    }
+                    let xlen = match detected_xlen.or(isa_xlen) {
+                        Some(w) => w,
+                        None => {
+                            return Err(format!(
+                                "无法从 --spike-isa={isa} 或路径缓存判定目标 XLEN（仅支持 rv32* / rv64*）"
+                            ));
+                        }
+                    };
+                    Ok((isa.clone(), xlen))
+                }
+                None => match detected_xlen {
+                    Some(32) => Ok(("rv32imac".to_owned(), 32)),
+                    Some(64) => Ok(("rv64gc".to_owned(), 64)),
+                    Some(other) => Err(format!("路径缓存检测到不支持的 XLEN={other}，请显式传入 --spike-isa")),
+                    None => Err("路径缓存无法自动判定目标 XLEN（例如零路径且未记录 PC 位宽），请显式传入 --spike-isa"
+                        .to_owned()),
+                },
+            }
+        };
+
+    let run_result = match bit_width {
+        64 => isarch::path_cache::with_offline_replay_cache::<isla_lib::bitvector::b64::B64, _>(
+            &dirs,
+            encoding,
+            cache_opts.crosscheck,
+            &stages,
+            |resident_paths, shared, detected_xlen, pc_tracking_verified| {
+                let (spike_isa, xlen) = resolve_isa_and_xlen(detected_xlen)?;
+                let config = isarch::fuzz::replay_dag_cov::ReplayDagCovConfig {
+                    manifest_path: manifest_path.clone(),
+                    output_path: output_path.clone(),
+                    interval_secs,
+                    timeseries_output_path: timeseries_output_path.clone(),
+                    spike_bin: spike_bin.clone(),
+                    spike_isa,
+                    spike_timeout: Duration::from_secs(spike_timeout_secs),
+                    max_steps_per_elf,
+                    protected_paths: protected_paths.clone(),
+                };
+                isarch::fuzz::replay_dag_cov::run_replay_dag_cov(
+                    &config,
+                    resident_paths,
+                    shared,
+                    xlen,
+                    pc_tracking_verified,
+                )
+            },
+        ),
+        129 => isarch::path_cache::with_offline_replay_cache::<B129, _>(
+            &dirs,
+            encoding,
+            cache_opts.crosscheck,
+            &stages,
+            |resident_paths, shared, detected_xlen, pc_tracking_verified| {
+                let (spike_isa, xlen) = resolve_isa_and_xlen(detected_xlen)?;
+                let config = isarch::fuzz::replay_dag_cov::ReplayDagCovConfig {
+                    manifest_path: manifest_path.clone(),
+                    output_path: output_path.clone(),
+                    interval_secs,
+                    timeseries_output_path: timeseries_output_path.clone(),
+                    spike_bin: spike_bin.clone(),
+                    spike_isa,
+                    spike_timeout: Duration::from_secs(spike_timeout_secs),
+                    max_steps_per_elf,
+                    protected_paths: protected_paths.clone(),
+                };
+                isarch::fuzz::replay_dag_cov::run_replay_dag_cov(
+                    &config,
+                    resident_paths,
+                    shared,
+                    xlen,
+                    pc_tracking_verified,
+                )
+            },
+        ),
+        other => Err(format!("replay-dag-cov 不支持的路径缓存位宽 {other}（仅支持 64 或 129）")),
+    };
+    match run_result {
+        Ok((records, report, diag)) => {
+            eprintln!(
+                "[REPLAY_DAG_COV_SUMMARY] {}",
+                serde_json::json!({
+                    "elves": records.len(),
+                    "cum_covered": report.covered_guards(),
+                    "total_guards": report.total_guards(),
+                    "diagnostics": diag,
+                })
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!("replay-dag-cov 执行失败：{error}");
+            1
+        }
+    }
+}
+
 fn isla_main() -> i32 {
     use isla_lib::executor::program_control::{self, ProgramControl};
     let program_started = std::time::Instant::now();
@@ -599,6 +819,22 @@ fn isla_main() -> i32 {
     opts.optopt("", "difftest-known-bugs", "外部已知硬件缺陷 JSON 数组（规则或精确 key）", "<path>");
     opts.optopt("", "fuzz-known-bug-policy", "已知硬件缺陷策略：filter（默认）、guide 或 seed", "<policy>");
     opts.optopt("", "difftest-observer", "香山独立 NEMU 观察器", "<path>");
+    opts.optflag("", "fuzz-dag-cov", "开启在线 DAG Guard-Arm 覆盖率独立计时线程采样");
+    opts.optopt("", "fuzz-dag-cov-interval", "在线 DAG 覆盖率采样间隔（秒，默认 120，须 > 0）", "<secs>");
+    opts.optopt(
+        "",
+        "fuzz-dag-cov-output",
+        "在线 DAG 覆盖率时间序列 JSONL 路径（默认 <fuzz-output>/dag-coverage-timeseries.jsonl）",
+        "<path>",
+    );
+    opts.optopt("", "replay-manifest", "replay-dag-cov 输入清单（纯 ELF 列表或 id [ts] elf_path TSV）", "<path>");
+    opts.optopt("", "replay-output", "replay-dag-cov 逐 ELF 打标输出 JSONL 路径", "<path>");
+    opts.optopt("", "interval", "replay-dag-cov 可选时间分桶间隔（秒，> 0；传入时额外输出时间序列）", "<secs>");
+    opts.optopt("", "replay-timeseries-output", "replay-dag-cov 可选时间分桶 JSONL 自定义输出路径", "<path>");
+    opts.optopt("", "spike", "replay-dag-cov 使用的 Spike 可执行文件路径（默认 PATH 中的 spike）", "<path>");
+    opts.optopt("", "spike-isa", "replay-dag-cov 传给 Spike 的 --isa 字符串（默认按 XLEN 自动选择）", "<isa>");
+    opts.optopt("", "spike-timeout", "replay-dag-cov 单 ELF Spike 超时秒数（默认 30）", "<secs>");
+    opts.optopt("", "replay-max-steps", "replay-dag-cov 单 ELF 最大重放指令步数（默认 100000）", "<n>");
     opts.optflag("", "fuzz-certify-all", "验收审计：所有接纳的 mutant 再经认证档，与快档逐字段对拍");
     #[cfg(feature = "fuzz-ablation")]
     {
@@ -694,6 +930,19 @@ fn isla_main() -> i32 {
     if std::env::args().any(|arg| arg == "--help" || arg == "-h") {
         print_usage(&opts, 0);
     }
+    // 先纯 CLI 解析子命令位置参数（不初始化 Z3）：仅当子命令位置 `free[0] == "replay-dag-cov"` 时走零 Z3 离线路径。
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Ok(pre_matches) = opts.parse(&raw_args) {
+        if !pre_matches.opt_present("version") && pre_matches.free.first().map(String::as_str) == Some("replay-dag-cov")
+        {
+            OFFLINE_NO_Z3_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Err(error) = parse_subcommand(&pre_matches) {
+                eprintln!("Error: {error}");
+                return 1;
+            }
+            return run_replay_dag_cov_cli(&pre_matches, program_started);
+        }
+    }
     let mut hasher = Sha256::new();
     let matches = opts::parse_matches(&opts);
     if let Err(error) = isla_lib::executor::stats::merge_diagnostics::configure(
@@ -751,6 +1000,9 @@ fn isla_main() -> i32 {
         };
         isarch::path_cache::export_cache(&dir, output, encoding, cache.crosscheck);
         return 0;
+    }
+    if matches!(subcommand, Subcommand::ReplayDagCov) {
+        return run_replay_dag_cov_cli(&matches, program_started);
     }
 
     if matches.opt_present("witness-randomization")
@@ -942,7 +1194,7 @@ fn isla_main() -> i32 {
     set_global_shared_state(*shared_state);
 
     match subcommand {
-        Subcommand::ExportDag { .. } => unreachable!(),
+        Subcommand::ExportDag { .. } | Subcommand::ReplayDagCov => unreachable!(),
         Subcommand::ListInstructions => {
             let instructions = isarch::list_instructions(&model_target, *shared_state, regs, lets);
             let total_inst: usize = instructions.iter().map(|(_, names)| names.len()).sum();
@@ -1549,5 +1801,189 @@ mod tests {
 
         let err = resolve_export_dag_cache_dir(&[single_parent], isarch::path_cache::Encoding::Bin).unwrap_err();
         assert_eq!(err, "错误：export-dag 仅支持单个路径缓存目录，但共发现 2 个缓存目录；请指定单一叶子缓存目录");
+    }
+
+    #[test]
+    fn replay_dag_cov_subcommand_requires_cache_manifest_and_output() {
+        let mut opts = getopts::Options::new();
+        isarch::path_cache::Options::add_cli(&mut opts);
+        opts.optopt("", "replay-manifest", "", "<path>");
+        opts.optopt("", "replay-output", "", "<path>");
+        opts.optopt("", "interval", "", "<secs>");
+        opts.optopt("", "replay-timeseries-output", "", "<path>");
+        opts.optmulti("", "filter-model-exception", "", "<constructor>");
+
+        // Missing required flags -> error.
+        let m_missing = opts.parse(["replay-dag-cov"]).unwrap();
+        assert!(parse_subcommand(&m_missing).is_err());
+
+        // All required flags present without --interval -> Ok(ReplayDagCov).
+        let m_ok = opts
+            .parse([
+                "--path-cache-read",
+                "/tmp/cache",
+                "--replay-manifest",
+                "/tmp/elves.txt",
+                "--replay-output",
+                "/tmp/out.jsonl",
+                "replay-dag-cov",
+            ])
+            .unwrap();
+        assert_eq!(parse_subcommand(&m_ok).unwrap(), Subcommand::ReplayDagCov);
+
+        // --filter-model-exception is rejected for replay-dag-cov instead of silently ignored.
+        let m_filter = opts
+            .parse([
+                "--path-cache-read",
+                "/tmp/cache",
+                "--replay-manifest",
+                "/tmp/elves.txt",
+                "--replay-output",
+                "/tmp/out.jsonl",
+                "--filter-model-exception",
+                "E_Illegal_Instruction",
+                "replay-dag-cov",
+            ])
+            .unwrap();
+        assert!(parse_subcommand(&m_filter).is_err());
+
+        // --replay-timeseries-output without --interval is rejected.
+        let m_ts_no_interval = opts
+            .parse([
+                "--path-cache-read",
+                "/tmp/cache",
+                "--replay-manifest",
+                "/tmp/elves.txt",
+                "--replay-output",
+                "/tmp/out.jsonl",
+                "--replay-timeseries-output",
+                "/tmp/ts.jsonl",
+                "replay-dag-cov",
+            ])
+            .unwrap();
+        assert!(parse_subcommand(&m_ts_no_interval).is_err());
+    }
+
+    #[test]
+    fn fuzz_dag_cov_cli_options_validate_interval_and_default_output() {
+        let mut opts = getopts::Options::new();
+        opts.optopt("", "fuzz-mode", "", "<mode>");
+        opts.optopt("", "fuzz-scenario", "", "<id>");
+        opts.optopt("", "fuzz-output", "", "<dir>");
+        opts.optopt("", "fuzz-corpus", "", "<path>");
+        opts.optopt("", "fuzz-inputs", "", "<path>");
+        opts.optopt("", "fuzz-mutations", "", "<path>");
+        opts.optopt("", "fuzz-seed", "", "<u64>");
+        opts.optopt("", "fuzz-budget", "", "<n>");
+        opts.optopt("", "fuzz-producers", "", "<n>");
+        opts.optopt("", "fuzz-class-limit", "", "<n>");
+        opts.optopt("", "fuzz-control-percent", "", "<n>");
+        opts.optflag("", "fuzz-certify-all", "");
+        opts.optopt("", "fuzz-known-bug-policy", "", "<p>");
+        opts.optopt("", "difftest-known-bugs", "", "<p>");
+        opts.optflag("", "fuzz-dag-cov", "");
+        opts.optopt("", "fuzz-dag-cov-interval", "", "<secs>");
+        opts.optopt("", "fuzz-dag-cov-output", "", "<path>");
+        opts.optopt("", "check-samples", "", "<p>");
+        opts.optopt("", "check-samples-judge", "", "<p>");
+        opts.optopt("", "judge-resident", "", "<p>");
+        opts.optopt("", "judge-resident-out", "", "<p>");
+        opts.optflag("", "judge-resident-fast", "");
+        opts.optopt("", "judge-resident-batch-size", "", "<n>");
+
+        let base =
+            ["--fuzz-mode", "campaign", "--fuzz-scenario", "S", "--fuzz-output", "/tmp/fuzz-out", "--fuzz-dag-cov"];
+        let parsed = isarch::fuzz::Options::parse(&opts.parse(base).unwrap()).unwrap();
+        assert!(parsed.dag_cov_enabled);
+        assert_eq!(parsed.dag_cov_interval_secs, 120);
+        assert_eq!(
+            parsed.dag_cov_output_path(),
+            std::path::PathBuf::from("/tmp/fuzz-out/dag-coverage-timeseries.jsonl")
+        );
+
+        let custom = [
+            "--fuzz-mode",
+            "campaign",
+            "--fuzz-scenario",
+            "S",
+            "--fuzz-output",
+            "/tmp/fuzz-out",
+            "--fuzz-dag-cov",
+            "--fuzz-dag-cov-interval",
+            "30",
+            "--fuzz-dag-cov-output",
+            "/tmp/custom.jsonl",
+        ];
+        let parsed_custom = isarch::fuzz::Options::parse(&opts.parse(custom).unwrap()).unwrap();
+        assert_eq!(parsed_custom.dag_cov_interval_secs, 30);
+        assert_eq!(parsed_custom.dag_cov_output_path(), std::path::PathBuf::from("/tmp/custom.jsonl"));
+
+        let zero_interval = [
+            "--fuzz-mode",
+            "campaign",
+            "--fuzz-scenario",
+            "S",
+            "--fuzz-output",
+            "/tmp/fuzz-out",
+            "--fuzz-dag-cov",
+            "--fuzz-dag-cov-interval",
+            "0",
+        ];
+        assert!(isarch::fuzz::Options::parse(&opts.parse(zero_interval).unwrap()).is_err());
+
+        let judge_only = [
+            "--fuzz-mode",
+            "judge-only",
+            "--fuzz-scenario",
+            "S",
+            "--fuzz-output",
+            "/tmp/fuzz-out",
+            "--fuzz-corpus",
+            "/tmp/corpus.jsonl",
+            "--fuzz-inputs",
+            "/tmp/mutants.jsonl",
+            "--fuzz-dag-cov",
+        ];
+        assert!(isarch::fuzz::Options::parse(&opts.parse(judge_only).unwrap()).is_err());
+
+        let replay_log = [
+            "--fuzz-mode",
+            "replay-log",
+            "--fuzz-scenario",
+            "S",
+            "--fuzz-output",
+            "/tmp/fuzz-out",
+            "--fuzz-corpus",
+            "/tmp/corpus.jsonl",
+            "--fuzz-mutations",
+            "/tmp/mutations.json",
+            "--fuzz-dag-cov",
+        ];
+        assert!(isarch::fuzz::Options::parse(&opts.parse(replay_log).unwrap()).is_err());
+
+        // --fuzz-dag-cov-output / --fuzz-dag-cov-interval without --fuzz-dag-cov are rejected.
+        let orphan_out = [
+            "--fuzz-mode",
+            "campaign",
+            "--fuzz-scenario",
+            "S",
+            "--fuzz-output",
+            "/tmp/fuzz-out",
+            "--fuzz-dag-cov-output",
+            "/tmp/ts.jsonl",
+        ];
+        assert!(isarch::fuzz::Options::parse(&opts.parse(orphan_out).unwrap()).is_err());
+
+        let orphan_interval = [
+            "--fuzz-mode",
+            "campaign",
+            "--fuzz-scenario",
+            "S",
+            "--fuzz-output",
+            "/tmp/fuzz-out",
+            "--fuzz-dag-cov-interval",
+            "30",
+        ];
+        assert!(isarch::fuzz::Options::parse(&opts.parse(orphan_interval).unwrap()).is_err());
     }
 }

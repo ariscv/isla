@@ -428,6 +428,10 @@ pub(super) struct BalancerCore {
     obs_since_rebalance: u64,
     rebalances: u64,
     hot_reloads: u64,
+    /// 按预算分段累计的核秒数（热更新核数时自动结算前一段）。
+    budget_core_seconds: f64,
+    producer_core_seconds: f64,
+    budget_last_ts: Instant,
 }
 
 fn update_ema(slot: &mut Option<f64>, obs_secs: f64) {
@@ -527,6 +531,9 @@ impl BalancerCore {
             obs_since_rebalance: 0,
             rebalances: 0,
             hot_reloads: 0,
+            budget_core_seconds: 0.0,
+            producer_core_seconds: 0.0,
+            budget_last_ts: Instant::now(),
         }
     }
 
@@ -551,7 +558,17 @@ impl BalancerCore {
             obs_since_rebalance: 0,
             rebalances: 0,
             hot_reloads: 0,
+            budget_core_seconds: 0.0,
+            producer_core_seconds: 0.0,
+            budget_last_ts: Instant::now(),
         }
+    }
+
+    fn settle_budget_core_seconds(&mut self, now: Instant) {
+        let dt = now.saturating_duration_since(self.budget_last_ts).as_secs_f64();
+        self.budget_core_seconds += dt * (self.user_budget.max(1) as f64);
+        self.producer_core_seconds += dt * (self.target_producers.max(1) as f64);
+        self.budget_last_ts = now;
     }
 
     pub(super) fn target_producers(&self) -> usize {
@@ -658,6 +675,7 @@ impl BalancerCore {
     }
 
     fn apply_directive(&mut self, directive: ControlDirective) -> (usize, usize) {
+        self.settle_budget_core_seconds(Instant::now());
         match directive {
             ControlDirective::AutoBalance { core_budget } => {
                 self.mode = ControlMode::AutoBalance;
@@ -669,6 +687,7 @@ impl BalancerCore {
                     (Some(tp), Some(te)) => split_for_rates(self.effective_budget, tp, te, c_p, c_w),
                     _ => split_for_rates(self.effective_budget, 1.0, 1.0, c_p, c_w),
                 };
+                self.settle_budget_core_seconds(Instant::now());
                 self.target_producers = next_p;
                 self.target_workers = next_w;
                 self.obs_since_rebalance = 0;
@@ -733,6 +752,7 @@ impl BalancerCore {
         if next_p == self.target_producers && next_w == self.target_workers {
             return None;
         }
+        self.settle_budget_core_seconds(Instant::now());
         self.target_producers = next_p;
         self.target_workers = next_w;
         self.rebalances += 1;
@@ -952,6 +972,28 @@ impl AutoBalancer {
             producer_spawn_tx,
             producer_spawn_rx,
         })
+    }
+
+    /// 重置分段核时累计起点（在 campaign 主循环启动时对齐 `started`）。
+    pub(super) fn reset_core_hours_clock(&self, started: Instant) {
+        let mut core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
+        core.budget_core_seconds = 0.0;
+        core.producer_core_seconds = 0.0;
+        core.budget_last_ts = started;
+    }
+
+    /// 返回自起点以来按热更新预算分段累计的 `core_hours`。
+    pub(super) fn elapsed_core_hours(&self) -> f64 {
+        let mut core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
+        core.settle_budget_core_seconds(Instant::now());
+        core.budget_core_seconds / 3600.0
+    }
+
+    /// 返回自起点以来按生产者目标并发度分段累计的 `core_hours`（纯模型模式不计未创建的差分线程池）。
+    pub(super) fn elapsed_producer_core_hours(&self) -> f64 {
+        let mut core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
+        core.settle_budget_core_seconds(Instant::now());
+        core.producer_core_seconds / 3600.0
     }
 
     /// 初始每侧常驻线程池上限；自动平衡模式至少覆盖 `user_budget - 1` 与初始目标值，手动模式取当前目标值。
@@ -1863,18 +1905,12 @@ cpu3 300 25 150 525 100 13 12 0 3 5
         // 无浪费时 produce(0.10s) << execute(0.40s)，受步长与冷却约束稳步向 worker 侧收敛至 (2, 8)。
         assert_eq!(
             trace_no_waste,
-            vec![
-                (5, 5), (4, 6), (4, 6), (3, 7), (3, 7), (2, 8),
-                (2, 8), (2, 8), (2, 8), (2, 8), (2, 8), (2, 8),
-            ]
+            vec![(5, 5), (4, 6), (4, 6), (3, 7), (3, 7), (2, 8), (2, 8), (2, 8), (2, 8), (2, 8), (2, 8), (2, 8),]
         );
         // 含 0.90s 生产浪费时有效生产耗时显著高于无浪费对照组，稳步向 producer 侧收敛至 (6, 4)（对比无浪费 (2, 8)）。
         assert_eq!(
             trace_with_waste,
-            vec![
-                (5, 5), (6, 4), (6, 4), (6, 4), (6, 4), (6, 4),
-                (6, 4), (6, 4), (6, 4), (6, 4), (6, 4), (6, 4),
-            ]
+            vec![(5, 5), (6, 4), (6, 4), (6, 4), (6, 4), (6, 4), (6, 4), (6, 4), (6, 4), (6, 4), (6, 4), (6, 4),]
         );
     }
 }

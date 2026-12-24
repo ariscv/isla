@@ -65,11 +65,10 @@ pub struct MockPlatformRunner {
 }
 
 impl MockPlatformRunner {
-    pub fn new(exec: impl Fn(&Sample, &GeneratedCase, &ExecutionRequest<'_>) -> ExecutionResult + Send + Sync + 'static) -> Self {
-        Self {
-            exec: Arc::new(exec),
-            supported: vec!["verilator_cov", "dut_native_perf"],
-        }
+    pub fn new(
+        exec: impl Fn(&Sample, &GeneratedCase, &ExecutionRequest<'_>) -> ExecutionResult + Send + Sync + 'static,
+    ) -> Self {
+        Self { exec: Arc::new(exec), supported: vec!["verilator_cov", "dut_native_perf"] }
     }
 }
 
@@ -103,10 +102,7 @@ impl PlatformRunner for MockPlatformRunner {
     }
 }
 
-pub fn build_mock_platform(
-    configure: impl FnOnce(&mut PlatformConfig),
-    runner: MockPlatformRunner,
-) -> Arc<Platform> {
+pub fn build_mock_platform(configure: impl FnOnce(&mut PlatformConfig), runner: MockPlatformRunner) -> Arc<Platform> {
     let config_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml");
     let mut config = PlatformConfig::load(&config_path, None).unwrap().unwrap();
     config.rules = Default::default();
@@ -122,12 +118,9 @@ pub fn agreeing_observation(sample: &Sample, case: &GeneratedCase) -> DifftestOb
     let side = |name: &str| {
         let outcome = match &case.expected {
             isla::isarch::isa::ExpectedOutcome::Retired { .. } => ObservedSideOutcome::Retired,
-            isla::isarch::isa::ExpectedOutcome::SyncTrap { cause, tval, .. } => ObservedSideOutcome::SyncTrap {
-                cause: *cause,
-                tval: *tval,
-                trap_priv: None,
-                source_priv: None,
-            },
+            isla::isarch::isa::ExpectedOutcome::SyncTrap { cause, tval, .. } => {
+                ObservedSideOutcome::SyncTrap { cause: *cause, tval: *tval, trap_priv: None, source_priv: None }
+            }
             _ => ObservedSideOutcome::Retired,
         };
         SideObservation::new(name, outcome)
@@ -172,11 +165,7 @@ pub fn disagreeing_observation(
     obs
 }
 
-pub fn default_campaign_options(
-    output: PathBuf,
-    corpus: Option<PathBuf>,
-    difftest: Option<Selection>,
-) -> Options {
+pub fn default_campaign_options(output: PathBuf, corpus: Option<PathBuf>, difftest: Option<Selection>) -> Options {
     Options {
         mode: Mode::Campaign,
         scenario: "ext-behavioral".into(),
@@ -216,6 +205,10 @@ pub fn default_campaign_options(
         stall_seconds: None,
         time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
+        dag_cov_enabled: false,
+        dag_cov_interval_secs: 120,
+        dag_cov_output: None,
+        dag_cov_protected_paths: Vec::new(),
         difftest,
     }
 }

@@ -28,6 +28,7 @@ pub mod platform;
 pub mod prelude;
 mod prior;
 mod replay;
+pub mod replay_dag_cov;
 mod report;
 #[cfg(feature = "fuzz-shadow")]
 mod shadow;
@@ -133,7 +134,12 @@ mod traits;
 pub use campaign::{prepare_chain_submission, ChainSubmission, CorpusEntry};
 pub use classifier::{certify_corpus_parallel, Classification};
 pub use corpus::{input_key, ClassIdentity, Directory};
-pub use dag_coverage::{DagClassKey, DagCoverageReport, DagCoverageTracker, DagGuardNode, DagPathSpec, GuardArm};
+pub use dag_coverage::{
+    aggregate_replay_timeseries, compute_guard_class_hash, parse_replay_manifest, DagClassKey, DagCovLiveSnapshot,
+    DagCovTimeseriesPoint, DagCovTimeseriesSampler, DagCoverageReport, DagCoverageTracker, DagGuardArmKey,
+    DagGuardNode, DagPathSpec, GuardArm, OfflineDagCovTagger, OfflineElfTagRecord, ReplayManifestEntry,
+    ReplayTimeseriesPoint,
+};
 pub use difftest::Selection;
 #[cfg(feature = "fuzz-divefuzz")]
 pub use divefuzz::DiveFuzzMode;
