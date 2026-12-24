@@ -582,6 +582,48 @@ fn run_replay_dag_cov_cli(matches: &getopts::Matches, program_started: std::time
         },
     };
     let cli_spike_isa = matches.opt_str("spike-isa");
+    let parse_cli_u64 = |flag: &str| -> Result<Option<u64>, String> {
+        let Some(raw) = matches.opt_str(flag) else {
+            return Ok(None);
+        };
+        let t = raw.trim();
+        let parsed = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16)
+        } else {
+            t.parse::<u64>()
+        };
+        parsed.map(Some).map_err(|_| format!("--{flag} 必须为无符号 64 位整数或 0x 十六进制，收到 {raw:?}"))
+    };
+    let cli_misa_mask = match parse_cli_u64("spike-misa-mask") {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return 1;
+        }
+    };
+    let cli_misa_value = match parse_cli_u64("spike-misa-value") {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return 1;
+        }
+    };
+    let pmpaddr_override_mask = matches
+        .opt_str("C")
+        .and_then(|p| isarch::fuzz::replay_dag_cov::derive_pmpaddr_mask_from_toml(std::path::Path::new(&p)))
+        .unwrap_or(u64::MAX);
+    let (misa_override_mask, misa_override_value) = match (cli_misa_mask, cli_misa_value) {
+        (Some(mask), Some(val)) => (mask, val),
+        (Some(mask), None) => (mask, mask),
+        (None, Some(_)) => {
+            eprintln!("传入 --spike-misa-value 时必须同时指定 --spike-misa-mask");
+            return 1;
+        }
+        (None, None) => matches
+            .opt_str("C")
+            .and_then(|p| isarch::fuzz::replay_dag_cov::derive_misa_override_from_toml(std::path::Path::new(&p)))
+            .unwrap_or((0, 0)),
+    };
     let manifest_path: std::path::PathBuf = matches.opt_str("replay-manifest").unwrap().into();
     let output_path: std::path::PathBuf = matches.opt_str("replay-output").unwrap().into();
     let timeseries_output_path = matches.opt_str("replay-timeseries-output").map(Into::into);
@@ -670,6 +712,9 @@ fn run_replay_dag_cov_cli(matches: &getopts::Matches, program_started: std::time
                     spike_timeout: Duration::from_secs(spike_timeout_secs),
                     max_steps_per_elf,
                     protected_paths: protected_paths.clone(),
+                    misa_override_mask,
+                    misa_override_value,
+                    pmpaddr_override_mask,
                 };
                 isarch::fuzz::replay_dag_cov::run_replay_dag_cov(
                     &config,
@@ -697,6 +742,9 @@ fn run_replay_dag_cov_cli(matches: &getopts::Matches, program_started: std::time
                     spike_timeout: Duration::from_secs(spike_timeout_secs),
                     max_steps_per_elf,
                     protected_paths: protected_paths.clone(),
+                    misa_override_mask,
+                    misa_override_value,
+                    pmpaddr_override_mask,
                 };
                 isarch::fuzz::replay_dag_cov::run_replay_dag_cov(
                     &config,
@@ -833,6 +881,8 @@ fn isla_main() -> i32 {
     opts.optopt("", "replay-timeseries-output", "replay-dag-cov 可选时间分桶 JSONL 自定义输出路径", "<path>");
     opts.optopt("", "spike", "replay-dag-cov 使用的 Spike 可执行文件路径（默认 PATH 中的 spike）", "<path>");
     opts.optopt("", "spike-isa", "replay-dag-cov 传给 Spike 的 --isa 字符串（默认按 XLEN 自动选择）", "<isa>");
+    opts.optopt("", "spike-misa-mask", "replay-dag-cov 可选 misa 前态对齐位掩码（默认按 -C 配置 csr_init.misa 差异自动推导）", "<u64|hex>");
+    opts.optopt("", "spike-misa-value", "replay-dag-cov 可选 misa 前态对齐目标值（需与 --spike-misa-mask 联用）", "<u64|hex>");
     opts.optopt("", "spike-timeout", "replay-dag-cov 单 ELF Spike 超时秒数（默认 30）", "<secs>");
     opts.optopt("", "replay-max-steps", "replay-dag-cov 单 ELF 最大重放指令步数（默认 100000）", "<n>");
     opts.optflag("", "fuzz-certify-all", "验收审计：所有接纳的 mutant 再经认证档，与快档逐字段对拍");
