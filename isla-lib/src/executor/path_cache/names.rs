@@ -116,3 +116,45 @@ impl NameEnvironment {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitvector::b64::B64;
+
+    #[test]
+    fn from_raw_table_and_name_environment_preserve_multiple_gensyms() {
+        let mut symtab = Symtab::new();
+        let before = symtab.intern("zbefore");
+        let g1 = symtab.gensym();
+        let middle = symtab.intern("zmiddle");
+        let g2 = symtab.gensym();
+        let g3 = symtab.gensym();
+        let after = symtab.intern("zafter");
+
+        assert_ne!(g1, g2);
+        assert_ne!(g2, g3);
+        assert_eq!(g1.as_u32() + 1, middle.as_u32());
+        assert_eq!(middle.as_u32() + 1, g2.as_u32());
+        assert_eq!(g2.as_u32() + 1, g3.as_u32());
+        assert_eq!(g3.as_u32() + 1, after.as_u32());
+
+        let (raw, files) = symtab.to_raw_table();
+        let rebuilt = Symtab::from_raw_table(&raw, &files);
+        assert_eq!(rebuilt.to_raw_table(), (raw.clone(), files.clone()));
+        assert_eq!(rebuilt.to_str(before), "zbefore");
+        assert_eq!(rebuilt.to_str(g1), "zzUGENSYMzU");
+        assert_eq!(rebuilt.to_str(middle), "zmiddle");
+        assert_eq!(rebuilt.to_str(g2), "zzUGENSYMzU");
+        assert_eq!(rebuilt.to_str(g3), "zzUGENSYMzU");
+        assert_eq!(rebuilt.to_str(after), "zafter");
+        assert_eq!(rebuilt.get("zafter"), Some(after));
+
+        let types = IRTypeInfo::new::<B64>(&[]);
+        let env = NameEnvironment::capture(&symtab, &types);
+        let restored = env.restore::<B64>();
+        env.validate(&restored.symtab, &restored.type_info);
+        assert_eq!(restored.symtab.to_raw_table(), symtab.to_raw_table());
+        assert_eq!(restored.symtab.get("zafter"), Some(after));
+    }
+}
