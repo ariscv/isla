@@ -31,16 +31,28 @@ pub(crate) fn has_valid_prestate(pre: &BTreeMap<String, Value>) -> bool {
     has_valid_state(&state)
 }
 
-pub(crate) fn has_valid_state(state: &RiscvVectorState) -> bool {
-    let lmul_encoding = (state.vtype & 7) as i32;
-    let lmul = if lmul_encoding > 4 { lmul_encoding - 8 } else { lmul_encoding };
-    let sew = ((state.vtype >> 3) & 7) as i32;
-    if state.vtype >> 8 != 0 || sew > 3 || lmul_encoding == 4 {
-        return false;
+fn decode_vtype(vtype: u64) -> Option<(i32, i32)> {
+    let lmul_encoding = (vtype & 7) as i32;
+    let sew = ((vtype >> 3) & 7) as i32;
+    if vtype >> 8 != 0 || sew > 3 || lmul_encoding == 4 {
+        return None;
     }
+    let lmul = if lmul_encoding > 4 { lmul_encoding - 8 } else { lmul_encoding };
+    Some((lmul, sew))
+}
+
+pub(crate) fn has_valid_state(state: &RiscvVectorState) -> bool {
+    let Some((lmul, sew)) = decode_vtype(state.vtype) else {
+        return false;
+    };
     let vlen_bytes = u64::from(state.vlen_bits / 8);
     let vlmax = (vlen_bytes << (lmul + 3)) >> (sew + 3);
-    state.vl <= vlmax && state.vstart <= state.vl
+    state.vl <= vlmax && state.vstart < u64::from(state.vlen_bits)
+}
+
+/// 标准 `vill = 1` 状态（仅 bit 63 置位且 `vl == 0`、`vstart < vlen_bits`），可由 `vsetvl` + `csrw vstart` 忠实装载。
+pub(crate) fn is_valid_vill_state(state: &RiscvVectorState) -> bool {
+    state.vtype == (1u64 << 63) && state.vl == 0 && state.vstart < u64::from(state.vlen_bits)
 }
 
 pub(crate) fn vector_bytes(value: &Value, width: usize) -> Result<Vec<u8>, String> {
@@ -147,12 +159,7 @@ pub(crate) fn poststate_elements(
     if !load && !(arithmetic && form != 7 || opcode == 0x77) {
         return Err("指令没有向量寄存器目的".into());
     }
-    let lmul = (state.vtype & 7) as i32;
-    let sew = ((state.vtype >> 3) & 7) as i32;
-    if state.vtype >> 8 != 0 || sew > 3 || lmul == 4 {
-        return Err("向量写回使用了无效 vtype".into());
-    }
-    let lmul = if lmul > 4 { lmul - 8 } else { lmul };
+    let (lmul, sew) = decode_vtype(state.vtype).ok_or("向量写回使用了无效 vtype")?;
     let vlen = state.vlen_bits as usize / 8;
     let vlmax = (vlen << (lmul + 3)) >> (sew + 3);
     if state.vl > vlmax as u64 || expected.len() != vlen {
@@ -410,4 +417,41 @@ fn packed_masks_fractional_groups_and_whole_loads() {
     state.vtype = 7;
     let masked = check(0x01008187, &state, Some(2));
     assert!(masked.agnostic.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn valid_vector_state_allows_vstart_gt_vl_and_standard_vill() {
+    let base = RiscvVectorState {
+        vstart: 0,
+        vl: 1,
+        vtype: 0x18,
+        vcsr: 0,
+        vlen_bits: 128,
+        vregs: BTreeMap::from([(3, vec![0x55; 16])]),
+    };
+
+    // vstart > vl 且仍在硬件 vstart 位宽 (< vlen_bits) 内是合法 RVV 1.0 状态。
+    let vstart_gt_vl = RiscvVectorState { vstart: 5, ..base.clone() };
+    assert!(has_valid_state(&vstart_gt_vl));
+    assert!(!is_valid_vill_state(&vstart_gt_vl));
+    let noop =
+        poststate_elements(&0x022081d7u32.to_le_bytes(), &vstart_gt_vl, 3, vec![0; 16], true, &BTreeMap::new(), None)
+            .unwrap();
+    assert_eq!(noop.bytes, vec![0x55; 16]);
+    assert!(noop.agnostic.is_empty());
+
+    // vstart >= vlen_bits 无法由 log2(VLEN) 位的硬件 vstart 忠实装载，必须拒绝。
+    let vstart_oob = RiscvVectorState { vstart: 128, ..base.clone() };
+    assert!(!has_valid_state(&vstart_oob));
+
+    // 标准 vill = 1 (vtype = 1 << 63, vl = 0) 由 is_valid_vill_state 接受，但仍被 has_valid_state 拒绝。
+    let vill = RiscvVectorState { vtype: 1u64 << 63, vl: 0, vstart: 7, ..base.clone() };
+    assert!(!has_valid_state(&vill));
+    assert!(is_valid_vill_state(&vill));
+
+    // vill = 1 时非零 vtype[62:0]、vl != 0 或 vstart >= vlen_bits 均不可接受。
+    assert!(!is_valid_vill_state(&RiscvVectorState { vtype: (1u64 << 63) | 1, vl: 0, ..base.clone() }));
+    assert!(!is_valid_vill_state(&RiscvVectorState { vtype: 1u64 << 63, vl: 1, ..base.clone() }));
+    assert!(!is_valid_vill_state(&RiscvVectorState { vtype: 1u64 << 63, vl: 0, vstart: 128, ..base }));
 }
