@@ -40,6 +40,9 @@ impl Dut for VexRiscv {
     const XLEN: usize = 32;
     const PUTC: u64 = 0xf00fff00;
     const SPIKE_PRIV: Option<&'static str> = Some("m");
+    // 上游回归仿真器在 RUN_HEX 模式下打印 "SUCCESS run" 后直接 exit(0)，
+    // 不输出任何真实周期或性能计数，因此保持 NATIVE_PERF = false，严禁伪造周期数。
+    const NATIVE_PERF: bool = false;
     fn backend(&self) -> Backend {
         Backend::VexRiscv
     }
@@ -106,4 +109,16 @@ fn vexriscv_uses_selected_toolchain_prefix() {
     let overrides = CliOverrides { toolchain: Some("custom".into()), ..Default::default() };
     let runner = VexRiscvRunner::from_config(Arc::new(config), &overrides).unwrap();
     assert_eq!(runner.dut.objcopy, Path::new("/opt/custom/bin/rv32-objcopy"));
+}
+
+#[cfg(test)]
+#[test]
+fn vexriscv_does_not_claim_dut_native_perf() {
+    use super::PlatformRunner;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv32_vexriscv.toml");
+    let config = PlatformConfig::load(&path, None).unwrap().unwrap();
+    let runner = VexRiscvRunner::from_config(Arc::new(config), &CliOverrides::default()).unwrap();
+    assert!(!runner.supported_feedback().contains(&"dut_native_perf"));
+    let (counters, gauges) = super::feedback::parse_perf("BOOT\n\nISLA=0040\nSUCCESS run\n");
+    assert!(counters.is_empty() && gauges.is_empty());
 }

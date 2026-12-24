@@ -7,7 +7,7 @@ use super::{
     corpus::{self, ClassIdentity, Directory},
     data_diversity::DataObservation,
     difftest::{self, DifftestExecutor, ExecutionResult, Selection},
-    feedback::{Feature, FeedbackSelection, FeedbackState, CORE_SUBSPACE_COUNT},
+    feedback::{Feature, FeedbackMode, FeedbackSelection, FeedbackState, CORE_SUBSPACE_COUNT},
     generation::Job,
     mutator::{solve_mutation, Attempt, MutationMiss},
     prior::{SemanticPriorClass, SemanticPriorTracker},
@@ -2078,6 +2078,74 @@ fn budget_warning(budget: Option<usize>, initial_corpus_len: usize) -> Option<St
     ))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FeedbackChannelDiagnostics {
+    dropped_explicit: Vec<String>,
+    missing_dut_native_perf: bool,
+    warnings: Vec<String>,
+}
+
+impl FeedbackChannelDiagnostics {
+    fn is_empty(&self) -> bool {
+        self.warnings.is_empty()
+    }
+
+    fn metadata_json(&self, feedback_mode: FeedbackMode, runner_name: Option<&str>, supported: &[&str]) -> Value {
+        let mut unique_supported = Vec::with_capacity(supported.len());
+        for &channel in supported {
+            if !unique_supported.contains(&channel) {
+                unique_supported.push(channel);
+            }
+        }
+        json!({
+            "runner": runner_name,
+            "feedback_mode": feedback_mode,
+            "supported": unique_supported,
+            "dropped_explicit": self.dropped_explicit,
+            "missing_dut_native_perf": self.missing_dut_native_perf,
+            "warnings": self.warnings,
+        })
+    }
+}
+
+fn feedback_channel_diagnostics(
+    requested: &FeedbackSelection,
+    feedback_mode: FeedbackMode,
+    runner_name: Option<&str>,
+    supported: &[&str],
+) -> FeedbackChannelDiagnostics {
+    let mut unique_supported = Vec::with_capacity(supported.len());
+    for &channel in supported {
+        if !unique_supported.contains(&channel) {
+            unique_supported.push(channel);
+        }
+    }
+    let supported_label = if unique_supported.is_empty() { "无".to_owned() } else { unique_supported.join(", ") };
+    let target_label = runner_name.unwrap_or("纯模型模式");
+    let dropped_explicit = requested.unsupported_explicit(&unique_supported);
+    let has_dut_native_perf = unique_supported.contains(&"dut_native_perf");
+    let mode_needs_dut_native_perf = runner_name.is_some()
+        && requested.enabled("dut_native_perf")
+        && feedback_mode.uses_dut_native_perf()
+        && !has_dut_native_perf;
+    let missing_dut_native_perf =
+        !has_dut_native_perf && (requested.explicitly_mentions("dut_native_perf") || mode_needs_dut_native_perf);
+    let mut warnings = Vec::new();
+    if !dropped_explicit.is_empty() {
+        warnings.push(format!(
+            "[FUZZ_WARNING] 反馈通道裁剪告警：当前执行器（{target_label}）不支持用户显式请求的反馈通道 [{}]（当前支持：[{supported_label}]），已从本次运行中移除。",
+            dropped_explicit.join(", ")
+        ));
+    }
+    if mode_needs_dut_native_perf {
+        warnings.push(format!(
+            "[FUZZ_WARNING] 反馈通道降级告警：当前反馈模式 {} 依赖 dut_native_perf，但当前执行器（{target_label}）的 supported_feedback() 不包含 dut_native_perf（当前支持：[{supported_label}]）；dut_native_perf 已被裁剪，Δcycle/原生性能反馈在本次运行中不会生效。",
+            feedback_mode.as_str()
+        ));
+    }
+    FeedbackChannelDiagnostics { dropped_explicit, missing_dut_native_perf, warnings }
+}
+
 fn retire_unobserved_stop_warning(outcome_execution: &Value) -> Option<String> {
     let retire = &outcome_execution["retire"];
     let generated = retire["generated"].as_u64().unwrap();
@@ -2109,6 +2177,9 @@ fn retire_unobserved_stop_warning(outcome_execution: &Value) -> Option<String> {
 fn write_stop(options: &Options, timing: &Value) {
     let mut manifest = options.difftest.as_ref().map_or_else(|| json!({"schema_version":1}), Selection::manifest);
     manifest["stages"] = timing["stages"].clone();
+    if let Some(diag) = timing.get("feedback_diagnostics") {
+        manifest["feedback_diagnostics"] = diag.clone();
+    }
     super::io::write_json(&options.output.join("run-manifest.json"), &manifest);
     super::io::write_json(&options.output.join("campaign-stop.json"), timing);
     if let Some(warning) = retire_unobserved_stop_warning(&timing["outcome_execution"]) {
@@ -2296,6 +2367,13 @@ pub(super) fn run_with_chain_classes<B: BV>(
     if options.feedback_mode.uses_data_diversity() || options.feedback.explicitly_mentions("data_diversity") {
         supported.push("data_diversity");
     }
+    let runner_name = options.difftest.as_ref().map(|sel| sel.platform.config().runner.as_str());
+    let feedback_diag = feedback_channel_diagnostics(&options.feedback, options.feedback_mode, runner_name, &supported);
+    for warning in &feedback_diag.warnings {
+        eprintln!("{warning}");
+    }
+    let feedback_diag_json = (!feedback_diag.is_empty())
+        .then(|| feedback_diag.metadata_json(options.feedback_mode, runner_name, &supported));
     let selection = options.feedback.supported(&supported);
     let feedback = FeedbackState::with_mode(&selection, options.feedback_mode);
     let difftest_path = options.output.join("difftest");
@@ -2315,6 +2393,12 @@ pub(super) fn run_with_chain_classes<B: BV>(
         dag_coverage,
         initial_chain_classes,
     );
+    if let Some(diag) = &feedback_diag_json {
+        writer.set_feedback_diagnostics(diag.clone());
+        let mut manifest = options.difftest.as_ref().map_or_else(|| json!({"schema_version":1}), Selection::manifest);
+        manifest["feedback_diagnostics"] = diag.clone();
+        super::io::write_json(&options.output.join("run-manifest.json"), &manifest);
+    }
     if history.1 && path_jump_active {
         // 原目录追加时沿用磁盘类号，包括曾注册但未接纳的空缺。
         for sample in source_corpus {
@@ -4809,6 +4893,9 @@ pub(super) fn run_with_chain_classes<B: BV>(
         "outcome_execution":writer.outcome_execution_summary(),
         "cancelled":cancelled.is_some(),"stop_reason":stop_reason,"stop_signal":stop_signal,"panic":panic_message
     });
+    if let Some(diag) = &feedback_diag_json {
+        timing["feedback_diagnostics"] = diag.clone();
+    }
     if let Some(err) = &fatal_error {
         timing["fatal_error"] = json!(err);
     }

@@ -344,3 +344,73 @@ fn rejects_unreplayable_csr_values_and_misa_writes() {
         assert!(runner.emit_case(&case).is_err());
     }
 }
+
+#[test]
+fn cva6_advertises_and_captures_dut_native_perf_only_when_enabled() {
+    use crate::isarch::fuzz::{difftest::SIGNAL_TEST_LOCK, FeedbackSelection};
+    use std::os::unix::fs::PermissionsExt;
+
+    let _signal_lock = SIGNAL_TEST_LOCK.lock().unwrap();
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("cva6-perf-{}-{nonce}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+
+    let mut cfg = config();
+    cfg.dut.executable = dir.join("mock_cva6");
+    cfg.reference.executable = dir.join("mock_spike");
+    cfg.dut.verilator_coverage = false;
+    let cfg = Arc::new(cfg);
+    let runner = Cva6Runner::from_config(Arc::clone(&cfg), &CliOverrides::default()).unwrap();
+    assert_eq!(runner.supported_feedback(), vec!["dut_native_perf"]);
+
+    let mut cov_cfg = config();
+    cov_cfg.dut.verilator_coverage = true;
+    let cov_runner = Cva6Runner::from_config(Arc::new(cov_cfg), &CliOverrides::default()).unwrap();
+    assert_eq!(cov_runner.supported_feedback(), vec!["dut_native_perf", "verilator_cov"]);
+
+    let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
+    let input = sample();
+    let case = platform.isa().generate_case(&input).unwrap();
+    let elf_path = dir.join("program.elf");
+    fs::write(&elf_path, b"\x7fELF").unwrap();
+    let tohost = 0x8000_4000u64;
+    let htif_store = 0x8000_2000u64;
+    let artifact = BuiltArtifact {
+        elf: elf_path,
+        elf_sha256: String::new(),
+        symbols: BTreeMap::from([("tohost".into(), tohost), ("htif_store".into(), htif_store)]),
+        build_command: vec![],
+    };
+
+    fs::write(
+        &cfg.dut.executable,
+        format!(
+            "#!/bin/sh\nprintf '3 0x{htif_store:016x} (0x00b2b023) mem 0x{tohost:016x} 0x0000000000000081\\n' > trace_rvfi_hart_00.dasm\n\
+             printf 'program.elf *** FAILED *** (tohost = 64) after 3687 cycles\\n*** [rvfi_tracer] INFO: Simulation terminated after       3675 cycles!\\n'\n\
+             exit 64\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&cfg.dut.executable, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&cfg.reference.executable, "#!/bin/sh\nprintf '*** FAILED *** (tohost = 64)\\n'\nexit 64\n").unwrap();
+    fs::set_permissions(&cfg.reference.executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+    for (name, feedback, expected_cycles) in
+        [("enabled", FeedbackSelection::All, Some(3687)), ("disabled", FeedbackSelection::None, None)]
+    {
+        let run_dir = dir.join(name);
+        fs::create_dir(&run_dir).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let res = runner.execute(
+            &input,
+            &case,
+            &artifact,
+            &run_dir,
+            ExecutionRequest { submit_index: 0, stop: &stop, feedback: &feedback },
+        );
+        assert!(res.observation.agree, "run {name} failed: {:?}", res.observation);
+        assert_eq!(res.perf_counters.get("hardware_cycles").copied(), expected_cycles);
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}
