@@ -277,6 +277,36 @@ pub(in crate::isarch::fuzz) fn choose_chain_is_prepend(
     has_leading_clauses && (rng_u64 % 100) < prepend_percent.min(100)
 }
 
+/// 基于当前 campaign 实测的前向链/倒接成功与尝试计数自适应调整前缀链占比（100% 模型无关）：
+/// - `base_percent == 0` / `>= 100` 严格尊重显式开关；
+/// - 累计尝试不足 8 次（冷启动）时维持 `base_percent` 初始先验；
+/// - 样本充足后按 Laplace 平滑成功率与先验加权计算份额，并钳制在 `[20, 80]` 防止任一方向饿死。
+pub(in crate::isarch::fuzz) fn adaptive_prefix_chain_percent(
+    base_percent: u64,
+    prepend_attempts: usize,
+    prepend_successes: usize,
+    forward_attempts: usize,
+    forward_successes: usize,
+) -> u64 {
+    if base_percent == 0 {
+        return 0;
+    }
+    if base_percent >= 100 {
+        return 100;
+    }
+    if prepend_attempts.saturating_add(forward_attempts) < 8 {
+        return base_percent;
+    }
+    let p_pre = (prepend_successes as f64 + 1.0) / (prepend_attempts as f64 + 2.0);
+    let p_fwd = (forward_successes as f64 + 1.0) / (forward_attempts as f64 + 2.0);
+    let prior_pre = base_percent as f64 / 100.0;
+    let prior_fwd = 1.0 - prior_pre;
+    let w_pre = prior_pre * p_pre;
+    let w_fwd = prior_fwd * p_fwd;
+    let pct = (100.0 * w_pre / (w_pre + w_fwd)).round() as u64;
+    pct.clamp(20, 80)
+}
+
 /// 当倒接候选因线程实际 CPU 时间耗尽返回 `Unknown`，或明确返回 `BudgetExhausted` 时，
 /// 后续重试降级为仅尝试 Fast/Medium 子句（`clause_cost_tier <= 1`）。
 /// 若 `budget_cpu` 为 `None`（TOML 配置 `chain_fast_fallback_cpu_ms = 0`），则禁用自动降级。

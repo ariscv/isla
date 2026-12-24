@@ -6888,3 +6888,71 @@ fn 父本调度权重按路径签名次线性阻尼防止单路径守卫膨胀�
     assert_eq!((new_idx, newly_registered), (101, true));
     assert_eq!(state.weighted.as_ref().unwrap().scores[101], 2.0 / 101.0_f64.sqrt());
 }
+
+#[cfg(feature = "fuzz-shadow")]
+#[test]
+fn schedule_shadow根据链方向实测计数自适应下调倒接配比() {
+    let class = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "zLOAD".into(),
+        path_signature: 1,
+        guard_vector: "1".into(),
+    };
+    let mut entry =
+        CorpusEntry::new(super::super::tests::example_sample(), "0".into(), "initial", ShadowSlots::ChainedOnly, true);
+    entry.chain_available = true;
+    entry.forward_chain_available = true;
+
+    let mut state =
+        Schedule::new(vec![vec![entry]], FeedbackState::new(&FeedbackSelection::None), false, Instant::now());
+    state.classes = vec![class];
+    state.shadow_enabled = true;
+    state.chain_limit = 4;
+    state.prepend_enabled = true;
+    state.prefix_chain_percent = 70;
+
+    let count_prepend = |state: &mut Schedule| {
+        let mut rng = random_stream(0, "adaptive", 0);
+        let mut prepends = 0usize;
+        for attempt in 0..100 {
+            let (scheduled, _, _) = state.schedule_shadow(
+                0,
+                0,
+                attempt,
+                &mut rng,
+                false,
+                false,
+                #[cfg(feature = "fuzz-mab")]
+                None,
+            );
+            match scheduled {
+                Scheduled::Shadow { slots: ShadowAttempt::Chained, prepend, .. } => {
+                    if prepend {
+                        prepends += 1;
+                    }
+                }
+                _ => panic!("仅有链式可用时必须调度 Chained"),
+            }
+        }
+        prepends
+    };
+
+    // 冷启动保持 70% 先验。
+    let cold_prepends = count_prepend(&mut state);
+    assert_eq!(cold_prepends, 67);
+
+    // 记入 0/68 倒接与 5/12 前向后，自适应配比钳制到 20%，前向链占比大幅提升。
+    for _ in 0..68 {
+        state.record_chain_direction_outcome(true, false);
+    }
+    for i in 0..12 {
+        state.record_chain_direction_outcome(false, i < 5);
+    }
+    assert_eq!(state.prepend_attempts, 68);
+    assert_eq!(state.prepend_successes, 0);
+    assert_eq!(state.forward_attempts, 12);
+    assert_eq!(state.forward_successes, 5);
+
+    let adapted_prepends = count_prepend(&mut state);
+    assert_eq!(adapted_prepends, 20);
+}
