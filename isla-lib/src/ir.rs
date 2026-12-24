@@ -1500,7 +1500,11 @@ impl<'ir> Symtab<'ir> {
             mangled_names: HashMap::new(),
         };
         for sym in raw {
-            symtab.intern(sym);
+            if sym == GENSYM {
+                symtab.gensym();
+            } else {
+                symtab.intern(sym);
+            }
         }
         symtab
     }

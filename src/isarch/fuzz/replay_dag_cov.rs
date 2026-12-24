@@ -4873,14 +4873,21 @@ impl SpikeRollingState {
 
     /// 统一提取并交叉核验 `misa`(0x301) 旧值证据（仅在当前指令真实访问 `misa` 时才允许采用 `rd != x0` 返回值）：
     /// 若滚动状态与同条 `rd` 返回值同时存在却不一致，或首次观测与已知 ISA 复位配置矛盾，返回 `Err(())` 阻断矛盾日志。
+    /// 若尚未发生显式 `misa` 写回且未被失效，则基于 `--spike-isa` 配置提供复位初始 `misa` 值。
     fn resolved_old_misa(&self, line: &SpikeCommitLine) -> Result<Option<u64>, ()> {
         let full_mask = if self.xlen == 64 { u64::MAX } else { 0xffff_ffffu64 };
+        let initial_misa = || {
+            (self.isa_configured
+                && !self.invalidated_csrs.contains("misa")
+                && (self.isa_misa_known_mask & full_mask) == full_mask)
+                .then_some(self.isa_misa_known_val & full_mask)
+        };
         let is_misa_access = line.width == 32
             && (line.encoding & 0x7f) == 0x73
             && matches!((line.encoding >> 12) & 0x7, 1 | 2 | 3 | 5 | 6 | 7)
             && (((line.encoding >> 20) & 0xfff) as u16) == 0x301;
         if !is_misa_access {
-            return Ok(self.csrs.get("misa").copied());
+            return Ok(self.csrs.get("misa").copied().or_else(initial_misa));
         }
         let rd = ((line.encoding >> 7) & 0x1f) as usize;
         let rd_val = if rd != 0 {
@@ -4909,7 +4916,7 @@ impl SpikeRollingState {
                 }
                 Ok(Some(rv))
             }
-            (None, None) => Ok(None),
+            (None, None) => Ok(initial_misa()),
         }
     }
 
@@ -14759,7 +14766,11 @@ impl<B: BV> CompiledResidentPath<B> {
                 ) || name.starts_with("plat_")
                     || name.starts_with("sys_")
                     || name.starts_with("rvfi_")
-                    || name.starts_with("htif_");
+                    || name.starts_with("htif_")
+                    || name.starts_with("__isla_")
+                    || name.starts_with("__monomorphize_")
+                    || name.starts_with("z__isla_")
+                    || name.starts_with("z__monomorphize_");
                 let is_unread_in_trace = self.traced_unread_regs.contains(name);
                 if is_unread_in_trace && !matches!(leaf_unobs, Val::Poison) {
                     // 已静态证明受跟踪且本路径完全未读取的未观测寄存器（如全局初态约束中的 vtype/vl/mstatus/misa）：
@@ -25980,5 +25991,92 @@ core   0: 3 0x0000000080000200 (0x00100093) x1 0x0000000000000001
 ";
         let _ = empty_eval.evaluate_commitlog_stream(bad_mret_next.as_bytes(), &mut r_mret_pc, 10, &mut diag_mret);
         assert_eq!(diag_mret.unparsed_spike_commits, 1, "MRET 后未跳转到已知 mepc 必须拒绝");
+    }
+
+    #[test]
+    fn static_config_reg_allows_isla_and_monomorphize_internal_regs() {
+        use isla_lib::executor::samples::SamplePath;
+        use isla_lib::smt::{checkpoint, smtlib::Ty, Config, Context, Solver};
+
+        let config = Config::new();
+        let context = Context::new(config);
+        let loc = isla_lib::source_loc::SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&context);
+        let x1_sym = solver.declare_const(Ty::BitVec(64), loc);
+        let res = ResidentPath {
+            coverage: Default::default(),
+            clause_id: "ITYPE_ISLA_INTERNAL_REGS".into(),
+            signature: 901,
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Default::default(),
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0050_0093, 32))),
+                    ("x1".into(), Val::Symbolic(x1_sym)),
+                    ("__isla_vector_gpr".into(), Val::Bool(false)),
+                    ("__monomorphize_n".into(), Val::Bits(B64::new(64, 64))),
+                    ("z__isla_internal_flag".into(), Val::Bool(true)),
+                    ("z__monomorphize_xlen".into(), Val::Bits(B64::new(64, 64))),
+                ]
+                .into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+        let compiled = CompiledResidentPath::from_resident(&res, None, true);
+        let addi = parse_spike_commit_line("core   0: 3 0x0000000080000000 (0x00500093) x1 0x5").unwrap();
+        let rolling = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gc");
+        let step = rolling.prestate_for_line(&addi);
+        assert_eq!(
+            compiled.evaluate_step(&step),
+            Ok(Some(DagClassKey::new("ITYPE_ISLA_INTERNAL_REGS", 901, ""))),
+            "__isla_* 与 __monomorphize_* 纯具体内部配置寄存器不应触发 unknown_trap_invalidated_csr"
+        );
+    }
+
+    #[test]
+    fn non_csr_instruction_receives_initial_misa_from_spike_isa_until_updated_or_invalidated() {
+        let cj = parse_spike_commit_line("core   0: 3 0x0000000080000000 (0xa001)").unwrap();
+        // RV64GC: MXL=2 (bit 63), U(20), S(18), M(12), I(8), F(5), D(3), C(2), A(0) => 0x8000_0000_0014_112d
+        let mut r64 = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gc");
+        assert_eq!(
+            r64.prestate_for_line(&cj).registers.get("misa"),
+            Some(&ConcreteInputVal::Bits { value: 0x8000_0000_0014_112d, width: 64 }),
+            "未执行 csrr misa 前，zC_J 等非 CSR 指令应获得来自 --spike-isa 的初始 misa"
+        );
+
+        // RV32IMAC: MXL=1 (bit 30), U(20), S(18), M(12), I(8), C(2), A(0) => 0x4014_1105
+        let r32 = SpikeRollingState::new_with_isa(32, BTreeMap::new(), "rv32imac");
+        assert_eq!(
+            r32.prestate_for_line(&cj).registers.get("misa"),
+            Some(&ConcreteInputVal::Bits { value: 0x4014_1105, width: 32 })
+        );
+
+        // 显式 misa CSR 写回后，应以最新滚动值为准，不再回落到初始值。
+        let updated_misa = 0x8000_0000_0014_1105u64;
+        r64.apply_commits(&[SpikeCommit::Csr("misa".into(), updated_misa)]);
+        assert_eq!(
+            r64.prestate_for_line(&cj).registers.get("misa"),
+            Some(&ConcreteInputVal::Bits { value: updated_misa, width: 64 }),
+            "显式 misa 写回后必须使用最新滚动值"
+        );
+
+        // misa 被失效后，不得回落到过期初始值，应暴露 Unknown。
+        r64.csrs.remove("misa");
+        r64.invalidated_csrs.insert("misa".into());
+        assert_eq!(
+            r64.prestate_for_line(&cj).registers.get("misa"),
+            Some(&ConcreteInputVal::Unknown),
+            "misa 失效后不得回落到初始 misa"
+        );
+
+        // 未配置 ISA 时保持旧行为：非 CSR 指令不伪造 misa。
+        let r_no_isa = SpikeRollingState::new(64, BTreeMap::new());
+        assert_eq!(r_no_isa.prestate_for_line(&cj).registers.get("misa"), None);
     }
 }
