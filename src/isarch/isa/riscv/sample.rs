@@ -123,7 +123,7 @@ pub struct PagingIsa {
     pub asid_bits: u8,
     #[serde(default)]
     pub sv48: bool,
-    pub svrsw60t59b: bool,
+    pub svrsw60t59b: PagingExtension,
     pub standard_paging: bool,
     pub nonleaf_reserved: Option<bool>,
     pub svnapot: Option<PagingExtension>,
@@ -165,10 +165,12 @@ impl PagingIsa {
         let (invalid, nonleaf) = self.pte_encoding(pte, level, menvcfg);
         let unsupported_napot =
             pte.bits >> 63 != 0 && self.svnapot.as_ref().is_some_and(|ext| !ext.model || !ext.platform);
-        (invalid || unsupported_napot, nonleaf)
+        let unsupported_rsw60t59b =
+            pte.bits & (3 << 59) != 0 && (!self.svrsw60t59b.model || !self.svrsw60t59b.platform);
+        (invalid || unsupported_napot || unsupported_rsw60t59b, nonleaf)
     }
 
-    // 先检查编码本身，再区分模型和平台能否解释合法的 NAPOT 叶项。
+    // 先检查编码本身，再区分模型和平台能否解释合法的 NAPOT / Svrsw60t59b 项。
     fn pte_encoding(&self, pte: &RiscvPte, level: usize, menvcfg: u64) -> (bool, bool) {
         let nonleaf = !(pte.has_read() || pte.has_write() || pte.has_execute());
         let n = pte.bits >> 63 != 0;
@@ -177,7 +179,7 @@ impl PagingIsa {
         let invalid = !pte.is_valid()
             || (pte.has_write() && !pte.has_read())
             || pte.bits & (0x1f << 54) != 0
-            || (!self.svrsw60t59b && pte.bits & (3 << 59) != 0)
+            || (!self.svrsw60t59b.model && !self.svrsw60t59b.platform && pte.bits & (3 << 59) != 0)
             || (nonleaf && ((self.nonleaf_reserved.unwrap_or(self.standard_paging) && pte.bits & 0xd0 != 0) || n))
             || (pbmt != 0 && (!pbmte || nonleaf || pbmt == 3))
             || (n && (!self.standard_paging || level != 0 || pte_ppn(pte) & 15 != 8));
@@ -1079,15 +1081,20 @@ pub(super) fn generate_case(
     } else {
         coverage::walked_ptes(sample, Some(platform), scalar_access)?
     };
-    // 即使模型翻译后发生访问异常，另一侧也会因 N 位提前发生页异常。
-    if let Some(paging) =
-        platform.paging.as_ref().filter(|paging| paging.svnapot.as_ref().is_some_and(|ext| ext.model != ext.platform))
-    {
-        if pages.iter().any(|entry| {
-            entry.value >> 63 != 0
-                && paging.pte_encoding(&RiscvPte { bits: entry.value }, entry.level, menvcfg) == (false, false)
-        }) {
+    // 即使模型翻译后发生访问异常，另一侧也会因 N 位提前发生页异常；Svrsw60t59b 在叶/非叶 PTE 上均会导致两侧分歧。
+    if let Some(paging) = platform.paging.as_ref() {
+        if paging.svnapot.as_ref().is_some_and(|ext| ext.model != ext.platform)
+            && pages.iter().any(|entry| {
+                entry.value >> 63 != 0
+                    && paging.pte_encoding(&RiscvPte { bits: entry.value }, entry.level, menvcfg) == (false, false)
+            })
+        {
             return Err(CaseGenerationError::UnobservableState("Svnapot".into()));
+        }
+        if paging.svrsw60t59b.model != paging.svrsw60t59b.platform
+            && pages.iter().any(|entry| entry.value & (3 << 59) != 0)
+        {
+            return Err(CaseGenerationError::UnobservableState("Svrsw60t59b".into()));
         }
     }
     let mut seen = BTreeSet::new();

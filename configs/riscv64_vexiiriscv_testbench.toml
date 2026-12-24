@@ -150,6 +150,6 @@ misa = "0x800000000014112d"
 [platform.harness.paging]
 standard_paging = true
 nonleaf_reserved = true
-svrsw60t59b = false
+svrsw60t59b = { platform = false, model = true }
 svnapot = { platform = false, model = true }
 svpbmt = { platform = false, model = false }

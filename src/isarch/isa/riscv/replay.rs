@@ -738,7 +738,7 @@ impl State {
                 );
                 let leaf = and(flags, and(identity, pbmt_ok));
                 let reserved = (0x1f << 54)
-                    | (if paging.svrsw60t59b { 0 } else { 3 << 59 })
+                    | (if paging.svrsw60t59b.platform && paging.svrsw60t59b.model { 0 } else { 3 << 59 })
                     | ((PPN & (u64::MAX << config.harness.leaf_ppn_bits())) << 10);
                 let legal = and(field(&pte, reserved | 1, 1), not(field(&pte, 6, 4)));
                 assertions.push(or(not(visit.clone()), and(legal, ite(nonleaf.clone(), directory, leaf))));
