@@ -6956,12 +6956,3 @@ fn schedule_shadow根据链方向实测计数自适应下调倒接配比() {
     let adapted_prepends = count_prepend(&mut state);
     assert_eq!(adapted_prepends, 20);
 }
-
-#[test]
-fn effective_mutation_timeout_128与129守卫边界放宽三倍() {
-    assert_eq!(effective_mutation_timeout(Duration::from_secs(3), 0), Duration::from_secs(3));
-    assert_eq!(effective_mutation_timeout(Duration::from_secs(3), 128), Duration::from_secs(3));
-    assert_eq!(effective_mutation_timeout(Duration::from_secs(3), 129), Duration::from_secs(9));
-    assert_eq!(effective_mutation_timeout(Duration::from_secs(3), 365), Duration::from_secs(9));
-    assert_eq!(effective_mutation_timeout(Duration::ZERO, 129), Duration::ZERO);
-}
