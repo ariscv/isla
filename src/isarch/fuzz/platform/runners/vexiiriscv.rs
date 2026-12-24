@@ -421,6 +421,57 @@ mod tests {
     }
 
     #[test]
+    fn svrsw60t59b_mismatch_blocks_walked_ptes_but_keeps_reserved_page_faults_when_both_disabled() {
+        let tb_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_vexiiriscv_testbench.toml");
+        let tb_cfg = PlatformConfig::load(&tb_path, Some(Path::new("/platforms"))).unwrap().unwrap();
+        assert_eq!(tb_cfg.harness["paging"]["svrsw60t59b"]["model"].as_bool(), Some(true));
+        assert_eq!(tb_cfg.harness["paging"]["svrsw60t59b"]["platform"].as_bool(), Some(false));
+        let tb_platform = Platform::from_config(tb_cfg, &Default::default()).unwrap();
+        let tb_isa = tb_platform.isa();
+        let va = 0x2000_3000;
+        let valid_leaf = 0x200c_0cd3;
+
+        for (pte, exception) in [
+            (valid_leaf | (1 << 59), None),
+            (valid_leaf | (2 << 59), Some("E_Load_Access_Fault")),
+            (valid_leaf | (3 << 59), Some("E_Load_Page_Fault")),
+        ] {
+            let sample = load_sample(va, Some(pte), exception);
+            assert_eq!(
+                tb_isa.generate_case(&sample).unwrap_err(),
+                CaseGenerationError::UnobservableState("Svrsw60t59b".into())
+            );
+        }
+        // 非叶 PTE（L2 根项）置位 bit 60:59 同样会导致模型与平台分歧，必须拦截。
+        let mut nonleaf_sample = load_sample(va, Some(valid_leaf), Some("E_Load_Page_Fault"));
+        let l2_bytes = (0x2008_0401u64 | (1 << 59)).to_le_bytes();
+        for (offset, byte) in l2_bytes.into_iter().enumerate() {
+            assert_eq!(nonleaf_sample.pre_memory[offset].address, 0x8020_0000 + offset as u64);
+            nonleaf_sample.pre_memory[offset].value = Some(byte);
+            nonleaf_sample.post_memory[offset].value = Some(byte);
+        }
+        assert_eq!(
+            tb_isa.generate_case(&nonleaf_sample).unwrap_err(),
+            CaseGenerationError::UnobservableState("Svrsw60t59b".into())
+        );
+        assert!(tb_isa.generate_case(&load_sample(va, Some(valid_leaf), None)).is_ok());
+
+        let mut disabled_cfg = config("vexiiriscv");
+        disabled_cfg.harness["paging"]["svrsw60t59b"] = false.into();
+        let disabled_platform = Platform::from_config(disabled_cfg, &Default::default()).unwrap();
+        let disabled_isa = disabled_platform.isa();
+        for pte in [valid_leaf | (1 << 59), valid_leaf | (3 << 59)] {
+            let sample = load_sample(va, Some(pte), Some("E_Load_Page_Fault"));
+            let generated = disabled_isa.generate_case(&sample).unwrap();
+            assert_eq!(
+                generated.expected,
+                ExpectedOutcome::SyncTrap { cause: 13, tval: Some(va), partial_checks: Default::default() }
+            );
+            assert!(disabled_platform.runner.emit_case(&generated).is_ok());
+        }
+    }
+
+    #[test]
     fn physical_address_boundary_preserves_full_ppn_and_faulting_va() {
         let platform = Platform::from_config(config("vexiiriscv"), &Default::default()).unwrap();
         let isa = platform.isa();

@@ -201,7 +201,7 @@ fn extract_uses_the_sample_menvcfg_when_classifying_pbmt_pte() {
         asid_bits: 0,
         sv48: true,
         standard_paging: true,
-        svrsw60t59b: false,
+        svrsw60t59b: PagingExtension { platform: false, model: false },
         nonleaf_reserved: None,
         svnapot: None,
         svpbmt: Some(PagingExtension { platform: true, model: true }),
