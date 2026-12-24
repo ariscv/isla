@@ -274,6 +274,17 @@ impl FeedbackScheduler {
     }
 }
 
+/// 针对高合并度路径（`num_guards > 128`）按 3 倍放宽单次变异 SMT 超时，
+/// 避免数百守卫合并路径被默认 3s 一刀切打成 `deferred_smt`；
+/// 当 `base` 为 0s 时 `saturating_mul(3)` 仍返回 0s，在极小超时单元测试中保持可控。
+pub(super) fn effective_mutation_timeout(base: Duration, num_guards: usize) -> Duration {
+    if num_guards > 128 {
+        base.saturating_mul(3)
+    } else {
+        base
+    }
+}
+
 const COMBINED_FEEDBACK_MULT_MIN: f64 = 0.25;
 const COMBINED_FEEDBACK_MULT_MAX: f64 = 32.0;
 
@@ -4551,7 +4562,20 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     .to_owned();
                                 let sample_id_hint = job.record["sample_id"].as_u64().unwrap();
                                 let generate_started = Instant::now();
-                                let deadline = generate_started.checked_add(smt_timeout).expect("跳转计划截止时间溢出");
+                                let plan_max_guards = plan
+                                    .iter()
+                                    .map(|step| paths[step.path_index()].records.len())
+                                    .chain(
+                                        fallback_within
+                                            .as_ref()
+                                            .and_then(|id| dag_catalog.path_index(&id.clause_id, id.path_signature))
+                                            .map(|pidx| paths[pidx].records.len()),
+                                    )
+                                    .max()
+                                    .unwrap_or(0);
+                                let jump_timeout = effective_mutation_timeout(smt_timeout, plan_max_guards);
+                                let deadline =
+                                    generate_started.checked_add(jump_timeout).expect("跳转计划截止时间溢出");
                                 let mut jumped = None;
                                 let mut stopped = false;
 
@@ -4625,7 +4649,6 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                     super::path_jump::PathJumpStep::SamePathGuardFlip {
                                                         path_index,
                                                         min_dist: 1,
-                                                        max_dist: 2,
                                                         only_unvisited: true,
                                                         ..
                                                     } => {
@@ -4636,7 +4659,6 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                     super::path_jump::PathJumpStep::SamePathGuardFlip {
                                                         path_index,
                                                         min_dist: 1,
-                                                        max_dist: 2,
                                                         only_unvisited: false,
                                                         ..
                                                     } => {
@@ -4811,7 +4833,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     !is_hardware_only_sample(&job.parent),
                                     "非 SMT 认证样本不得进入 Isla SMT 路径变异"
                                 );
-                                let attempt = solve_mutation(Instant::now() + smt_timeout, || {
+                                let mut_timeout = effective_mutation_timeout(smt_timeout, resident.records.len());
+                                let attempt = solve_mutation(Instant::now() + mut_timeout, || {
                                     let mutator = mutators.for_path(
                                         resident,
                                         facts_by_key.get(&key).copied(),
