@@ -208,7 +208,26 @@ impl<B: BV> ShadowCatalog<B> {
                 }
             }
         }
-        let indices = self.by_clause.get(clause).map(Vec::as_slice).unwrap_or_default();
+        let raw_indices = self.by_clause.get(clause).map(Vec::as_slice).unwrap_or_default();
+        let shuffled;
+        let indices: &[usize] = if let Some(limit) = budget {
+            let mut eligible: Vec<usize> =
+                raw_indices.iter().copied().filter(|&index| self.signatures[index].can_retire).collect();
+            if eligible.len() > limit {
+                use rand::seq::SliceRandom;
+                use rand_chacha::{rand_core::SeedableRng, ChaCha8Rng};
+                let mut seed = anchor.sample_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95;
+                for byte in clause.as_bytes() {
+                    seed = (seed ^ u64::from(*byte)).wrapping_mul(0x1000_0000_01b3);
+                }
+                let mut rng = ChaCha8Rng::seed_from_u64(seed);
+                eligible.shuffle(&mut rng);
+            }
+            shuffled = eligible;
+            &shuffled
+        } else {
+            raw_indices
+        };
         let mut unknown = (!view.complete_at(Some((pc, pc_name)), None)).then_some(UnknownReason::IncompleteCoverage);
         let mut checked_lengths = BTreeSet::new();
         let mut attempt = 0;
@@ -393,4 +412,280 @@ fn 深层带守卫的退休判定保持分支语义() {
     while let Val::Guarded(_, pair) = result {
         result = pair.0;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn prepend_有界预算下确定性打乱候选且不超过预算() {
+    use crate::isarch::{
+        isa::riscv::{
+            pma::{PmaAttributes, PmaBacking},
+            sample::{Harness, Region, RiscvReplayConfig},
+            Riscv64Isa,
+        },
+        resident::{ClauseCoverage, ClausePositionCoverage, ResidentPath},
+        target::RV64,
+    };
+    use isla_lib::{
+        executor::samples::{Sample, SamplePath, Terminal},
+        ir::Symtab,
+        smt::{
+            checkpoint,
+            smtlib::{bits64, Exp},
+            Config, Context,
+        },
+        source_loc::SourceLoc,
+    };
+
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let mut symtab = Symtab::new();
+    let ctor_retire = symtab.intern(Box::leak(zencode::encode("Retire_Success").into_boxed_str()));
+    let shared = SharedState::<B64>::empty(symtab);
+    let target = RV64::default();
+    let isa = Riscv64Isa::with_replay(RiscvReplayConfig {
+        xlen: 64,
+        regions: vec![Region {
+            base: 0x8000_0000,
+            size: 0x10_0000,
+            attributes: PmaAttributes::permissive_for_excluded(),
+            backing: Some(PmaBacking::Memory),
+            forbidden: false,
+        }],
+        harness: Harness {
+            reserved: [0x8000_0000, 0x8001_0000],
+            payload_addr: Some(0x8000_1000),
+            leaf_ppn_bits: None,
+            vlen_bits: None,
+            medeleg_mask: None,
+            mideleg_mask: None,
+            mie_mask: None,
+        },
+        pmp: None,
+        paging: None,
+        csr_init: Value::Null,
+        writable_misa_mask: 0,
+        m_trap_mstatus_set_mask: 0,
+        mstatus_clear_mask: 0,
+        menvcfg_reset_zero: false,
+        misaligned_access: true,
+        zifencei: true,
+        zmmul: false,
+    });
+    let info = SourceLoc::unknown();
+    let ctx = Context::new(Config::for_model());
+
+    let independent_coverage =
+        |count| ClauseCoverage { position: PathPositionSemantics::Independent, ..ClauseCoverage::complete(count) };
+    // 构造 6 条同子句可退休前导路径（sig 1..=6）：
+    // 前 5 条（index 0..5）把 x1 写成 1..5（均与 anchor 要求的 x1 == 6 冲突），
+    // 仅最后 1 条（index 5, sig 6）把 x1 写成 6（唯一与 anchor 兼容）。
+    let mut paths = Vec::new();
+    for sig in 1..=6u64 {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let pc = solver.declare_bitvector(64, info);
+        let next = solver.declare_bitvector(64, info);
+        let x1_in = solver.declare_bitvector(64, info);
+        solver.assert_eq(Exp::Var(next), Exp::Bvadd(Box::new(Exp::Var(pc)), Box::new(bits64(4, 64))));
+        let point = checkpoint(&mut solver);
+        paths.push(ResidentPath {
+            coverage: independent_coverage(6),
+            clause_id: "LEAD".into(),
+            signature: sig,
+            checkpoint: point,
+            path: SamplePath {
+                terminal: Terminal::Normal,
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0000_0013 | (sig << 7), 32))),
+                    ("PC".into(), Val::Symbolic(pc)),
+                    ("nextPC".into(), Val::Symbolic(next)),
+                    ("x1".into(), Val::Symbolic(x1_in)),
+                ]
+                .into(),
+                post: [
+                    ("PC".into(), Val::Symbolic(pc)),
+                    ("nextPC".into(), Val::Symbolic(next)),
+                    ("x1".into(), Val::Bits(B64::new(sig, 64))),
+                ]
+                .into(),
+                result: Val::Ctor(ctor_retire, Box::new(Val::Unit)),
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: [("x1".into(), Exp::Bool(true))].into(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        });
+    }
+    // 追加一条锚点路径（ANCHOR，要求 x1 == 6）。
+    {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let pc = solver.declare_bitvector(64, info);
+        let next = solver.declare_bitvector(64, info);
+        let x1 = solver.declare_bitvector(64, info);
+        solver.assert_eq(Exp::Var(next), Exp::Bvadd(Box::new(Exp::Var(pc)), Box::new(bits64(4, 64))));
+        solver.assert_eq(Exp::Var(x1), bits64(6, 64));
+        let point = checkpoint(&mut solver);
+        paths.push(ResidentPath {
+            coverage: independent_coverage(1),
+            clause_id: "ANCHOR".into(),
+            signature: 99,
+            checkpoint: point,
+            path: SamplePath {
+                terminal: Terminal::Normal,
+                pre: [
+                    ("$encoding".into(), Val::Bits(B64::new(0x0000_0033, 32))),
+                    ("PC".into(), Val::Symbolic(pc)),
+                    ("nextPC".into(), Val::Symbolic(next)),
+                    ("x1".into(), Val::Symbolic(x1)),
+                ]
+                .into(),
+                post: [("nextPC".into(), Val::Symbolic(next))].into(),
+                result: Val::Ctor(ctor_retire, Box::new(Val::Unit)),
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        });
+    }
+
+    let facts = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
+    let clauses = BTreeMap::from([
+        ("LEAD".into(), ClausePositionCoverage { coverage: independent_coverage(6), entry: BTreeMap::new() }),
+        ("ANCHOR".into(), ClausePositionCoverage { coverage: independent_coverage(1), entry: BTreeMap::new() }),
+    ]);
+    let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+    let view = ResidentView { paths: &paths, facts: &facts, clauses: &clauses };
+    let directory = Directory { classes: BTreeMap::new(), entries: BTreeMap::new() };
+    let mut managed = ManagedContext::new(Config::for_model());
+
+    let make_anchor = |sample_id: u64| Sample {
+        terminal: Terminal::Normal,
+        schema_version: 1,
+        sample_id,
+        mode: "fork".into(),
+        path_signature: 99,
+        clause_id: "ANCHOR".into(),
+        class_id: None,
+        truncated: false,
+        pre_registers: [
+            ("$encoding".into(), u64_to_json_bits(0x0000_0033, 32)),
+            ("PC".into(), u64_to_json_bits(0x8000_1000, 64)),
+            ("nextPC".into(), u64_to_json_bits(0x8000_1004, 64)),
+            ("cur_privilege".into(), json!({"enum": "Machine"})),
+            ("mstatus".into(), u64_to_json_bits(0, 64)),
+            ("x1".into(), u64_to_json_bits(6, 64)),
+        ]
+        .into(),
+        post_registers: BTreeMap::new(),
+        checks: Default::default(),
+        isa_state: BTreeMap::new(),
+        pre_tags: BTreeMap::new(),
+        post_tags: BTreeMap::new(),
+        pre_memory: Vec::new(),
+        post_memory: Vec::new(),
+        result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+        ret_val: String::new(),
+        shadow: None,
+    };
+
+    // 先确认无预算限制时可正常命中 sig=6，再测试 budget=Some(1)。
+    let full_outcome = catalog.prepend(
+        "LEAD",
+        &make_anchor(6),
+        None,
+        view,
+        &shared,
+        &target,
+        &isa,
+        &directory,
+        "test-prepend-budget",
+        &mut managed,
+        None,
+    );
+    match full_outcome {
+        BackwardChainOutcome::Sat(proof) => assert_eq!(proof.judged.path_signature, 6),
+        BackwardChainOutcome::Unknown(r) => panic!("budget=None 实际 Unknown({r:?})"),
+        BackwardChainOutcome::ProvenUnsat => panic!("budget=None 实际 ProvenUnsat"),
+        BackwardChainOutcome::BudgetExhausted { had_unknown } => {
+            panic!("budget=None 实际 BudgetExhausted({had_unknown})")
+        }
+        BackwardChainOutcome::CancelledOrError(e) => panic!("budget=None 实际 CancelledOrError({e:?})"),
+    }
+
+    // 在 budget = Some(1) 下遍历不同 sample_id：
+    // 若未打乱顺序，每次都只会尝试 index 0（sig 1），全部返回 BudgetExhausted；
+    // 打乱后，部分 sample_id 会把 index 5（sig 6）排到首位从而直接 Sat，其余严格返回 BudgetExhausted。
+    let mut sat_ids = Vec::new();
+    let mut exhausted_ids = Vec::new();
+    for sample_id in 0..24u64 {
+        let anchor = make_anchor(sample_id);
+        let outcome = catalog.prepend(
+            "LEAD",
+            &anchor,
+            Some(1),
+            view,
+            &shared,
+            &target,
+            &isa,
+            &directory,
+            "test-prepend-budget",
+            &mut managed,
+            None,
+        );
+        match outcome {
+            BackwardChainOutcome::Sat(proof) => {
+                assert_eq!(proof.judged.path_signature, 6);
+                sat_ids.push(sample_id);
+            }
+            BackwardChainOutcome::BudgetExhausted { had_unknown: false } => {
+                exhausted_ids.push(sample_id);
+            }
+            BackwardChainOutcome::BudgetExhausted { had_unknown: true } => {
+                panic!("sample_id={sample_id} 实际 BudgetExhausted(had_unknown=true)")
+            }
+            BackwardChainOutcome::ProvenUnsat => panic!("sample_id={sample_id} 实际 ProvenUnsat"),
+            BackwardChainOutcome::Unknown(r) => panic!("sample_id={sample_id} 实际 Unknown({r:?})"),
+            BackwardChainOutcome::CancelledOrError(e) => panic!("sample_id={sample_id} 实际 CancelledOrError({e:?})"),
+        }
+    }
+    assert_eq!(sat_ids, vec![6, 14, 15, 16]);
+    assert_eq!(exhausted_ids, vec![0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23]);
+
+    // 同一 sample_id 重复调用必须确定性复现相同结果。
+    let sat_anchor = make_anchor(sat_ids[0]);
+    assert!(matches!(
+        catalog.prepend(
+            "LEAD",
+            &sat_anchor,
+            Some(1),
+            view,
+            &shared,
+            &target,
+            &isa,
+            &directory,
+            "test-prepend-budget",
+            &mut managed,
+            None,
+        ),
+        BackwardChainOutcome::Sat(p) if p.judged.path_signature == 6
+    ));
+    let exhausted_anchor = make_anchor(exhausted_ids[0]);
+    assert!(matches!(
+        catalog.prepend(
+            "LEAD",
+            &exhausted_anchor,
+            Some(1),
+            view,
+            &shared,
+            &target,
+            &isa,
+            &directory,
+            "test-prepend-budget",
+            &mut managed,
+            None,
+        ),
+        BackwardChainOutcome::BudgetExhausted { had_unknown: false }
+    ));
 }

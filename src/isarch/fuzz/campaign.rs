@@ -3691,6 +3691,9 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         isa.unwrap(),
                                         &mut job.rng,
                                     );
+                                    const PREPEND_PATH_BUDGET: usize = 4;
+                                    let concrete_timeout =
+                                        (smt_timeout / 4).max(Duration::from_secs(2)).min(smt_timeout);
                                     let uninstallable = &mut preparation.shadow_uninstallable;
                                     let loop_res = super::shadow::execute_prepend_attempts(
                                         &ranked_prepend,
@@ -3701,11 +3704,11 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         |clause| shadow_catalog.clause_cost_tier(clause),
                                         super::shadow::thread_cpu_time,
                                         |clause, ctx| {
-                                            isla_lib::smt::with_interruptible_timeout(smt_timeout, || {
+                                            isla_lib::smt::with_interruptible_timeout(concrete_timeout, || {
                                                 shadow_catalog.prepend(
                                                     clause,
                                                     &job.parent,
-                                                    None,
+                                                    Some(PREPEND_PATH_BUDGET),
                                                     view,
                                                     shared,
                                                     target,
@@ -3722,7 +3725,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 shadow_catalog.prepend_with_symbolic(
                                                     clause,
                                                     &job.parent,
-                                                    None,
+                                                    Some(PREPEND_PATH_BUDGET),
                                                     view,
                                                     shared,
                                                     target,
@@ -4407,6 +4410,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         resident,
                                         shared,
                                         target,
+                                        isa,
                                         witness_seed,
                                         sample_id_hint,
                                         smt_timeout,

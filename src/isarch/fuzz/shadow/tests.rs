@@ -681,6 +681,34 @@ fn prepend回退_具体态unsat时回退符号倒接并准确计数() {
 }
 
 #[test]
+fn prepend回退_具体态预算耗尽时回退符号倒接并准确计数() {
+    use crate::isarch::fuzz::backward::BackwardChainOutcome;
+    let mut metrics = ChainMetrics::default();
+    let mut dummy_ctx = ();
+    let (outcome, used_symbolic) = super::try_prepend_with_fallback(
+        &mut dummy_ctx,
+        &mut metrics,
+        |_| BackwardChainOutcome::<u8>::BudgetExhausted { had_unknown: false },
+        |_| BackwardChainOutcome::Sat(77u8),
+    );
+    assert!(matches!(outcome, BackwardChainOutcome::Sat(77)));
+    assert!(used_symbolic);
+    assert_eq!(metrics.prepend_concrete_attempts, 1);
+    assert_eq!(metrics.prepend_symbolic_attempts, 1);
+
+    let (outcome2, used_symbolic2) = super::try_prepend_with_fallback(
+        &mut dummy_ctx,
+        &mut metrics,
+        |_| BackwardChainOutcome::<u8>::BudgetExhausted { had_unknown: true },
+        |_| BackwardChainOutcome::ProvenUnsat,
+    );
+    assert!(matches!(outcome2, BackwardChainOutcome::ProvenUnsat));
+    assert!(used_symbolic2);
+    assert_eq!(metrics.prepend_concrete_attempts, 2);
+    assert_eq!(metrics.prepend_symbolic_attempts, 2);
+}
+
+#[test]
 fn prepend回退_具体态unknown或取消时不回退符号倒接() {
     use crate::isarch::fuzz::backward::BackwardChainOutcome;
     use isla_lib::executor::samples::{CertifyFatal, UnknownReason};
@@ -905,10 +933,12 @@ fn prepend_loop_os调度抖动未耗尽cpu时不误降级且禁用降级不跳�
     assert!(!res.saw_unknown);
     assert_eq!(visited, vec!["SLOW_0", "SLOW_1"]);
 
-    // 2. 禁用自动降级（fallback_cpu = None）：即使遇到 BudgetExhausted 与 Unknown，也不跳过后续慢子句。
+    // 2. 禁用自动降级（fallback_cpu = None）：即使遇到 BudgetExhausted（回退符号后仍 BudgetExhausted）
+    // 与 Unknown，也不跳过后续慢子句。
     let ranked2 = ["SLOW_0", "SLOW_1", "SLOW_2"];
     let mut metrics2 = ChainMetrics::default();
     let mut visited2 = Vec::new();
+    let mut symbolic2 = Vec::new();
     let res2 = super::execute_prepend_attempts(
         &ranked2,
         4,
@@ -926,13 +956,19 @@ fn prepend_loop_os调度抖动未耗尽cpu时不误降级且禁用降级不跳�
                 _ => unreachable!(),
             }
         },
-        |_, _| unreachable!(),
+        |clause, _| {
+            symbolic2.push(clause.to_owned());
+            BackwardChainOutcome::BudgetExhausted { had_unknown: true }
+        },
         Some,
         || false,
     );
     assert_eq!(res2.accepted, Some(("still_slow", false, false)));
     assert!(!res2.saw_unknown);
     assert_eq!(visited2, vec!["SLOW_0", "SLOW_1", "SLOW_2"]);
+    assert_eq!(symbolic2, vec!["SLOW_0"]);
+    assert_eq!(metrics2.prepend_concrete_attempts, 3);
+    assert_eq!(metrics2.prepend_symbolic_attempts, 1);
 }
 
 #[test]
