@@ -213,11 +213,12 @@ impl<B: BV> ShadowCatalog<B> {
         let mut checked_lengths = BTreeSet::new();
         let mut attempt = 0;
         for &index in indices {
-            if program_control::stopping() {
-                return CancelledOrError(CertifyFatal::Stopped);
-            }
-            if isla_lib::smt::check_interruptible_query().is_err() {
-                return Unknown(UnknownReason::SoftTimeout);
+            if let Err(err) = isla_lib::smt::check_interruptible_query() {
+                return if matches!(err, ExecError::ProgramStopped) || program_control::stopping() {
+                    CancelledOrError(CertifyFatal::Stopped)
+                } else {
+                    Unknown(UnknownReason::SoftTimeout)
+                };
             }
             if !self.signatures[index].can_retire {
                 continue;
@@ -272,8 +273,8 @@ impl<B: BV> ShadowCatalog<B> {
                     Ok(tail) => tail,
                     Err(error) => return CancelledOrError(error),
                 };
-                if isla_lib::smt::check_interruptible_query().is_err() {
-                    return if program_control::stopping() {
+                if let Err(err) = isla_lib::smt::check_interruptible_query() {
+                    return if matches!(err, ExecError::ProgramStopped) || program_control::stopping() {
                         CancelledOrError(CertifyFatal::Stopped)
                     } else {
                         Unknown(UnknownReason::SoftTimeout)
@@ -291,7 +292,13 @@ impl<B: BV> ShadowCatalog<B> {
                     Ok(CertifyOutcome::Rejected(_)) => continue,
                     Ok(CertifyOutcome::Unknown(reason)) => {
                         if matches!(reason, UnknownReason::SoftTimeout) {
-                            return Unknown(reason);
+                            if let Err(err) = isla_lib::smt::check_interruptible_query() {
+                                return if matches!(err, ExecError::ProgramStopped) || program_control::stopping() {
+                                    CancelledOrError(CertifyFatal::Stopped)
+                                } else {
+                                    Unknown(reason)
+                                };
+                            }
                         }
                         unknown = Some(reason);
                         continue;
@@ -340,7 +347,13 @@ impl<B: BV> ShadowCatalog<B> {
                     }
                     Ok(CertifyOutcome::Unknown(r)) => {
                         if matches!(r, UnknownReason::SoftTimeout) {
-                            return Unknown(r);
+                            if let Err(err) = isla_lib::smt::check_interruptible_query() {
+                                return if matches!(err, ExecError::ProgramStopped) || program_control::stopping() {
+                                    CancelledOrError(CertifyFatal::Stopped)
+                                } else {
+                                    Unknown(r)
+                                };
+                            }
                         }
                         unknown = Some(r);
                     }

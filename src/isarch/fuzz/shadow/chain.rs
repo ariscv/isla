@@ -295,6 +295,39 @@ pub(in crate::isarch::fuzz) fn should_downgrade_prepend_to_fast<T>(
     }
 }
 
+/// 计算前向链初始墙钟上限：至少为 `2 * smt_timeout`；启用线程 CPU 降级预算时，
+/// 在 `cpu_budget` 之上预留一个 `smt_timeout` 余量（上限 `5 * smt_timeout`），
+/// 避免单线程 `accumulated_cpu <= total_wall` 导致 `chain_wall == cpu_budget` 时降级不可达，
+/// 同时保持 `smt_timeout == Duration::ZERO` 时严格返回 `Duration::ZERO`。
+pub(in crate::isarch::fuzz) fn forward_chain_wall_budget(
+    smt_timeout: Duration,
+    fallback_cpu: Option<Duration>,
+) -> Duration {
+    let base_wall = smt_timeout.saturating_mul(2);
+    match fallback_cpu {
+        Some(cpu_budget) => base_wall.max(cpu_budget.saturating_add(smt_timeout).min(smt_timeout.saturating_mul(5))),
+        None => base_wall,
+    }
+}
+
+/// 前向链超时降级状态机：仅在首次达到累计线程 CPU 预算时置 `fast_only = true` 并授予一次 `smt_timeout` 宽限窗口。
+pub(in crate::isarch::fuzz) fn maybe_downgrade_forward_to_fast(
+    fast_only: &mut bool,
+    accumulated_cpu: Duration,
+    fallback_cpu: Option<Duration>,
+    chain_deadline: &mut Instant,
+    now: Instant,
+    smt_timeout: Duration,
+) -> bool {
+    if !*fast_only && fallback_cpu.is_some_and(|budget| accumulated_cpu >= budget) {
+        *fast_only = true;
+        *chain_deadline = (*chain_deadline).max(now + smt_timeout);
+        true
+    } else {
+        false
+    }
+}
+
 pub(in crate::isarch::fuzz) struct PrependLoopResult<T> {
     pub accepted: Option<(T, bool, bool)>,
     pub saw_unknown: bool,
@@ -1479,11 +1512,7 @@ impl<B: BV> ShadowCatalog<B> {
         let mut saw_unknown = false;
         let mut fast_only = false;
         let mut accumulated_cpu = Duration::ZERO;
-        let base_wall = smt_timeout.saturating_mul(2);
-        let chain_wall = match config.effective_chain_fast_fallback_cpu() {
-            Some(cpu_budget) => base_wall.max(cpu_budget.min(smt_timeout.saturating_mul(4))),
-            None => base_wall,
-        };
+        let chain_wall = forward_chain_wall_budget(smt_timeout, config.effective_chain_fast_fallback_cpu());
         let mut chain_deadline = Instant::now() + chain_wall;
         let strategy =
             if rng.next_u64() & 1 == 0 { WindowStrategy::SameClusterBurst } else { WindowStrategy::CrossClusterMix };
@@ -1655,16 +1684,16 @@ impl<B: BV> ShadowCatalog<B> {
                         step_unknown = true;
                         saw_unknown = true;
                         // 与前缀对称：仅在线程累计实际 CPU 时间耗尽独立预算时降级为 Fast/Medium，避免 OS 调度抖动误触发。
-                        if !fast_only
-                            && config
-                                .effective_chain_fast_fallback_cpu()
-                                .is_some_and(|budget| accumulated_cpu >= budget)
-                        {
-                            fast_only = true;
-                            // 刚触发降级时给予一次单步宽限窗口，确保队列中的 Fast/Medium 候选有机会被尝试。
-                            chain_deadline = chain_deadline.max(Instant::now() + smt_timeout);
-                        }
-                        if Instant::now() >= chain_deadline {
+                        let now = Instant::now();
+                        maybe_downgrade_forward_to_fast(
+                            &mut fast_only,
+                            accumulated_cpu,
+                            config.effective_chain_fast_fallback_cpu(),
+                            &mut chain_deadline,
+                            now,
+                            smt_timeout,
+                        );
+                        if now >= chain_deadline {
                             break;
                         }
                         continue;

@@ -1124,6 +1124,198 @@ fn 前向链式按策略区分同簇突发与跨簇混合并记录strategy() {
 }
 
 #[test]
+fn 前向链式墙钟余量与累计cpu单次宽限降级与前缀对称() {
+    // 1. 墙钟余量：2*smt_timeout <= cpu_budget <= 4*smt_timeout 区间必须严格留出余量，且 smt_timeout=0 保持 0。
+    assert_eq!(super::chain::forward_chain_wall_budget(Duration::ZERO, Some(Duration::from_secs(5))), Duration::ZERO);
+    assert_eq!(
+        super::chain::forward_chain_wall_budget(Duration::from_secs(2), Some(Duration::from_secs(5))),
+        Duration::from_secs(7)
+    );
+    assert_eq!(
+        super::chain::forward_chain_wall_budget(Duration::from_secs(3), Some(Duration::from_secs(5))),
+        Duration::from_secs(8)
+    );
+    assert_eq!(
+        super::chain::forward_chain_wall_budget(Duration::from_secs(3), Some(Duration::from_secs(10))),
+        Duration::from_secs(13)
+    );
+    assert_eq!(
+        super::chain::forward_chain_wall_budget(Duration::from_secs(3), Some(Duration::from_secs(100))),
+        Duration::from_secs(15)
+    );
+    assert_eq!(super::chain::forward_chain_wall_budget(Duration::from_secs(3), None), Duration::from_secs(6));
+
+    // 2. 降级状态机：未达预算或禁用降级时不触发；首次达预算置 fast_only 并仅授予一次宽限窗口。
+    let t0 = Instant::now();
+    let smt = Duration::from_secs(3);
+    let mut deadline = t0 + Duration::from_secs(6);
+    let mut fast_only = false;
+    assert!(!super::chain::maybe_downgrade_forward_to_fast(
+        &mut fast_only,
+        Duration::from_millis(4999),
+        Some(Duration::from_secs(5)),
+        &mut deadline,
+        t0 + Duration::from_secs(5),
+        smt,
+    ));
+    assert!(!fast_only);
+    assert_eq!(deadline, t0 + Duration::from_secs(6));
+
+    assert!(!super::chain::maybe_downgrade_forward_to_fast(
+        &mut fast_only,
+        Duration::from_secs(10),
+        None,
+        &mut deadline,
+        t0 + Duration::from_secs(6),
+        smt,
+    ));
+    assert!(!fast_only);
+
+    let trigger_at = t0 + Duration::from_secs(6);
+    assert!(super::chain::maybe_downgrade_forward_to_fast(
+        &mut fast_only,
+        Duration::from_secs(5),
+        Some(Duration::from_secs(5)),
+        &mut deadline,
+        trigger_at,
+        smt,
+    ));
+    assert!(fast_only);
+    assert_eq!(deadline, trigger_at + smt);
+
+    // 再次超时不会重复延长 deadline（防止无限延长）。
+    assert!(!super::chain::maybe_downgrade_forward_to_fast(
+        &mut fast_only,
+        Duration::from_secs(9),
+        Some(Duration::from_secs(5)),
+        &mut deadline,
+        trigger_at + Duration::from_secs(2),
+        smt,
+    ));
+    assert_eq!(deadline, trigger_at + smt);
+}
+
+#[test]
+fn 前向链式累计线程cpu耗尽时降级跳过慢路径而禁用降级不跳过() {
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let target = crate::isarch::target::riscv::RV64::<B64>::default();
+    let (shared, base_paths) = build_chain_raw_paths();
+    let mut paths = Vec::with_capacity(40);
+    for i in 0..40u64 {
+        let mut p = base_paths[1].clone();
+        p.clause_id = format!("zSLOW_STORE_{i}");
+        p.signature = 2000 + i;
+        paths.push(p);
+    }
+    let mut catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+    // 将 40 条候选全部标记为 Slow（has_mem_write = true -> solve_cost_tier == 2）。
+    for prof in &mut catalog.chain_profiles {
+        prof.has_mem_write = true;
+    }
+
+    let bits64 = |v: u64| json!({"bits": format!("{v:064b}")});
+    let parent = Sample {
+        terminal: Terminal::Normal,
+        schema_version: 1,
+        sample_id: 1,
+        mode: "fork".into(),
+        path_signature: 101,
+        clause_id: "zADD_X5".into(),
+        class_id: Some(0),
+        truncated: false,
+        pre_registers: BTreeMap::from([
+            ("$encoding".into(), json!({"bits": format!("{:032b}", 0x0100_8293u32)})),
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x0)),
+            ("x6".into(), bits64(0x0)),
+        ]),
+        post_registers: BTreeMap::from([
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x110)),
+            ("x6".into(), bits64(0x0)),
+        ]),
+        checks: isla_lib::executor::samples::ExpectedStateChecks {
+            written_registers: BTreeSet::from(["x5".into()]),
+            preserved_registers: BTreeSet::from(["x1".into(), "x6".into()]),
+            written_memory: BTreeSet::new(),
+            nondeterministic_registers: BTreeSet::new(),
+        },
+        isa_state: BTreeMap::new(),
+        pre_tags: Default::default(),
+        post_tags: Default::default(),
+        pre_memory: Vec::new(),
+        post_memory: Vec::new(),
+        result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+        ret_val: "Retire_Success(())".into(),
+        shadow: None,
+    };
+
+    let mk_rlimit_ctx = || {
+        let mut rlimit_cfg = Config::for_model();
+        rlimit_cfg.set_param_value("rlimit", "1");
+        ManagedContext::new(rlimit_cfg)
+    };
+
+    // 1. 禁用降级（chain_fast_fallback_cpu_ms = 0）：40 条慢路径必须全部被探测。
+    let mut ctx_off = mk_rlimit_ctx();
+    let mut metrics_off = ChainMetrics::default();
+    let cfg_off = ShadowGrowthConfig {
+        initial_chain_len: 2,
+        max_chain_len: 2,
+        chain_fast_fallback_cpu_ms: 0,
+        ..Default::default()
+    };
+    let out_off = catalog.synthesize_chained_sequence(
+        &parent,
+        0,
+        cfg_off,
+        &target,
+        &shared,
+        &isa,
+        &mut ChaCha8Rng::seed_from_u64(1),
+        &paths,
+        &mut ctx_off,
+        &mut metrics_off,
+        Duration::from_secs(5),
+    );
+    assert!(matches!(out_off, ShadowSynthesizeOutcome::Unknown));
+    assert_eq!(metrics_off.step_timeout_skips, 40);
+
+    // 2. 启用 1ms CPU 降级预算：累计 CPU 达 1ms 后置 fast_only=true，跳过剩余慢路径。
+    let mut ctx_on = mk_rlimit_ctx();
+    let mut metrics_on = ChainMetrics::default();
+    let cfg_on = ShadowGrowthConfig {
+        initial_chain_len: 2,
+        max_chain_len: 2,
+        chain_fast_fallback_cpu_ms: 1,
+        ..Default::default()
+    };
+    let out_on = catalog.synthesize_chained_sequence(
+        &parent,
+        0,
+        cfg_on,
+        &target,
+        &shared,
+        &isa,
+        &mut ChaCha8Rng::seed_from_u64(1),
+        &paths,
+        &mut ctx_on,
+        &mut metrics_on,
+        Duration::from_secs(5),
+    );
+    assert!(matches!(out_on, ShadowSynthesizeOutcome::Unknown));
+    assert!(
+        metrics_on.step_timeout_skips > 0 && metrics_on.step_timeout_skips < 40,
+        "启用 CPU 降级后应在触发 fast_only 时跳过剩余慢路径，实际探测次数={}",
+        metrics_on.step_timeout_skips
+    );
+}
+
+#[test]
 fn native_operand_analysis_covers_bv5_compressed_bv3_implicit_x1_and_trap_dst_inheritance() {
     let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
     let (shared, paths) = build_fixture_paths();

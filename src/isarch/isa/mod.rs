@@ -340,7 +340,10 @@ pub trait FuzzIsa {
     /// 返回对目标指令 `prestate` 无副作用、且不会触发异常的架构透明前导指令候选池（按与目标指令
     /// 语义相近度排序，可含序列化屏障、纯 `x0` 整数指令与无标志副作用的同类语义结构争用指令）；
     /// 当 `max_len == 0` 时返回空。默认退回序列化屏障候选。
-    fn transparent_prelude_candidates(&self, sample: &Sample, _max_len: usize) -> Vec<Vec<u8>> {
+    fn transparent_prelude_candidates(&self, sample: &Sample, max_len: usize) -> Vec<Vec<u8>> {
+        if max_len == 0 {
+            return Vec::new();
+        }
         self.serialization_prelude_candidates(sample)
     }
 
