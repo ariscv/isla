@@ -92,9 +92,19 @@ pub struct Harness {
     pub payload_addr: Option<u64>,
     pub leaf_ppn_bits: Option<u32>,
     pub vlen_bits: Option<u32>,
+    #[serde(default)]
+    pub medeleg_mask: Option<u64>,
+    #[serde(default)]
+    pub mideleg_mask: Option<u64>,
+    #[serde(default)]
+    pub mie_mask: Option<u64>,
 }
 
 impl Harness {
+    pub(crate) const DEFAULT_MEDELEG_MASK: u64 = 0xb1ff;
+    pub(crate) const DEFAULT_MIDELEG_MASK: u64 = 0x222;
+    pub(crate) const DEFAULT_MIE_MASK: u64 = 0xaaa;
+
     pub(super) fn validate_payload_addr(&self) -> Result<(), String> {
         if let Some(address) = self.payload_addr {
             let [code_start, code_end] = self.reserved;
@@ -114,6 +124,18 @@ impl Harness {
         let width = self.leaf_ppn_bits.unwrap_or(36);
         assert!((1..=44).contains(&width), "平台叶 PPN 位宽必须在 1..=44");
         width
+    }
+
+    pub(crate) fn medeleg_mask(&self) -> u64 {
+        self.medeleg_mask.unwrap_or(Self::DEFAULT_MEDELEG_MASK)
+    }
+
+    pub(crate) fn mideleg_mask(&self) -> u64 {
+        self.mideleg_mask.unwrap_or(Self::DEFAULT_MIDELEG_MASK)
+    }
+
+    pub(crate) fn mie_mask(&self) -> u64 {
+        self.mie_mask.unwrap_or(Self::DEFAULT_MIE_MASK)
     }
 }
 
@@ -963,6 +985,10 @@ pub(super) fn generate_case(
         check_harness_controls(&sample.checks.nondeterministic_registers)?;
     }
     let privilege = privilege(required("cur_privilege")?)?;
+    let reservation_valid = pre
+        .get("reservation_valid")
+        .map(|value| value.get("bool").and_then(Value::as_bool).ok_or("reservation_valid 必须为布尔值"))
+        .transpose()?;
     let satp = pre.get("satp").map(|v| bits(v, xlen)).transpose()?.unwrap_or(0);
     let status = csr_value(required("mstatus")?)?;
     let menvcfg = pre.get("menvcfg").map(csr_value).transpose()?.unwrap_or(0);
@@ -1170,7 +1196,12 @@ pub(super) fn generate_case(
                         return Err(CaseGenerationError::UnobservableState("PMA 原子能力".into()));
                     }
                 }
-                if (pa..pa + width).any(|address| !before.contains_key(&address)) {
+                // 无激活保留集的独立 SC 不会向内存写入，仅需验证地址与原子 PMA/PMP 权限。
+                let sc_without_reservation = atomic == Some(3)
+                    && reservation_valid == Some(false)
+                    && chained_suffix.is_empty()
+                    && sample.checks.written_memory.is_empty();
+                if !sc_without_reservation && (pa..pa + width).any(|address| !before.contains_key(&address)) {
                     return Err(format!("成功访存缺少内存足迹：{pa:#x}").into());
                 }
             }
@@ -1370,6 +1401,7 @@ pub(super) fn generate_case(
             satp,
             status,
             menvcfg,
+            reservation_valid,
             pmp_entries,
             vector,
             pte_addresses,

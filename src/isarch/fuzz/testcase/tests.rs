@@ -33,6 +33,7 @@ pub(crate) fn case(runner: &str, bytes: &[u8]) -> GeneratedCase {
             satp: 0,
             status: 0,
             menvcfg: 0,
+            reservation_valid: None,
             registers: (1..32).map(|index| (format!("x{index}"), 0)).collect(),
             floating: BTreeMap::new(),
             csrs: BTreeMap::new(),

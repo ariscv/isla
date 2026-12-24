@@ -472,12 +472,19 @@ pub(in crate::isarch::fuzz) fn prepare(
             _ => None,
         })
         .collect();
+    let mut has_lr = false;
+    let expects_standalone_sc_write =
+        case.chained_suffix.is_empty() && case.memory_writes.iter().any(|w| w.value != w.expected_value);
     for &word in &atomic_words {
         if !atomics {
             return Err(unobservable("原子扩展"));
         }
-        if word >> 27 == 3 {
-            return Err(CaseGenerationError::UnloadableReservation);
+        match word >> 27 {
+            2 => has_lr = true,
+            3 if sys.reservation_valid != Some(false) || has_lr || expects_standalone_sc_write => {
+                return Err(CaseGenerationError::UnloadableReservation);
+            }
+            _ => (),
         }
     }
     if any_vector && sys.vector.is_none() {
@@ -631,9 +638,12 @@ pub(in crate::isarch::fuzz) fn prepare(
             checks.preserved_registers.contains(name) && !checks.nondeterministic_registers.contains(name)
         })
     };
-    for (name, number, mask) in
-        [("medeleg", 0x302, 0xb1ff), ("mideleg", 0x303, 0x222), ("mie", 0x304, 0xaaa), ("misa", 0x301, u64::MAX)]
-    {
+    for (name, number, mask) in [
+        ("medeleg", 0x302, sys.replay.harness.medeleg_mask()),
+        ("mideleg", 0x303, sys.replay.harness.mideleg_mask()),
+        ("mie", 0x304, sys.replay.harness.mie_mask()),
+        ("misa", 0x301, u64::MAX),
+    ] {
         let expected_value = sys.csrs.get(name).copied();
         let value = expected_value.unwrap_or(0);
         let writes = writes_csr(number) || name == "mie" && writes_csr(0x104);
@@ -1075,7 +1085,10 @@ pub(in crate::isarch::fuzz) fn prepare(
             // 向量只有部分元素可能未定，活动元素和保持元素仍由 poststate_elements 约束。
             let vector_index = register_index(name, "vr").or_else(|| register_index(name, "v"));
             if (vector_index.is_none() && expected.nondeterministic_registers.contains(name))
-                || matches!(name.as_str(), "PC" | "nextPC" | "cur_privilege" | "x0")
+                || matches!(
+                    name.as_str(),
+                    "PC" | "nextPC" | "cur_privilege" | "x0" | "reservation_valid" | "reservation_addr"
+                )
             {
                 continue;
             }
@@ -1741,6 +1754,220 @@ mod tests {
         assert!(s_harness.fallthrough.contains("s_return:\n    ecall\n"));
         // 期望值：SUM=1(0x40000), SIE=1(0x2), MPP=S(0x800), MPIE=1(0x80), MIE=0, MDT=1(0x400_0000_0000), MPRV=0 -> 0x40a00040882
         assert!(s_harness.checks.contains("ld t1, 256(t0)\n    li t2, 0x40a00040882\n    bne t1, t2, fail_csr"));
+    }
+
+    #[test]
+    fn custom_csr_masks_from_platform_harness_override_defaults() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml");
+        let load_config = || PlatformConfig::load(&path, None).unwrap().unwrap();
+
+        let make_csr_case = |config: PlatformConfig, csr_name: &str, csr_num: u32, csr_val: u64| {
+            let platform = Platform::from_config(config, &Default::default()).unwrap();
+            let encoding = (csr_num << 20) | (0b010 << 12) | (1 << 7) | 0x73; // csrrs x1, csr, x0
+            let mut pre = BTreeMap::new();
+            pre.insert("$encoding".into(), json!({"bits": format!("{encoding:032b}")}));
+            pre.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)}));
+            pre.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)}));
+            pre.insert("cur_privilege".into(), json!({"enum": "Machine"}));
+            pre.insert(
+                "mstatus".into(),
+                json!({"struct": {"bits": {"bits": format!("{:064b}", 0x0000_000a_0000_0000u64)}}}),
+            );
+            pre.insert(
+                "misa".into(),
+                json!({"struct": {"bits": {"bits": format!("{:064b}", 0x8000_0000_0034_112fu64)}}}),
+            );
+            pre.insert("satp".into(), json!({"bits": format!("{:064b}", 0u64)}));
+            pre.insert(csr_name.into(), json!({"struct": {"bits": {"bits": format!("{csr_val:064b}")}}}));
+            pre.insert("__isla_use_extra_ops".into(), json!({"bool": false}));
+            let mut post = pre.clone();
+            post.insert("x1".into(), json!({"bits": format!("{csr_val:064b}")}));
+            let mut sample = Sample {
+                terminal: Terminal::Normal,
+                schema_version: 1,
+                sample_id: 1,
+                mode: "fast".into(),
+                path_signature: 0,
+                clause_id: "zCSRReg".into(),
+                class_id: Some(0),
+                truncated: false,
+                pre_registers: pre,
+                post_registers: post,
+                checks: Default::default(),
+                isa_state: BTreeMap::from([("$instruction".into(), format!("csrrs x1, {csr_name}, x0"))]),
+                pre_tags: Default::default(),
+                post_tags: Default::default(),
+                pre_memory: Vec::new(),
+                post_memory: Vec::new(),
+                result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+                ret_val: "Retire_Success(())".into(),
+                shadow: None,
+            };
+            sample.checks.written_registers.insert("x1".into());
+            platform.isa().generate_case(&sample).unwrap()
+        };
+
+        // 默认掩码 (0xb1ff / 0x222 / 0xaaa) 应拦截超出掩码的位。
+        for (name, num, val) in
+            [("medeleg", 0x302u32, 1u64 << 14), ("mideleg", 0x303, 1u64 << 10), ("mie", 0x304, 1u64 << 12)]
+        {
+            let case = make_csr_case(load_config(), name, num, val);
+            assert_eq!(
+                prepare(&case, EntryMode::Mprv, None, true).err(),
+                Some(CaseGenerationError::UnobservableState(name.into()))
+            );
+        }
+
+        // 在 [platform.harness] 中配置自定义掩码后应放行并按该掩码装载。
+        for (name, num, val) in
+            [("medeleg", 0x302u32, 1u64 << 14), ("mideleg", 0x303, 1u64 << 10), ("mie", 0x304, 1u64 << 12)]
+        {
+            let mut custom_config = load_config();
+            let harness_tbl = custom_config.harness.as_table_mut().unwrap();
+            harness_tbl.insert("medeleg_mask".into(), toml::Value::String("0xf1ff".into()));
+            harness_tbl.insert("mideleg_mask".into(), toml::Value::Integer(0x622));
+            harness_tbl.insert("mie_mask".into(), toml::Value::String("0x1aaa".into()));
+            let case = make_csr_case(custom_config, name, num, val);
+            let harness = prepare(&case, EntryMode::Mprv, None, true).unwrap();
+            assert!(harness.init.contains(&format!("    li t0, {val:#x}\n    csrw {num:#x}, t0")));
+        }
+
+        // 收紧 medeleg_mask 时，原本在默认 0xb1ff 范围内的位也应被拦截。
+        let mut narrow_config = load_config();
+        narrow_config.harness.as_table_mut().unwrap().insert("medeleg_mask".into(), toml::Value::Integer(0x100));
+        let narrow_case = make_csr_case(narrow_config, "medeleg", 0x302, 0x200);
+        assert_eq!(
+            prepare(&narrow_case, EntryMode::Mprv, None, true).err(),
+            Some(CaseGenerationError::UnobservableState("medeleg".into()))
+        );
+
+        // RV32 上超出 32 位 XLEN 的掩码应在解析配置时报错。
+        let rv32_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv32_ibex.toml");
+        let mut rv32_config = PlatformConfig::load(&rv32_path, None).unwrap().unwrap();
+        rv32_config
+            .harness
+            .as_table_mut()
+            .unwrap()
+            .insert("medeleg_mask".into(), toml::Value::String("0x100000000".into()));
+        assert!(crate::isarch::isa::riscv::Riscv32Isa::replay_config(&rv32_config.architecture, &rv32_config.harness)
+            .is_err());
+    }
+
+    #[test]
+    fn standalone_sc_with_reservation_valid_false_is_accepted_and_true_is_rejected() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml");
+        let config = PlatformConfig::load(&path, None).unwrap().unwrap();
+        let platform = Platform::from_config(config, &Default::default()).unwrap();
+
+        let make_sc_sample = |encoding: u32, addr: u64, reservation_valid: bool, retired: bool| {
+            let mut pre = BTreeMap::new();
+            pre.insert("$encoding".into(), json!({"bits": format!("{encoding:032b}")}));
+            pre.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)}));
+            pre.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)}));
+            pre.insert("cur_privilege".into(), json!({"enum": "Machine"}));
+            pre.insert(
+                "mstatus".into(),
+                json!({"struct": {"bits": {"bits": format!("{:064b}", 0x0000_000a_0000_0000u64)}}}),
+            );
+            pre.insert(
+                "misa".into(),
+                json!({"struct": {"bits": {"bits": format!("{:064b}", 0x8000_0000_0034_112fu64)}}}),
+            );
+            pre.insert("satp".into(), json!({"bits": format!("{:064b}", 0u64)}));
+            pre.insert("pmpaddr_n".into(), json!({"vector": vec![json!({"bits": "0".repeat(64)}); 64]}));
+            pre.insert(
+                "pmpcfg_n".into(),
+                json!({"vector": vec![json!({"struct": {"bits": {"bits": "00000000"}}}); 64]}),
+            );
+            pre.insert("x5".into(), json!({"bits": format!("{addr:064b}")}));
+            pre.insert("x6".into(), json!({"bits": format!("{:064b}", 0x1234_5678u64)}));
+            pre.insert("x7".into(), json!({"bits": format!("{:064b}", 0u64)}));
+            pre.insert("reservation_valid".into(), json!({"bool": reservation_valid}));
+            pre.insert("reservation_addr".into(), json!({"bits": format!("{:048b}", 0u64)}));
+            pre.insert("__isla_use_extra_ops".into(), json!({"bool": false}));
+
+            let mut post = pre.clone();
+            let mut checks = isla_lib::executor::samples::ExpectedStateChecks::default();
+            let (result, ret_val) = if retired {
+                post.insert("x7".into(), json!({"bits": format!("{:064b}", 1u64)}));
+                post.insert("reservation_valid".into(), json!({"bool": false}));
+                checks.written_registers.insert("x7".into());
+                checks.written_registers.insert("reservation_valid".into());
+                (json!({"ctor": "Retire_Success", "value": {"unit": true}}), "Retire_Success(())".into())
+            } else {
+                checks.preserved_registers.insert("x7".into());
+                checks.preserved_registers.insert("reservation_valid".into());
+                (
+                    json!({"ctor": "Memory_Exception", "value": {"struct": {
+                        "tuple#%bv64_%union zExceptionType0": {"bits": format!("{addr:064b}")},
+                        "tuple#%bv64_%union zExceptionType1": {"ctor": "E_SAMO_Addr_Align", "value": {"unit": true}}
+                    }}}),
+                    "Memory_Exception(...)".into(),
+                )
+            };
+
+            Sample {
+                terminal: Terminal::Normal,
+                schema_version: 1,
+                sample_id: 2,
+                mode: "fast".into(),
+                path_signature: 0,
+                clause_id: "zSTORECON".into(),
+                class_id: Some(0),
+                truncated: false,
+                pre_registers: pre,
+                post_registers: post,
+                checks,
+                isa_state: BTreeMap::from([("$instruction".into(), "sc.d x7, x6, (x5)".into())]),
+                pre_tags: Default::default(),
+                post_tags: Default::default(),
+                pre_memory: Vec::new(),
+                post_memory: Vec::new(),
+                result,
+                ret_val,
+                shadow: None,
+            }
+        };
+
+        // 1. 独立 SC.D（reservation_valid = false）预期 rd = 1 退休：必须放行并生成校验代码。
+        let sc_d = 0x1862_b3afu32; // sc.d x7, x6, (x5)
+        let retired_case = platform.isa().generate_case(&make_sc_sample(sc_d, 0x8020_0000, false, true)).unwrap();
+        let harness = prepare(&retired_case, EntryMode::Mprv, None, true).unwrap();
+        assert!(harness.payload.contains(".4byte 0x1862b3af"));
+        assert!(harness.checks.contains("ld t1, 56(t0)\n    li t2, 0x1\n    bne t1, t2, fail_rd"));
+
+        // 2. 独立 SC.W（reservation_valid = false）触发非对齐同步陷入：必须放行并校验 cause=6 与 mtval。
+        let sc_w = 0x1862_a3afu32; // sc.w x7, x6, (x5)
+        let trap_case = platform.isa().generate_case(&make_sc_sample(sc_w, 0x8020_0002, false, false)).unwrap();
+        let trap_harness = prepare(&trap_case, EntryMode::Mprv, None, true).unwrap();
+        assert!(trap_harness.payload.contains(".4byte 0x1862a3af"));
+        assert!(trap_harness.capture.contains("li t1, 6\n    xor a2, s0, t1"));
+        assert!(trap_harness.capture.contains("li t1, 0x80200002"));
+
+        // 3. reservation_valid = true 仍必须返回 UnloadableReservation。
+        let active_case = platform.isa().generate_case(&make_sc_sample(sc_d, 0x8020_0002, true, false)).unwrap();
+        assert_eq!(
+            prepare(&active_case, EntryMode::Mprv, None, true).err(),
+            Some(CaseGenerationError::UnloadableReservation)
+        );
+
+        // 4. reservation_valid = false 但声称有内存写入的独立 SC 必须返回 UnloadableReservation。
+        let mut fake_write_case =
+            platform.isa().generate_case(&make_sc_sample(sc_d, 0x8020_0000, false, true)).unwrap();
+        fake_write_case.memory_writes.push(MemoryWrite { address: 0x8020_0000, value: 0, expected_value: 1 });
+        assert_eq!(
+            prepare(&fake_write_case, EntryMode::Mprv, None, true).err(),
+            Some(CaseGenerationError::UnloadableReservation)
+        );
+
+        // 5. LR -> SC 链即便前态 reservation_valid = false 也必须返回 UnloadableReservation。
+        let mut lr_sc_case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0x1002_b3afu32.to_le_bytes());
+        lr_sc_case.riscv_mut().reservation_valid = Some(false);
+        lr_sc_case.chained_suffix = vec![sc_d.to_le_bytes().to_vec()];
+        assert_eq!(
+            prepare(&lr_sc_case, EntryMode::Mprv, None, true).err(),
+            Some(CaseGenerationError::UnloadableReservation)
+        );
     }
 }
 

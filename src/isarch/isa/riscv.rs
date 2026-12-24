@@ -49,6 +49,7 @@ pub struct RiscvSystemState {
     pub satp: u64,
     pub status: u64,
     pub menvcfg: u64,
+    pub reservation_valid: Option<bool>,
     pub(crate) pmp_entries: Vec<PmpEntry>,
     pub pc: u64,
     pub privilege: Privilege,
@@ -86,6 +87,9 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             payload_addr: Option<toml::Value>,
             m_trap_mstatus_set_mask: Option<toml::Value>,
             mstatus_clear_mask: Option<toml::Value>,
+            medeleg_mask: Option<toml::Value>,
+            mideleg_mask: Option<toml::Value>,
+            mie_mask: Option<toml::Value>,
             #[serde(default)]
             menvcfg_reset_zero: bool,
             leaf_ppn_bits: Option<u32>,
@@ -110,19 +114,32 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             .as_ref()
             .map(|address| parse_u64_value(address, "platform.harness.payload_addr"))
             .transpose()?;
-        let status_mask = |value: Option<&toml::Value>, name: &str| {
-            let mask = value.map(|v| parse_u64_value(v, name)).transpose()?.unwrap_or(0);
-            if mask > u64::MAX >> (64 - XLEN) {
+        let xlen_mask = u64::MAX >> (64 - XLEN);
+        let parse_xlen_mask = |value: Option<&toml::Value>, name: &str| -> Result<Option<u64>, String> {
+            let Some(value) = value else { return Ok(None) };
+            let mask = parse_u64_value(value, name)?;
+            if mask > xlen_mask {
                 return Err(format!("{name} 超出 XLEN"));
             }
-            Ok(mask)
+            Ok(Some(mask))
         };
         let m_trap_mstatus_set_mask =
-            status_mask(harness.m_trap_mstatus_set_mask.as_ref(), "platform.harness.m_trap_mstatus_set_mask")?;
+            parse_xlen_mask(harness.m_trap_mstatus_set_mask.as_ref(), "platform.harness.m_trap_mstatus_set_mask")?
+                .unwrap_or(0);
         let mstatus_clear_mask =
-            status_mask(harness.mstatus_clear_mask.as_ref(), "platform.harness.mstatus_clear_mask")?;
-        let layout =
-            Harness { reserved, payload_addr, leaf_ppn_bits: harness.leaf_ppn_bits, vlen_bits: harness.vlen_bits };
+            parse_xlen_mask(harness.mstatus_clear_mask.as_ref(), "platform.harness.mstatus_clear_mask")?.unwrap_or(0);
+        let medeleg_mask = parse_xlen_mask(harness.medeleg_mask.as_ref(), "platform.harness.medeleg_mask")?;
+        let mideleg_mask = parse_xlen_mask(harness.mideleg_mask.as_ref(), "platform.harness.mideleg_mask")?;
+        let mie_mask = parse_xlen_mask(harness.mie_mask.as_ref(), "platform.harness.mie_mask")?;
+        let layout = Harness {
+            reserved,
+            payload_addr,
+            leaf_ppn_bits: harness.leaf_ppn_bits,
+            vlen_bits: harness.vlen_bits,
+            medeleg_mask,
+            mideleg_mask,
+            mie_mask,
+        };
         layout.validate_payload_addr()?;
         if let Some(address) = payload_addr {
             let pc = architecture
