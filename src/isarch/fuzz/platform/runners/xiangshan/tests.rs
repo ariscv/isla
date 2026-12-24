@@ -975,13 +975,13 @@ fn fullpma_config_loads_real_xiangshan_pma_and_pmp_without_low_forbidden() {
 }
 
 #[test]
-fn xiangshan_configs_enable_cbo_flush_initial_memory() {
+fn xiangshan_configs_default_cbo_flush_initial_memory_disabled() {
     use crate::isarch::{fuzz::platform::PlatformConfig, isa::riscv::Riscv64Isa};
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     for rel in ["configs/riscv64_xiangshan.toml", "configs/riscv64_xiangshan_fullpma.toml"] {
         let config = PlatformConfig::load(&root.join(rel), None).unwrap().unwrap();
         let replay = Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap();
-        assert!(replay.harness.cbo_flush_initial_memory, "{rel} 必须开启 cbo_flush_initial_memory");
+        assert!(!replay.harness.cbo_flush_initial_memory, "{rel} 默认应关闭 cbo_flush_initial_memory");
     }
 }
