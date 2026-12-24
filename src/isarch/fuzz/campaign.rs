@@ -381,6 +381,7 @@ pub struct CorpusEntry {
     shadow_failures: usize,
     chain_failures: usize,
     chain_available: bool,
+    forward_chain_available: bool,
     chain_credit: usize,
     pub chain_step_classes: Vec<super::dag_coverage::DagClassKey>,
     pub(super) context: crate::isarch::isa::ContextBucketKey,
@@ -534,13 +535,27 @@ impl CorpusEntry {
         if !dead_enabled && matches!(self.slots, ShadowSlots::FlushSlots(_)) {
             self.slots = ShadowSlots::ChainedOnly;
         }
-        self.chain_available = limit > 0
-            && isa.is_some_and(|isa| isa.chain_start_pc(&self.sample).is_some())
-            && self.sample.shadow.as_ref().is_none_or(|spec| {
-                spec.prelude.is_empty()
-                    && (!spec.is_chained()
-                        || spec.chain_is_certified() && self.chain_credit > 0 && spec.chain_len() < limit)
+        #[cfg(feature = "fuzz-shadow")]
+        {
+            self.chain_available = isa.is_some_and(|isa| {
+                super::shadow::can_prepend_anchor(&self.sample, limit, true, self.chain_credit, isa)
             });
+            self.forward_chain_available = isa
+                .is_some_and(|isa| super::shadow::can_extend_chain(&self.sample, limit, true, self.chain_credit, isa));
+        }
+        #[cfg(not(feature = "fuzz-shadow"))]
+        {
+            let _ = (limit, isa);
+            self.chain_available = false;
+            self.forward_chain_available = false;
+        }
+    }
+
+    fn forward_chain_eligible(&self) -> bool {
+        self.smt_parent_eligible
+            && !matches!(self.slots, ShadowSlots::Unreplayable)
+            && self.forward_chain_available
+            && self.chain_failures < SHADOW_EXHAUST_LIMIT
     }
 
     fn shadow_choices(&self) -> (bool, bool) {
@@ -553,14 +568,19 @@ impl CorpusEntry {
         )
     }
 
-    fn choose_shadow(&self, rng: &mut impl RngCore) -> ShadowAttempt {
-        match (self.slots, self.shadow_choices()) {
+    fn choose_shadow_with(slots: ShadowSlots, choices: (bool, bool), rng: &mut impl RngCore) -> ShadowAttempt {
+        match (slots, choices) {
             (ShadowSlots::FlushSlots(slots), (true, chained)) if !chained || rng.next_u64() % 2 == 0 => {
                 ShadowAttempt::Dead(slots)
             }
             (_, (_, true)) => ShadowAttempt::Chained,
             _ => panic!("没有可用阴影算子"),
         }
+    }
+
+    #[cfg(test)]
+    fn choose_shadow(&self, rng: &mut impl RngCore) -> ShadowAttempt {
+        Self::choose_shadow_with(self.slots, self.shadow_choices(), rng)
     }
 
     fn failures(&mut self, attempt: ShadowAttempt) -> &mut usize {
@@ -590,6 +610,7 @@ impl CorpusEntry {
             shadow_failures: 0,
             chain_failures: 0,
             chain_available: false,
+            forward_chain_available: false,
             chain_credit: 0,
             chain_step_classes: Vec::new(),
             context: crate::isarch::isa::ContextBucketKey::default(),
@@ -855,6 +876,9 @@ struct Schedule {
     shadow_enabled: bool,
     dead_enabled: bool,
     chain_limit: usize,
+    prepend_enabled: bool,
+    #[cfg(feature = "fuzz-shadow")]
+    prefix_chain_percent: u64,
     #[cfg(feature = "fuzz-drvfuzz")]
     drvfuzz_mode: super::drvfuzz::DrvFuzzMode,
     #[cfg(feature = "fuzz-drvfuzz")]
@@ -935,6 +959,9 @@ impl Schedule {
             shadow_enabled: false,
             dead_enabled: false,
             chain_limit: 0,
+            prepend_enabled: false,
+            #[cfg(feature = "fuzz-shadow")]
+            prefix_chain_percent: 0,
             #[cfg(feature = "fuzz-drvfuzz")]
             drvfuzz_mode: super::drvfuzz::DrvFuzzMode::Off,
             #[cfg(feature = "fuzz-drvfuzz")]
@@ -1152,50 +1179,7 @@ impl Schedule {
                         || !self.exhausted.contains(&key) && !self.generating.contains(&key))
             })
             .collect();
-        if self.feedback.mode.is_vector() {
-            let w = self.feedback.dim_weights();
-            candidates.into_iter().min_by(|&a, &b| {
-                let cost = |idx: usize| {
-                    let item = &self.entries[parent][idx];
-                    if feedback_none && !self.dag_guided_sched {
-                        item.selections as f64
-                    } else {
-                        let vec_energy: f64 = w.iter().zip(&item.children_vector_gain).map(|(wd, gd)| wd * gd).sum();
-                        let dominance = 1.0 + vec_energy + (item.children_new_disagreements as f64) * 2.0;
-                        let rarity = self.entry_context_rarity_boost(parent, idx);
-                        let penalty = if self.dag_guided_sched { item.stale_near_streak.min(4) } else { 0 };
-                        (item.selections.saturating_add(penalty) as f64) / (dominance * rarity)
-                    }
-                };
-                cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
-            })
-        } else if candidates.iter().any(|&idx| self.entry_context_rarity_boost(parent, idx) != 1.0) {
-            candidates.into_iter().min_by(|&a, &b| {
-                let cost = |idx: usize| {
-                    let item = &self.entries[parent][idx];
-                    if feedback_none && !self.dag_guided_sched {
-                        item.selections as f64
-                    } else {
-                        let credit = item.children_novel_buckets + item.children_new_disagreements;
-                        let rarity = self.entry_context_rarity_boost(parent, idx);
-                        let penalty = if self.dag_guided_sched { item.stale_near_streak.min(4) } else { 0 };
-                        (item.selections.saturating_add(penalty) as f64) * 8.0 / ((8 + credit.min(8)) as f64 * rarity)
-                    }
-                };
-                cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
-            })
-        } else {
-            candidates.into_iter().min_by_key(|&entry| {
-                let item = &self.entries[parent][entry];
-                if feedback_none && !self.dag_guided_sched {
-                    item.selections
-                } else {
-                    let credit = item.children_novel_buckets + item.children_new_disagreements;
-                    let penalty = if self.dag_guided_sched { item.stale_near_streak.min(4) } else { 0 };
-                    item.selections.saturating_add(penalty).saturating_mul(8) / (8 + credit.min(8))
-                }
-            })
-        }
+        self.rank_parent_candidates(parent, candidates, feedback_none, true)
     }
 
     /// FineGrainedFuzz (DATE'26) 启发式：零 RTL 插桩下的 Sail-DAG 逆命中稀有度（$H_{\text{freq}}$）
@@ -1338,7 +1322,7 @@ impl Schedule {
                 && !drvfuzz_only
                 && !divefuzz_only
                 && self.shadow_enabled
-                && self.entries[index].iter().any(|e| e.shadow_choices() != (false, false))
+                && self.entries[index].iter().any(|e| self.entry_shadow_choices(e) != (false, false))
             {
                 2.5
             } else {
@@ -1392,8 +1376,170 @@ impl Schedule {
             && (target == parent || quota.is_none_or(|quota| self.hits[target] < quota))
     }
 
+    fn entry_shadow_choices(&self, entry: &CorpusEntry) -> (bool, bool) {
+        if !entry.smt_parent_eligible || matches!(entry.slots, ShadowSlots::Unreplayable) {
+            return (false, false);
+        }
+        let dead = matches!(entry.slots, ShadowSlots::FlushSlots(_)) && entry.shadow_failures < SHADOW_EXHAUST_LIMIT;
+        let chain_ready = if self.prepend_enabled { entry.chain_available } else { entry.forward_chain_available };
+        (dead, chain_ready && entry.chain_failures < SHADOW_EXHAUST_LIMIT)
+    }
+
     fn shadow_eligible(&self, parent: usize, entry: usize, shadow_enabled: bool) -> bool {
-        shadow_enabled && self.entries[parent][entry].shadow_choices() != (false, false)
+        shadow_enabled && self.entry_shadow_choices(&self.entries[parent][entry]) != (false, false)
+    }
+
+    fn rank_parent_candidates(
+        &self,
+        parent: usize,
+        candidates: Vec<usize>,
+        feedback_none: bool,
+        path_jump: bool,
+    ) -> Option<usize> {
+        let plain_cost = if path_jump { feedback_none && !self.dag_guided_sched } else { feedback_none };
+        let stale_penalty = |item: &CorpusEntry| {
+            if path_jump && self.dag_guided_sched {
+                item.stale_near_streak.min(4)
+            } else {
+                0
+            }
+        };
+        if self.feedback.mode.is_vector() {
+            let w = self.feedback.dim_weights();
+            candidates.into_iter().min_by(|&a, &b| {
+                let cost = |idx: usize| {
+                    let item = &self.entries[parent][idx];
+                    if plain_cost {
+                        item.selections as f64
+                    } else {
+                        let vec_energy: f64 = w.iter().zip(&item.children_vector_gain).map(|(wd, gd)| wd * gd).sum();
+                        let dominance = 1.0 + vec_energy + (item.children_new_disagreements as f64) * 2.0;
+                        let rarity = self.entry_context_rarity_boost(parent, idx);
+                        (item.selections.saturating_add(stale_penalty(item)) as f64) / (dominance * rarity)
+                    }
+                };
+                cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
+            })
+        } else if candidates.iter().any(|&idx| self.entry_context_rarity_boost(parent, idx) != 1.0) {
+            candidates.into_iter().min_by(|&a, &b| {
+                let cost = |idx: usize| {
+                    let item = &self.entries[parent][idx];
+                    if plain_cost {
+                        item.selections as f64
+                    } else {
+                        let credit = item.children_novel_buckets + item.children_new_disagreements;
+                        let rarity = self.entry_context_rarity_boost(parent, idx);
+                        (item.selections.saturating_add(stale_penalty(item)) as f64) * 8.0
+                            / ((8 + credit.min(8)) as f64 * rarity)
+                    }
+                };
+                cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
+            })
+        } else {
+            candidates.into_iter().min_by_key(|&entry| {
+                let item = &self.entries[parent][entry];
+                if plain_cost {
+                    item.selections
+                } else {
+                    let credit = item.children_novel_buckets + item.children_new_disagreements;
+                    item.selections.saturating_add(stale_penalty(item)).saturating_mul(8) / (8 + credit.min(8))
+                }
+            })
+        }
+    }
+
+    /// 仅从满足顺序退休条件（`forward_chain_eligible`）的条目中择优选择前向链父本。
+    fn select_forward_chain_entry(&self, parent: usize, feedback_none: bool) -> Option<usize> {
+        let candidates: Vec<usize> = (0..self.entries[parent].len())
+            .filter(|&entry| self.entries[parent][entry].forward_chain_eligible())
+            .collect();
+        self.rank_parent_candidates(parent, candidates, feedback_none, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_shadow(
+        &mut self,
+        parent: usize,
+        entry: usize,
+        attempt: u64,
+        rng: &mut rand_chacha::ChaCha8Rng,
+        feedback_none: bool,
+        use_vec_credit: bool,
+        #[cfg(feature = "fuzz-mab")] mab_arm: Option<super::mab::MutationArm>,
+    ) -> (Scheduled, Option<usize>, Option<MutationKey>) {
+        let choices = self.entry_shadow_choices(&self.entries[parent][entry]);
+        let slots = CorpusEntry::choose_shadow_with(self.entries[parent][entry].slots, choices, rng);
+        let (chosen_entry, slots, prepend) = match slots {
+            ShadowAttempt::Dead(slots) => (entry, ShadowAttempt::Dead(slots), false),
+            ShadowAttempt::Chained => {
+                #[cfg(feature = "fuzz-shadow")]
+                let want_prepend = super::shadow::choose_chain_is_prepend(
+                    rng.next_u64(),
+                    self.prepend_enabled,
+                    self.prefix_chain_percent,
+                );
+                #[cfg(not(feature = "fuzz-shadow"))]
+                let want_prepend = false;
+                if want_prepend {
+                    (entry, ShadowAttempt::Chained, true)
+                } else if let Some(chain_entry) = self.select_forward_chain_entry(parent, feedback_none) {
+                    (chain_entry, ShadowAttempt::Chained, false)
+                } else if let (ShadowSlots::FlushSlots(slots), (true, _)) = (self.entries[parent][entry].slots, choices)
+                {
+                    (entry, ShadowAttempt::Dead(slots), false)
+                } else if self.prepend_enabled && self.entries[parent][entry].chain_available {
+                    (entry, ShadowAttempt::Chained, true)
+                } else {
+                    unreachable!("entry_shadow_choices 允许链式算子时必有可用前向或倒接父本")
+                }
+            }
+        };
+        let vec_credit = (use_vec_credit && self.feedback.mode.is_vector()).then(|| {
+            let w = self.feedback.dim_weights();
+            let e_ref = &self.entries[parent][chosen_entry];
+            let vec_e: f64 = w.iter().zip(&e_ref.children_vector_gain).map(|(wd, gd)| wd * gd).sum();
+            vec_e.round() as usize
+        });
+        let base = self.classes[parent].clone();
+        let item = &mut self.entries[parent][chosen_entry];
+        item.selections += 1;
+        let novelty_credit = match slots {
+            ShadowAttempt::Chained => item.chain_credit,
+            ShadowAttempt::Dead(_) => {
+                vec_credit.unwrap_or(item.children_novel_buckets) + item.children_new_disagreements
+            }
+        };
+        let sample = &item.sample;
+        #[allow(unused_mut)]
+        let mut record = json!({
+            "sample_id": attempt, "operator": "S", "form": "shadow_within_class",
+            "parent_sample_id": sample.sample_id, "parent_clause_id": base.clause_id,
+            "parent_path_signature": base.path_signature, "parent_class_id": sample.class_id,
+            "parent_corpus_entry": {"identity": base, "input_id": item.input_id},
+            "target_identity": base,
+        });
+        #[cfg(feature = "fuzz-mab")]
+        if let Some(arm) = mab_arm {
+            record["mab_arm"] = json!(arm.as_str());
+        }
+        let job = Job { parent: sample.clone(), record, rng: rng.clone() };
+        #[cfg(not(feature = "fuzz-shadow"))]
+        let _ = prepend;
+        (
+            Scheduled::Shadow {
+                job,
+                slots,
+                #[cfg(feature = "fuzz-shadow")]
+                prepend,
+                novelty_credit,
+                parent_entry: (parent, chosen_entry),
+                identity: base,
+                #[cfg(feature = "fuzz-mab")]
+                mab_arm,
+            },
+            Some(parent),
+            None,
+        )
     }
 
     fn select_parent_entry(
@@ -1419,47 +1565,7 @@ impl Schedule {
                     })
             })
             .collect();
-        if self.feedback.mode.is_vector() {
-            let w = self.feedback.dim_weights();
-            candidates.into_iter().min_by(|&a, &b| {
-                let cost = |idx: usize| {
-                    let item = &self.entries[parent][idx];
-                    if feedback_none {
-                        item.selections as f64
-                    } else {
-                        let vec_energy: f64 = w.iter().zip(&item.children_vector_gain).map(|(wd, gd)| wd * gd).sum();
-                        let dominance = 1.0 + vec_energy + (item.children_new_disagreements as f64) * 2.0;
-                        let rarity = self.entry_context_rarity_boost(parent, idx);
-                        (item.selections as f64) / (dominance * rarity)
-                    }
-                };
-                cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
-            })
-        } else if candidates.iter().any(|&idx| self.entry_context_rarity_boost(parent, idx) != 1.0) {
-            candidates.into_iter().min_by(|&a, &b| {
-                let cost = |idx: usize| {
-                    let item = &self.entries[parent][idx];
-                    if feedback_none {
-                        item.selections as f64
-                    } else {
-                        let credit = item.children_novel_buckets + item.children_new_disagreements;
-                        let rarity = self.entry_context_rarity_boost(parent, idx);
-                        (item.selections as f64) * 8.0 / ((8 + credit.min(8)) as f64 * rarity)
-                    }
-                };
-                cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
-            })
-        } else {
-            candidates.into_iter().min_by_key(|&entry| {
-                let item = &self.entries[parent][entry];
-                if feedback_none {
-                    item.selections
-                } else {
-                    let credit = item.children_novel_buckets + item.children_new_disagreements;
-                    item.selections.saturating_mul(8) / (8 + credit.min(8))
-                }
-            })
-        }
+        self.rank_parent_candidates(parent, candidates, feedback_none, false)
     }
 
     fn class_active(&self, parent: usize, eligibility: &RoundEligibility) -> bool {
@@ -1810,6 +1916,8 @@ enum Scheduled {
     Shadow {
         job: Job,
         slots: ShadowAttempt,
+        #[cfg(feature = "fuzz-shadow")]
+        prepend: bool,
         novelty_credit: usize,
         parent_entry: (usize, usize),
         identity: ClassIdentity,
@@ -2531,6 +2639,11 @@ pub(super) fn run_with_chain_classes<B: BV>(
     let dead_enabled = shadow_catalog.has_candidates();
     state.dead_enabled = dead_enabled;
     state.chain_limit = chain_limit;
+    #[cfg(feature = "fuzz-shadow")]
+    {
+        state.prepend_enabled = !leading_clauses.is_empty() && shadow_growth.prefix_chain_percent > 0;
+        state.prefix_chain_percent = shadow_growth.prefix_chain_percent;
+    }
     for entry in state.entries.iter_mut().flatten() {
         entry.configure_shadow(dead_enabled, chain_limit, replay_isa);
     }
@@ -2996,33 +3109,14 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 && shadow_pct > 0
                                                 && (!has_path_move || (rng.next_u64() % 100) < u64::from(shadow_pct));
                                             if pick_shadow {
-                                                let item = &mut state.entries[parent][entry];
-                                                item.selections += 1;
-                                                let slots = item.choose_shadow(&mut rng);
-                                                let novelty_credit = match slots {
-                                                    ShadowAttempt::Chained => item.chain_credit,
-                                                    ShadowAttempt::Dead(_) => {
-                                                        item.children_novel_buckets + item.children_new_disagreements
-                                                    }
-                                                };
-                                                let sample = &item.sample;
-                                                let record = json!({"sample_id":attempt,"operator":"S","form":"shadow_within_class",
-                                                "parent_sample_id":sample.sample_id,"parent_clause_id":base.clause_id,
-                                                "parent_path_signature":base.path_signature,"parent_class_id":sample.class_id,
-                                                "parent_corpus_entry":{"identity":base,"input_id":item.input_id},
-                                                "target_identity":base});
-                                                let job = Job { parent: sample.clone(), record, rng: rng.clone() };
-                                                selected = Some((
-                                                    Scheduled::Shadow {
-                                                        job,
-                                                        slots,
-                                                        novelty_credit,
-                                                        parent_entry: (parent, entry),
-                                                        identity: base,
-                                                        #[cfg(feature = "fuzz-mab")]
-                                                        mab_arm: None,
-                                                    },
-                                                    Some(parent),
+                                                selected = Some(state.schedule_shadow(
+                                                    parent,
+                                                    entry,
+                                                    attempt,
+                                                    &mut rng,
+                                                    feedback_none,
+                                                    false,
+                                                    #[cfg(feature = "fuzz-mab")]
                                                     None,
                                                 ));
                                                 break;
@@ -3391,50 +3485,15 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                     }
                                                 };
                                                 if pick_shadow {
-                                                    let vec_credit = state.feedback.mode.is_vector().then(|| {
-                                                        let w = state.feedback.dim_weights();
-                                                        let e_ref = &state.entries[parent][entry];
-                                                        let vec_e: f64 = w
-                                                            .iter()
-                                                            .zip(&e_ref.children_vector_gain)
-                                                            .map(|(wd, gd)| wd * gd)
-                                                            .sum();
-                                                        vec_e.round() as usize
-                                                    });
-                                                    let item = &mut state.entries[parent][entry];
-                                                    item.selections += 1;
-                                                    let slots = item.choose_shadow(&mut rng);
-                                                    let novelty_credit = match slots {
-                                                        ShadowAttempt::Chained => item.chain_credit,
-                                                        ShadowAttempt::Dead(_) => {
-                                                            vec_credit.unwrap_or(item.children_novel_buckets)
-                                                                + item.children_new_disagreements
-                                                        }
-                                                    };
-                                                    let sample = &item.sample;
-                                                    #[allow(unused_mut)]
-                                                    let mut record = json!({"sample_id":attempt,"operator":"S","form":"shadow_within_class",
-                                                "parent_sample_id":sample.sample_id,"parent_clause_id":base.clause_id,
-                                                "parent_path_signature":base.path_signature,"parent_class_id":sample.class_id,
-                                                "parent_corpus_entry":{"identity":base,"input_id":item.input_id},
-                                                "target_identity":base});
-                                                    #[cfg(feature = "fuzz-mab")]
-                                                    if let Some(arm) = mab_chosen {
-                                                        record["mab_arm"] = json!(arm.as_str());
-                                                    }
-                                                    let job = Job { parent: sample.clone(), record, rng: rng.clone() };
-                                                    selected = Some((
-                                                        Scheduled::Shadow {
-                                                            job,
-                                                            slots,
-                                                            novelty_credit,
-                                                            parent_entry: (parent, entry),
-                                                            identity: base.clone(),
-                                                            #[cfg(feature = "fuzz-mab")]
-                                                            mab_arm: mab_chosen,
-                                                        },
-                                                        Some(parent),
-                                                        None,
+                                                    selected = Some(state.schedule_shadow(
+                                                        parent,
+                                                        entry,
+                                                        attempt,
+                                                        &mut rng,
+                                                        feedback_none,
+                                                        true,
+                                                        #[cfg(feature = "fuzz-mab")]
+                                                        mab_chosen,
                                                     ));
                                                     break;
                                                 }
@@ -3599,6 +3658,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         if let Scheduled::Shadow {
                             mut job,
                             slots,
+                            #[cfg(feature = "fuzz-shadow")]
+                            prepend,
                             novelty_credit,
                             parent_entry,
                             identity,
@@ -3612,12 +3673,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             let mut synth_cancelled = false;
                             // 前后多指令堆叠机制对称，前缀链占比由 [harness.shadow].prefix_chain_percent 配置（默认 70）。
                             #[cfg(feature = "fuzz-shadow")]
-                            let prepend = matches!(slots, ShadowAttempt::Chained)
-                                && super::shadow::choose_chain_is_prepend(
-                                    job.rng.next_u64(),
-                                    !leading_clauses.is_empty(),
-                                    shadow_growth.prefix_chain_percent,
-                                );
+                            let prepend = matches!(slots, ShadowAttempt::Chained) && prepend;
                             #[cfg(not(feature = "fuzz-shadow"))]
                             let prepend = false;
                             if prepend {

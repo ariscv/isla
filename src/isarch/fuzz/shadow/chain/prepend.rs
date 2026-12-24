@@ -165,7 +165,7 @@ impl<B: BV> ShadowCatalog<B> {
         if program_control::stopping() {
             return CancelledOrError(CertifyFatal::Stopped);
         }
-        if anchor.shadow.as_ref().is_some_and(|s| !s.prelude.is_empty() || s.chained_suffix.len() >= 5) {
+        if !chain_spec_allows_growth(anchor, MAX_CHAIN_LEN, false, true, 0) {
             return ProvenUnsat;
         }
         let Some((pc_name, next_name)) = isa.chain_entry_registers() else {

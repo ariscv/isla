@@ -918,7 +918,8 @@ impl<'a> CampaignOutput<'a> {
                 if let (Some(class), Some((sample, key))) = (actual_class, &certified_sample) {
                     if sample.shadow.as_ref().is_some_and(|spec| spec.chain_is_certified()) && state.keys.contains(key)
                     {
-                        let (dead, limit) = (state.dead_enabled, state.chain_limit);
+                        let (dead, limit, prepend_enabled) =
+                            (state.dead_enabled, state.chain_limit, state.prepend_enabled);
                         if let Some(entry) = state.entries[class].iter_mut().find(|e| {
                             corpus::input_key(&e.sample) == *key
                                 && e.sample.shadow.as_ref().is_some_and(|spec| spec.chain_is_certified())
@@ -926,7 +927,9 @@ impl<'a> CampaignOutput<'a> {
                             entry.chain_credit = entry.chain_credit.saturating_add(new_coverage);
                             entry.configure_shadow(dead, limit, self.replay_isa);
                             chain_gain = Some((entry.sample.sample_id, new_coverage));
-                            if entry.chain_available && options.control_percent < 100 {
+                            if options.control_percent < 100
+                                && (entry.forward_chain_available || (prepend_enabled && entry.chain_available))
+                            {
                                 state.rounds.active[class] = true;
                             }
                         }
