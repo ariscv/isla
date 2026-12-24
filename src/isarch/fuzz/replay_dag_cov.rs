@@ -12,6 +12,9 @@ use super::dag_coverage::{
     aggregate_replay_timeseries, parse_replay_manifest, validate_replay_timeseries_bounds, DagClassKey,
     DagCoverageReport, DagCoverageTracker, GuardArm, OfflineDagCovTagger, OfflineElfTagRecord, ReplayManifestEntry,
 };
+use super::replay_fp_eval::{
+    eval_fp_binary, eval_fp_fma, eval_fp_rounding_binary, eval_fp_rounding_unary, eval_fp_unary, fp_smt_eq, ConcreteFp,
+};
 use crate::isarch::resident::ResidentPath;
 use goblin::elf::{program_header as ph, Elf};
 use isla_lib::bitvector::BV;
@@ -48,6 +51,13 @@ pub struct ReplayDagCovConfig {
     pub max_steps_per_elf: usize,
     /// 额外禁止被输出文件覆盖的受保护输入路径（如 `--path-cache-read` 缓存目录及其中的 `manifest.json`/`paths.bin`/`segments.bin`）。
     pub protected_paths: Vec<PathBuf>,
+    /// 可选 `misa` 前态位对齐掩码与目标值（仅作用于具体前态投影，不改变 Spike commitlog 校验语义；
+    /// 用于对齐 DUT 固定自定义扩展位如 Rocket `misa.X` 与 Spike 参考值之间的硬连线差异）。
+    pub misa_override_mask: u64,
+    pub misa_override_value: u64,
+    /// 可选 `pmpaddr_n` 前态 WARL 有效位掩码（默认 `u64::MAX`，按 `-C <toml>` 约束如 Chipyard 30 位 PA 自动推导为 `0x3fff_ffff`；
+    /// 仅作用于前态投影，不改变 Spike 内部提交校验）。
+    pub pmpaddr_override_mask: u64,
 }
 
 impl ReplayDagCovConfig {
@@ -92,6 +102,8 @@ pub enum ConcreteInputVal {
         width: u32,
     },
     EnumName(String),
+    /// 向量寄存器前态（如 Sail `pmpaddr_n` / `pmpcfg_n`），逐元素与 `Val::Vector` 绑定校验。
+    Vector(Vec<ConcreteInputVal>),
     /// 已知被异常入口等隐式路径修改、当前精确值未知的寄存器/CSR：
     /// 禁止通过路径自身断言反向推断其符号值，防止沿用旧值或伪造值错误点亮守卫臂。
     Unknown,
@@ -3383,6 +3395,11 @@ pub struct SpikeRollingState {
     /// 从已确认的 Spike `--isa` 复位配置推导出的 `misa` 已知位掩码与值（如 H/C 位，在首次观测/写入 `misa` 前提供证据）。
     pub isa_misa_known_mask: u64,
     pub isa_misa_known_val: u64,
+    /// 仅在构造 `ConcreteStepInput` 前态时对齐的 `misa` 位掩码与值（例如 Rocket `misa.X=1`），不影响 Spike 提交校验。
+    pub misa_prestate_override_mask: u64,
+    pub misa_prestate_override_value: u64,
+    /// 仅在构造 `ConcreteStepInput` 前态时对齐的 `pmpaddr_n` 有效位掩码（默认 `u64::MAX`），不影响 Spike 提交校验。
+    pub pmpaddr_prestate_mask: u64,
     /// 滚动跟踪 RISC-V H 扩展虚拟化模式标志 `V`（`Some(false)`=非虚拟化，`Some(true)`=VS/VU，`None`=未知）。
     pub virtualized: Option<bool>,
     pub xregs: [u64; 32],
@@ -3507,6 +3524,9 @@ impl SpikeRollingState {
             hidden_vsdt_possible: false,
             isa_misa_known_mask: 0,
             isa_misa_known_val: 0,
+            misa_prestate_override_mask: 0,
+            misa_prestate_override_value: 0,
+            pmpaddr_prestate_mask: u64::MAX,
             virtualized: Some(false),
             xregs: [0u64; 32],
             // 对齐 Spike `riscv/processor.cc:109` (`FPR.reset(freg(f32(-1)))`)：浮点寄存器复位值为全 1。
@@ -3829,8 +3849,18 @@ impl SpikeRollingState {
             _ => ConcreteInputVal::Unknown,
         };
         registers.insert("cur_privilege".into(), priv_val);
+        const XREG_NAMES: [&str; 32] = [
+            "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+            "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30",
+            "x31",
+        ];
+        const FREG_NAMES: [&str; 32] = [
+            "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15",
+            "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27", "f28", "f29", "f30",
+            "f31",
+        ];
         for i in 0..32 {
-            registers.insert(format!("x{i}"), ConcreteInputVal::Bits { value: self.xregs[i], width: self.xlen });
+            registers.insert(XREG_NAMES[i].to_owned(), ConcreteInputVal::Bits { value: self.xregs[i], width: self.xlen });
             let fval = if self.flen <= 64 {
                 ConcreteInputVal::Bits { value: (self.fregs[i] as u64) & mask_u64(self.flen), width: self.flen }
             } else if (self.fregs[i] >> 64) == u64::MAX as u128 {
@@ -3839,7 +3869,7 @@ impl SpikeRollingState {
             } else {
                 ConcreteInputVal::Unknown
             };
-            registers.insert(format!("f{i}"), fval);
+            registers.insert(FREG_NAMES[i].to_owned(), fval);
         }
         fn csr_bit_width(name: &str, xlen: u32) -> u32 {
             if let Some(rest) = name.strip_prefix("mhpmevent") {
@@ -3879,6 +3909,100 @@ impl SpikeRollingState {
             if let Ok(Some(old_misa)) = self.resolved_old_misa(line) {
                 let w = csr_bit_width("misa", self.xlen);
                 registers.insert("misa".into(), ConcreteInputVal::Bits { value: old_misa & mask_u64(w), width: w });
+            }
+        }
+        // 当已配置目标 ISA 时，对尚未发生显式写入、非部分已知且未被异常失效的标准 CSR 注入 Spike 精确复位初态，
+        // 同时将 `pmpaddr0..63` / `pmpcfg0..15` 映射为 Sail 向量寄存器 `pmpaddr_n` / `pmpcfg_n`。
+        if self.isa_configured {
+            let mut insert_reset_csr = |name: &str, reset_val: u64| {
+                if !registers.contains_key(name)
+                    && !self.csrs.contains_key(name)
+                    && !self.partial_csrs.contains_key(name)
+                    && !self.invalidated_csrs.contains(name)
+                {
+                    let w = csr_bit_width(name, self.xlen);
+                    registers.insert(
+                        name.to_owned(),
+                        ConcreteInputVal::Bits { value: reset_val & mask_u64(w), width: w },
+                    );
+                }
+            };
+            // Spike 默认 --priv=msu 复位态：RV64 下 mstatus.UXL=2, SXL=2 (0x0000_000a_0000_0000)；RV32 下为 0。
+            let mstatus_reset = if self.xlen == 64 { 0x0000_000a_0000_0000u64 } else { 0u64 };
+            insert_reset_csr("mstatus", mstatus_reset);
+            for csr_name in [
+                "fcsr",
+                "satp",
+                "menvcfg",
+                "mseccfg",
+                "senvcfg",
+                "mcounteren",
+                "scounteren",
+                "medeleg",
+                "mideleg",
+                "mie",
+                "mtvec",
+                "mscratch",
+                "mepc",
+                "mcause",
+                "mtval",
+                "stvec",
+                "sscratch",
+                "sepc",
+                "scause",
+                "stval",
+            ] {
+                insert_reset_csr(csr_name, 0);
+            }
+            const PMPADDR_NAMES: [&str; 64] = [
+                "pmpaddr0", "pmpaddr1", "pmpaddr2", "pmpaddr3", "pmpaddr4", "pmpaddr5", "pmpaddr6", "pmpaddr7",
+                "pmpaddr8", "pmpaddr9", "pmpaddr10", "pmpaddr11", "pmpaddr12", "pmpaddr13", "pmpaddr14", "pmpaddr15",
+                "pmpaddr16", "pmpaddr17", "pmpaddr18", "pmpaddr19", "pmpaddr20", "pmpaddr21", "pmpaddr22", "pmpaddr23",
+                "pmpaddr24", "pmpaddr25", "pmpaddr26", "pmpaddr27", "pmpaddr28", "pmpaddr29", "pmpaddr30", "pmpaddr31",
+                "pmpaddr32", "pmpaddr33", "pmpaddr34", "pmpaddr35", "pmpaddr36", "pmpaddr37", "pmpaddr38", "pmpaddr39",
+                "pmpaddr40", "pmpaddr41", "pmpaddr42", "pmpaddr43", "pmpaddr44", "pmpaddr45", "pmpaddr46", "pmpaddr47",
+                "pmpaddr48", "pmpaddr49", "pmpaddr50", "pmpaddr51", "pmpaddr52", "pmpaddr53", "pmpaddr54", "pmpaddr55",
+                "pmpaddr56", "pmpaddr57", "pmpaddr58", "pmpaddr59", "pmpaddr60", "pmpaddr61", "pmpaddr62", "pmpaddr63",
+            ];
+            const PMPCFG_NAMES: [&str; 16] = [
+                "pmpcfg0", "pmpcfg1", "pmpcfg2", "pmpcfg3", "pmpcfg4", "pmpcfg5", "pmpcfg6", "pmpcfg7",
+                "pmpcfg8", "pmpcfg9", "pmpcfg10", "pmpcfg11", "pmpcfg12", "pmpcfg13", "pmpcfg14", "pmpcfg15",
+            ];
+            let pmp_mask = self.pmpaddr_prestate_mask & mask_u64(self.xlen);
+            let pmpaddr_vec: Vec<ConcreteInputVal> = PMPADDR_NAMES
+                .iter()
+                .map(|&cname| {
+                    if let Some(&v) = self.csrs.get(cname) {
+                        ConcreteInputVal::Bits { value: v & pmp_mask, width: self.xlen }
+                    } else if self.invalidated_csrs.contains(cname) {
+                        ConcreteInputVal::Unknown
+                    } else {
+                        ConcreteInputVal::Bits { value: 0, width: self.xlen }
+                    }
+                })
+                .collect();
+            registers.insert("pmpaddr_n".into(), ConcreteInputVal::Vector(pmpaddr_vec));
+            let pmpcfg_vec: Vec<ConcreteInputVal> = (0..64usize)
+                .map(|i| {
+                    let (reg_idx, byte_shift) =
+                        if self.xlen == 64 { ((i / 8) * 2, (i % 8) * 8) } else { (i / 4, (i % 4) * 8) };
+                    let cname = PMPCFG_NAMES[reg_idx];
+                    if let Some(&v) = self.csrs.get(cname) {
+                        ConcreteInputVal::Bits { value: (v >> byte_shift) & 0xff, width: 8 }
+                    } else if self.invalidated_csrs.contains(cname) {
+                        ConcreteInputVal::Unknown
+                    } else {
+                        ConcreteInputVal::Bits { value: 0, width: 8 }
+                    }
+                })
+                .collect();
+            registers.insert("pmpcfg_n".into(), ConcreteInputVal::Vector(pmpcfg_vec));
+        }
+        // 仅在投影到前态视图时应用 DUT-vs-Spike 的 misa 硬连线位对齐（如 Rocket misa.X=1），绝不改变内部 Spike 提交校验。
+        if self.misa_prestate_override_mask != 0 {
+            if let Some(ConcreteInputVal::Bits { value, width }) = registers.get_mut("misa") {
+                let m = self.misa_prestate_override_mask & mask_u64(*width);
+                *value = (*value & !m) | (self.misa_prestate_override_value & m);
             }
         }
         for (name, &(known_mask, value)) in &self.partial_csrs {
@@ -12347,23 +12471,66 @@ enum EvalFrame<'a> {
         bit_slice: Option<(u32, u32)>,
         seen_syms: HashSet<Sym>,
     },
+    FinishFpUnary(isla_lib::smt::smtlib::FPUnary),
+    FinishFpRoundingUnaryRm(isla_lib::smt::smtlib::FPRoundingUnary, &'a Exp<Sym>),
+    FinishFpRoundingUnaryVal(isla_lib::smt::smtlib::FPRoundingUnary, Exp<Sym>),
+    FinishFpBinaryLhs(isla_lib::smt::smtlib::FPBinary, &'a Exp<Sym>),
+    FinishFpBinaryRhs(isla_lib::smt::smtlib::FPBinary, Exp<Sym>),
+    FinishFpRoundingBinaryRm(isla_lib::smt::smtlib::FPRoundingBinary, &'a Exp<Sym>, &'a Exp<Sym>),
+    FinishFpRoundingBinaryLhs(isla_lib::smt::smtlib::FPRoundingBinary, Exp<Sym>, &'a Exp<Sym>),
+    FinishFpRoundingBinaryRhs(isla_lib::smt::smtlib::FPRoundingBinary, Exp<Sym>, Exp<Sym>),
+    FinishFpFmaRm(&'a Exp<Sym>, &'a Exp<Sym>, &'a Exp<Sym>),
+    FinishFpFmaA(Exp<Sym>, &'a Exp<Sym>, &'a Exp<Sym>),
+    FinishFpFmaB(Exp<Sym>, Exp<Sym>, &'a Exp<Sym>),
+    FinishFpFmaC(Exp<Sym>, Exp<Sym>, Exp<Sym>),
 }
+
+/// 轻量非加密快速哈希器（专供 `Sym(u32)` 热路径查表，替代默认 SipHash，大幅加速 `zLOAD`/`zAMO` 万级 `DefineConst` 求值）。
+#[derive(Default, Clone, Copy)]
+struct FastSymHasher(u64);
+
+impl std::hash::Hasher for FastSymHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0 ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+type FastSymBuildHasher = std::hash::BuildHasherDefault<FastSymHasher>;
+type FastSymMap<K, V> = HashMap<K, V, FastSymBuildHasher>;
+type FastSymSet<K> = HashSet<K, FastSymBuildHasher>;
 
 /// 纯具体常量代入求值器（零 Z3、显式堆栈迭代、记忆化缓存）：
 /// - 替换 `Exp::Var(sym)`（优先查具体输入绑定 `env`，再查 `DefineConst` 定义 `defs`）；
-/// - 完整实现 SMT-LIB 2 位向量与布尔精确语义，以及基于具体内存镜像的数组 `Select`/`Store` 求值；
-/// - 遇到浮点原语或未解释函数 `App` 时显式返回 `Unsupported`，绝不静默猜值。
+/// - 完整实现 SMT-LIB 2 位向量、浮点与布尔精确语义，以及基于具体内存镜像的数组 `Select`/`Store` 求值；
+/// - 遇到未解释函数 `App` 或未定义语义时显式返回 `Unsupported`，绝不静默猜值。
 pub struct ConcreteEvaluator<'a> {
     defs: &'a HashMap<Sym, Exp<Sym>>,
     env: HashMap<Sym, Exp<Sym>>,
     sym_lengths: Option<&'a HashMap<Sym, u32>>,
-    partial_sym_known: HashMap<Sym, (u64, u64)>,
+    partial_sym_known: FastSymMap<Sym, (u64, u64)>,
     memory: Option<&'a BTreeMap<u64, u8>>,
     array_val_bits: Option<&'a HashMap<Sym, u32>>,
-    cache: HashMap<Sym, ConcreteEvalResult>,
-    slice_cache: HashMap<(Sym, u32, u32), ConcreteEvalResult>,
-    const_sym_cache: HashMap<Sym, bool>,
-    visiting: HashSet<Sym>,
+    cache: FastSymMap<Sym, ConcreteEvalResult>,
+    slice_cache: FastSymMap<(Sym, u32, u32), ConcreteEvalResult>,
+    const_sym_cache: FastSymMap<Sym, bool>,
+    visiting: FastSymSet<Sym>,
 }
 
 impl<'a> ConcreteEvaluator<'a> {
@@ -12372,13 +12539,13 @@ impl<'a> ConcreteEvaluator<'a> {
             defs,
             env,
             sym_lengths: None,
-            partial_sym_known: HashMap::new(),
+            partial_sym_known: FastSymMap::default(),
             memory: None,
             array_val_bits: None,
-            cache: HashMap::new(),
-            slice_cache: HashMap::new(),
-            const_sym_cache: HashMap::new(),
-            visiting: HashSet::new(),
+            cache: FastSymMap::default(),
+            slice_cache: FastSymMap::default(),
+            const_sym_cache: FastSymMap::default(),
+            visiting: FastSymSet::default(),
         }
     }
 
@@ -12392,13 +12559,13 @@ impl<'a> ConcreteEvaluator<'a> {
             defs,
             env,
             sym_lengths: None,
-            partial_sym_known: HashMap::new(),
+            partial_sym_known: FastSymMap::default(),
             memory: Some(memory),
             array_val_bits: Some(array_val_bits),
-            cache: HashMap::new(),
-            slice_cache: HashMap::new(),
-            const_sym_cache: HashMap::new(),
-            visiting: HashSet::new(),
+            cache: FastSymMap::default(),
+            slice_cache: FastSymMap::default(),
+            const_sym_cache: FastSymMap::default(),
+            visiting: FastSymSet::default(),
         }
     }
 
@@ -12532,7 +12699,8 @@ impl<'a> ConcreteEvaluator<'a> {
 
     /// 同步部分已知位域约束（供 `ExtractSlice` 在已知掩码完整覆盖目标位段时安全求值，不猜测未知位）。
     pub fn set_partial_sym_known(&mut self, partial: &HashMap<Sym, (u64, u64)>) {
-        self.partial_sym_known = partial.clone();
+        self.partial_sym_known.clear();
+        self.partial_sym_known.extend(partial.iter().map(|(&k, &v)| (k, v)));
         self.cache.clear();
         self.slice_cache.clear();
     }
@@ -12652,6 +12820,17 @@ impl<'a> ConcreteEvaluator<'a> {
                     Exp::Ite(_, t, e) => {
                         stack.push(WidthTask::FallbackElse(e));
                         stack.push(WidthTask::Enter(t));
+                    }
+                    Exp::FPUnary(isla_lib::smt::smtlib::FPUnary::ToIEEE(ebits, sbits), _) => {
+                        results.push(ebits.checked_add(*sbits));
+                    }
+                    Exp::FPRoundingUnary(
+                        isla_lib::smt::smtlib::FPRoundingUnary::ToSigned(sz)
+                        | isla_lib::smt::smtlib::FPRoundingUnary::ToUnsigned(sz),
+                        _,
+                        _,
+                    ) => {
+                        results.push(Some(*sz));
                     }
                     _ => results.push(None),
                 },
@@ -12786,13 +12965,31 @@ impl<'a> ConcreteEvaluator<'a> {
                         stack.push(EvalFrame::Enter(idx));
                     }
                     Exp::Store(..) => results.push(ConcreteEvalResult::Unsupported("smt_array_op")),
-                    Exp::FPConstant(..)
-                    | Exp::FPRoundingMode(..)
-                    | Exp::FPUnary(..)
-                    | Exp::FPRoundingUnary(..)
-                    | Exp::FPBinary(..)
-                    | Exp::FPRoundingBinary(..)
-                    | Exp::FPfma(..) => results.push(ConcreteEvalResult::Unsupported("floating_point_op")),
+                    Exp::FPConstant(c, ebits, sbits) => match ConcreteFp::from_constant(*c, *ebits, *sbits) {
+                        Some(fp) => results.push(ConcreteEvalResult::Value(fp.to_exp())),
+                        None => results.push(ConcreteEvalResult::Unsupported("floating_point_op")),
+                    },
+                    Exp::FPRoundingMode(rm) => results.push(ConcreteEvalResult::Value(Exp::FPRoundingMode(*rm))),
+                    Exp::FPUnary(op, a) => {
+                        stack.push(EvalFrame::FinishFpUnary(*op));
+                        stack.push(EvalFrame::Enter(a));
+                    }
+                    Exp::FPRoundingUnary(op, rm, a) => {
+                        stack.push(EvalFrame::FinishFpRoundingUnaryRm(*op, a));
+                        stack.push(EvalFrame::Enter(rm));
+                    }
+                    Exp::FPBinary(op, a, b) => {
+                        stack.push(EvalFrame::FinishFpBinaryLhs(*op, b));
+                        stack.push(EvalFrame::Enter(a));
+                    }
+                    Exp::FPRoundingBinary(op, rm, a, b) => {
+                        stack.push(EvalFrame::FinishFpRoundingBinaryRm(*op, a, b));
+                        stack.push(EvalFrame::Enter(rm));
+                    }
+                    Exp::FPfma(rm, a, b, c) => {
+                        stack.push(EvalFrame::FinishFpFmaRm(a, b, c));
+                        stack.push(EvalFrame::Enter(rm));
+                    }
                 },
                 EvalFrame::FinishSym(sym) => {
                     let res = results.pop().expect("FinishSym 缺少求值结果");
@@ -13365,6 +13562,131 @@ impl<'a> ConcreteEvaluator<'a> {
                         other => results.push(other),
                     }
                 }
+                EvalFrame::FinishFpUnary(op) => {
+                    let res = results.pop().expect("FinishFpUnary 缺少求值结果");
+                    let out = match res {
+                        ConcreteEvalResult::Value(va) => match eval_fp_unary(op, &va) {
+                            Ok(v) => ConcreteEvalResult::Value(v),
+                            Err(reason) => ConcreteEvalResult::Unsupported(reason),
+                        },
+                        other => other,
+                    };
+                    results.push(out);
+                }
+                EvalFrame::FinishFpRoundingUnaryRm(op, a) => {
+                    let res = results.pop().expect("FinishFpRoundingUnaryRm 缺少舍入模式结果");
+                    match res {
+                        ConcreteEvalResult::Value(rm_val) => {
+                            stack.push(EvalFrame::FinishFpRoundingUnaryVal(op, rm_val));
+                            stack.push(EvalFrame::Enter(a));
+                        }
+                        other => results.push(other),
+                    }
+                }
+                EvalFrame::FinishFpRoundingUnaryVal(op, rm_val) => {
+                    let res = results.pop().expect("FinishFpRoundingUnaryVal 缺少操作数结果");
+                    let out = match res {
+                        ConcreteEvalResult::Value(va) => match eval_fp_rounding_unary(op, &rm_val, &va) {
+                            Ok(v) => ConcreteEvalResult::Value(v),
+                            Err(reason) => ConcreteEvalResult::Unsupported(reason),
+                        },
+                        other => other,
+                    };
+                    results.push(out);
+                }
+                EvalFrame::FinishFpBinaryLhs(op, b) => {
+                    let res = results.pop().expect("FinishFpBinaryLhs 缺少左值结果");
+                    match res {
+                        ConcreteEvalResult::Value(va) => {
+                            stack.push(EvalFrame::FinishFpBinaryRhs(op, va));
+                            stack.push(EvalFrame::Enter(b));
+                        }
+                        other => results.push(other),
+                    }
+                }
+                EvalFrame::FinishFpBinaryRhs(op, va) => {
+                    let res = results.pop().expect("FinishFpBinaryRhs 缺少右值结果");
+                    let out = match res {
+                        ConcreteEvalResult::Value(vb) => match eval_fp_binary(op, &va, &vb) {
+                            Ok(v) => ConcreteEvalResult::Value(v),
+                            Err(reason) => ConcreteEvalResult::Unsupported(reason),
+                        },
+                        other => other,
+                    };
+                    results.push(out);
+                }
+                EvalFrame::FinishFpRoundingBinaryRm(op, a, b) => {
+                    let res = results.pop().expect("FinishFpRoundingBinaryRm 缺少舍入模式结果");
+                    match res {
+                        ConcreteEvalResult::Value(rm_val) => {
+                            stack.push(EvalFrame::FinishFpRoundingBinaryLhs(op, rm_val, b));
+                            stack.push(EvalFrame::Enter(a));
+                        }
+                        other => results.push(other),
+                    }
+                }
+                EvalFrame::FinishFpRoundingBinaryLhs(op, rm_val, b) => {
+                    let res = results.pop().expect("FinishFpRoundingBinaryLhs 缺少左值结果");
+                    match res {
+                        ConcreteEvalResult::Value(va) => {
+                            stack.push(EvalFrame::FinishFpRoundingBinaryRhs(op, rm_val, va));
+                            stack.push(EvalFrame::Enter(b));
+                        }
+                        other => results.push(other),
+                    }
+                }
+                EvalFrame::FinishFpRoundingBinaryRhs(op, rm_val, va) => {
+                    let res = results.pop().expect("FinishFpRoundingBinaryRhs 缺少右值结果");
+                    let out = match res {
+                        ConcreteEvalResult::Value(vb) => match eval_fp_rounding_binary(op, &rm_val, &va, &vb) {
+                            Ok(v) => ConcreteEvalResult::Value(v),
+                            Err(reason) => ConcreteEvalResult::Unsupported(reason),
+                        },
+                        other => other,
+                    };
+                    results.push(out);
+                }
+                EvalFrame::FinishFpFmaRm(a, b, c) => {
+                    let res = results.pop().expect("FinishFpFmaRm 缺少舍入模式结果");
+                    match res {
+                        ConcreteEvalResult::Value(rm_val) => {
+                            stack.push(EvalFrame::FinishFpFmaA(rm_val, b, c));
+                            stack.push(EvalFrame::Enter(a));
+                        }
+                        other => results.push(other),
+                    }
+                }
+                EvalFrame::FinishFpFmaA(rm_val, b, c) => {
+                    let res = results.pop().expect("FinishFpFmaA 缺少第一操作数结果");
+                    match res {
+                        ConcreteEvalResult::Value(va) => {
+                            stack.push(EvalFrame::FinishFpFmaB(rm_val, va, c));
+                            stack.push(EvalFrame::Enter(b));
+                        }
+                        other => results.push(other),
+                    }
+                }
+                EvalFrame::FinishFpFmaB(rm_val, va, c) => {
+                    let res = results.pop().expect("FinishFpFmaB 缺少第二操作数结果");
+                    match res {
+                        ConcreteEvalResult::Value(vb) => {
+                            stack.push(EvalFrame::FinishFpFmaC(rm_val, va, vb));
+                            stack.push(EvalFrame::Enter(c));
+                        }
+                        other => results.push(other),
+                    }
+                }
+                EvalFrame::FinishFpFmaC(rm_val, va, vb) => {
+                    let res = results.pop().expect("FinishFpFmaC 缺少第三操作数结果");
+                    let out = match res {
+                        ConcreteEvalResult::Value(vc) => match eval_fp_fma(&rm_val, &va, &vb, &vc) {
+                            Ok(v) => ConcreteEvalResult::Value(v),
+                            Err(reason) => ConcreteEvalResult::Unsupported(reason),
+                        },
+                        other => other,
+                    };
+                    results.push(out);
+                }
             }
         }
         results.pop().expect("显式求值栈未产出结果")
@@ -13628,12 +13950,17 @@ fn concrete_eq(a: &Exp<Sym>, b: &Exp<Sym>) -> Option<bool> {
     match (a, b) {
         (Exp::Bool(x), Exp::Bool(y)) => Some(x == y),
         (Exp::Enum(x), Exp::Enum(y)) => Some(x == y),
+        (Exp::FPRoundingMode(x), Exp::FPRoundingMode(y)) => Some(x == y),
         (Exp::Bits64(_) | Exp::Bits(_), Exp::Bits64(_) | Exp::Bits(_)) => {
             let ba = exp_to_bits_vec(a)?;
             let bb = exp_to_bits_vec(b)?;
             Some(ba == bb)
         }
-        _ => None,
+        _ => {
+            let fa = ConcreteFp::from_exp(a)?;
+            let fb = ConcreteFp::from_exp(b)?;
+            fp_smt_eq(fa, fb)
+        }
     }
 }
 
@@ -13785,6 +14112,30 @@ fn bind_exp_from_bits(
                                 }
                             } else {
                                 env.insert(*sym, bound);
+                            }
+                        }
+                    }
+                    Exp::ZeroExtend(ext, inner) => {
+                        if let Some(inner_w) = width.checked_sub(*ext) {
+                            if inner_w > 0 {
+                                if *ext > 0 && ((value >> inner_w) & mask_u64(*ext)) != 0 {
+                                    return Err(false);
+                                }
+                                stack.push(Task::Enter(inner, value & mask_u64(inner_w), inner_w));
+                            }
+                        }
+                    }
+                    Exp::SignExtend(ext, inner) => {
+                        if let Some(inner_w) = width.checked_sub(*ext) {
+                            if inner_w > 0 {
+                                if *ext > 0 {
+                                    let sign = (value >> (inner_w - 1)) & 1;
+                                    let expected_hi = if sign == 1 { mask_u64(*ext) } else { 0 };
+                                    if ((value >> inner_w) & mask_u64(*ext)) != expected_hi {
+                                        return Err(false);
+                                    }
+                                }
+                                stack.push(Task::Enter(inner, value & mask_u64(inner_w), inner_w));
                             }
                         }
                     }
@@ -13975,6 +14326,17 @@ fn exp_width(
                 Exp::Ite(_, t, e) => {
                     stack.push(Task::FallbackElse(e));
                     stack.push(Task::Enter(t));
+                }
+                Exp::FPUnary(isla_lib::smt::smtlib::FPUnary::ToIEEE(ebits, sbits), _) => {
+                    results.push(ebits.checked_add(*sbits));
+                }
+                Exp::FPRoundingUnary(
+                    isla_lib::smt::smtlib::FPRoundingUnary::ToSigned(sz)
+                    | isla_lib::smt::smtlib::FPRoundingUnary::ToUnsigned(sz),
+                    _,
+                    _,
+                ) => {
+                    results.push(Some(*sz));
                 }
                 _ => results.push(None),
             },
@@ -14297,6 +14659,19 @@ impl CompiledOutcome {
     }
 }
 
+/// 预编译的自由符号等式传播规则（在 `CompiledResidentPath::from_resident` 阶段一次性提取，避免热路径每拍重建工作栈与哈希集合）。
+#[derive(Clone)]
+enum CompiledEqRule {
+    /// 无依赖自由符号的纯常量绑定（含 `Not(Neq(Enum(m), Var(s)))`、`Assert(Var(b))`、全掩码固定与有限枚举唯一剩余成员）。
+    BindConst(Sym, Exp<Sym>),
+    /// 依赖其他符号的动态等式 `Var(sym) == rhs`。
+    BindDynamic(Sym, Exp<Sym>),
+    /// 常量位段固定（如 JAL/BTYPE 最低位为 0）：`(sym, seg_mask, seg_val, decl_w)`。
+    ExtractConstPin { sym: Sym, seg_mask: u64, seg_val: u64, decl_w: u32 },
+    /// 动态位段固定：`Extract(eff_hi, eff_lo, Var(sym)) == val_exp`。
+    ExtractDynamicPin { sym: Sym, eff_lo: u32, seg_w: u32, decl_w: u32, val_exp: Exp<Sym> },
+}
+
 #[derive(Clone)]
 struct CompiledResidentPath<B: BV> {
     clause_id: String,
@@ -14315,6 +14690,7 @@ struct CompiledResidentPath<B: BV> {
     sym_array_val_bits: HashMap<Sym, u32>,
     enum_members_by_name: HashMap<(isla_lib::smt::EnumId, String), EnumMember>,
     enum_names_by_member: HashMap<EnumMember, String>,
+    enum_member_counts: HashMap<isla_lib::smt::EnumId, usize>,
     asserts: Vec<Exp<Sym>>,
     pre: BTreeMap<String, Val<B>>,
     /// 仅当跟踪配置已验证（`pc_tracking_verified == true`）、寄存器名在符号表可解析、确认未列入 `untraced_registers`
@@ -14326,6 +14702,14 @@ struct CompiledResidentPath<B: BV> {
     exclusive_write_syms: Vec<Sym>,
     /// 按规范前序（与 `PathDagModel` / `MergeHistory` 一致）排列的守卫条件。
     preorder_guards: Vec<(Option<(usize, GuardArm)>, bool, Sym)>,
+    /// 预编译的自由符号等式传播规则（`from_resident` 填充 `Some(...)`，手工构造测试路径为 `None` 时按需即时提取）。
+    compiled_eq_rules: Option<Vec<CompiledEqRule>>,
+    /// 预过滤后的活跃前态寄存器（剔除 `$encoding`/`$instruction` 与非 Poison 的 `traced_unread_regs`，并预先剥离单字段结构体与常量 Guarded）。
+    active_pre: Option<Vec<(String, Val<B>)>>,
+    /// 预计算的已证明未读取寄存器自由依赖符号集合（禁止等式传播反向猜测，热路径零分配）。
+    unread_forbidden_syms: HashSet<Sym>,
+    /// 预计算的纯未读取寄存器全局域约束断言标记（与 `asserts` 一一对应，热路径 O(1) 跳过）。
+    unread_only_asserts: Vec<bool>,
 }
 
 impl<B: BV> CompiledResidentPath<B> {
@@ -14374,9 +14758,11 @@ impl<B: BV> CompiledResidentPath<B> {
 
         let mut enum_members_by_name = HashMap::new();
         let mut enum_names_by_member = HashMap::new();
+        let mut enum_member_counts = HashMap::new();
         if let Some(shared) = shared {
             for (&enum_name, members) in &shared.type_info.enums {
                 let enum_id = isla_lib::smt::EnumId::from_name(enum_name);
+                enum_member_counts.insert(enum_id, members.len());
                 for (member_idx, &name_id) in members.iter().enumerate() {
                     let member = EnumMember { enum_id, member: member_idx };
                     let decoded = zencode::decode(shared.symtab.to_str(name_id));
@@ -14632,7 +15018,7 @@ impl<B: BV> CompiledResidentPath<B> {
                 }
             }
         }
-        Self {
+        let mut out = Self {
             clause_id: path.clause_id.clone(),
             signature: path.signature,
             is_non_normal_terminal,
@@ -14646,12 +15032,111 @@ impl<B: BV> CompiledResidentPath<B> {
             sym_array_val_bits,
             enum_members_by_name,
             enum_names_by_member,
+            enum_member_counts,
             asserts,
             pre: path.path.pre.clone(),
             traced_unread_regs,
             mem_events,
             exclusive_write_syms,
             preorder_guards,
+            compiled_eq_rules: None,
+            active_pre: None,
+            unread_forbidden_syms: HashSet::new(),
+            unread_only_asserts: Vec::new(),
+        };
+        out.precompute_static_tables();
+        out
+    }
+
+    /// 一次性预计算活跃前态表、未读取寄存器禁用符号集、纯未读取域约束断言掩码及等式传播规则，
+    /// 彻底消除 `evaluate_step` 热路径上的重复 `ConcreteEvaluator::new`、`peel_const_guarded` 与固定点计算。
+    fn precompute_static_tables(&mut self) {
+        self.compiled_eq_rules = Some(self.build_compiled_eq_rules());
+        let mut active = Vec::new();
+        let mut unread_forbidden = HashSet::new();
+        for (name, val) in &self.pre {
+            if name == "$encoding" || name == "$instruction" {
+                continue;
+            }
+            let peeled = self.peel_const_guarded(unwrap_single_field_struct(val));
+            if self.traced_unread_regs.contains(name) && !matches!(peeled, Val::Poison) {
+                self.collect_free_deps_from_val(peeled, &mut unread_forbidden);
+                continue;
+            }
+            active.push((name.clone(), peeled.clone()));
+        }
+        self.active_pre = Some(active);
+        self.unread_forbidden_syms = unread_forbidden;
+
+        if !self.traced_unread_regs.is_empty() && !self.asserts.is_empty() {
+            let mut rel = HashSet::new();
+            rel.extend(self.sym_array_val_bits.keys().copied());
+            for (rname, rval) in &self.pre {
+                if rname == "$encoding" || rname == "$instruction" || !self.traced_unread_regs.contains(rname) {
+                    self.collect_free_deps_from_val(rval, &mut rel);
+                }
+            }
+            for ev in &self.mem_events {
+                match ev {
+                    CompiledMemEvent::Read { value, addr_exp, guard_exp, .. } => {
+                        self.collect_free_deps_from_exp(addr_exp, &mut rel);
+                        self.collect_free_deps_from_exp(guard_exp, &mut rel);
+                        match value {
+                            CompiledMemReadValue::Symbolic(s) => {
+                                self.collect_free_deps_from_exp(&Exp::Var(*s), &mut rel);
+                            }
+                            CompiledMemReadValue::Expected(e) => {
+                                self.collect_free_deps_from_exp(e, &mut rel);
+                            }
+                        }
+                    }
+                    CompiledMemEvent::Write { data_exp, addr_exp, guard_exp, exclusive_sym, .. } => {
+                        self.collect_free_deps_from_exp(data_exp, &mut rel);
+                        self.collect_free_deps_from_exp(addr_exp, &mut rel);
+                        self.collect_free_deps_from_exp(guard_exp, &mut rel);
+                        if let Some(s) = exclusive_sym {
+                            self.collect_free_deps_from_exp(&Exp::Var(*s), &mut rel);
+                        }
+                    }
+                    CompiledMemEvent::Unsupported { guard_exp, .. } => {
+                        self.collect_free_deps_from_exp(guard_exp, &mut rel);
+                    }
+                }
+            }
+            for &(_, live, cond_sym) in &self.preorder_guards {
+                if live {
+                    self.collect_free_deps_from_exp(&Exp::Var(cond_sym), &mut rel);
+                }
+            }
+            let mut outcome_syms = Vec::new();
+            self.result_outcome.collect_syms(&mut outcome_syms);
+            for s in outcome_syms {
+                self.collect_free_deps_from_exp(&Exp::Var(s), &mut rel);
+            }
+            let assert_deps: Vec<HashSet<Sym>> = self
+                .asserts
+                .iter()
+                .map(|a| {
+                    let mut d = HashSet::new();
+                    self.collect_free_deps_from_exp(a, &mut d);
+                    d
+                })
+                .collect();
+            loop {
+                let before = rel.len();
+                for d in &assert_deps {
+                    if d.iter().any(|s| rel.contains(s)) {
+                        rel.extend(d.iter().copied());
+                    }
+                }
+                if rel.len() == before {
+                    break;
+                }
+            }
+            self.unread_only_asserts = assert_deps
+                .into_iter()
+                .map(|d| !d.is_empty() && d.iter().all(|s| !rel.contains(s)))
+                .collect();
         }
     }
 
@@ -14746,9 +15231,25 @@ impl<B: BV> CompiledResidentPath<B> {
             }
             true
         };
-        for (name, val) in &self.pre {
-            if name == "$encoding" || name == "$instruction" {
-                continue;
+        let fallback_pre: Vec<(&String, &Val<B>)>;
+        let pre_iter_slice: Vec<(&String, &Val<B>, bool)> = match &self.active_pre {
+            Some(active) => active.iter().map(|(k, v)| (k, v, true)).collect(),
+            None => {
+                fallback_pre = self
+                    .pre
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != "$encoding" && k.as_str() != "$instruction")
+                    .collect();
+                fallback_pre.into_iter().map(|(k, v)| (k, v, false)).collect()
+            }
+        };
+        for (name, val, already_peeled) in pre_iter_slice {
+            if !already_peeled && self.traced_unread_regs.contains(name) {
+                let leaf_unread = self.peel_const_guarded(unwrap_single_field_struct(val));
+                if !matches!(leaf_unread, Val::Poison) {
+                    self.collect_free_deps_from_val(leaf_unread, &mut forbidden_free_syms);
+                    continue;
+                }
             }
             static UNKNOWN_INPUT_VAL: ConcreteInputVal = ConcreteInputVal::Unknown;
             let Some(observed) = step.registers.get(name) else {
@@ -14756,13 +15257,21 @@ impl<B: BV> CompiledResidentPath<B> {
                 // - 固定模型配置参数（`pc_reset_address`/`mvendorid`/`marchid`/`mimpid`/`mhartid`/`mconfigptr`/`plat_*` 等）
                 //   或真实路径缓存中本路径完全未读取的纯具体初态寄存器，允许以静态配置放行；
                 // - 其余动态架构输入与显式 `Unknown` 同样严格校验。
-                let leaf_unobs = self.peel_const_guarded(unwrap_single_field_struct(val));
+                let leaf_unobs = if already_peeled { val } else { self.peel_const_guarded(unwrap_single_field_struct(val)) };
                 let mut deps = HashSet::new();
                 self.collect_free_deps_from_val(leaf_unobs, &mut deps);
                 forbidden_free_syms.extend(deps.iter().copied());
                 let is_static_config_reg = matches!(
                     name.as_str(),
-                    "pc_reset_address" | "mvendorid" | "marchid" | "mimpid" | "mhartid" | "mconfigptr" | "verbosity"
+                    "pc_reset_address"
+                        | "mvendorid"
+                        | "marchid"
+                        | "mimpid"
+                        | "mhartid"
+                        | "mconfigptr"
+                        | "verbosity"
+                        | "pma_regions"
+                        | "tlb"
                 ) || name.starts_with("plat_")
                     || name.starts_with("sys_")
                     || name.starts_with("rvfi_")
@@ -14811,7 +15320,7 @@ impl<B: BV> CompiledResidentPath<B> {
                 }
                 continue;
             };
-            let leaf_val = self.peel_const_guarded(unwrap_single_field_struct(val));
+            let leaf_val = if already_peeled { val } else { self.peel_const_guarded(unwrap_single_field_struct(val)) };
             // 对未知（异常失效）或部分已知的寄存器前态，先剥离静态恒真/恒假 Guarded 分支，
             // 再递归收集有效候选分支及其 DefineConst 依赖链上的自由符号，避免未激活死分支阻断独立守卫缩写。
             if matches!(observed, ConcreteInputVal::Unknown | ConcreteInputVal::PartialBits { .. }) {
@@ -15085,6 +15594,65 @@ impl<B: BV> CompiledResidentPath<B> {
                 }
                 (Val::Guarded(..), obs) => {
                     guarded_pre_checks.push((leaf_val, obs));
+                }
+                (Val::Vector(elems), ConcreteInputVal::Vector(obs_elems)) => {
+                    if elems.len() != obs_elems.len() {
+                        return Ok(None);
+                    }
+                    for (elem, obs_elem) in elems.iter().zip(obs_elems.iter()) {
+                        let leaf_elem = self.peel_const_guarded(unwrap_single_field_struct(elem));
+                        if matches!(obs_elem, ConcreteInputVal::Unknown | ConcreteInputVal::PartialBits { .. }) {
+                            self.collect_free_deps_from_val(leaf_elem, &mut forbidden_free_syms);
+                        }
+                        match (leaf_elem, obs_elem) {
+                            (Val::Bits(expected_bv), ConcreteInputVal::Bits { value, width }) => {
+                                let w = expected_bv.len();
+                                if w != *width || (expected_bv.lower_u64() & mask_u64(w)) != (*value & mask_u64(w)) {
+                                    return Ok(None);
+                                }
+                            }
+                            (Val::Symbolic(sym), ConcreteInputVal::Bits { value, width }) => {
+                                if self.defs.contains_key(sym) {
+                                    let bound = bits64(*value & mask_u64(*width), *width);
+                                    derived_pre_checks.push((*sym, bound));
+                                } else {
+                                    let Some(&w) = self.sym_lengths.get(sym) else {
+                                        return Err(ConcreteEvalResult::Unsupported("non_bv_reg_sym_decl"));
+                                    };
+                                    if w != *width {
+                                        return Ok(None);
+                                    }
+                                    let bound = bits64(*value & mask_u64(w), w);
+                                    if let Some(existing) = env.get(sym) {
+                                        if concrete_eq(existing, &bound) != Some(true) {
+                                            return Ok(None);
+                                        }
+                                    } else {
+                                        env.insert(*sym, bound);
+                                    }
+                                }
+                            }
+                            (Val::Symbolic(sym), ConcreteInputVal::Unknown) => {
+                                if self.defs.contains_key(sym)
+                                    || env.contains_key(sym)
+                                    || !unknown_sym_seen.insert(*sym)
+                                {
+                                    return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                                }
+                                forbidden_free_syms.insert(*sym);
+                                unknown_direct_syms.push(*sym);
+                            }
+                            (Val::Bits(_), ConcreteInputVal::Unknown) => {
+                                return Err(ConcreteEvalResult::Unsupported("unknown_trap_invalidated_csr"));
+                            }
+                            (Val::Guarded(..), obs_el) => {
+                                guarded_pre_checks.push((leaf_elem, obs_el));
+                            }
+                            (Val::Poison, _) => return Ok(None),
+                            (Val::Unit, _) => {}
+                            _ => return Err(ConcreteEvalResult::Unsupported("unsupported_vector_prestate_elem")),
+                        }
+                    }
                 }
                 (Val::Symbolic(sym), ConcreteInputVal::Unknown) => {
                     if self.defs.contains_key(sym) || env.contains_key(sym) || !unknown_sym_seen.insert(*sym) {
@@ -15510,22 +16078,22 @@ impl<B: BV> CompiledResidentPath<B> {
         // 仅当某条断言返回 Unbound 且其传递自由符号与“$encoding / 访存 / 守卫 / 已观测寄存器 / 非未读取寄存器”
         // 所在的连通分量完全不相交（即纯未读取寄存器的全局初态域约束，已由探索阶段 Z3 证明独立可满足）时投影忽略。
         let mut relevant_syms_opt: Option<HashSet<Sym>> = None;
-        for assert_exp in &self.asserts {
+        for (assert_idx, assert_exp) in self.asserts.iter().enumerate() {
+            if self.unread_only_asserts.get(assert_idx).copied().unwrap_or(false) {
+                continue;
+            }
             match evaluator.eval_bool(assert_exp) {
                 Ok(true) => {}
                 Ok(false) => return Ok(None),
                 Err(err @ ConcreteEvalResult::Unbound(_)) => {
-                    if !self.traced_unread_regs.is_empty() {
+                    if self.active_pre.is_none() && !self.traced_unread_regs.is_empty() {
                         let relevant_syms = relevant_syms_opt.get_or_insert_with(|| {
                             let mut rel = HashSet::new();
                             // 具体内存镜像支持的自由数组符号必须纳入相关集合，避免涉及 Select(M, ...) 的断言被错误投影。
                             rel.extend(self.sym_array_val_bits.keys().copied());
                             for (rname, rval) in &self.pre {
-                                let has_concrete_obs =
-                                    step.registers.get(rname).is_some_and(|v| !matches!(v, ConcreteInputVal::Unknown));
                                 if rname == "$encoding"
                                     || rname == "$instruction"
-                                    || has_concrete_obs
                                     || !self.traced_unread_regs.contains(rname)
                                 {
                                     self.collect_free_deps_from_val(rval, &mut rel);
@@ -15639,197 +16207,306 @@ impl<B: BV> CompiledResidentPath<B> {
 
         Ok(Some(DagClassKey::new(&self.clause_id, self.signature, gv)))
     }
-    /// 轻量等式传播（仅绑定真正无定义、非访存读取且尚未绑定的自由声明符号，绝不覆写 `defs` 或访存符号）：
-    /// - 直接等式：`Eq(Var(sym), other)` / `Eq(other, Var(sym))`（支持 `smt.rs:4432-4436` 的守卫缩写）；
-    /// - 全位固定掩码等式：`Eq(Bvand(Var(sym), all_ones), val)`（支持 `target.rs:402-407` 的固定 CSR 约束如 `misa`）；
-    ///   部分掩码不会猜测未固定位，仍保持未绑定以供显式诊断。
-    fn propagate_free_equalities(&self, evaluator: &mut ConcreteEvaluator<'_>, mem_read_syms: &HashSet<Sym>) {
-        let can_bind = |sym: Sym, eval: &ConcreteEvaluator<'_>| -> bool {
-            !eval.env.contains_key(&sym) && !self.defs.contains_key(&sym) && !mem_read_syms.contains(&sym)
-        };
-        let try_full_mask_pin =
-            |bvand_side: &Exp<Sym>, val_side: &Exp<Sym>, eval: &mut ConcreteEvaluator<'_>| -> Option<(Sym, Exp<Sym>)> {
-                let Exp::Bvand(a, b) = bvand_side else {
-                    return None;
-                };
-                let (sym, mask_exp) = match (a.as_ref(), b.as_ref()) {
-                    (Exp::Var(s), m) if can_bind(*s, eval) => (*s, m),
-                    (m, Exp::Var(s)) if can_bind(*s, eval) => (*s, m),
-                    _ => return None,
-                };
-                let ConcreteEvalResult::Value(mask_val) = eval.eval_exp(mask_exp) else {
-                    return None;
-                };
-                let (mask_bits, mask_w) = exp_to_u128(&mask_val)?;
-                if mask_w == 0 || mask_bits != mask_u128(mask_w) {
-                    return None;
+    /// 一次性预编译 `asserts` 中的自由符号等式传播规则（零运行时 AST 遍历与哈希分配）。
+    fn build_compiled_eq_rules(&self) -> Vec<CompiledEqRule> {
+        let mut const_eval = ConcreteEvaluator::new(&self.defs, HashMap::new());
+        const_eval.set_sym_lengths(&self.sym_lengths);
+        let is_free = |sym: Sym| -> bool { !self.defs.contains_key(&sym) };
+
+        let mut rules = Vec::new();
+        let mut excluded_enums: HashMap<Sym, HashSet<usize>> = HashMap::new();
+        let mut worklist: Vec<(&Exp<Sym>, bool)> = self.asserts.iter().map(|a| (a, false)).collect();
+        while let Some((orig_exp, mut negated)) = worklist.pop() {
+            let mut cur_assert = orig_exp;
+            let mut seen_assert = HashSet::new();
+            loop {
+                match cur_assert {
+                    Exp::Not(inner) => {
+                        negated = !negated;
+                        cur_assert = inner.as_ref();
+                    }
+                    Exp::Var(s) => {
+                        if !seen_assert.insert(*s) {
+                            break;
+                        }
+                        if let Some(def) = self.defs.get(s) {
+                            cur_assert = def;
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => break,
                 }
-                if let Some(&decl_w) = self.sym_lengths.get(&sym) {
-                    if decl_w != mask_w {
-                        return None;
+            }
+            match (negated, cur_assert) {
+                (false, Exp::And(a, b)) => {
+                    worklist.push((b.as_ref(), false));
+                    worklist.push((a.as_ref(), false));
+                }
+                (true, Exp::Or(a, b)) => {
+                    worklist.push((b.as_ref(), true));
+                    worklist.push((a.as_ref(), true));
+                }
+                (false, Exp::Var(sym)) if is_free(*sym) => {
+                    rules.push(CompiledEqRule::BindConst(*sym, Exp::Bool(true)));
+                }
+                (true, Exp::Var(sym)) if is_free(*sym) => {
+                    rules.push(CompiledEqRule::BindConst(*sym, Exp::Bool(false)));
+                }
+                (false, Exp::Eq(lhs, rhs)) | (true, Exp::Neq(lhs, rhs)) => match (lhs.as_ref(), rhs.as_ref()) {
+                    (Exp::Var(sym), other) if is_free(*sym) => {
+                        if let ConcreteEvalResult::Value(v) = const_eval.eval_exp(other) {
+                            rules.push(CompiledEqRule::BindConst(*sym, v));
+                        } else {
+                            rules.push(CompiledEqRule::BindDynamic(*sym, other.clone()));
+                        }
+                    }
+                    (other, Exp::Var(sym)) if is_free(*sym) => {
+                        if let ConcreteEvalResult::Value(v) = const_eval.eval_exp(other) {
+                            rules.push(CompiledEqRule::BindConst(*sym, v));
+                        } else {
+                            rules.push(CompiledEqRule::BindDynamic(*sym, other.clone()));
+                        }
+                    }
+                    (l, r) => {
+                        let try_full_mask = |bvand_side: &Exp<Sym>, val_side: &Exp<Sym>, ce: &mut ConcreteEvaluator<'_>| -> Option<CompiledEqRule> {
+                            let Exp::Bvand(a, b) = bvand_side else { return None };
+                            let (sym, mask_exp) = match (a.as_ref(), b.as_ref()) {
+                                (Exp::Var(s), m) if is_free(*s) => (*s, m),
+                                (m, Exp::Var(s)) if is_free(*s) => (*s, m),
+                                _ => return None,
+                            };
+                            let ConcreteEvalResult::Value(mask_val) = ce.eval_exp(mask_exp) else { return None };
+                            let (mask_bits, mask_w) = exp_to_u128(&mask_val)?;
+                            if mask_w == 0 || mask_bits != mask_u128(mask_w) {
+                                return None;
+                            }
+                            if let Some(&decl_w) = self.sym_lengths.get(&sym) {
+                                if decl_w != mask_w {
+                                    return None;
+                                }
+                            }
+                            if let ConcreteEvalResult::Value(target_val) = ce.eval_exp(val_side) {
+                                let (val_bits, val_w) = exp_to_u128(&target_val)?;
+                                if val_w == mask_w {
+                                    return Some(CompiledEqRule::BindConst(sym, u128_to_exp(val_bits, val_w)));
+                                }
+                            }
+                            Some(CompiledEqRule::BindDynamic(sym, val_side.clone()))
+                        };
+                        if let Some(rule) = try_full_mask(l, r, &mut const_eval).or_else(|| try_full_mask(r, l, &mut const_eval)) {
+                            rules.push(rule);
+                        } else {
+                            let try_extract = |ext_side: &Exp<Sym>, val_side: &Exp<Sym>, ce: &mut ConcreteEvaluator<'_>| -> Option<CompiledEqRule> {
+                                let mut cur = ext_side;
+                                let mut seen_outer = HashSet::new();
+                                while let Exp::Var(s) = cur {
+                                    if !seen_outer.insert(*s) {
+                                        return None;
+                                    }
+                                    if let Some(def) = self.defs.get(s) {
+                                        cur = def;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                let Exp::Extract(hi, lo, inner) = cur else { return None };
+                                let seg_w = hi.checked_sub(*lo).and_then(|d| d.checked_add(1))?;
+                                let mut eff_lo = *lo;
+                                let mut eff_hi = *hi;
+                                let mut inner_cur = inner.as_ref();
+                                let mut seen_inner = HashSet::new();
+                                loop {
+                                    match inner_cur {
+                                        Exp::Var(s) => {
+                                            if !seen_inner.insert(*s) {
+                                                return None;
+                                            }
+                                            if let Some(def) = self.defs.get(s) {
+                                                inner_cur = def;
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        Exp::Extract(ihi, ilo, next) => {
+                                            let inner_w = ihi.checked_sub(*ilo).and_then(|d| d.checked_add(1))?;
+                                            if eff_hi < inner_w {
+                                                eff_hi = eff_hi.checked_add(*ilo)?;
+                                                eff_lo = eff_lo.checked_add(*ilo)?;
+                                                inner_cur = next.as_ref();
+                                            } else {
+                                                return None;
+                                            }
+                                        }
+                                        _ => return None,
+                                    }
+                                }
+                                let Exp::Var(sym) = inner_cur else { return None };
+                                if !is_free(*sym) || eff_hi >= 64 {
+                                    return None;
+                                }
+                                let &decl_w = self.sym_lengths.get(sym)?;
+                                if decl_w == 0 || decl_w > 64 || eff_hi >= decl_w {
+                                    return None;
+                                }
+                                if let ConcreteEvalResult::Value(v) = ce.eval_exp(val_side) {
+                                    let (bits, w) = exp_to_u128(&v)?;
+                                    if w == seg_w && w <= 64 {
+                                        return Some(CompiledEqRule::ExtractConstPin {
+                                            sym: *sym,
+                                            seg_mask: mask_u64(w) << eff_lo,
+                                            seg_val: ((bits as u64) & mask_u64(w)) << eff_lo,
+                                            decl_w,
+                                        });
+                                    }
+                                }
+                                Some(CompiledEqRule::ExtractDynamicPin {
+                                    sym: *sym,
+                                    eff_lo,
+                                    seg_w,
+                                    decl_w,
+                                    val_exp: val_side.clone(),
+                                })
+                            };
+                            if let Some(rule) = try_extract(l, r, &mut const_eval).or_else(|| try_extract(r, l, &mut const_eval)) {
+                                rules.push(rule);
+                            }
+                        }
+                    }
+                },
+                (false, Exp::Neq(lhs, rhs)) | (true, Exp::Eq(lhs, rhs)) => {
+                    let pair = match (lhs.as_ref(), rhs.as_ref()) {
+                        (Exp::Var(sym), other) if is_free(*sym) && self.sym_enums.contains_key(sym) => Some((*sym, other)),
+                        (other, Exp::Var(sym)) if is_free(*sym) && self.sym_enums.contains_key(sym) => Some((*sym, other)),
+                        _ => None,
+                    };
+                    if let Some((sym, other)) = pair {
+                        if let ConcreteEvalResult::Value(Exp::Enum(member)) = const_eval.eval_exp(other) {
+                            if self.sym_enums.get(&sym) == Some(&member.enum_id)
+                                && self.enum_member_counts.get(&member.enum_id).is_some_and(|&total| member.member < total)
+                            {
+                                excluded_enums.entry(sym).or_default().insert(member.member);
+                            }
+                        }
                     }
                 }
-                let ConcreteEvalResult::Value(target_val) = eval.eval_exp(val_side) else {
-                    return None;
-                };
-                let (val_bits, val_w) = exp_to_u128(&target_val)?;
-                if val_w != mask_w {
-                    return None;
+                _ => {}
+            }
+        }
+        for (sym, excluded) in excluded_enums {
+            if let Some(&enum_id) = self.sym_enums.get(&sym) {
+                if let Some(&total) = self.enum_member_counts.get(&enum_id) {
+                    if total > 0 && excluded.len() + 1 == total {
+                        if let Some(remaining) = (0..total).find(|m| !excluded.contains(m)) {
+                            rules.push(CompiledEqRule::BindConst(sym, Exp::Enum(EnumMember { enum_id, member: remaining })));
+                        }
+                    }
                 }
-                Some((sym, u128_to_exp(val_bits, val_w)))
-            };
+            }
+        }
+        rules
+    }
 
-        // 不动点收敛：每轮至少绑定一个新符号，上限为断言总数，确保任意长度的逆序依赖链完全收敛。
-        let max_rounds = self.asserts.len().max(1);
+    /// 轻量等式传播（仅绑定真正无定义、非访存读取且尚未绑定的自由声明符号，绝不覆写 `defs` 或访存符号）：
+    /// 复用预编译规则列表，零运行时 AST 遍历与哈希分配。
+    fn propagate_free_equalities(&self, evaluator: &mut ConcreteEvaluator<'_>, mem_read_syms: &HashSet<Sym>) {
+        let fallback;
+        let rules: &[CompiledEqRule] = match &self.compiled_eq_rules {
+            Some(r) => r.as_slice(),
+            None => {
+                fallback = self.build_compiled_eq_rules();
+                fallback.as_slice()
+            }
+        };
+        if rules.is_empty() {
+            return;
+        }
+        let is_forbidden = |sym: &Sym| -> bool {
+            mem_read_syms.contains(sym) || self.unread_forbidden_syms.contains(sym)
+        };
+        // 第一遍：批量应用所有常量绑定与常量位段固定（最后统一清缓存一次）。
+        let mut any_const_bound = false;
+        let mut has_dynamic = false;
+        for rule in rules {
+            match rule {
+                CompiledEqRule::BindConst(sym, val) => {
+                    if !evaluator.env.contains_key(sym) && !is_forbidden(sym) {
+                        evaluator.env.insert(*sym, val.clone());
+                        any_const_bound = true;
+                    }
+                }
+                CompiledEqRule::ExtractConstPin { sym, seg_mask, seg_val, decl_w } => {
+                    if !evaluator.env.contains_key(sym) && !is_forbidden(sym) {
+                        let prev = evaluator.partial_sym_known.get(sym).copied().unwrap_or((0, 0));
+                        let overlap = prev.0 & seg_mask;
+                        if (prev.1 & overlap) == (seg_val & overlap) {
+                            let new_mask = prev.0 | seg_mask;
+                            let new_val = (prev.1 & !seg_mask) | seg_val;
+                            if new_mask != prev.0 {
+                                evaluator.partial_sym_known.insert(*sym, (new_mask, new_val));
+                                let full_mask = mask_u64(*decl_w);
+                                if (new_mask & full_mask) == full_mask {
+                                    evaluator.env.insert(*sym, bits64(new_val & full_mask, *decl_w));
+                                }
+                                any_const_bound = true;
+                            }
+                        }
+                    }
+                }
+                CompiledEqRule::BindDynamic(..) | CompiledEqRule::ExtractDynamicPin { .. } => {
+                    has_dynamic = true;
+                }
+            }
+        }
+        if any_const_bound {
+            evaluator.cache.clear();
+            evaluator.slice_cache.clear();
+        }
+        if !has_dynamic {
+            return;
+        }
+        // 第二遍：不动点迭代少量动态规则。
+        let max_rounds = rules.len().max(1);
         for _ in 0..max_rounds {
             let mut progressed = false;
-            for assert_exp in &self.asserts {
-                // 展开顶层布尔 DefineConst 别名链（如 `ok = Eq(Extract(0,0,imm), #b0); Assert(Var(ok))`），
-                // 同时保留自由布尔符号 `Assert(Var(sc_ok))`。
-                let mut cur_assert = assert_exp;
-                let mut seen_assert = HashSet::new();
-                while let Exp::Var(s) = cur_assert {
-                    if !seen_assert.insert(*s) {
-                        break;
-                    }
-                    if let Some(def) = self.defs.get(s) {
-                        cur_assert = def;
-                    } else {
-                        break;
-                    }
-                }
-                match cur_assert {
-                    Exp::Var(sym) if can_bind(*sym, evaluator) => {
-                        // 默认数组内存模型以 `Assert(Var(sc_ok))` 表示独占写成功。
-                        evaluator.bind(*sym, Exp::Bool(true));
-                        progressed = true;
-                    }
-                    Exp::Not(inner) => {
-                        if let Exp::Var(sym) = inner.as_ref() {
-                            if can_bind(*sym, evaluator) {
-                                evaluator.bind(*sym, Exp::Bool(false));
-                                progressed = true;
-                            }
-                        }
-                    }
-                    Exp::Eq(lhs, rhs) => match (lhs.as_ref(), rhs.as_ref()) {
-                        (Exp::Var(sym), other) if can_bind(*sym, evaluator) => {
-                            if let ConcreteEvalResult::Value(v) = evaluator.eval_exp(other) {
+            for rule in rules {
+                match rule {
+                    CompiledEqRule::BindDynamic(sym, rhs) => {
+                        if !evaluator.env.contains_key(sym) && !is_forbidden(sym) {
+                            if let ConcreteEvalResult::Value(v) = evaluator.eval_exp(rhs) {
                                 evaluator.bind(*sym, v);
                                 progressed = true;
                             }
                         }
-                        (other, Exp::Var(sym)) if can_bind(*sym, evaluator) => {
-                            if let ConcreteEvalResult::Value(v) = evaluator.eval_exp(other) {
-                                evaluator.bind(*sym, v);
-                                progressed = true;
-                            }
-                        }
-                        (l, r) => {
-                            if let Some((sym, v)) =
-                                try_full_mask_pin(l, r, evaluator).or_else(|| try_full_mask_pin(r, l, evaluator))
-                            {
-                                evaluator.bind(sym, v);
-                                progressed = true;
-                            } else {
-                                // 支持 `Extract(hi, lo, Var(sym)) == const`（含穿过 DefineConst 别名与嵌套 Extract，
-                                // 如 JAL/BTYPE 固定最低位 0）与编码累计位拼接成完整符号。
-                                let try_extract_pin = |ext_side: &Exp<Sym>,
-                                                       val_side: &Exp<Sym>,
-                                                       eval: &mut ConcreteEvaluator<'_>|
-                                 -> Option<(Sym, u64, u64)> {
-                                    let mut cur = ext_side;
-                                    let mut seen_outer = HashSet::new();
-                                    while let Exp::Var(s) = cur {
-                                        if !seen_outer.insert(*s) {
-                                            return None;
-                                        }
-                                        if let Some(def) = self.defs.get(s) {
-                                            cur = def;
-                                        } else {
-                                            break;
-                                        }
-                                    }
-                                    let Exp::Extract(hi, lo, inner) = cur else {
-                                        return None;
-                                    };
-                                    let seg_w = hi.checked_sub(*lo).and_then(|d| d.checked_add(1))?;
-                                    let mut eff_lo = *lo;
-                                    let mut eff_hi = *hi;
-                                    let mut inner_cur = inner.as_ref();
-                                    let mut seen_inner = HashSet::new();
-                                    loop {
-                                        match inner_cur {
-                                            Exp::Var(s) => {
-                                                if !seen_inner.insert(*s) {
-                                                    return None;
+                    }
+                    CompiledEqRule::ExtractDynamicPin { sym, eff_lo, seg_w, decl_w, val_exp } => {
+                        if !evaluator.env.contains_key(sym) && !is_forbidden(sym) {
+                            if let ConcreteEvalResult::Value(v) = evaluator.eval_exp(val_exp) {
+                                if let Some((bits, w)) = exp_to_u128(&v) {
+                                    if w == *seg_w && w <= 64 {
+                                        let seg_mask = mask_u64(w) << eff_lo;
+                                        let seg_val = ((bits as u64) & mask_u64(w)) << eff_lo;
+                                        let prev = evaluator.partial_sym_known.get(sym).copied().unwrap_or((0, 0));
+                                        let overlap = prev.0 & seg_mask;
+                                        if (prev.1 & overlap) == (seg_val & overlap) {
+                                            let new_mask = prev.0 | seg_mask;
+                                            let new_val = (prev.1 & !seg_mask) | seg_val;
+                                            if new_mask != prev.0 {
+                                                evaluator.partial_sym_known.insert(*sym, (new_mask, new_val));
+                                                evaluator.cache.clear();
+                                                evaluator.slice_cache.clear();
+                                                let full_mask = mask_u64(*decl_w);
+                                                if (new_mask & full_mask) == full_mask {
+                                                    evaluator.bind(*sym, bits64(new_val & full_mask, *decl_w));
                                                 }
-                                                if let Some(def) = self.defs.get(s) {
-                                                    inner_cur = def;
-                                                } else {
-                                                    break;
-                                                }
-                                            }
-                                            Exp::Extract(ihi, ilo, next) => {
-                                                let inner_w = ihi.checked_sub(*ilo).and_then(|d| d.checked_add(1))?;
-                                                if eff_hi < inner_w {
-                                                    eff_hi = eff_hi.checked_add(*ilo)?;
-                                                    eff_lo = eff_lo.checked_add(*ilo)?;
-                                                    inner_cur = next.as_ref();
-                                                } else {
-                                                    return None;
-                                                }
-                                            }
-                                            _ => return None,
-                                        }
-                                    }
-                                    let Exp::Var(sym) = inner_cur else {
-                                        return None;
-                                    };
-                                    if !can_bind(*sym, eval) || eff_hi >= 64 {
-                                        return None;
-                                    }
-                                    if let Some(&decl_w) = self.sym_lengths.get(sym) {
-                                        if eff_hi >= decl_w {
-                                            return None;
-                                        }
-                                    }
-                                    let ConcreteEvalResult::Value(v) = eval.eval_exp(val_side) else {
-                                        return None;
-                                    };
-                                    let (bits, w) = exp_to_u128(&v)?;
-                                    if w != seg_w || w > 64 {
-                                        return None;
-                                    }
-                                    Some((*sym, mask_u64(w) << eff_lo, ((bits as u64) & mask_u64(w)) << eff_lo))
-                                };
-                                if let Some((sym, seg_mask, seg_val)) =
-                                    try_extract_pin(l, r, evaluator).or_else(|| try_extract_pin(r, l, evaluator))
-                                {
-                                    if let Some(&decl_w) = self.sym_lengths.get(&sym) {
-                                        if decl_w > 0 && decl_w <= 64 {
-                                            let prev = evaluator.partial_sym_known.get(&sym).copied().unwrap_or((0, 0));
-                                            let overlap = prev.0 & seg_mask;
-                                            if (prev.1 & overlap) == (seg_val & overlap) {
-                                                let new_mask = prev.0 | seg_mask;
-                                                let new_val = (prev.1 & !seg_mask) | seg_val;
-                                                if new_mask != prev.0 {
-                                                    evaluator.partial_sym_known.insert(sym, (new_mask, new_val));
-                                                    evaluator.cache.clear();
-                                                    evaluator.slice_cache.clear();
-                                                    let full_mask = mask_u64(decl_w);
-                                                    if (new_mask & full_mask) == full_mask {
-                                                        evaluator.bind(sym, bits64(new_val & full_mask, decl_w));
-                                                    }
-                                                    progressed = true;
-                                                }
+                                                progressed = true;
                                             }
                                         }
                                     }
                                 }
                             }
                         }
-                    },
+                    }
                     _ => {}
                 }
             }
@@ -16531,6 +17208,12 @@ impl<B: BV> CompiledResidentPath<B> {
 /// 离线具体路径评估引擎（共享于全部待打标 ELF；无歧义唯一接纳，支持流式逐行消费）。
 pub struct OfflineReplayEvaluator<B: BV> {
     paths: Vec<CompiledResidentPath<B>>,
+    /// 按 `(width=32, opcode=encoding&0x7f)` 分桶的候选路径索引，将每步线性扫描从 O(N) 降为 O(同操作码路径数)。
+    buckets_32: Vec<Vec<usize>>,
+    /// 按 `(width=16, quad=encoding&0x3)` 分桶的候选路径索引。
+    buckets_16: Vec<Vec<usize>>,
+    /// 静态掩码未固定全部操作码位或无掩码的通配路径索引（每步额外检查，确保 100% 精确无遗漏）。
+    wildcard_paths: Vec<usize>,
 }
 
 impl<B: BV> OfflineReplayEvaluator<B> {
@@ -16547,7 +17230,28 @@ impl<B: BV> OfflineReplayEvaluator<B> {
             .iter()
             .map(|p| CompiledResidentPath::from_resident(p, shared, pc_tracking_verified))
             .collect();
-        Self { paths }
+        Self::from_compiled(paths)
+    }
+
+    fn from_compiled(paths: Vec<CompiledResidentPath<B>>) -> Self {
+        let mut buckets_32 = vec![Vec::new(); 128];
+        let mut buckets_16 = vec![Vec::new(); 4];
+        let mut wildcard_paths = Vec::new();
+        for (idx, p) in paths.iter().enumerate() {
+            if p.is_non_normal_terminal || p.result_outcome.is_statically_non_retiring() {
+                continue;
+            }
+            match p.encoding_mask {
+                Some(mask) if mask.width == 32 && (mask.fixed_mask & 0x7f) == 0x7f => {
+                    buckets_32[(mask.fixed_value & 0x7f) as usize].push(idx);
+                }
+                Some(mask) if mask.width == 16 && (mask.fixed_mask & 0x3) == 0x3 => {
+                    buckets_16[(mask.fixed_value & 0x3) as usize].push(idx);
+                }
+                _ => wildcard_paths.push(idx),
+            }
+        }
+        Self { paths, buckets_32, buckets_16, wildcard_paths }
     }
 
     /// 评估单步具体输入：检查全部非错误候选路径，仅唯一接纳时返回 `Some(DagClassKey)`，
@@ -16560,10 +17264,13 @@ impl<B: BV> OfflineReplayEvaluator<B> {
         diag.total_steps += 1;
         let mut any_encoding_match = false;
         let mut accepted: Vec<DagClassKey> = Vec::new();
-        for path in &self.paths {
-            if path.is_non_normal_terminal || path.result_outcome.is_statically_non_retiring() {
-                continue;
-            }
+        let primary_bucket: &[usize] = match step.width {
+            32 => &self.buckets_32[(step.encoding & 0x7f) as usize],
+            16 => &self.buckets_16[(step.encoding & 0x3) as usize],
+            _ => &[],
+        };
+        for &idx in primary_bucket.iter().chain(self.wildcard_paths.iter()) {
+            let path = &self.paths[idx];
             if let Some(mask) = path.encoding_mask {
                 if !mask.matches(step.encoding, step.width) {
                     continue;
@@ -17347,6 +18054,142 @@ pub fn collect_cache_protected_paths(root: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// 从 TOML 配置（含 `includes` 递归）推导 `pmpaddr_n` 的 WARL 有效位掩码：
+/// 匹配 `[constraints]` 中 `= (bvand pmpaddr_n[0] #x<zero_mask>) #x0...0` 形式的固定清零高位约束，
+/// 返回 `Some(!zero_mask)`（例如 Chipyard 30 位 PA 返回 `Some(0x3fff_ffff)`）。
+pub fn derive_pmpaddr_mask_from_toml(path: &Path) -> Option<u64> {
+    fn scan_constraints(val: &toml::Value) -> Option<u64> {
+        let cs = val.get("constraints")?;
+        for key in ["initial_extra", "initial"] {
+            if let Some(arr) = cs.get(key).and_then(|v| v.as_array()) {
+                for item in arr {
+                    let Some(s) = item.as_str() else { continue };
+                    // 查找 `= (bvand pmpaddr_n[0] #x<hex>) #x0...0`
+                    if let Some(idx) = s.find("(bvand pmpaddr_n[0] #x") {
+                        let rest = &s[idx + "(bvand pmpaddr_n[0] #x".len()..];
+                        let hex_end = rest.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(rest.len());
+                        let hex_str = &rest[..hex_end];
+                        let tail = rest[hex_end..].trim();
+                        if let Ok(zero_mask) = u64::from_str_radix(hex_str, 16) {
+                            if tail.contains("#x0000000000000000") || tail.contains("#x00000000") {
+                                return Some(!zero_mask);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+    fn rec(cur: &Path, active: &mut HashSet<PathBuf>) -> Option<u64> {
+        let canon = cur.canonicalize().unwrap_or_else(|_| cur.to_path_buf());
+        if !active.insert(canon.clone()) {
+            return None;
+        }
+        let text = fs::read_to_string(cur).ok()?;
+        let val: toml::Value = text.parse().ok()?;
+        if let Some(mask) = scan_constraints(&val) {
+            active.remove(&canon);
+            return Some(mask);
+        }
+        if let Some(includes) = val.get("includes").and_then(|v| v.as_array()) {
+            let base_dir = cur.parent().unwrap_or_else(|| Path::new("."));
+            for inc in includes.iter().rev() {
+                if let Some(rel) = inc.as_str() {
+                    let inc_path = Path::new(rel);
+                    let resolved =
+                        if inc_path.is_absolute() { inc_path.to_path_buf() } else { base_dir.join(inc_path) };
+                    if let Some(found) = rec(&resolved, active) {
+                        active.remove(&canon);
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        active.remove(&canon);
+        None
+    }
+    let mut active = HashSet::new();
+    rec(path, &mut active)
+}
+
+/// 从 TOML 配置（含 `includes` 递归）推导 DUT 与参考模拟器 Spike 之间的 `misa` 硬连线位对齐：
+/// - 优先读取 `[symbolic_registers.misa]` 的 `(pin_mask, pin_value)`（仅覆盖目标核硬连线只读位，如 Rocket `misa.X=1`、`misa.B=0`，保留全部可写位由 Spike 动态决定）；
+/// - 若未声明 `[symbolic_registers.misa]`，回退读取 `[platform.harness.csr_init].misa = { dut, reference }` 的差异位。
+pub fn derive_misa_override_from_toml(path: &Path) -> Option<(u64, u64)> {
+    fn parse_u64_toml(v: &toml::Value) -> Option<u64> {
+        match v {
+            toml::Value::Integer(n) if *n >= 0 => Some(*n as u64),
+            toml::Value::String(s) => {
+                let t = s.trim();
+                if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                    u64::from_str_radix(hex, 16).ok()
+                } else {
+                    t.parse::<u64>().ok()
+                }
+            }
+            _ => None,
+        }
+    }
+    fn rec(cur: &Path, active: &mut HashSet<PathBuf>) -> Option<(u64, u64)> {
+        let canon = cur.canonicalize().unwrap_or_else(|_| cur.to_path_buf());
+        if !active.insert(canon.clone()) {
+            return None;
+        }
+        let text = fs::read_to_string(cur).ok()?;
+        let val: toml::Value = text.parse().ok()?;
+        // 1. 优先读取 [symbolic_registers.misa] 的 pin_mask / pin_value
+        if let Some(misa_tbl) = val.get("symbolic_registers").and_then(|s| s.get("misa")).and_then(|m| m.as_table()) {
+            if let (Some(pm), Some(pv)) = (
+                misa_tbl.get("pin_mask").and_then(parse_u64_toml),
+                misa_tbl.get("pin_value").and_then(parse_u64_toml),
+            ) {
+                if pm != 0 {
+                    active.remove(&canon);
+                    return Some((pm, pv & pm));
+                }
+            }
+        }
+        // 2. 回退读取 [platform.harness.csr_init].misa = { dut, reference }
+        let own = val
+            .get("platform")
+            .and_then(|p| p.get("harness"))
+            .and_then(|h| h.get("csr_init"))
+            .and_then(|c| c.get("misa"))
+            .and_then(|m| match m {
+                toml::Value::Table(t) => {
+                    let dut = t.get("dut").and_then(parse_u64_toml)?;
+                    let reference = t.get("reference").and_then(parse_u64_toml)?;
+                    let diff = dut ^ reference;
+                    Some((diff, dut & diff))
+                }
+                _ => Some((0, 0)),
+            });
+        if let Some((diff, ov)) = own {
+            active.remove(&canon);
+            return (diff != 0).then_some((diff, ov));
+        }
+        if let Some(includes) = val.get("includes").and_then(|v| v.as_array()) {
+            let base_dir = cur.parent().unwrap_or_else(|| Path::new("."));
+            for inc in includes.iter().rev() {
+                if let Some(rel) = inc.as_str() {
+                    let inc_path = Path::new(rel);
+                    let resolved =
+                        if inc_path.is_absolute() { inc_path.to_path_buf() } else { base_dir.join(inc_path) };
+                    if let Some(found) = rec(&resolved, active) {
+                        active.remove(&canon);
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        active.remove(&canon);
+        None
+    }
+    let mut active = HashSet::new();
+    rec(path, &mut active)
+}
+
 /// 保护 TOML 配置文件及其通过 `includes = [...]` 递归引用的所有基础配置文件（沿用配置加载器的每链判环语义，按声明文件目录解析相对路径，无人工深度截断）。
 pub fn collect_toml_with_includes(path: &Path, out: &mut Vec<PathBuf>) {
     fn rec(cur: &Path, active_chain: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>) {
@@ -17531,6 +18374,9 @@ pub fn run_replay_dag_cov<B: BV>(
         let observations = match load_elf_image_with_entry(&entry.elf) {
             Ok((initial_mem, htif_addrs, initial_tohost_nonzero, entry_pc)) => {
                 let mut rolling = SpikeRollingState::new_with_isa(xlen, initial_mem, &config.spike_isa);
+                rolling.misa_prestate_override_mask = config.misa_override_mask;
+                rolling.misa_prestate_override_value = config.misa_override_value;
+                rolling.pmpaddr_prestate_mask = config.pmpaddr_override_mask;
                 rolling.htif_mailbox_addrs = htif_addrs;
                 rolling.htif_memory_untrusted = initial_tohost_nonzero;
                 rolling.elf_entry_pc = Some(entry_pc);
@@ -17696,7 +18542,12 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
         let s_missing = Sym::from_u32(99_999);
         assert_eq!(eval.eval_bool(&Exp::Var(s_missing)), Err(ConcreteEvalResult::Unbound(s_missing)));
         let fp_exp = Exp::FPUnary(FPUnary::IsNaN, Box::new(Exp::Var(base)));
-        assert_eq!(eval.eval_bool(&fp_exp), Err(ConcreteEvalResult::Unsupported("floating_point_op")));
+        assert_eq!(eval.eval_bool(&fp_exp), Err(ConcreteEvalResult::Unsupported("fp_unary_non_fp")));
+        let fp_valid = Exp::FPUnary(
+            FPUnary::IsNaN,
+            Box::new(Exp::FPUnary(FPUnary::FromIEEE(11, 53), Box::new(Exp::Var(base)))),
+        );
+        assert_eq!(eval.eval_bool(&fp_valid), Ok(false));
         let app_exp = Exp::App(Sym::from_u32(5), vec![Exp::Var(base)]);
         assert_eq!(eval.eval_bool(&app_exp), Err(ConcreteEvalResult::Unsupported("uninterpreted_app")));
     }
@@ -17722,12 +18573,17 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             sym_array_val_bits: HashMap::new(),
             enum_members_by_name: HashMap::new(),
             enum_names_by_member: HashMap::new(),
+            enum_member_counts: HashMap::new(),
             asserts: vec![Exp::Eq(Box::new(Exp::Var(y)), Box::new(bits64(3, 64)))],
             pre: BTreeMap::from([("$encoding".into(), enc_fixed.clone()), ("x1".into(), Val::Symbolic(x))]),
             traced_unread_regs: HashSet::new(),
             mem_events: Vec::new(),
             exclusive_write_syms: Vec::new(),
             preorder_guards: Vec::new(),
+            compiled_eq_rules: None,
+            active_pre: None,
+            unread_forbidden_syms: HashSet::new(),
+            unread_only_asserts: Vec::new(),
         };
         let empty_mem = BTreeMap::new();
         let step = ConcreteStepInput {
@@ -17756,12 +18612,17 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             sym_array_val_bits: HashMap::new(),
             enum_members_by_name: HashMap::new(),
             enum_names_by_member: HashMap::new(),
+            enum_member_counts: HashMap::new(),
             asserts: Vec::new(),
             pre: BTreeMap::from([("$encoding".into(), enc_fixed.clone()), ("x1".into(), Val::Bits(B64::new(5, 64)))]),
             traced_unread_regs: HashSet::new(),
             mem_events: Vec::new(),
             exclusive_write_syms: Vec::new(),
             preorder_guards: Vec::new(),
+            compiled_eq_rules: None,
+            active_pre: None,
+            unread_forbidden_syms: HashSet::new(),
+            unread_only_asserts: Vec::new(),
         };
         let step_mismatch = ConcreteStepInput {
             encoding: 0x0050_0093,
@@ -17797,12 +18658,17 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             sym_array_val_bits: HashMap::new(),
             enum_members_by_name: HashMap::new(),
             enum_names_by_member: HashMap::new(),
+            enum_member_counts: HashMap::new(),
             asserts: Vec::new(),
             pre: BTreeMap::from([("$encoding".into(), enc_fixed.clone())]),
             traced_unread_regs: HashSet::new(),
             mem_events: Vec::new(),
             exclusive_write_syms: Vec::new(),
             preorder_guards: Vec::new(),
+            compiled_eq_rules: None,
+            active_pre: None,
+            unread_forbidden_syms: HashSet::new(),
+            unread_only_asserts: Vec::new(),
         };
         let p_ok2 = CompiledResidentPath::<B64> {
             clause_id: "OK2".into(),
@@ -17818,14 +18684,19 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             sym_array_val_bits: HashMap::new(),
             enum_members_by_name: HashMap::new(),
             enum_names_by_member: HashMap::new(),
+            enum_member_counts: HashMap::new(),
             asserts: Vec::new(),
             pre: BTreeMap::from([("$encoding".into(), enc_fixed)]),
             traced_unread_regs: HashSet::new(),
             mem_events: Vec::new(),
             exclusive_write_syms: Vec::new(),
             preorder_guards: Vec::new(),
+            compiled_eq_rules: None,
+            active_pre: None,
+            unread_forbidden_syms: HashSet::new(),
+            unread_only_asserts: Vec::new(),
         };
-        let eval_ambig = OfflineReplayEvaluator { paths: vec![p_err, p_ok1, p_ok2] };
+        let eval_ambig = OfflineReplayEvaluator::from_compiled(vec![p_err, p_ok1, p_ok2]);
         let mut diag = ReplayEvalDiagnostics::default();
         assert_eq!(eval_ambig.evaluate_single_step(&step_mismatch, &mut diag), None);
         assert_eq!(diag.ambiguous_steps, 1);
@@ -17861,8 +18732,11 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             spike_timeout: Duration::from_millis(120),
             max_steps_per_elf: 100,
             protected_paths: Vec::new(),
+            misa_override_mask: 0,
+            misa_override_value: 0,
+            pmpaddr_override_mask: u64::MAX,
         };
-        let evaluator = OfflineReplayEvaluator::<B64> { paths: Vec::new() };
+        let evaluator = OfflineReplayEvaluator::<B64>::from_compiled(Vec::new());
         let mut rolling = SpikeRollingState::new(64, BTreeMap::new());
         let mut diag = ReplayEvalDiagnostics::default();
         let started = Instant::now();
@@ -17909,6 +18783,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             sym_array_val_bits: arr_bits.clone(),
             enum_members_by_name: HashMap::new(),
             enum_names_by_member: HashMap::new(),
+            enum_member_counts: HashMap::new(),
             asserts: vec![Exp::Eq(Box::new(Exp::Var(read_sym)), Box::new(bits64(0xaa, 8)))],
             pre: BTreeMap::from([
                 ("$encoding".into(), enc_fixed.clone()),
@@ -17932,6 +18807,10 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             ],
             exclusive_write_syms: Vec::new(),
             preorder_guards: Vec::new(),
+            compiled_eq_rules: None,
+            active_pre: None,
+            unread_forbidden_syms: HashSet::new(),
+            unread_only_asserts: Vec::new(),
         };
         let step_reloc = ConcreteStepInput {
             encoding: 0x0050_0093,
@@ -18270,6 +19149,9 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             spike_timeout: Duration::from_secs(1),
             max_steps_per_elf: 10,
             protected_paths: vec![cache_manifest.clone()],
+            misa_override_mask: 0,
+            misa_override_value: 0,
+            pmpaddr_override_mask: u64::MAX,
         };
         let err = run_replay_dag_cov(&bad_cfg, &[resident.clone()], &restored, 64, true).unwrap_err();
         assert!(err.contains("受保护"), "覆盖缓存文件必须被拒绝：{err}");
@@ -18503,6 +19385,9 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
             spike_timeout: Duration::from_secs(1),
             max_steps_per_elf: 10,
             protected_paths: Vec::new(),
+            misa_override_mask: 0,
+            misa_override_value: 0,
+            pmpaddr_override_mask: u64::MAX,
         };
         let err = run_replay_dag_cov(&cfg_spike_collision, &[res1], &shared, 64, true).unwrap_err();
         assert!(err.contains("Spike"), "覆盖 spike 可执行文件必须被拒绝：{err}");
@@ -21472,7 +22357,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
     #[test]
     fn r46_fixes_cover_stream_parity_vector_0x77_priv_invalidation_rv64_h_csr_fp_bitmask_and_cbo_64b() {
         let nop = parse_spike_commit_line("core   0: 3 0x80000000 (0x00000013)").unwrap();
-        let empty_eval = OfflineReplayEvaluator::<B64> { paths: Vec::new() };
+        let empty_eval = OfflineReplayEvaluator::<B64>::from_compiled(Vec::new());
 
         // P1-1: 离线日志流入口 evaluate_commitlog_stream 与在线入口共用校验和失效逻辑。
         let log_sibling =
@@ -21564,7 +22449,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
     #[test]
     fn r47_fixes_cover_outcome_retire_csr_status_masks_fflags_rv64_csrs_missing_priv_vsetvl_csrrwi_and_utf8_parity() {
         let nop = parse_spike_commit_line("core   0: 3 0x80000000 (0x00000013)").unwrap();
-        let empty_eval = OfflineReplayEvaluator::<B64> { paths: Vec::new() };
+        let empty_eval = OfflineReplayEvaluator::<B64>::from_compiled(Vec::new());
 
         // P1-1: SailException、Illegal_Instruction、Guarded、SymbolicCtor 终态结局校验。
         use isla_lib::executor::samples::SamplePath;
@@ -21815,6 +22700,9 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 spike_timeout: Duration::from_secs(5),
                 max_steps_per_elf: 10,
                 protected_paths: Vec::new(),
+                misa_override_mask: 0,
+                misa_override_value: 0,
+                pmpaddr_override_mask: u64::MAX,
             };
             let mut r_off = SpikeRollingState::new(64, BTreeMap::new());
             let mut d_off = ReplayEvalDiagnostics::default();
@@ -21848,7 +22736,7 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
     fn r48_fixes_cover_paging_va_guard_cross_status_csr_ro_off_rv64_csrs_priv_utf8_exit_vsetvl_zero_spelp_executed_and_ignored_csr_writes(
     ) {
         let nop = parse_spike_commit_line("core   0: 3 0x80000000 (0x00000013)").unwrap();
-        let empty_eval = OfflineReplayEvaluator::<B64> { paths: Vec::new() };
+        let empty_eval = OfflineReplayEvaluator::<B64>::from_compiled(Vec::new());
 
         // P1-1: 分页模式（satp.MODE != 0）下 S/U 态或 M 态 MPRV=1 访存阻断，M 态 Bare (MPRV=0) 放行。
         let mut r_pg = SpikeRollingState::new(64, BTreeMap::new());
@@ -21991,6 +22879,9 @@ core   0: exception trap_illegal_instruction, epc 0x0000000080000012
                 spike_timeout: Duration::from_secs(5),
                 max_steps_per_elf: 10,
                 protected_paths: Vec::new(),
+                misa_override_mask: 0,
+                misa_override_value: 0,
+                pmpaddr_override_mask: u64::MAX,
             };
             let mut r_off = SpikeRollingState::new(64, BTreeMap::new());
             let mut d_off = ReplayEvalDiagnostics::default();
@@ -25995,6 +26886,7 @@ core   0: 3 0x0000000080000200 (0x00100093) x1 0x0000000000000001
 
     #[test]
     fn static_config_reg_allows_isla_and_monomorphize_internal_regs() {
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         use isla_lib::executor::samples::SamplePath;
         use isla_lib::smt::{checkpoint, smtlib::Ty, Config, Context, Solver};
 
@@ -26078,5 +26970,341 @@ core   0: 3 0x0000000080000200 (0x00100093) x1 0x0000000000000001
         // 未配置 ISA 时保持旧行为：非 CSR 指令不伪造 misa。
         let r_no_isa = SpikeRollingState::new(64, BTreeMap::new());
         assert_eq!(r_no_isa.prestate_for_line(&cj).registers.get("misa"), None);
+    }
+
+    #[test]
+    fn gap1_zero_extend_sign_extend_encoding_and_not_neq_enum_propagation() {
+        use isla_lib::ir::{BitsSegment, Symtab};
+        use isla_lib::smt::{EnumId, EnumMember};
+
+        // 1. $encoding 中含 ZeroExtend(0, Var(rs1)) / ZeroExtend(0, Var(rd))（Sail 5 位寄存器索引典型形态）
+        //    与 Not(Neq(Enum(m), Var(op)))（$instruction 枚举匹配典型形态）必须全部精确绑定。
+        let rs1 = Sym::from_u32(1);
+        let rd = Sym::from_u32(2);
+        let enc_rs1 = Sym::from_u32(3);
+        let enc_rd = Sym::from_u32(4);
+        let op_sym = Sym::from_u32(5);
+        let neq_def = Sym::from_u32(6);
+        let guard_sym = Sym::from_u32(7);
+        let enum_id = EnumId::from_name(isla_lib::ir::Name::from_u32(478));
+        let m_addi = EnumMember { enum_id, member: 0 };
+        let m_andi = EnumMember { enum_id, member: 5 };
+
+        let mut defs = HashMap::new();
+        defs.insert(enc_rs1, Exp::ZeroExtend(0, Box::new(Exp::Var(rs1))));
+        defs.insert(enc_rd, Exp::ZeroExtend(0, Box::new(Exp::Var(rd))));
+        defs.insert(neq_def, Exp::Neq(Box::new(Exp::Enum(m_andi)), Box::new(Exp::Var(op_sym))));
+        defs.insert(
+            guard_sym,
+            Exp::And(
+                Box::new(Exp::Eq(Box::new(Exp::Var(op_sym)), Box::new(Exp::Enum(m_andi)))),
+                Box::new(Exp::Eq(Box::new(Exp::Var(rs1)), Box::new(bits64(3, 5)))),
+            ),
+        );
+
+        let sym_lengths = HashMap::from([(rs1, 5u32), (rd, 5u32)]);
+        let sym_enums = HashMap::from([(op_sym, enum_id)]);
+        // 32 位编码：imm12=0, rs1=enc_rs1(5), funct3=7(3), rd=enc_rd(5), opcode=0x13(7)
+        let enc_val = Val::MixedBits(vec![
+            BitsSegment::Concrete(B64::new(0, 12)),
+            BitsSegment::Symbolic(enc_rs1),
+            BitsSegment::Concrete(B64::new(7, 3)),
+            BitsSegment::Symbolic(enc_rd),
+            BitsSegment::Concrete(B64::new(0x13, 7)),
+        ]);
+        let mut path = CompiledResidentPath::<B64> {
+            clause_id: "zITYPE".into(),
+            signature: 42,
+            is_non_normal_terminal: false,
+            result_outcome: CompiledOutcome::AlwaysRetire,
+            pc_independent: true,
+            encoding_mask: extract_static_encoding_mask(&enc_val, &defs, &sym_lengths),
+            defs,
+            sym_lengths,
+            sym_bools: HashSet::new(),
+            sym_enums,
+            sym_array_val_bits: HashMap::new(),
+            enum_members_by_name: HashMap::new(),
+            enum_names_by_member: HashMap::new(),
+            enum_member_counts: HashMap::from([(enum_id, 6)]),
+            asserts: vec![
+                Exp::Neq(Box::new(Exp::Enum(m_addi)), Box::new(Exp::Var(op_sym))),
+                Exp::Not(Box::new(Exp::Var(neq_def))),
+            ],
+            pre: BTreeMap::from([("$encoding".into(), enc_val)]),
+            traced_unread_regs: HashSet::new(),
+            mem_events: Vec::new(),
+            exclusive_write_syms: Vec::new(),
+            preorder_guards: vec![(None, true, guard_sym)],
+            compiled_eq_rules: None,
+            active_pre: None,
+            unread_forbidden_syms: HashSet::new(),
+            unread_only_asserts: Vec::new(),
+        };
+        path.precompute_static_tables();
+
+        // andi x5, x3, 0 => rs1=3, rd=5, funct3=7, opcode=0x13
+        let encoding = (3u32 << 15) | (7u32 << 12) | (5u32 << 7) | 0x13;
+        let mem = BTreeMap::new();
+        let step = ConcreteStepInput {
+            encoding,
+            width: 32,
+            registers: BTreeMap::new(),
+            relocatable_regs: BTreeSet::new(),
+            memory: &mem,
+            exclusive_write_succeeded: None,
+            exclusive_write_commit: None,
+        };
+        let key = path.evaluate_step(&step).expect("应无 Unbound/Unsupported").expect("应匹配路径");
+        assert_eq!(key.guard_vector(), "1", "rs1=3 且 op=m_andi 应点亮守卫 1");
+
+        // 2. 有限枚举排除（3 成员枚举排除 0 与 1 -> 自动推导唯一剩余成员 2）。
+        let op2 = Sym::from_u32(10);
+        let eid2 = EnumId::from_name(isla_lib::ir::Name::from_u32(999));
+        let mut path2 = CompiledResidentPath::<B64> {
+            clause_id: "zENUM_WILD".into(),
+            signature: 7,
+            is_non_normal_terminal: false,
+            result_outcome: CompiledOutcome::AlwaysRetire,
+            pc_independent: true,
+            encoding_mask: None,
+            defs: HashMap::new(),
+            sym_lengths: HashMap::new(),
+            sym_bools: HashSet::new(),
+            sym_enums: HashMap::from([(op2, eid2)]),
+            sym_array_val_bits: HashMap::new(),
+            enum_members_by_name: HashMap::new(),
+            enum_names_by_member: HashMap::new(),
+            enum_member_counts: HashMap::from([(eid2, 3)]),
+            asserts: vec![
+                Exp::Neq(Box::new(Exp::Var(op2)), Box::new(Exp::Enum(EnumMember { enum_id: eid2, member: 0 }))),
+                Exp::Neq(Box::new(Exp::Var(op2)), Box::new(Exp::Enum(EnumMember { enum_id: eid2, member: 1 }))),
+                Exp::Eq(Box::new(Exp::Var(op2)), Box::new(Exp::Enum(EnumMember { enum_id: eid2, member: 2 }))),
+            ],
+            pre: BTreeMap::from([("$encoding".into(), Val::Bits(B64::new(0x13, 32)))]),
+            traced_unread_regs: HashSet::new(),
+            mem_events: Vec::new(),
+            exclusive_write_syms: Vec::new(),
+            preorder_guards: Vec::new(),
+            compiled_eq_rules: None,
+            active_pre: None,
+            unread_forbidden_syms: HashSet::new(),
+            unread_only_asserts: Vec::new(),
+        };
+        path2.precompute_static_tables();
+        let step2 = ConcreteStepInput { encoding: 0x13, ..step };
+        assert!(path2.evaluate_step(&step2).expect("有限枚举排除应无 Unbound").is_some());
+
+        // 3. SignExtend / ZeroExtend 非零扩展校验：高位不符必须拒绝。
+        let x = Sym::from_u32(20);
+        let defs_ext = HashMap::new();
+        let sl_ext = HashMap::from([(x, 3u32)]);
+        let arr_ext = HashMap::new();
+        let mut env_ok = HashMap::new();
+        let mut part = HashMap::new();
+        assert!(bind_exp_from_bits(
+            &Exp::ZeroExtend(2, Box::new(Exp::Var(x))),
+            0b00101,
+            5,
+            &defs_ext,
+            &sl_ext,
+            &arr_ext,
+            &mut env_ok,
+            &mut part,
+        )
+        .is_ok());
+        assert_eq!(env_ok.get(&x), Some(&bits64(0b101, 3)));
+        assert!(bind_exp_from_bits(
+            &Exp::ZeroExtend(2, Box::new(Exp::Var(x))),
+            0b10101,
+            5,
+            &defs_ext,
+            &sl_ext,
+            &arr_ext,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+        )
+        .is_err());
+        let mut env_sext = HashMap::new();
+        assert!(bind_exp_from_bits(
+            &Exp::SignExtend(2, Box::new(Exp::Var(x))),
+            0b11101,
+            5,
+            &defs_ext,
+            &sl_ext,
+            &arr_ext,
+            &mut env_sext,
+            &mut HashMap::new(),
+        )
+        .is_ok());
+        assert_eq!(env_sext.get(&x), Some(&bits64(0b101, 3)));
+        assert!(bind_exp_from_bits(
+            &Exp::SignExtend(2, Box::new(Exp::Var(x))),
+            0b01101,
+            5,
+            &defs_ext,
+            &sl_ext,
+            &arr_ext,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+        )
+        .is_err());
+        let _ = Symtab::new();
+    }
+
+    #[test]
+    fn gap2_ieee754_concrete_fp_evaluator_supports_all_rounding_modes_and_ops() {
+        use isla_lib::smt::smtlib::{FPBinary, FPConstant, FPRoundingBinary, FPRoundingMode, FPRoundingUnary};
+
+        let defs = HashMap::new();
+        let mut eval = ConcreteEvaluator::new(&defs, HashMap::new());
+        let f32_exp = |v: f32| Exp::FPUnary(FPUnary::FromIEEE(8, 24), Box::new(bits64(u64::from(v.to_bits()), 32)));
+        let f64_exp = |v: f64| Exp::FPUnary(FPUnary::FromIEEE(11, 53), Box::new(bits64(v.to_bits(), 64)));
+        let to_f32 = |e: Exp<Sym>| Exp::FPUnary(FPUnary::ToIEEE(8, 24), Box::new(e));
+        let to_f64 = |e: Exp<Sym>| Exp::FPUnary(FPUnary::ToIEEE(11, 53), Box::new(e));
+
+        // 1. Add/Sub/Mul/Div/FMA/Sqrt/Rem/Convert (f32 -> f64 -> f32)
+        let add_e = to_f32(Exp::FPRoundingBinary(
+            FPRoundingBinary::Add,
+            Box::new(Exp::FPRoundingMode(FPRoundingMode::RoundNearestTiesToEven)),
+            Box::new(f32_exp(1.5)),
+            Box::new(f32_exp(2.25)),
+        ));
+        assert_eq!(eval.eval_exp(&add_e), ConcreteEvalResult::Value(bits64(u64::from(3.75f32.to_bits()), 32)));
+
+        let mul_e = to_f64(Exp::FPRoundingBinary(
+            FPRoundingBinary::Mul,
+            Box::new(Exp::FPRoundingMode(FPRoundingMode::RoundNearestTiesToEven)),
+            Box::new(f64_exp(-3.5)),
+            Box::new(f64_exp(4.0)),
+        ));
+        assert_eq!(eval.eval_exp(&mul_e), ConcreteEvalResult::Value(bits64((-14.0f64).to_bits(), 64)));
+
+        let div_e = to_f64(Exp::FPRoundingBinary(
+            FPRoundingBinary::Div,
+            Box::new(Exp::FPRoundingMode(FPRoundingMode::RoundNearestTiesToEven)),
+            Box::new(f64_exp(1.0)),
+            Box::new(f64_exp(3.0)),
+        ));
+        assert_eq!(eval.eval_exp(&div_e), ConcreteEvalResult::Value(bits64((1.0f64 / 3.0f64).to_bits(), 64)));
+
+        // FMA 避免双舍入：(1.0 + 2^-23) * (1.0 + 2^-23) - 1.0 在单精度下精确到 2^-46 项
+        let a = f32::from_bits(0x3f80_0001); // 1 + 2^-23
+        let fma_e = to_f32(Exp::FPfma(
+            Box::new(Exp::FPRoundingMode(FPRoundingMode::RoundNearestTiesToEven)),
+            Box::new(f32_exp(a)),
+            Box::new(f32_exp(a)),
+            Box::new(f32_exp(-1.0)),
+        ));
+        assert_eq!(
+            eval.eval_exp(&fma_e),
+            ConcreteEvalResult::Value(bits64(u64::from(a.mul_add(a, -1.0).to_bits()), 32))
+        );
+
+        let sqrt_e = to_f64(Exp::FPRoundingUnary(
+            FPRoundingUnary::Sqrt,
+            Box::new(Exp::FPRoundingMode(FPRoundingMode::RoundNearestTiesToEven)),
+            Box::new(f64_exp(2.0)),
+        ));
+        assert_eq!(eval.eval_exp(&sqrt_e), ConcreteEvalResult::Value(bits64(2.0f64.sqrt().to_bits(), 64)));
+
+        // 2. 5 种舍入模式验证：1.0 + 2^-25 在 f32 下对 RTP 向上进位为 next_up(1.0)，对 RNE/RTN/RTZ 保持 1.0。
+        let tiny = f32::from_bits(0x3300_0000); // 2^-25
+        let add_rtp = to_f32(Exp::FPRoundingBinary(
+            FPRoundingBinary::Add,
+            Box::new(Exp::FPRoundingMode(FPRoundingMode::RoundTowardPositive)),
+            Box::new(f32_exp(1.0)),
+            Box::new(f32_exp(tiny)),
+        ));
+        assert_eq!(eval.eval_exp(&add_rtp), ConcreteEvalResult::Value(bits64(0x3f80_0001, 32)));
+        let add_rtz = to_f32(Exp::FPRoundingBinary(
+            FPRoundingBinary::Add,
+            Box::new(Exp::FPRoundingMode(FPRoundingMode::RoundTowardZero)),
+            Box::new(f32_exp(1.0)),
+            Box::new(f32_exp(tiny)),
+        ));
+        assert_eq!(eval.eval_exp(&add_rtz), ConcreteEvalResult::Value(bits64(0x3f80_0000, 32)));
+
+        // 3. ToSigned / ToUnsigned（合法与越界保守返回 Unsupported）
+        let to_i32 = Exp::FPRoundingUnary(
+            FPRoundingUnary::ToSigned(32),
+            Box::new(Exp::FPRoundingMode(FPRoundingMode::RoundNearestTiesToAway)),
+            Box::new(f64_exp(-2.5)),
+        );
+        assert_eq!(eval.eval_exp(&to_i32), ConcreteEvalResult::Value(bits64((-3i32 as u32) as u64, 32)));
+        let to_u32_oob = Exp::FPRoundingUnary(
+            FPRoundingUnary::ToUnsigned(32),
+            Box::new(Exp::FPRoundingMode(FPRoundingMode::RoundTowardZero)),
+            Box::new(Exp::FPConstant(FPConstant::NaN, 11, 53)),
+        );
+        assert_eq!(eval.eval_exp(&to_u32_oob), Err::<bool, _>(ConcreteEvalResult::Unsupported("fp_to_bv_oob")).unwrap_err());
+
+        // 4. 谓词与比较：+0.0 fp.eq -0.0 为 true，但 SMT 结构等式 (= +0.0 -0.0) 为 false
+        let pz = Exp::FPConstant(FPConstant::Zero { negative: false }, 11, 53);
+        let nz = Exp::FPConstant(FPConstant::Zero { negative: true }, 11, 53);
+        assert_eq!(eval.eval_bool(&Exp::FPBinary(FPBinary::Eq, Box::new(pz.clone()), Box::new(nz.clone()))), Ok(true));
+        assert_eq!(eval.eval_bool(&Exp::Eq(Box::new(pz), Box::new(nz))), Ok(false));
+
+        // 5. 同指数次正规数 FPBinary::Rem 回归（5*2^-1074 % 2*2^-1074 = +1*2^-1074；7*2^-1074 % 2*2^-1074 = -1*2^-1074；
+        //    最小正规数 2^-1022 % 最小次正规数 2^-1074 = +0.0）
+        let f64_raw = |bits: u64| Exp::FPUnary(FPUnary::FromIEEE(11, 53), Box::new(bits64(bits, 64)));
+        let rem_5_2 = to_f64(Exp::FPBinary(FPBinary::Rem, Box::new(f64_raw(5)), Box::new(f64_raw(2))));
+        assert_eq!(eval.eval_exp(&rem_5_2), ConcreteEvalResult::Value(bits64(1, 64)));
+        let rem_7_2 = to_f64(Exp::FPBinary(FPBinary::Rem, Box::new(f64_raw(7)), Box::new(f64_raw(2))));
+        assert_eq!(eval.eval_exp(&rem_7_2), ConcreteEvalResult::Value(bits64((1u64 << 63) | 1, 64)));
+        let min_normal = 1u64 << 52;
+        let rem_norm_sub = to_f64(Exp::FPBinary(FPBinary::Rem, Box::new(f64_raw(min_normal)), Box::new(f64_raw(1))));
+        assert_eq!(eval.eval_exp(&rem_norm_sub), ConcreteEvalResult::Value(bits64(0, 64)));
+    }
+
+    #[test]
+    fn gap3_rocket_misa_override_and_chipyard_pmpaddr_mask_preserve_spike_csr_validation() {
+        // 1. 验证 TOML 自动推导：Rocket 推导出 [symbolic_registers.misa] 硬连线位 (含 X=1, B=0) 与 30 位 pmpaddr 掩码。
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(
+            derive_misa_override_from_toml(&repo_root.join("configs/riscv64_rocket.toml")),
+            Some((0xffff_ffff_ffff_efd2u64, 0x8000_0000_0094_0100u64)),
+            "Rocket 配置应自动推导出 misa 只读固定位对齐（X=1, B=0，保留 A/C/D/F/M 可写位）"
+        );
+        assert_eq!(
+            derive_pmpaddr_mask_from_toml(&repo_root.join("configs/riscv64_rocket.toml")),
+            Some(0x3fff_ffffu64),
+            "Rocket/Chipyard 配置应自动推导出 30 位 pmpaddr WARL 掩码"
+        );
+        assert_eq!(derive_pmpaddr_mask_from_toml(&repo_root.join("configs/riscv64_vexiiriscv.toml")), None);
+
+        // 2. 验证 SpikeRollingState 仅在前态投影层应用 misa_prestate_override 与 pmpaddr_prestate_mask，
+        //    不削弱内部 Spike commitlog 校验（Spike 报告 X=0, B=1 时 csrr misa 校验依然通过，且投影后 X=1, B=0）。
+        let mut r = SpikeRollingState::new_with_isa(64, BTreeMap::new(), "rv64gc_zfh_zba_zbb_zbs_zicntr_zihpm");
+        r.misa_prestate_override_mask = 0xffff_ffff_ffff_efd2;
+        r.misa_prestate_override_value = 0x8000_0000_0094_0100;
+        r.pmpaddr_prestate_mask = 0x3fff_ffff;
+
+        let nop = parse_spike_commit_line("core   0: 3 0x0000000080000000 (0x0001)").unwrap();
+        let pre = r.prestate_for_line(&nop);
+        // 投影前态对齐为 Rocket DUT misa (X=1, B=0, A/C/D/F/M 保留 Spike 值 => 0x8000_0000_0094_112d)
+        assert_eq!(
+            pre.registers.get("misa"),
+            Some(&ConcreteInputVal::Bits { value: 0x8000_0000_0094_112d, width: 64 })
+        );
+        // Spike 真实 csrr x5, misa 报告 X=0, B=1（0x8000_0000_0014_112f）：内部校验必须继续严格通过！
+        let csrr_misa = parse_spike_commit_line(
+            "core   0: 3 0x0000000080000004 (0x301022f3) x 5 0x800000000014112f",
+        )
+        .unwrap();
+        assert!(r.validate_commit_line(&csrr_misa), "misa 前态对齐不得破坏 Spike 真实 X=0,B=1 的 csrr 校验");
+
+        // 动态写入 pmpaddr0 = 0x003fffffffffffff：内部 csrs 保留 Spike 真值，前态 pmpaddr_n[0] 按 30 位掩码对齐为 0x3fffffff。
+        r.apply_commits(&[SpikeCommit::Csr("pmpaddr0".into(), 0x003f_ffff_ffff_ffff)]);
+        assert_eq!(r.csrs.get("pmpaddr0"), Some(&0x003f_ffff_ffff_ffff));
+        let pre2 = r.prestate_for_line(&nop);
+        match pre2.registers.get("pmpaddr_n") {
+            Some(ConcreteInputVal::Vector(v)) => {
+                assert_eq!(v.len(), 64);
+                assert_eq!(v[0], ConcreteInputVal::Bits { value: 0x3fff_ffff, width: 64 });
+                assert_eq!(v[1], ConcreteInputVal::Bits { value: 0, width: 64 });
+            }
+            other => panic!("期望 pmpaddr_n 为 64 元素向量，收到 {other:?}"),
+        }
     }
 }
