@@ -4216,6 +4216,8 @@ fn 链式序列重复执行获得信用只唤醒可继续生长的非纯对照�
         result.coverage_file = Some(coverage);
         let state = record_feedback_cases(&options, &parent, vec![(child, Some(result))], |state| {
             state.chain_limit = limit;
+            // 000.json 为异常锚点，需启用倒接模式才允许继续生长。
+            state.prepend_enabled = true;
             state.rounds.active[0] = false;
             let entry = &mut state.entries[0][0];
             entry.configure_shadow(false, limit, Some(platform.isa()));
@@ -6615,4 +6617,167 @@ fn schedule_boosts_rare_entry_mode_and_priv_outcome_context_buckets() {
     mixed_state.classes = vec![c_hot];
     assert_eq!(mixed_state.select_parent_entry(0, &[0], MutationOperator::Smt, None, false, false), Some(1));
     assert_eq!(mixed_state.select_path_jump_entry(0, false, false), Some(1));
+}
+
+#[cfg(feature = "fuzz-shadow")]
+#[test]
+fn 前向链父本只从可顺序退休样本中选择且不破坏死路径阴影() {
+    use super::super::{
+        golden_regression::certify_fixture,
+        platform::{CliOverrides, Platform, PlatformConfig},
+    };
+    let config =
+        PlatformConfig::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml"), None)
+            .unwrap()
+            .unwrap();
+    let platform = Platform::from_config(config, &CliOverrides::default()).unwrap();
+    let isa = platform.isa();
+    let fixture: Value = serde_json::from_str(include_str!("../../../../tests/difftest_fixtures/000.json")).unwrap();
+
+    let mut exc_sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    certify_fixture(&mut exc_sample, 0x0000b103);
+    exc_sample.sample_id = 10;
+    exc_sample.result = json!({"ctor": "Memory_Exception", "value": {"unit": true}});
+
+    let mut exc_chain_only_sample = exc_sample.clone();
+    exc_chain_only_sample.sample_id = 11;
+
+    let mut retire_sample = exc_sample.clone();
+    retire_sample.sample_id = 12;
+    retire_sample.result = json!({"ctor": "Retire_Success", "value": {"unit": true}});
+
+    let flush = FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true };
+    let mut exc_dead = CorpusEntry::new(exc_sample, "exc:dead".into(), "initial", ShadowSlots::FlushSlots(flush), true);
+    exc_dead.configure_shadow(true, 6, Some(isa));
+
+    let mut exc_chain_only =
+        CorpusEntry::new(exc_chain_only_sample, "exc:chain".into(), "novel", ShadowSlots::ChainedOnly, true);
+    exc_chain_only.configure_shadow(true, 6, Some(isa));
+
+    let mut retire_entry = CorpusEntry::new(retire_sample, "retire:ok".into(), "novel", ShadowSlots::ChainedOnly, true);
+    retire_entry.selections = 5;
+    retire_entry.configure_shadow(true, 6, Some(isa));
+
+    assert!(!exc_dead.forward_chain_available);
+    assert!(!exc_chain_only.forward_chain_available);
+    assert!(retire_entry.forward_chain_available);
+
+    let exc_only_dead = exc_dead.clone();
+    let exc_only_chain = exc_chain_only.clone();
+
+    let make_class = |sig: u64| ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "STORE".into(),
+        path_signature: sig,
+        guard_vector: "0".into(),
+    };
+    let c_mixed = make_class(1);
+    let c_exc = make_class(2);
+    let mut state = Schedule::new(
+        vec![vec![exc_dead, exc_chain_only, retire_entry], vec![exc_only_dead, exc_only_chain]],
+        FeedbackState::new(&FeedbackSelection::All),
+        false,
+        Instant::now(),
+    );
+    state.classes = vec![c_mixed, c_exc];
+    state.shadow_enabled = true;
+    state.dead_enabled = true;
+    state.chain_limit = 6;
+
+    // 混合类：即使异常样本 selections=0 < 退休样本 selections=5，前向链父本选择也必须跳过异常样本并选中 retire_entry（索引 2）。
+    assert_eq!(state.select_forward_chain_entry(0, false), Some(2));
+    // 异常样本的死路径投机阴影（Dead）资格不受影响，与 ChainedOnly 异常样本区分开。
+    assert_eq!(state.entry_shadow_choices(&state.entries[0][0]), (true, false));
+    assert_eq!(state.entry_shadow_choices(&state.entries[0][1]), (false, false));
+    assert_eq!(state.entry_shadow_choices(&state.entries[0][2]), (false, true));
+    assert!(state.shadow_eligible(0, 0, true));
+    assert!(!state.shadow_eligible(0, 1, true));
+    assert!(state.shadow_eligible(0, 2, true));
+
+    // 对混合类的 ChainedOnly 退休样本调度阴影时，直接选中 retire_entry 进行前向链合成。
+    let mut rng_chain = random_stream(1, "s", 0);
+    let (scheduled, _, _) = state.schedule_shadow(
+        0,
+        2,
+        100,
+        &mut rng_chain,
+        false,
+        false,
+        #[cfg(feature = "fuzz-mab")]
+        None,
+    );
+    match scheduled {
+        Scheduled::Shadow { job, slots, prepend, parent_entry, .. } => {
+            assert!(matches!(slots, ShadowAttempt::Chained));
+            assert!(!prepend);
+            assert_eq!(parent_entry, (0, 2));
+            assert_eq!(job.parent.sample_id, 12);
+        }
+        _ => panic!("必须调度 Scheduled::Shadow"),
+    }
+
+    // 即便启用 prepend（70%）且首先选中了带 FlushSlots 的异常样本（索引 0），
+    // 一旦决定走前向链（!want_prepend），也必须切换到同类的 Retire_Success 样本（索引 2）而非抛给 ChainState::from_parent 丢弃。
+    state.prepend_enabled = true;
+    state.prefix_chain_percent = 70;
+    let mut rng_forward = random_stream(0, "s", 0);
+    let mut picked_forward_parent = None;
+    for attempt in 0..64 {
+        let (scheduled, _, _) = state.schedule_shadow(
+            0,
+            0,
+            attempt,
+            &mut rng_forward,
+            false,
+            false,
+            #[cfg(feature = "fuzz-mab")]
+            None,
+        );
+        if let Scheduled::Shadow { job, slots: ShadowAttempt::Chained, prepend: false, parent_entry, .. } = scheduled {
+            picked_forward_parent = Some((parent_entry, job.parent.sample_id));
+            break;
+        }
+    }
+    assert_eq!(picked_forward_parent, Some(((0, 2), 12)));
+
+    // 纯异常类：前向链不可用（None），无 FlushSlots 的条目直接判定不可调度；
+    // 带 FlushSlots 的异常样本仍可调度 Dead 阴影且绝不误选 Chained。
+    state.prepend_enabled = false;
+    assert_eq!(state.select_forward_chain_entry(1, false), None);
+    assert!(state.shadow_eligible(1, 0, true));
+    assert!(!state.shadow_eligible(1, 1, true));
+    assert_eq!(state.entry_shadow_choices(&state.entries[1][0]), (true, false));
+    for attempt in 0..8 {
+        let (scheduled, _, _) = state.schedule_shadow(
+            1,
+            0,
+            attempt,
+            &mut rng_forward,
+            false,
+            false,
+            #[cfg(feature = "fuzz-mab")]
+            None,
+        );
+        match scheduled {
+            Scheduled::Shadow { slots, prepend, parent_entry, .. } => {
+                assert!(matches!(slots, ShadowAttempt::Dead(_)));
+                assert!(!prepend);
+                assert_eq!(parent_entry, (1, 0));
+            }
+            _ => panic!("纯异常类带 FlushSlots 只允许调度 Dead"),
+        }
+    }
+
+    // 耗尽 Dead 与类内 SMT 后，纯异常类必须干净报告不活跃，不再空转挑选异常样本丢弃。
+    state.entries[1][0].shadow_failures = SHADOW_EXHAUST_LIMIT;
+    for e in 0..2 {
+        state.exhausted.insert((1, e, 1, MutationOperator::Smt));
+    }
+    let eligibility = RoundEligibility {
+        options: &test_options(Path::new(".")),
+        control_classes: &BTreeSet::new(),
+        quota: None,
+        enabled_ops: &[MutationOperator::Smt],
+    };
+    assert!(!state.class_active(1, &eligibility));
 }

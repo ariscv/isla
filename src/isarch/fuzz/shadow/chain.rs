@@ -599,6 +599,58 @@ fn is_untraced_register<B: BV>(shared: &SharedState<B>, name: &str) -> bool {
     shared.symtab.get(&zencode::encode(name)).is_some_and(|n| shared.untraced_registers.contains(&n))
 }
 
+pub(in crate::isarch::fuzz) const MAX_CHAIN_LEN: usize = 6;
+
+/// 共享的链式样本规格前置条件：无透明前导，且总长严格小于 `max_chain_len`；
+/// `require_incremental_grow` 为真时，已成链样本还必须通过整链认证并具有正向信用。
+fn chain_spec_allows_growth(
+    sample: &Sample,
+    max_chain_len: usize,
+    require_incremental_grow: bool,
+    allow_incremental_grow: bool,
+    credit: usize,
+) -> bool {
+    let limit = max_chain_len.min(MAX_CHAIN_LEN);
+    limit > 1
+        && sample.shadow.as_ref().is_none_or(|spec| {
+            spec.prelude.is_empty()
+                && spec.chain_len() < limit
+                && (!require_incremental_grow
+                    || !spec.is_chained()
+                    || (spec.chain_is_certified() && allow_incremental_grow && credit > 0))
+        })
+}
+
+/// 判断样本是否可作为倒接（`prepend`）的锚点（允许末步为异常/trap，仅需合法起始 PC 与规格约束）。
+pub(in crate::isarch::fuzz) fn can_prepend_anchor(
+    anchor: &Sample,
+    max_chain_len: usize,
+    require_certified_credit: bool,
+    credit: usize,
+    isa: &dyn Isa,
+) -> bool {
+    chain_spec_allows_growth(anchor, max_chain_len, require_certified_credit, true, credit)
+        && isa.chain_start_pc(anchor).is_some()
+        && encoding_bytes_from_sample(anchor, isa).is_some()
+}
+
+/// 判断样本是否可作为前向链式追加（`synthesize_chained_sequence`）的父本（复用 `ChainState::from_parent`）。
+pub(in crate::isarch::fuzz) fn can_extend_chain(
+    parent: &Sample,
+    max_chain_len: usize,
+    allow_incremental_grow: bool,
+    credit: usize,
+    isa: &dyn Isa,
+) -> bool {
+    if !chain_spec_allows_growth(parent, max_chain_len, true, allow_incremental_grow, credit) {
+        return false;
+    }
+    let Some((pc_name, next_name)) = isa.chain_entry_registers() else {
+        return false;
+    };
+    ChainState::from_parent(parent, pc_name, next_name, isa).is_some()
+}
+
 impl ChainState {
     fn from_parent(parent: &Sample, pc_name: &str, next_name: &str, isa: &dyn Isa) -> Option<Self> {
         let start_pc = isa.chain_start_pc(parent)?;
@@ -1467,15 +1519,9 @@ impl<B: BV> ShadowCatalog<B> {
             metrics.parent_ineligible_skips += 1;
             return ShadowSynthesizeOutcome::NoCandidate;
         }
-        if let Some(prev) = &parent.shadow {
-            if !prev.prelude.is_empty() {
-                metrics.parent_ineligible_skips += 1;
-                return ShadowSynthesizeOutcome::NoCandidate;
-            }
-            if prev.is_chained() && (!prev.chain_is_certified() || !config.allow_incremental_grow || credit == 0) {
-                metrics.parent_ineligible_skips += 1;
-                return ShadowSynthesizeOutcome::NoCandidate;
-            }
+        if !chain_spec_allows_growth(parent, config.max_chain_len, true, config.allow_incremental_grow, credit) {
+            metrics.parent_ineligible_skips += 1;
+            return ShadowSynthesizeOutcome::NoCandidate;
         }
         let Some(mut state) = ChainState::from_parent(parent, pc_name, next_name, isa) else {
             metrics.parent_ineligible_skips += 1;
