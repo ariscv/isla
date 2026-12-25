@@ -35,7 +35,12 @@ fn ibex_requires_separate_serial_and_simulator_evidence() {
 
 #[test]
 fn privilege_failure_does_not_claim_verified_source() {
-    let expected = ExpectedOutcome::SyncTrap { cause: 5, tval: Some(0x81000000), partial_checks: Default::default() };
+    let expected = ExpectedOutcome::SyncTrap {
+        cause: 5,
+        tval: Some(0x81000000),
+        source_privilege: Privilege::Machine,
+        partial_checks: Default::default(),
+    };
     let observe = |code| outcome_code(code).observation("测试", &expected, Privilege::Machine, json!({}), None);
     let dut = observe(0x4d85);
     let reference = observe(0x85);

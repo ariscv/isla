@@ -322,7 +322,12 @@ fn golden_supervisor_entry_with_pmp_keeps_payload_and_exit_distinct() {
     assert_eq!(built.symbols["s_return"], 0x8000_1004);
     let mut payload_ecall = case;
     payload_ecall.instruction_bytes = 0x00000073u32.to_le_bytes().to_vec();
-    payload_ecall.expected = ExpectedOutcome::SyncTrap { cause: 9, tval: Some(0), partial_checks: Default::default() };
+    payload_ecall.expected = ExpectedOutcome::SyncTrap {
+        cause: 9,
+        tval: Some(0),
+        source_privilege: Privilege::Supervisor,
+        partial_checks: Default::default(),
+    };
     payload_ecall.riscv_mut().scalar_access = None;
     payload_ecall.riscv_mut().any_scalar_access = false;
     let prepared = runner.emit_case(&payload_ecall).unwrap();

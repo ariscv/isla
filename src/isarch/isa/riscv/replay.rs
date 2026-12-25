@@ -231,9 +231,12 @@ pub(crate) fn validate_payload(case: &GeneratedCase, source: Privilege) -> Resul
     if chained && !trace.is_empty() && trace.len() != case.chained_suffix.len() + 1 {
         return Err("链式提交记录长度错误".into());
     }
-    for (index, bytes) in case.prelude.iter().map(Vec::as_slice).chain(case.all_instructions()).enumerate() {
+    let mprv_proxy = sys.privilege != Privilege::Machine && source == Privilege::Machine;
+    let has_u = sys.csrs.get("misa").is_none_or(|misa| misa & fuzz_support::misa_extension(b'U') != 0);
+    let mut step_state = sample::ChainPrivState::new(source, sys.status, has_u, sys.replay.xlen);
+    for bytes in &case.prelude {
         let len = bytes.len() as u64;
-        let (_, slots) = validate_fetch(
+        validate_fetch(
             &sys.replay,
             &sys.pmp_entries,
             sys.satp,
@@ -245,23 +248,46 @@ pub(crate) fn validate_payload(case: &GeneratedCase, source: Privilege) -> Resul
             FetchStage::Payload,
         )?;
         pc += len;
-        if !chained || source == Privilege::Machine || sys.satp >> 60 == 0 {
-            continue;
+    }
+    let total_payload = 1 + case.chained_suffix.len();
+    for (index, bytes) in case.all_instructions().enumerate() {
+        if !mprv_proxy {
+            step_state.check_step(bytes)?;
         }
-        if trace.is_empty() {
-            if case
-                .expected
-                .checks()
-                .is_some_and(|checks| checks.written_memory.iter().any(|a| slots.contains(&(a & !7))))
-            {
-                return Err(CaseGenerationError::UnobservableState("链式取指页表别名写缺少逐步认证记录".into()));
+        let len = bytes.len() as u64;
+        let (_, slots) = validate_fetch(
+            &sys.replay,
+            &sys.pmp_entries,
+            sys.satp,
+            sys.menvcfg,
+            step_state.privilege,
+            pc,
+            len,
+            &memory,
+            FetchStage::Payload,
+        )?;
+        pc += len;
+        if chained && !mprv_proxy && sys.satp >> 60 != 0 {
+            if trace.is_empty() {
+                if step_state.privilege != Privilege::Machine
+                    && case
+                        .expected
+                        .checks()
+                        .is_some_and(|checks| checks.written_memory.iter().any(|a| slots.contains(&(a & !7))))
+                {
+                    return Err(CaseGenerationError::UnobservableState("链式取指页表别名写缺少逐步认证记录".into()));
+                }
+            } else {
+                for (&address, &byte) in &trace[index] {
+                    let slot =
+                        memory.to_mut().iter_mut().find(|w| w.address == address & !7).expect("提交写缺少安装槽");
+                    let shift = (address & 7) * 8;
+                    slot.value = (slot.value & !(255 << shift)) | (u64::from(byte) << shift);
+                }
             }
-            continue;
         }
-        for (&address, &byte) in &trace[index] {
-            let slot = memory.to_mut().iter_mut().find(|w| w.address == address & !7).expect("提交写缺少安装槽");
-            let shift = (address & 7) * 8;
-            slot.value = (slot.value & !(255 << shift)) | (u64::from(byte) << shift);
+        if !mprv_proxy {
+            step_state.advance(bytes, index + 1 < total_payload)?;
         }
     }
     Ok(pc)
@@ -455,7 +481,7 @@ impl State {
         solver: &mut Solver<B>,
         accesses: &[MemoryAccess],
         proxy: Expr,
-        fetches: &[(Expr, u64, usize)],
+        fetches: &[(Expr, u64, usize, Expr)],
         post: Expr,
         retired: Expr,
         next: Expr,
@@ -481,7 +507,7 @@ impl State {
         solver.assert(field(&self.status, config.mstatus_clear_mask, 0));
         let ranges = self.ranges(config, solver)?;
         let entry = define(solver, ite(proxy.clone(), machine.clone(), self.privilege.clone()));
-        let exit = define(solver, ite(proxy, machine.clone(), post));
+        let exit = define(solver, ite(proxy.clone(), machine.clone(), post));
         let [start, end] = config.harness.reserved;
         // 此后只定义新符号，不重绑已有值。按原顺序一起提交共享访存守卫和页表子图的断言。
         let mut assertions = Vec::new();
@@ -500,9 +526,14 @@ impl State {
                 assertions.push(or(not(guard.clone()), allows(&ranges, &slot, 8, 1, Exp::Bool(true), true)));
             }
         }
-        let layout = config.harness_layout(fetches.iter().map(|(_, len, _)| len).sum());
+        let layout = config.harness_layout(fetches.iter().map(|(_, len, _, _)| len).sum());
         let mut pages = Vec::new();
-        for (pc, len, at) in fetches {
+        for (pc, len, at, step_priv) in fetches {
+            let fetch_priv = if *step_priv == self.privilege {
+                entry.clone()
+            } else {
+                define(solver, ite(proxy.clone(), machine.clone(), step_priv.clone()))
+            };
             assertions.push(not(lt(pc.clone(), word(start))));
             assertions.push(lt(pc.clone(), word(end - len - 3)));
             self.fetch(
@@ -514,14 +545,14 @@ impl State {
                 &mut plan,
                 &mut pages,
                 Exp::Bool(true),
-                &entry,
+                &fetch_priv,
                 pc,
                 *len,
                 *at,
                 false,
             )?;
         }
-        let (last, len, _) = fetches.last().unwrap();
+        let (last, len, _, _) = fetches.last().unwrap();
         let sequential = eq(next.clone(), plus(last, *len));
         // 非顺序退休在目标处安装取证指令。已固定的拒绝由跳转落点检查保留。
         let sequential_exit = and(retired.clone(), sequential.clone());
@@ -793,6 +824,28 @@ pub(crate) fn proxy_allowed(case: &GeneratedCase) -> bool {
         })
 }
 
+fn smt_csr_write(insn: &Expr, len: u64, csr: u64) -> Expr {
+    if len != 4 {
+        return Exp::Bool(false);
+    }
+    and(
+        field(insn, 0xfff0_007f, (csr << 20) | 0x73),
+        or(field(insn, 0x3000, 0x1000), and(not(field(insn, 0x3000, 0)), not(field(insn, 0xf_8000, 0)))),
+    )
+}
+
+fn smt_scalar_access(insn: &Expr, len: u64) -> Expr {
+    if len == 2 {
+        return and(field(insn, 1, 0), not(field(insn, 0x6000, 0)));
+    }
+    let int_load = and(field(insn, 0x7f, 0x03), not(field(insn, 0x7000, 0x7000)));
+    let fp_load = and(field(insn, 0x407f, 0x07), not(field(insn, 0x3000, 0)));
+    let int_store = field(insn, 0x407f, 0x23);
+    let fp_store = and(field(insn, 0x407f, 0x27), not(field(insn, 0x3000, 0)));
+    let amo = or(field(insn, 0x607f, 0x202f), field(insn, 0x707f, 0x402f));
+    or(or(or(int_load, fp_load), or(int_store, fp_store)), amo)
+}
+
 fn scalar<B: BV>(value: &Val<B>) -> Result<Expr, ExecError> {
     match value {
         Val::Struct(fields) if fields.len() == 1 => scalar(fields.values().next().unwrap()),
@@ -940,9 +993,10 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
         }
         let mut accesses = Vec::new();
         let mut instructions = Vec::new();
-        let fixed = |sample: &Sample,
-                     insns: &mut Vec<(Expr, u64, usize)>,
-                     memory: &mut Vec<MemoryAccess>|
+        let mut reject_fixed = false;
+        let mut fixed = |sample: &Sample,
+                         insns: &mut Vec<(Expr, u64, usize, Expr)>,
+                         memory: &mut Vec<MemoryAccess>|
          -> Result<(), ExecError> {
             let bytes = sample::instruction_encoding(sample).map_err(|e| ExecError::Type(format!("{e:?}"), info))?;
             for cell in &sample.pre_memory {
@@ -951,6 +1005,23 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
                     memory.push((word(cell.address), bits64(v as u64, 8), Exp::Bool(true), true));
                 }
             }
+            let cur_priv =
+                sample::privilege(&sample.pre_registers["cur_privilege"]).map_err(|e| ExecError::Type(e, info))?;
+            let cur_status = sample
+                .pre_registers
+                .get("mstatus")
+                .map(sample::csr_value)
+                .transpose()
+                .map_err(|e| ExecError::Type(e, info))?
+                .unwrap_or(0);
+            let has_u = sample
+                .pre_registers
+                .get("misa")
+                .map(sample::csr_value)
+                .transpose()
+                .map_err(|e| ExecError::Type(e, info))?
+                .is_none_or(|misa| misa & fuzz_support::misa_extension(b'U') != 0);
+            let mut step_state = sample::ChainPrivState::new(cur_priv, cur_status, has_u, XLEN);
             let shadow = sample.shadow.as_ref();
             let steps = shadow.map_or(1, |s| s.chain_len());
             let trace = shadow.map_or(&[][..], |s| s.step_writes.as_slice());
@@ -959,18 +1030,35 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             for (index, b) in
                 std::iter::once(&bytes).chain(shadow.into_iter().flat_map(|s| &s.chained_suffix)).enumerate()
             {
+                if step_state.check_step(b).is_err() {
+                    reject_fixed = true;
+                }
+                let priv_expr = bits64(
+                    match step_state.privilege {
+                        Privilege::User => 0,
+                        Privilege::Supervisor => 1,
+                        Privilege::Machine => 3,
+                    },
+                    2,
+                );
                 let n = b.iter().rev().fold(0, |v, b| (v << 8) | u64::from(*b));
-                insns.push((word(n), b.len() as u64, memory.len()));
+                insns.push((word(n), b.len() as u64, memory.len(), priv_expr));
                 let changes = if !trace.is_empty() {
                     &trace[index]
                 } else if index + 1 == steps {
                     &final_bytes
                 } else {
+                    if step_state.advance(b, index + 1 < steps).is_err() {
+                        reject_fixed = true;
+                    }
                     continue;
                 };
                 for (&address, &byte) in changes {
                     check_interruptible_query()?;
                     memory.push((word(address), bits64(byte.into(), 8), Exp::Bool(true), false));
+                }
+                if step_state.advance(b, index + 1 < steps).is_err() {
+                    reject_fixed = true;
                 }
             }
             Ok(())
@@ -978,6 +1066,12 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
         if let Some(prefix) = context.prefix {
             fixed(prefix, &mut instructions, &mut accesses)?;
         }
+        let path_priv = match context.prefix {
+            Some(s) if s.checks.written_registers.contains("cur_privilege") => {
+                fixed_priv(&s.post_registers["cur_privilege"])?
+            }
+            _ => privilege.clone(),
+        };
         for (index, path) in paths.iter().enumerate() {
             check_interruptible_query()?;
             // 桩只安装一次地址空间。链内改变翻译或权限控制的路径无法用该布局证明。
@@ -992,7 +1086,12 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             let enc = &path.pre["$encoding"];
             let width = length_bits(enc, solver, info)?;
             let bits = scalar(enc)?;
-            instructions.push((Exp::ZeroExtend(64 - width, bits.into()), u64::from(width / 8), accesses.len()));
+            instructions.push((
+                Exp::ZeroExtend(64 - width, bits.into()),
+                u64::from(width / 8),
+                accesses.len(),
+                path_priv.clone(),
+            ));
             accesses.extend(path.accesses()?);
         }
         if let Some(suffix) = context.suffix {
@@ -1006,13 +1105,32 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
         let mut fetches = Vec::new();
         let mut proxy = Exp::Bool(XLEN == 64 && mode == EntryMode::Mprv);
         let mut scalar_access = Exp::Bool(false);
-        for (insn, len, at) in instructions {
+        let total_insns = instructions.len();
+        if reject_fixed {
+            solver.assert(Exp::Bool(false));
+        }
+        let mut tainted_mstatus = Exp::Bool(false);
+        let mut tainted_sstatus = Exp::Bool(false);
+        for (index, (insn, len, at, step_priv)) in instructions.into_iter().enumerate() {
+            if tainted_mstatus != Exp::Bool(false) || tainted_sstatus != Exp::Bool(false) {
+                let is_mret = if len == 4 { eq(insn.clone(), word(0x3020_0073)) } else { Exp::Bool(false) };
+                let is_sret = if len == 4 { eq(insn.clone(), word(0x1020_0073)) } else { Exp::Bool(false) };
+                let is_m_scalar = and(eq(step_priv.clone(), bits64(3, 2)), smt_scalar_access(&insn, len));
+                solver.assert(not(or(
+                    and(tainted_mstatus.clone(), or(or(is_mret, is_sret.clone()), is_m_scalar)),
+                    and(tainted_sstatus.clone(), is_sret),
+                )));
+            }
+            if index + 1 < total_insns {
+                tainted_mstatus = define(solver, or(tainted_mstatus, smt_csr_write(&insn, len, 0x300)));
+                tainted_sstatus = define(solver, or(tainted_sstatus, smt_csr_write(&insn, len, 0x100)));
+            }
             let (memory, integer) = proxy_patterns(len);
             let matches = |(m, v): &(u64, u64)| field(&insn, *m, *v);
             let access = memory.iter().map(matches).fold(Exp::Bool(false), or);
             scalar_access = or(scalar_access, access.clone());
             proxy = and(proxy, integer.iter().map(matches).fold(access, or));
-            fetches.push((pc.clone(), len, at));
+            fetches.push((pc.clone(), len, at, step_priv));
             pc = plus(&pc, len);
         }
         let (retired, post, next): (Expr, Expr, Expr) = if let Some(suffix) = context.suffix {
@@ -1024,7 +1142,12 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
                     word(sample::bits(&suffix.post_registers["nextPC"], XLEN).map_err(|e| ExecError::Type(e, info))?),
                 )
             } else {
-                (Exp::Bool(false), privilege.clone(), pc)
+                let trap_priv = if suffix.checks.written_registers.contains("cur_privilege") {
+                    fixed_priv(&suffix.post_registers["cur_privilege"])?
+                } else {
+                    fixed_priv(&suffix.pre_registers["cur_privilege"])?
+                };
+                (Exp::Bool(false), trap_priv, pc)
             }
         } else {
             let retired = crate::isarch::samples::retirement(&last.result, shared, self, solver)?;
@@ -1033,8 +1156,8 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
                 None => e,
             };
             let post = match last.post.get("cur_privilege") {
-                Some(v) => after("cur_privilege", priv_bits(v, shared, solver)?, privilege.clone()),
-                None => privilege.clone(),
+                Some(v) => after("cur_privilege", priv_bits(v, shared, solver)?, path_priv.clone()),
+                None => path_priv.clone(),
             };
             let next = match last.post.get("nextPC") {
                 Some(v)

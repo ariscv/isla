@@ -659,7 +659,12 @@ fn executes_and_compares_observed_outcomes() {
                 checks: Default::default(),
             }
         } else {
-            ExpectedOutcome::SyncTrap { cause: isla, tval: None, partial_checks: Default::default() }
+            ExpectedOutcome::SyncTrap {
+                cause: isla,
+                tval: None,
+                source_privilege: Privilege::Machine,
+                partial_checks: Default::default(),
+            }
         };
         let feedback = if index == 0 { FeedbackSelection::All } else { FeedbackSelection::None };
         let request = ExecutionRequest { submit_index: index, stop: &AtomicBool::new(false), feedback: &feedback };

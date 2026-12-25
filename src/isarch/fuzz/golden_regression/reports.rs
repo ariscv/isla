@@ -28,8 +28,12 @@ fn project(rows: &[Value], fields: &[&str]) -> Value {
 }
 
 fn mismatch(cause: u64, dut_cause: u64, rule: Option<&str>, category: &str, filtered: bool, elf: &str) -> Value {
-    let expected =
-        crate::isarch::isa::ExpectedOutcome::SyncTrap { cause, tval: Some(0), partial_checks: Default::default() };
+    let expected = crate::isarch::isa::ExpectedOutcome::SyncTrap {
+        cause,
+        tval: Some(0),
+        source_privilege: crate::isarch::isa::Privilege::User,
+        partial_checks: Default::default(),
+    };
     let side = |name, cause| {
         SideObservation::new(
             name,
@@ -57,8 +61,12 @@ fn mismatch(cause: u64, dut_cause: u64, rule: Option<&str>, category: &str, filt
 }
 
 fn failure(id: u64, bucket: &str, reason: &str, status: RunStatus) -> Value {
-    let expected =
-        crate::isarch::isa::ExpectedOutcome::SyncTrap { cause: 13, tval: Some(0), partial_checks: Default::default() };
+    let expected = crate::isarch::isa::ExpectedOutcome::SyncTrap {
+        cause: 13,
+        tval: Some(0),
+        source_privilege: crate::isarch::isa::Privilege::User,
+        partial_checks: Default::default(),
+    };
     let side = |name| SideObservation::unobserved(name, "worker", reason);
     let mut row = serde_json::to_value(DifftestObservation::from_sides(
         id,
@@ -125,6 +133,7 @@ fn golden_difftest_oracle_and_reports_exact() {
             let mut sample = example_sample();
             sample.sample_id = index as u64;
             sample.clause_id = "LOAD".into();
+            sample.pre_registers.insert("cur_privilege".into(), json!({"enum": "User"}));
             let exception = if index == 3 { "E_Load_Addr_Align" } else { "E_Load_Page_Fault" };
             sample.result = json!({"ctor":"Memory_Exception","value":{"struct":{
             "tuple#%bv64_%union zExceptionType0":{"bits":"0".repeat(64)},

@@ -73,6 +73,7 @@ pub(super) fn check_bare_privileges(
         || sys.satp != 0
         || sys.status & (1 << 17) != 0
         || matches!(case.expected, ExpectedOutcome::Retired { post_privilege, .. } if !supported(post_privilege))
+        || matches!(case.expected, ExpectedOutcome::SyncTrap { source_privilege, .. } if !supported(source_privilege))
     {
         return Err(CaseGenerationError::UnobservableState(format!("{dut_name} 不支持该特权级或地址转换")));
     }
@@ -326,7 +327,7 @@ pub(super) fn finish_pair(
         Some(failure) => RunStatus::InfraError(failure.label().into()),
         None => RunStatus::Completed,
     };
-    let source = riscv::payload_privilege(case, entry_mode);
+    let source = riscv::trap_source_privilege(case, entry_mode);
     let dut_side = if asymmetric_dut_fault {
         let outcome = match dut_failure.unwrap() {
             Failure::CycleLimit => ObservedSideOutcome::Hang,

@@ -274,7 +274,12 @@ fn elf_verifier_accepts_certified_shadows_and_rejects_tampered_shadow_bytes() {
 
         // 1. 顺序落点死路径阴影（SyncTrap + 混合 16 位压缩 C.ADDW 与 32 位间接跳转 JALR 阴影指令）
         let mut trap_case = case(name, &0x0000_9f83u32.to_le_bytes()); // lh x31, 0(x1)
-        trap_case.expected = ExpectedOutcome::SyncTrap { cause: 13, tval: Some(0), partial_checks: Default::default() };
+        trap_case.expected = ExpectedOutcome::SyncTrap {
+            cause: 13,
+            tval: Some(0),
+            source_privilege: Privilege::Machine,
+            partial_checks: Default::default(),
+        };
         trap_case.fallthrough_shadow = vec![
             0x9c25u16.to_le_bytes().to_vec(),      // c.addw x8, x9
             0x02f4_0533u32.to_le_bytes().to_vec(), // mul x10, x8, x15
