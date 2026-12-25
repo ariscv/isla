@@ -877,18 +877,19 @@ fn 多符号访存检查表按静态上界线性约束且不二次膨胀() {
             )
             .unwrap();
         let trace = solver.trace().to_vec();
+        let declares = trace.iter().filter(|e| matches!(e, Event::Smt(Def::DeclareConst(..), ..))).count();
         let defines = trace.iter().filter(|e| matches!(e, Event::Smt(Def::DefineConst(..), ..))).count();
         let asserts = trace.iter().filter(|e| matches!(e, Event::Smt(Def::Assert(..), ..))).count();
         assert!(solver.check_sat_for_witness(None).unwrap());
-        (defines, asserts)
+        (declares, defines, asserts)
     };
-    let (defines_4, asserts_4) = measure(4);
-    let (defines_16, asserts_16) = measure(16);
-    let (defines_32, asserts_32) = measure(32);
-    // 检查表按常量区间一次性约束，不再随访存数二次膨胀，总定义数与断言数随 M 严格线性增长。
-    assert_eq!((defines_4, asserts_4), (318, 714));
-    assert_eq!((defines_16, asserts_16), (894, 1326));
-    assert_eq!((defines_32, asserts_32), (1662, 2142));
+    let (declares_4, defines_4, asserts_4) = measure(4);
+    let (declares_16, defines_16, asserts_16) = measure(16);
+    let (declares_32, defines_32, asserts_32) = measure(32);
+    // 检查表按常量区间一次性约束，不再随访存数二次膨胀；replay 缩写全部走 Tseitin 声明+等式，无 DefineConst 内联，总声明数与断言数随 M 严格线性增长。
+    assert_eq!((declares_4, defines_4, asserts_4), (352, 0, 1030));
+    assert_eq!((declares_16, defines_16, asserts_16), (964, 0, 2218));
+    assert_eq!((declares_32, defines_32, asserts_32), (1780, 0, 3802));
 }
 
 #[test]
