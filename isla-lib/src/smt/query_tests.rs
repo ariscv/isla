@@ -7058,3 +7058,48 @@ fn 混合批次仅缓存不依赖前缀的缩窄() {
         assert!(unsafe { rewrite::narrow::lower(&ctx, &[dependent.z3_ast]) }.is_none());
     });
 }
+
+#[test]
+fn 可中断随机见证恢复走批量缩窄且软超时返回未决() {
+    in_default_process("可中断随机见证恢复走批量缩窄且软超时返回未决", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_bitvector(8, info);
+        let d = solver.declare_bitvector(8, info);
+        let bv = |v| Box::new(smtlib::bits64(v, 8));
+        solver.assert(Eq(Box::new(Var(d)), bv(8)));
+        let rem = Eq(Box::new(Bvurem(Box::new(Var(x)), Box::new(Var(d)))), bv(0));
+        let wide = Bvule(Box::new(ZeroExtend(120, Box::new(Var(x)))), Box::new(crate::primop_util::smt_i128(42)));
+        let goal = And(Box::new(rem), Box::new(wide));
+        for _ in 0..4 {
+            solver.assert(goal.clone());
+        }
+        let point = checkpoint(&mut solver);
+
+        // 1. 批量缩窄期间触发软超时时，restore_checkpoint 的 ReplayMode::Checkpoint 分支必须返回 DeferredQuery。
+        let timeout_ctx = Context::new(Config::new());
+        let timed_out = z3_timeout::with_interruptible_timeout(Duration::from_secs(60), || {
+            z3_timeout::TEST_ON_SUBSTITUTION.set(Some(Box::new(z3_timeout::expire_soft_deadline_for_test)));
+            Solver::try_from_randomized_witness_checkpoint(&timeout_ctx, point.clone(), 7)
+        });
+        assert!(z3_timeout::TEST_ON_SUBSTITUTION.take().is_none());
+        assert!(matches!(
+            timed_out,
+            Err(ExecError::Smt(SmtError::DeferredQuery { purpose: "interruptible_timeout", .. }))
+        ));
+
+        // 2. 正常恢复时，检查点内四条重复断言必须共享单次批量位宽缩窄（effective-width 仅增 1 次而非 4 次）。
+        let batch_ctx = Context::new(Config::new());
+        let hits = || rewrite::diagnostics()["effective-width"].as_u64().unwrap();
+        let before = hits();
+        let mut restored = Solver::try_from_randomized_witness_checkpoint(&batch_ctx, point, 7).unwrap();
+        assert_eq!(hits() - before, 1, "可中断随机见证恢复必须走单次批量位宽缩窄");
+        assert_eq!(restored.native_assertion_asts().count(), 5);
+        assert_eq!(native_assertion_count(&restored), 5);
+        for (value, expected) in [(40, Sat), (41, Unsat), (48, Unsat)] {
+            let condition = Eq(Box::new(Var(x)), bv(value));
+            assert_eq!(restored.check_sat_with(&condition, info), expected);
+        }
+    });
+}

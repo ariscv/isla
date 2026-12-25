@@ -92,19 +92,14 @@ fn check_sat_with_sparse_preference<B: BV>(
     sparse_mem_prefs: &[Exp<Sym>],
     arm_deadline: Instant,
 ) -> Result<bool, ExecError> {
-    if !sparse_mem_prefs.is_empty() {
-        let now = Instant::now();
-        let remaining = arm_deadline.saturating_duration_since(now);
-        if !remaining.is_zero() {
-            let sparse_deadline = now + remaining / 2;
-            let outcome = isla_lib::smt::with_interruptible_query_until(sparse_deadline, || {
-                solver.try_witness_preferences_core(sparse_mem_prefs, idle.as_ref(), MAX_SPARSE_CORE_ROUNDS).map(Some)
-            })?;
-            match outcome {
-                Some(WitnessPreferenceOutcome::Sat) => return Ok(true),
-                Some(WitnessPreferenceOutcome::BaseUnsat) => return Ok(false),
-                Some(WitnessPreferenceOutcome::Inconclusive) | None => {}
-            }
+    if !sparse_mem_prefs.is_empty() && Instant::now() < arm_deadline {
+        let outcome = isla_lib::smt::with_interruptible_query_until(arm_deadline, || {
+            solver.try_witness_preferences_core(sparse_mem_prefs, idle.as_ref(), MAX_SPARSE_CORE_ROUNDS).map(Some)
+        })?;
+        match outcome {
+            Some(WitnessPreferenceOutcome::Sat) => return Ok(true),
+            Some(WitnessPreferenceOutcome::BaseUnsat) => return Ok(false),
+            Some(WitnessPreferenceOutcome::Inconclusive) | None => {}
         }
     }
     solver.check_sat_for_witness(idle.clone())
@@ -778,5 +773,40 @@ mod tests {
             lazy_prestate(&mut cache, &ctx, &base_unsat, &shared, &target, Some(&isa), 5, 601, Duration::from_secs(5),),
             Attempt::ProvenExhausted(())
         ));
+    }
+
+    #[test]
+    fn check_sat_with_sparse_preference_直接使用完整臂时限不二次折半() {
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::for_model());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new_for_randomized_witness(&ctx, 13);
+        let g1 = solver.declare_const(Ty::Bool, info);
+        let g2 = solver.declare_const(Ty::Bool, info);
+        let a = solver.declare_bitvector(64, info);
+        let b = solver.declare_bitvector(64, info);
+        let one = bits64(1, 64);
+        let prime = bits64(0xffff_ffff_ffff_ffc5, 64);
+        solver.assert(Exp::Bvugt(Box::new(Exp::Var(a)), Box::new(one.clone())));
+        solver.assert(Exp::Bvugt(Box::new(Exp::Var(b)), Box::new(one)));
+        solver.assert_eq(
+            Exp::Bvmul(
+                Box::new(Exp::ZeroExtend(64, Box::new(Exp::Var(a)))),
+                Box::new(Exp::ZeroExtend(64, Box::new(Exp::Var(b)))),
+            ),
+            Exp::ZeroExtend(64, Box::new(prime)),
+        );
+        let prefs = [Exp::Not(Box::new(Exp::Var(g1))), Exp::Not(Box::new(Exp::Var(g2)))];
+
+        // try_witness_preferences_core 直接独占完整 arm_deadline：到期后外层软时限已同步耗尽，
+        // 回落路径被 soft_deadline_expired 零开销短路，不会因二次折半在同臂内再发起第二次受保护求解。
+        isla_lib::smt::reset_path_smt_stats();
+        let arm_deadline = Instant::now() + Duration::from_millis(160);
+        let outcome = isla_lib::smt::with_interruptible_query_until(arm_deadline, || {
+            check_sat_with_sparse_preference(&mut solver, &None, &prefs, arm_deadline).map(Some)
+        })
+        .unwrap();
+        assert_eq!(outcome, None);
+        assert_eq!(isla_lib::smt::path_smt_stats().calls, 1);
     }
 }

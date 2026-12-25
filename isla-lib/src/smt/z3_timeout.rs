@@ -58,6 +58,16 @@ pub(super) fn last_solver_query() -> (usize, usize) {
     LAST_SOLVER_QUERY.with(|last| last.get().expect("尚未执行求解查询"))
 }
 
+#[cfg(test)]
+pub(super) fn model_eval_test_hook_armed() -> bool {
+    TEST_INTERRUPT_NEXT_MODEL_EVAL.get() || {
+        let callback = TEST_AFTER_MODEL_EVAL.take();
+        let armed = callback.is_some();
+        TEST_AFTER_MODEL_EVAL.set(callback);
+        armed
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Z3TimeoutError {
     ProgramStopped,
