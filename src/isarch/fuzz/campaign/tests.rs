@@ -6963,3 +6963,33 @@ fn schedule_shadow根据链方向实测计数自适应下调倒接配比() {
     let adapted_prepends = count_prepend(&mut state);
     assert_eq!(adapted_prepends, 20);
 }
+
+#[test]
+fn classify_until_stop_and_solve_jump_target_defer_nonfatal_smt_errors() {
+    use isla_lib::error::{Z3QueryFailure, Z3Timeout};
+    let loc = SourceLoc::unknown();
+    let failure = || Z3QueryFailure {
+        reason: "rlimit".into(),
+        source_loc: loc,
+        purpose: "test",
+        wall: Duration::ZERO,
+        limit: None,
+    };
+    for err in [
+        ExecError::Unproven(SmtError::DeferredQuery { source_loc: loc, purpose: "interruptible_timeout" }),
+        ExecError::Smt(SmtError::DeferredQuery { source_loc: loc, purpose: "interruptible_timeout" }),
+        ExecError::Unproven(SmtError::Z3ResourceExhausted(failure())),
+        ExecError::Smt(SmtError::Z3ResourceExhausted(failure())),
+        ExecError::Smt(SmtError::Z3Timeout(Z3Timeout::Native(failure()))),
+        ExecError::Smt(SmtError::Z3Unknown(failure())),
+    ] {
+        assert!(matches!(classify_until_stop::<()>(Err(err), "test"), ClassifyStep::Deferred(_)));
+    }
+    assert!(matches!(classify_until_stop::<()>(Err(ExecError::ProgramStopped), "test"), ClassifyStep::Stopped));
+
+    let now = Instant::now();
+    let jump_outcome: Attempt<bool, ()> = solve_jump_target(now + Duration::from_secs(60), now, || {
+        Err(ExecError::Unproven(SmtError::DeferredQuery { source_loc: loc, purpose: "guard_retry_budget" }))
+    });
+    assert!(matches!(jump_outcome, Attempt::Deferred));
+}

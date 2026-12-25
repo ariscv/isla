@@ -3992,3 +3992,86 @@ fn zext_decode(zbits) {
         "无 codec.decoder 时应保持原行为并暴露 zADD_X6 与 zILLEGAL 的跨路径歧义"
     );
 }
+
+#[test]
+fn classify_materialize_query_maps_interruptible_timeout_to_unknown() {
+    use isla_lib::error::{ExecError, SmtError, Z3QueryFailure, Z3Timeout};
+    let loc = SourceLoc::unknown();
+    let failure = || Z3QueryFailure {
+        reason: "rlimit".into(),
+        source_loc: loc,
+        purpose: "test",
+        wall: Duration::ZERO,
+        limit: None,
+    };
+    for query in [
+        Ok(None),
+        Err(ExecError::Unproven(SmtError::DeferredQuery { source_loc: loc, purpose: "interruptible_timeout" })),
+        Err(ExecError::Smt(SmtError::DeferredQuery { source_loc: loc, purpose: "interruptible_timeout" })),
+        Err(ExecError::Unproven(SmtError::Z3ResourceExhausted(failure()))),
+        Err(ExecError::Smt(SmtError::Z3ResourceExhausted(failure()))),
+        Err(ExecError::Unproven(SmtError::Z3Timeout(Z3Timeout::Native(failure())))),
+        Err(ExecError::Smt(SmtError::Z3Timeout(Z3Timeout::Native(failure())))),
+        Err(ExecError::Unproven(SmtError::Z3Unknown(failure()))),
+        Err(ExecError::Smt(SmtError::Z3Unknown(failure()))),
+    ] {
+        assert!(matches!(classify_materialize_query(query), MaterializeOutcome::Unknown));
+    }
+    assert!(matches!(classify_materialize_query(Err(ExecError::ProgramStopped)), MaterializeOutcome::Cancelled));
+    assert!(matches!(
+        classify_materialize_query(Err(ExecError::Type("unexpected".into(), loc))),
+        MaterializeOutcome::SolverError(_)
+    ));
+}
+
+#[test]
+fn extract_encoding_bytes_timeout_propagates_to_unknown_and_recovers_on_retry() {
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let (shared, paths) = build_fixture_paths();
+    let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+    let mut managed = ManagedContext::new(Config::for_model());
+
+    // 1. 直接在同一 solver 上验证 materialize_on_solver 超时后事务深度立即归零，并可复用同一 solver 重试成功。
+    managed.with_isolated_solver(&paths[0].checkpoint, |solver| {
+        TEST_EXPIRE_EXTRACT_TIMEOUT.set(true);
+        let timed_out = materialize_on_solver(&paths[0].path, solver, &[], None, &isa, Duration::from_secs(5));
+        assert!(matches!(timed_out, MaterializeOutcome::Unknown));
+        assert_eq!(solver.transaction_depth(), 0);
+
+        let recovered = materialize_on_solver(&paths[0].path, solver, &[], None, &isa, Duration::from_secs(5));
+        assert!(matches!(recovered, MaterializeOutcome::Sat(_)));
+        assert_eq!(solver.transaction_depth(), 0);
+    });
+
+    // 2. 经生产 materialize_node 路径验证未决结果不污染缓存，恢复预算后重试成功。
+    TEST_EXPIRE_EXTRACT_TIMEOUT.set(true);
+    let first = catalog.materialize_node(
+        0,
+        &[Some("x1"), Some("x2")],
+        Some("x3"),
+        &[],
+        0,
+        &isa,
+        &mut ChaCha8Rng::seed_from_u64(42),
+        &paths,
+        &mut managed,
+        Duration::from_secs(5),
+    );
+    assert!(matches!(first, NodeOutcome::Unknown));
+    assert!(catalog.encoding_cache.lock().unwrap().is_empty());
+
+    let retry = catalog.materialize_node(
+        0,
+        &[Some("x1"), Some("x2")],
+        Some("x3"),
+        &[],
+        0,
+        &isa,
+        &mut ChaCha8Rng::seed_from_u64(42),
+        &paths,
+        &mut managed,
+        Duration::from_secs(5),
+    );
+    assert!(matches!(retry, NodeOutcome::Ready(_)));
+    assert_eq!(catalog.encoding_cache.lock().unwrap().len(), 1);
+}

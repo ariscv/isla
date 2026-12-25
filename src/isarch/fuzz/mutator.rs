@@ -40,7 +40,21 @@ pub(super) fn solve_attempt<T, E>(
     match isla_lib::smt::with_interruptible_query_until(deadline, || solve().map(Some)) {
         Ok(Some(Ok(value))) => Attempt::Generated(value),
         Ok(Some(Err(reason))) => Attempt::ProvenExhausted(reason),
-        Ok(None) => Attempt::Deferred,
+        Ok(None)
+        | Err(
+            ExecError::Smt(
+                SmtError::DeferredQuery { purpose: "interruptible_timeout" | "guard_retry_budget", .. }
+                | SmtError::Z3ResourceExhausted(_)
+                | SmtError::Z3Timeout(_)
+                | SmtError::Z3Unknown(_),
+            )
+            | ExecError::Unproven(
+                SmtError::DeferredQuery { purpose: "interruptible_timeout" | "guard_retry_budget", .. }
+                | SmtError::Z3ResourceExhausted(_)
+                | SmtError::Z3Timeout(_)
+                | SmtError::Z3Unknown(_),
+            ),
+        ) => Attempt::Deferred,
         Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => Attempt::Stopped,
         Err(error) => panic!("求解器变异失败：{error}"),
     }
@@ -657,4 +671,39 @@ fn 热槽按lru驱逐保留后态并复用骨架() {
     });
     assert_eq!(result, Some(()));
     assert_eq!(values, ["01", "10", "11"].map(String::from).into());
+}
+
+#[cfg(test)]
+#[test]
+fn solve_attempt_defers_interruptible_timeout_and_resource_exhausted() {
+    use isla_lib::{
+        error::{Z3QueryFailure, Z3Timeout},
+        source_loc::SourceLoc,
+    };
+    let loc = SourceLoc::unknown();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let failure = || Z3QueryFailure {
+        reason: "rlimit".into(),
+        source_loc: loc,
+        purpose: "test",
+        wall: Duration::ZERO,
+        limit: None,
+    };
+    for err in [
+        ExecError::Unproven(SmtError::DeferredQuery { source_loc: loc, purpose: "interruptible_timeout" }),
+        ExecError::Smt(SmtError::DeferredQuery { source_loc: loc, purpose: "interruptible_timeout" }),
+        ExecError::Unproven(SmtError::DeferredQuery { source_loc: loc, purpose: "guard_retry_budget" }),
+        ExecError::Smt(SmtError::DeferredQuery { source_loc: loc, purpose: "guard_retry_budget" }),
+        ExecError::Unproven(SmtError::Z3ResourceExhausted(failure())),
+        ExecError::Smt(SmtError::Z3ResourceExhausted(failure())),
+        ExecError::Unproven(SmtError::Z3Timeout(Z3Timeout::Native(failure()))),
+        ExecError::Smt(SmtError::Z3Timeout(Z3Timeout::Native(failure()))),
+        ExecError::Unproven(SmtError::Z3Unknown(failure())),
+        ExecError::Smt(SmtError::Z3Unknown(failure())),
+    ] {
+        let outcome: Attempt<bool, ()> = solve_attempt(deadline, || Err(err.clone()));
+        assert!(matches!(outcome, Attempt::Deferred));
+        let mut_outcome: Attempt<bool, ()> = solve_mutation(deadline, || Err(err));
+        assert!(matches!(mut_outcome, Attempt::Deferred));
+    }
 }

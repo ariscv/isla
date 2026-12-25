@@ -2708,6 +2708,7 @@ fn compute_growth_limits(config: ShadowGrowthConfig, novelty_credit: usize) -> (
     (max_len, max_prefix)
 }
 
+#[derive(Debug)]
 enum MaterializeOutcome {
     Sat(Vec<u8>),
     Unsat,
@@ -2718,10 +2719,14 @@ enum MaterializeOutcome {
 }
 
 enum ExtractError {
-    Cancelled,
+    Exec(isla_lib::error::ExecError),
     MissingEncoding,
     InvalidEncoding,
-    SolverError(String),
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_EXPIRE_EXTRACT_TIMEOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn extract_encoding_bytes<B: BV>(
@@ -2729,42 +2734,70 @@ fn extract_encoding_bytes<B: BV>(
     solver: &mut Solver<B>,
     isa: &dyn Isa,
 ) -> Result<Vec<u8>, ExtractError> {
-    let enc_val = path.pre.get("$encoding").ok_or(ExtractError::MissingEncoding)?;
-    if let Val::Bits(bits) = enc_val {
-        return isa.encoding_word_to_le_bytes(bits.lower_u64(), bits.len()).ok_or(ExtractError::InvalidEncoding);
-    }
-    let mut model = Model::new(solver);
-    model.set_complete_model(true);
-    let map_exec_err = |err: isla_lib::error::ExecError| match err {
-        isla_lib::error::ExecError::ProgramStopped
-        | isla_lib::error::ExecError::Smt(isla_lib::error::SmtError::ProgramStopped) => ExtractError::Cancelled,
-        other => ExtractError::SolverError(other.to_string()),
-    };
-    let exp = match enc_val {
-        Val::Guarded(..) | Val::SymBits { .. } => {
-            let concrete = model.get_val(enc_val).map_err(map_exec_err)?;
-            if let Val::Bits(bits) = concrete {
-                return isa
-                    .encoding_word_to_le_bytes(bits.lower_u64(), bits.len())
-                    .ok_or(ExtractError::InvalidEncoding);
+    let run = || {
+        let enc_val = path.pre.get("$encoding").ok_or(ExtractError::MissingEncoding)?;
+        if let Val::Bits(bits) = enc_val {
+            return isa.encoding_word_to_le_bytes(bits.lower_u64(), bits.len()).ok_or(ExtractError::InvalidEncoding);
+        }
+        let mut model = Model::new(solver);
+        model.set_complete_model(true);
+        let exp = match enc_val {
+            Val::Guarded(..) | Val::SymBits { .. } => {
+                let concrete = model.get_val(enc_val).map_err(ExtractError::Exec)?;
+                if let Val::Bits(bits) = concrete {
+                    return isa
+                        .encoding_word_to_le_bytes(bits.lower_u64(), bits.len())
+                        .ok_or(ExtractError::InvalidEncoding);
+                }
+                let sym_exp = smt_value(&concrete, SourceLoc::unknown()).map_err(ExtractError::Exec)?;
+                model.get_exp(&sym_exp).map_err(ExtractError::Exec)?.unwrap_exp()
             }
-            let sym_exp = smt_value(&concrete, SourceLoc::unknown()).map_err(map_exec_err)?;
-            model.get_exp(&sym_exp).map_err(map_exec_err)?.unwrap_exp()
-        }
-        _ => {
-            let sym_exp = smt_value(enc_val, SourceLoc::unknown()).map_err(map_exec_err)?;
-            model.get_exp(&sym_exp).map_err(map_exec_err)?.unwrap_exp()
+            _ => {
+                let sym_exp = smt_value(enc_val, SourceLoc::unknown()).map_err(ExtractError::Exec)?;
+                model.get_exp(&sym_exp).map_err(ExtractError::Exec)?.unwrap_exp()
+            }
+        };
+        match &exp {
+            Exp::Bits64(bits) => {
+                isa.encoding_word_to_le_bytes(bits.lower_u64(), bits.len()).ok_or(ExtractError::InvalidEncoding)
+            }
+            Exp::Bits(bits) if isa.is_valid_shadow_encoding_width(bits.len() as u32) => {
+                let word = bits.iter().enumerate().fold(0u64, |acc, (i, &b)| acc | (u64::from(b) << i));
+                isa.encoding_word_to_le_bytes(word, bits.len() as u32).ok_or(ExtractError::InvalidEncoding)
+            }
+            _ => Err(ExtractError::InvalidEncoding),
         }
     };
-    match &exp {
-        Exp::Bits64(bits) => {
-            isa.encoding_word_to_le_bytes(bits.lower_u64(), bits.len()).ok_or(ExtractError::InvalidEncoding)
-        }
-        Exp::Bits(bits) if isa.is_valid_shadow_encoding_width(bits.len() as u32) => {
-            let word = bits.iter().enumerate().fold(0u64, |acc, (i, &b)| acc | (u64::from(b) << i));
-            isa.encoding_word_to_le_bytes(word, bits.len() as u32).ok_or(ExtractError::InvalidEncoding)
-        }
-        _ => Err(ExtractError::InvalidEncoding),
+    #[cfg(test)]
+    if TEST_EXPIRE_EXTRACT_TIMEOUT.replace(false) {
+        return isla_lib::smt::with_interruptible_timeout(Duration::ZERO, run);
+    }
+    run()
+}
+
+fn classify_materialize_query(
+    query: Result<Option<MaterializeOutcome>, isla_lib::error::ExecError>,
+) -> MaterializeOutcome {
+    use isla_lib::error::{ExecError, SmtError};
+    match query {
+        Ok(Some(outcome)) => outcome,
+        Ok(None)
+        | Err(
+            ExecError::Smt(
+                SmtError::DeferredQuery { .. }
+                | SmtError::Z3ResourceExhausted(_)
+                | SmtError::Z3Timeout(_)
+                | SmtError::Z3Unknown(_),
+            )
+            | ExecError::Unproven(
+                SmtError::DeferredQuery { .. }
+                | SmtError::Z3ResourceExhausted(_)
+                | SmtError::Z3Timeout(_)
+                | SmtError::Z3Unknown(_),
+            ),
+        ) => MaterializeOutcome::Unknown,
+        Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => MaterializeOutcome::Cancelled,
+        Err(e) => MaterializeOutcome::SolverError(e.to_string()),
     }
 }
 
@@ -2781,25 +2814,16 @@ fn check_sat_and_extract_encoding<B: BV>(
     let query = isla_lib::smt::with_interruptible_query(smt_timeout, || match solver.check_sat(SourceLoc::unknown()) {
         SmtResult::Sat => match extract_encoding_bytes(path, solver, isa) {
             Ok(bytes) => Ok(Some(MaterializeOutcome::Sat(bytes))),
-            Err(ExtractError::Cancelled) => Err(isla_lib::error::ExecError::ProgramStopped),
+            Err(ExtractError::Exec(err)) => Err(err),
             Err(ExtractError::MissingEncoding | ExtractError::InvalidEncoding) => {
                 Ok(Some(MaterializeOutcome::SolverError(format!("{label}未能提取有效指令编码"))))
             }
-            Err(ExtractError::SolverError(e)) => Ok(Some(MaterializeOutcome::SolverError(e))),
         },
         SmtResult::Unsat => Ok(Some(MaterializeOutcome::Unsat)),
         SmtResult::Unproven(err) => Err(isla_lib::error::ExecError::Unproven(err)),
         SmtResult::Error(err) => Err(isla_lib::error::ExecError::Smt(err)),
     });
-    match query {
-        Ok(Some(outcome)) => outcome,
-        Ok(None) => MaterializeOutcome::Unknown,
-        Err(
-            isla_lib::error::ExecError::ProgramStopped
-            | isla_lib::error::ExecError::Smt(isla_lib::error::SmtError::ProgramStopped),
-        ) => MaterializeOutcome::Cancelled,
-        Err(e) => MaterializeOutcome::SolverError(e.to_string()),
-    }
+    classify_materialize_query(query)
 }
 
 fn materialize_on_solver<B: BV>(
@@ -2833,6 +2857,7 @@ fn materialize_on_solver<B: BV>(
         check_sat_and_extract_encoding(path, solver, isa, smt_timeout, "阴影基础查询")
     })();
     solver.rollback_transaction(tx);
+    debug_assert_eq!(solver.transaction_depth(), 0);
     result
 }
 

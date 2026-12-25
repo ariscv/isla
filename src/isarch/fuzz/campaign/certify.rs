@@ -3,7 +3,7 @@ use super::super::classifier::{certify_input, classification_row, Classification
 use crate::isarch::{isa::Isa, target::Target};
 use isla_lib::{
     bitvector::BV,
-    error::ExecError,
+    error::{ExecError, SmtError},
     executor::samples::{CertifyFatal, CertifyOutcome, JudgedSample, Sample, UnknownReason},
     ir::SharedState,
     smt::{check_interruptible_query, with_interruptible_query},
@@ -102,7 +102,19 @@ impl<'a, 'ir, B: BV> CandidateCertifier<'a, 'ir, B> {
                 Err(CertifyFatal::Internal(error)) => Err(error),
                 Err(CertifyFatal::InvalidCorpus(_)) => unreachable!("内部候选不导入语料"),
             }
-        })?;
+        });
+        let checked = match checked {
+            Ok(outcome) => outcome,
+            Err(
+                ExecError::Smt(
+                    SmtError::DeferredQuery { purpose: "interruptible_timeout", .. } | SmtError::Z3ResourceExhausted(_),
+                )
+                | ExecError::Unproven(
+                    SmtError::DeferredQuery { purpose: "interruptible_timeout", .. } | SmtError::Z3ResourceExhausted(_),
+                ),
+            ) => None,
+            Err(err) => return Err(err),
+        };
         // 中断边界确认成功之后才发布证明。并发未命中可各自求解，锁内不运行求解器。
         Ok(match checked {
             Some(CertifyOutcome::Accepted((value, row))) => {
