@@ -1351,7 +1351,7 @@ impl<B: BV> SamplePath<B> {
         solver: &Solver<B>,
         shared: &SharedState<B>,
         input: &Sample,
-        judged: &Sample,
+        judged: Option<&Sample>,
         different: &Exp<Sym>,
     ) -> Result<bool, ExecError> {
         fn bind_pre_val<B: BV>(
@@ -1468,7 +1468,8 @@ impl<B: BV> SamplePath<B> {
             return Ok(false);
         };
         for (name, reg) in &self.pre {
-            if let Some(val) = input.pre_registers.get(name).or_else(|| judged.pre_registers.get(name)) {
+            if let Some(val) = input.pre_registers.get(name).or_else(|| judged.and_then(|j| j.pre_registers.get(name)))
+            {
                 if !bind_pre_val(reg, val, solver, shared, &mut eval) {
                     return Ok(false);
                 }
@@ -1651,9 +1652,12 @@ impl<B: BV> SamplePath<B> {
                     return Ok(CertifyOutcome::Unknown(UnknownReason::MissingInput));
                 }
             }
-            self.bind_incremental(solver, shared, input, &judged.sample)?;
+            if strict {
+                // strict 模式下缺失输入已在上方证明唯一，可提前绑定以供 guard_unique 复用。
+                self.bind_incremental(solver, shared, input, &judged.sample)?;
+            }
             let timing = profile::Span::new("guard_unique");
-            if !self.refutes_different_ground(solver, shared, input, &judged.sample, &different)? {
+            if !self.refutes_different_ground(solver, shared, input, strict.then_some(&judged.sample), &different)? {
                 #[cfg(test)]
                 TEST_GUARD_UNIQUE_SMT_CALLS.with(|c| c.set(c.get() + 1));
                 match solver.check_sat_with(&different, SourceLoc::unknown()) {
@@ -1664,6 +1668,9 @@ impl<B: BV> SamplePath<B> {
                 }
             }
             drop(timing);
+            if !strict {
+                self.bind_incremental(solver, shared, input, &judged.sample)?;
+            }
             let mut nondeterministic = BTreeSet::new();
             if !self.check_post_bound(solver, shared, &judged.sample, &mut nondeterministic, &BTreeMap::new())? {
                 return Ok(CertifyOutcome::Rejected(JudgeReject::NonUniquePostState));
@@ -3949,6 +3956,53 @@ mod tests {
             assert!(matches!(ambig_outcome, CertifyOutcome::Rejected(JudgeReject::NonUniqueGuard)));
             assert_eq!(TEST_GUARD_UNIQUE_SMT_CALLS.with(|c| c.get()), 1);
             assert_eq!(solver_ambig.transaction_depth(), 0);
+        }
+
+        // strict == false（SamplePath::judge）遇到缺失自由前态寄存器 x 且守卫依赖 x 时，
+        // 绝不能提前 bind_incremental / 读取 judged.pre_registers 掩盖 NonUniqueGuard。
+        {
+            let mut solver = Solver::<B64>::new(&context);
+            let x_sym = solver.declare_bitvector(64, loc);
+            let g_sym = solver
+                .define_const(Exp::Eq(Box::new(Exp::Var(x_sym)), Box::new(Exp::Bits64(B64::new(0x1234, 64)))), loc);
+            let mut pre = BTreeMap::new();
+            pre.insert("x".into(), Val::Symbolic(x_sym));
+            let path = SamplePath {
+                terminal: Default::default(),
+                pre,
+                post: BTreeMap::new(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::new(),
+            };
+            let input = Sample {
+                terminal: Default::default(),
+                schema_version: 1,
+                sample_id: 36,
+                mode: "test".into(),
+                path_signature: 0,
+                clause_id: "test".into(),
+                class_id: None,
+                truncated: false,
+                pre_registers: BTreeMap::new(),
+                post_registers: BTreeMap::new(),
+                checks: Default::default(),
+                isa_state: BTreeMap::new(),
+                pre_tags: Default::default(),
+                post_tags: Default::default(),
+                pre_memory: Vec::new(),
+                post_memory: Vec::new(),
+                result: Value::Null,
+                ret_val: String::new(),
+                shadow: None,
+            };
+            let err = path
+                .judge(&mut solver, &shared, &input, &[judge_record(1, g_sym)], 36, |_, _| Ok(()))
+                .err()
+                .expect("strict == false 遇到缺失自由寄存器依赖守卫必须报错");
+            assert!(matches!(err, ExecError::Type(ref msg, _) if msg.contains("类不唯一")), "实际错误: {err:?}");
+            assert_eq!(solver.transaction_depth(), 0);
         }
     }
 }
