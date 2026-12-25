@@ -50,6 +50,22 @@ pub(super) unsafe extern "C" fn terminate(state: Handle) -> c_int {
     interrupted(until).into()
 }
 
+fn decode_solve_result(backend: Z3Backend, result: c_int, was_interrupted: bool) -> Z3_lbool {
+    match result {
+        20 => Z3_L_FALSE,
+        10 => Z3_L_TRUE,
+        0 => {
+            assert!(was_interrupted, "SAT 搜索无故中断");
+            Z3_L_UNDEF
+        }
+        -1 if backend == Z3Backend::Cadical => {
+            assert!(was_interrupted, "CaDiCaL 非中断异常返回 -1");
+            Z3_L_UNDEF
+        }
+        other => panic!("无效 SAT 结果 {other}"),
+    }
+}
+
 struct Native<'a> {
     handle: Handle,
     add: unsafe extern "C" fn(Handle, c_int),
@@ -480,14 +496,11 @@ impl<'ctx> Lowering<'ctx> {
         }
         #[cfg(test)]
         self.variables.set(atoms.len());
-        match (native.solve)(native.handle) {
-            20 => return Z3_L_FALSE,
-            10 => (),
-            0 => {
-                assert!(interrupted(*native.until), "SAT 搜索无故中断");
-                return Z3_L_UNDEF;
-            }
-            result => panic!("无效 SAT 结果 {result}"),
+        match decode_solve_result(self.backend, (native.solve)(native.handle), interrupted(*native.until)) {
+            Z3_L_FALSE => return Z3_L_FALSE,
+            Z3_L_TRUE => (),
+            Z3_L_UNDEF => return Z3_L_UNDEF,
+            _ => unreachable!(),
         }
         let yes = Ast::mk_bool(self.ctx, true);
         let no = Ast::mk_bool(self.ctx, false);
@@ -586,5 +599,124 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn decode_solve_result_maps_valid_and_interrupted_codes() {
+        for backend in [Z3Backend::Cadical, Z3Backend::Kissat] {
+            for was_interrupted in [false, true] {
+                assert_eq!(decode_solve_result(backend, 20, was_interrupted), Z3_L_FALSE);
+                assert_eq!(decode_solve_result(backend, 10, was_interrupted), Z3_L_TRUE);
+            }
+            assert_eq!(decode_solve_result(backend, 0, true), Z3_L_UNDEF);
+        }
+        assert_eq!(decode_solve_result(Z3Backend::Cadical, -1, true), Z3_L_UNDEF);
+    }
+
+    #[test]
+    #[should_panic(expected = "SAT 搜索无故中断")]
+    fn decode_solve_result_rejects_uninterrupted_zero() {
+        let _ = decode_solve_result(Z3Backend::Cadical, 0, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "CaDiCaL 非中断异常返回 -1")]
+    fn decode_solve_result_rejects_uninterrupted_cadical_minus_one() {
+        let _ = decode_solve_result(Z3Backend::Cadical, -1, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "无效 SAT 结果 -1")]
+    fn decode_solve_result_rejects_kissat_minus_one() {
+        let _ = decode_solve_result(Z3Backend::Kissat, -1, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "无效 SAT 结果 42")]
+    fn decode_solve_result_rejects_unknown_code() {
+        let _ = decode_solve_result(Z3Backend::Cadical, 42, true);
+    }
+
+    #[test]
+    fn cadical_lucky_phases_async_termination_never_leaks_negative_result() {
+        struct TerminateAfter {
+            remaining: usize,
+            triggered: bool,
+        }
+
+        unsafe extern "C" fn terminate_after(state: Handle) -> c_int {
+            let state = &mut *state.cast::<TerminateAfter>();
+            if state.remaining == 0 {
+                state.triggered = true;
+                return 1;
+            }
+            state.remaining -= 1;
+            0
+        }
+
+        // 分别覆盖 trivially_false_satisfiable（全含负文字）与 trivially_true_satisfiable
+        // （首个子句纯正文字迫使跳过 trivially_false_satisfiable 后进入 trivially_true_satisfiable）
+        // 在第 0..=16 次异步终止检查时触发中断，验证 ccadical_solve 绝不泄漏 -1。
+        for trivial_true_phase in [false, true] {
+            let mut saw_interrupted_zero = false;
+            for remaining in 0..=16 {
+                let mut state = TerminateAfter { remaining, triggered: false };
+                unsafe {
+                    let handle = ccadical_init();
+                    assert!(!handle.is_null());
+                    ccadical_set_option(handle, c"quiet".as_ptr(), 1);
+                    ccadical_set_option(handle, c"terminateint".as_ptr(), 1);
+                    ccadical_set_terminate(handle, ptr::from_mut(&mut state).cast(), terminate_after);
+                    if trivial_true_phase {
+                        ccadical_add(handle, 1);
+                        ccadical_add(handle, 2);
+                        ccadical_add(handle, 0);
+                        for v in 1..=2000 {
+                            ccadical_add(handle, v);
+                            ccadical_add(handle, -(v + 1));
+                            ccadical_add(handle, 0);
+                        }
+                    } else {
+                        for v in 1..=2000 {
+                            ccadical_add(handle, -v);
+                            ccadical_add(handle, v + 1);
+                            ccadical_add(handle, 0);
+                        }
+                    }
+                    let result = ccadical_solve(handle);
+                    ccadical_release(handle);
+                    assert!(
+                        result == 0 || result == 10,
+                        "CaDiCaL lucky_phases 异步终止泄漏非法结果 {result}（phase={trivial_true_phase}, remaining={remaining}）"
+                    );
+                    if state.triggered {
+                        assert_eq!(result, 0);
+                        saw_interrupted_zero = true;
+                    }
+                }
+            }
+            assert!(saw_interrupted_zero, "测试未命中异步终止路径（phase={trivial_true_phase}）");
+        }
+    }
+
+    #[test]
+    fn cadical_solve_cnf_expired_deadline_returns_undef() {
+        let ctx = Context::new(Config::new());
+        let z3 = ctx.z3_ctx;
+        unsafe {
+            let goal = Goal::retain(z3, Z3_mk_goal(z3, true, false, false));
+            let a = witness_shadow::owned_ast(&ctx, Z3_mk_fresh_const(z3, c"a".as_ptr(), Z3_mk_bool_sort(z3)));
+            let b = witness_shadow::owned_ast(&ctx, Z3_mk_fresh_const(z3, c"b".as_ptr(), Z3_mk_bool_sort(z3)));
+            let clause = Z3_mk_or(z3, 2, [a.z3_ast, b.z3_ast].as_ptr());
+            Z3_goal_assert(z3, goal.1, clause);
+            let pipeline = Pipeline::retain(z3, Z3_mk_tactic(z3, c"skip".as_ptr()));
+            let lowering = Lowering::new(&ctx, Some(pipeline), Z3Backend::Cadical, None);
+            let model = Z3_mk_model(z3);
+            Z3_model_inc_ref(z3, model);
+            let model = ModelCopy { ctx: &ctx, model };
+            let until = Some(Instant::now());
+            let native = Native::new(Z3Backend::Cadical, None, &until);
+            assert_eq!(lowering.solve_cnf(&native, goal.1, model.model), Z3_L_UNDEF);
+        }
     }
 }

@@ -631,6 +631,9 @@ int Internal::lucky_phases (bool update_limit) {
                  stats.lucky_tried, rounds, units);
     } while (units && !res && ++rounds < opts.luckyrounds);
 
+  if (res < 0)
+    assert (termination_forced), res = 0;
+
   report ('l', !res && (old_active == stats.vars_active));
   searching_lucky_phases = false;
   PHASE ("lucky", stats.lucky_tried,
@@ -649,6 +652,7 @@ int Internal::lucky_phases (bool update_limit) {
         stats.lucky_tried, lim.lucky);
   }
 
+  assert (res == 0 || res == 10 || res == 20);
   return res;
 }
 
