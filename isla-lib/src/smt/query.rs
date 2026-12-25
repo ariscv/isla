@@ -4129,7 +4129,7 @@ pub(super) mod tests {
                     #x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed))",
             );
             let native = solver.query_from_assertions(&[hard.z3_ast]).unwrap();
-            for operation in ["预处理", "取核", "检查", "补全模型"] {
+            for operation in ["预处理", "取核", "检查", "补全模型", "直接模型求值"] {
                 assert_eq!(check(), Ok(Z3_L_FALSE));
                 let before = z3_timeout::path_smt_stats();
                 let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(4), info);
@@ -4156,6 +4156,21 @@ pub(super) mod tests {
                                     Z3_model_dec_ref(ctx.z3_ctx, model);
                                     assert!(matches!(prepared, Err(ModelPreparationError::ProbeCanceled)));
                                 }
+                                "直接模型求值" => {
+                                    let model = Z3_mk_model(ctx.z3_ctx);
+                                    Z3_model_inc_ref(ctx.z3_ctx, model);
+                                    let mut out = std::ptr::null_mut();
+                                    let evaluated = z3_timeout::timeout_Z3_model_eval(
+                                        ctx.z3_ctx,
+                                        model,
+                                        root.z3_ast,
+                                        true,
+                                        &mut out,
+                                        info,
+                                    );
+                                    Z3_model_dec_ref(ctx.z3_ctx, model);
+                                    assert_eq!(evaluated, Ok(None));
+                                }
                                 "检查" => {
                                     z3_timeout::TEST_EXPECT_CHECK_CANCELED.set(true);
                                     assert_eq!(native.check_probe(SmtOperation::CheckSat, info, &[])?, Z3_L_UNDEF);
@@ -4172,6 +4187,19 @@ pub(super) mod tests {
                 assert_eq!(z3_timeout::path_smt_stats().timeouts, before.timeouts);
                 assert!(!z3_timeout::TEST_WAIT_FOR_WATCHDOG.get());
                 assert!(witness_shadow::verify_complete_query(&ctx, exact.model(), &terms, None));
+                let mut evaluated = std::ptr::null_mut();
+                assert_eq!(
+                    z3_timeout::timeout_Z3_model_eval(
+                        ctx.z3_ctx,
+                        exact.model(),
+                        root.z3_ast,
+                        true,
+                        &mut evaluated,
+                        info
+                    ),
+                    Ok(Some(true))
+                );
+                assert_eq!(Z3_get_bool_value(ctx.z3_ctx, evaluated), Z3_L_TRUE);
                 assert_eq!(check(), Ok(Z3_L_FALSE));
                 assert_eq!(core().unwrap(), Some(ahash::AHashSet::from_iter(assumptions)));
             }
