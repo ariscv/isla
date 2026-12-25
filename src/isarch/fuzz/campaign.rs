@@ -1753,6 +1753,13 @@ impl CampaignSchedule {
         true
     }
 
+    fn release_seed(&self, sample: &Sample, signature: u64, (class, entry): (usize, usize)) {
+        let key = corpus::input_key_on_path(sample, signature);
+        let mut state = self.state.lock().unwrap();
+        state.candidates.remove(&key);
+        state.entries[class][entry].seed_direct_sent = false;
+    }
+
     fn claim_candidate(&self, sample: &Sample, signature: u64) -> bool {
         // 变异器清除了未认证样本的路径签名，键仍须按目标路径隔离。哈希计算留在锁外。
         let key = corpus::input_key_on_path(sample, signature);
@@ -2056,6 +2063,25 @@ fn until_program_stop<T>(result: Result<T, ExecError>, operation: &str) -> Optio
         Ok(value) => Some(value),
         Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => None,
         Err(error) => panic!("{operation}：{error}"),
+    }
+}
+
+enum ClassifyStep<T> {
+    Ready(T),
+    Deferred(UnknownReason),
+    Stopped,
+}
+
+fn classify_until_stop<T>(result: Result<T, ExecError>, operation: &str) -> ClassifyStep<T> {
+    match result {
+        Ok(value) => ClassifyStep::Ready(value),
+        Err(error) => match CertifyOutcome::<()>::from_error(error) {
+            Ok(CertifyOutcome::Unknown(reason)) => ClassifyStep::Deferred(reason),
+            Ok(_) => unreachable!(),
+            Err(CertifyFatal::Stopped) => ClassifyStep::Stopped,
+            Err(CertifyFatal::Internal(error)) => panic!("{operation}：{error}"),
+            Err(CertifyFatal::InvalidCorpus(_)) => unreachable!(),
+        },
     }
 }
 
@@ -4461,6 +4487,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         #[cfg(feature = "fuzz-mab")]
                         let mut chosen_mab_arm: Option<super::mab::MutationArm> = None;
                         let mut shadow_parent = None;
+                        let mut direct_seed_claim = None;
                         let lazy_retry = match &scheduled {
                             Scheduled::LazyPrestate { path_index, is_retry, .. } => Some((*path_index, *is_retry)),
                             _ => None,
@@ -4787,6 +4814,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                             )
                                             && schedule.claim_seed(&job.parent, within_id.path_signature, parent_entry);
                                         if direct_seed {
+                                            direct_seed_claim = Some((parent_entry, within_id.path_signature));
                                             let mut direct = job.parent.clone();
                                             direct.sample_id = 0;
                                             job.record["changes"] = json!([{"seed_direct": true}]);
@@ -4907,6 +4935,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 parent_entry,
                                             );
                                         if direct_seed {
+                                            direct_seed_claim = Some((parent_entry, target_identity.path_signature));
                                             let mut direct = job.parent.clone();
                                             direct.sample_id = 0;
                                             job.record["changes"] = json!([{"seed_direct": true}]);
@@ -4962,14 +4991,25 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         } else {
                             let certified = options.difftest.is_some() && !options.certify_all;
                             let classification_started = Instant::now();
-                            let judged = until_program_stop(classify(&sample, certified, Solvers::Cached(ctx, &mut certification)), "fuzz 判定失败");
+                            let judged = classify_until_stop(
+                                classify(&sample, certified, Solvers::Cached(ctx, &mut certification)),
+                                "fuzz 判定失败",
+                            );
                             if certified {
                                 preparation.certify.record(classification_started.elapsed());
                             } else {
                                 preparation.fast_seconds += classification_started.elapsed().as_secs_f64();
                             }
-                            let Some(judged) = judged else {
-                                break;
+                            let judged = match judged {
+                                ClassifyStep::Ready(judged) => judged,
+                                ClassifyStep::Deferred(reason) => {
+                                    if let Some((entry_ref, sig)) = direct_seed_claim {
+                                        schedule.release_seed(&sample, sig, entry_ref);
+                                    }
+                                    preparation.defer_certification(reason, schedule, None);
+                                    continue;
+                                }
+                                ClassifyStep::Stopped => break,
                             };
                             let typed_sample =
                                 judged.as_ref().map(|j| serde_json::from_value::<Sample>(j["sample"].clone()).unwrap());
@@ -5026,10 +5066,21 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             judged.clone()
                         } else if needs_certificate {
                             let started = Instant::now();
-                            let certified = until_program_stop(classify(&sample, true, Solvers::Cached(ctx, &mut certification)), "fuzz 认证判定失败");
+                            let certified = classify_until_stop(
+                                classify(&sample, true, Solvers::Cached(ctx, &mut certification)),
+                                "fuzz 认证判定失败",
+                            );
                             preparation.certify.record(started.elapsed());
-                            let Some(certified) = certified else {
-                                break;
+                            let certified = match certified {
+                                ClassifyStep::Ready(certified) => certified,
+                                ClassifyStep::Deferred(reason) => {
+                                    if let Some((entry_ref, sig)) = direct_seed_claim {
+                                        schedule.release_seed(&sample, sig, entry_ref);
+                                    }
+                                    preparation.defer_certification(reason, schedule, None);
+                                    continue;
+                                }
+                                ClassifyStep::Stopped => break,
                             };
                             if let (Some(fast), Some(proof)) = (&mut judged, &certified) {
                                 assert!(

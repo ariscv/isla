@@ -1891,7 +1891,7 @@ impl<B: BV> ShadowCatalog<B> {
 #[cfg(test)]
 mod timeout_mapping_tests {
     use super::*;
-    use isla_lib::error::Z3QueryFailure;
+    use isla_lib::error::{Z3QueryFailure, Z3Timeout};
 
     #[test]
     fn classify_step_exec_error_maps_interruptible_timeout_and_limits_to_timeout() {
@@ -1908,6 +1908,10 @@ mod timeout_mapping_tests {
             ExecError::Smt(SmtError::DeferredQuery { source_loc: loc, purpose: "interruptible_timeout" }),
             ExecError::Unproven(SmtError::Z3ResourceExhausted(failure())),
             ExecError::Smt(SmtError::Z3ResourceExhausted(failure())),
+            ExecError::Unproven(SmtError::Z3Timeout(Z3Timeout::Native(failure()))),
+            ExecError::Smt(SmtError::Z3Timeout(Z3Timeout::Native(failure()))),
+            ExecError::Unproven(SmtError::Z3Unknown(failure())),
+            ExecError::Smt(SmtError::Z3Unknown(failure())),
         ] {
             assert!(matches!(classify_step_exec_error(err), StepSolveOutcome::Timeout));
         }

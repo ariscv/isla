@@ -3995,7 +3995,7 @@ fn zext_decode(zbits) {
 
 #[test]
 fn classify_materialize_query_maps_interruptible_timeout_to_unknown() {
-    use isla_lib::error::{ExecError, SmtError, Z3QueryFailure};
+    use isla_lib::error::{ExecError, SmtError, Z3QueryFailure, Z3Timeout};
     let loc = SourceLoc::unknown();
     let failure = || Z3QueryFailure {
         reason: "rlimit".into(),
@@ -4010,6 +4010,10 @@ fn classify_materialize_query_maps_interruptible_timeout_to_unknown() {
         Err(ExecError::Smt(SmtError::DeferredQuery { source_loc: loc, purpose: "interruptible_timeout" })),
         Err(ExecError::Unproven(SmtError::Z3ResourceExhausted(failure()))),
         Err(ExecError::Smt(SmtError::Z3ResourceExhausted(failure()))),
+        Err(ExecError::Unproven(SmtError::Z3Timeout(Z3Timeout::Native(failure())))),
+        Err(ExecError::Smt(SmtError::Z3Timeout(Z3Timeout::Native(failure())))),
+        Err(ExecError::Unproven(SmtError::Z3Unknown(failure()))),
+        Err(ExecError::Smt(SmtError::Z3Unknown(failure()))),
     ] {
         assert!(matches!(classify_materialize_query(query), MaterializeOutcome::Unknown));
     }
@@ -4018,4 +4022,55 @@ fn classify_materialize_query_maps_interruptible_timeout_to_unknown() {
         classify_materialize_query(Err(ExecError::Type("unexpected".into(), loc))),
         MaterializeOutcome::SolverError(_)
     ));
+}
+
+#[test]
+fn extract_encoding_bytes_timeout_propagates_to_unknown_and_recovers_on_retry() {
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let (shared, paths) = build_fixture_paths();
+    let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+    let mut managed = ManagedContext::new(Config::for_model());
+    let path = &paths[0];
+
+    // SAT 成功后在模型提取阶段触发 interruptible_timeout：
+    // 必须保留结构化 ExecError -> Unknown、事务回滚归零、不污染缓存，恢复预算后可重试成功。
+    let outcome = managed.with_isolated_solver(&path.checkpoint, |solver| {
+        let tx = solver.start_transaction();
+        let res = match solver.check_sat(SourceLoc::unknown()) {
+            SmtResult::Sat => {
+                let extracted = isla_lib::smt::with_interruptible_timeout(Duration::ZERO, || {
+                    extract_encoding_bytes(&path.path, solver, &isa)
+                });
+                let query = match extracted {
+                    Ok(bytes) => Ok(Some(MaterializeOutcome::Sat(bytes))),
+                    Err(ExtractError::Exec(err)) => Err(err),
+                    Err(ExtractError::MissingEncoding | ExtractError::InvalidEncoding) => {
+                        Ok(Some(MaterializeOutcome::SolverError("invalid".into())))
+                    }
+                };
+                classify_materialize_query(query)
+            }
+            other => panic!("fixture 路径应为 SAT，实际 {other:?}"),
+        };
+        solver.rollback_transaction(tx);
+        assert_eq!(solver.transaction_depth(), 0);
+        res
+    });
+    assert!(matches!(outcome, MaterializeOutcome::Unknown));
+    assert!(catalog.encoding_cache.lock().unwrap().is_empty());
+
+    let retry = catalog.materialize_node(
+        0,
+        &[Some("x1"), Some("x2")],
+        Some("x3"),
+        &[],
+        0,
+        &isa,
+        &mut ChaCha8Rng::seed_from_u64(42),
+        &paths,
+        &mut managed,
+        Duration::from_secs(5),
+    );
+    assert!(matches!(retry, NodeOutcome::Ready(_)));
+    assert_eq!(catalog.encoding_cache.lock().unwrap().len(), 1);
 }
