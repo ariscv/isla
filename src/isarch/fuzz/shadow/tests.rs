@@ -3992,3 +3992,30 @@ fn zext_decode(zbits) {
         "无 codec.decoder 时应保持原行为并暴露 zADD_X6 与 zILLEGAL 的跨路径歧义"
     );
 }
+
+#[test]
+fn classify_materialize_query_maps_interruptible_timeout_to_unknown() {
+    use isla_lib::error::{ExecError, SmtError, Z3QueryFailure};
+    let loc = SourceLoc::unknown();
+    let failure = || Z3QueryFailure {
+        reason: "rlimit".into(),
+        source_loc: loc,
+        purpose: "test",
+        wall: Duration::ZERO,
+        limit: None,
+    };
+    for query in [
+        Ok(None),
+        Err(ExecError::Unproven(SmtError::DeferredQuery { source_loc: loc, purpose: "interruptible_timeout" })),
+        Err(ExecError::Smt(SmtError::DeferredQuery { source_loc: loc, purpose: "interruptible_timeout" })),
+        Err(ExecError::Unproven(SmtError::Z3ResourceExhausted(failure()))),
+        Err(ExecError::Smt(SmtError::Z3ResourceExhausted(failure()))),
+    ] {
+        assert!(matches!(classify_materialize_query(query), MaterializeOutcome::Unknown));
+    }
+    assert!(matches!(classify_materialize_query(Err(ExecError::ProgramStopped)), MaterializeOutcome::Cancelled));
+    assert!(matches!(
+        classify_materialize_query(Err(ExecError::Type("unexpected".into(), loc))),
+        MaterializeOutcome::SolverError(_)
+    ));
+}

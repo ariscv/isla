@@ -102,7 +102,22 @@ pub(super) fn certify_rematerialized_on_path<'a, 'ctx, 'ir, B: BV>(
             RematerializeCertifyOutcome::Rejected("path_unsat")
         }
         Ok(Some(CertifyOutcome::Rejected(_))) => RematerializeCertifyOutcome::Rejected("path_rejected"),
-        Ok(Some(CertifyOutcome::Unknown(_))) | Ok(None) => RematerializeCertifyOutcome::Unknown,
+        Ok(Some(CertifyOutcome::Unknown(_)))
+        | Ok(None)
+        | Err(
+            ExecError::Smt(
+                SmtError::DeferredQuery { .. }
+                | SmtError::Z3ResourceExhausted(_)
+                | SmtError::Z3Timeout(_)
+                | SmtError::Z3Unknown(_),
+            )
+            | ExecError::Unproven(
+                SmtError::DeferredQuery { .. }
+                | SmtError::Z3ResourceExhausted(_)
+                | SmtError::Z3Timeout(_)
+                | SmtError::Z3Unknown(_),
+            ),
+        ) => RematerializeCertifyOutcome::Unknown,
         Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
             RematerializeCertifyOutcome::Cancelled
         }

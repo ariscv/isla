@@ -969,6 +969,25 @@ enum StepSolveOutcome {
     SolverError(String),
 }
 
+fn classify_step_exec_error(err: ExecError) -> StepSolveOutcome {
+    match err {
+        ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped) => StepSolveOutcome::Cancelled,
+        ExecError::Smt(
+            SmtError::DeferredQuery { .. }
+            | SmtError::Z3ResourceExhausted(_)
+            | SmtError::Z3Timeout(_)
+            | SmtError::Z3Unknown(_),
+        )
+        | ExecError::Unproven(
+            SmtError::DeferredQuery { .. }
+            | SmtError::Z3ResourceExhausted(_)
+            | SmtError::Z3Timeout(_)
+            | SmtError::Z3Unknown(_),
+        ) => StepSolveOutcome::Timeout,
+        e => StepSolveOutcome::SolverError(e.to_string()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_next_step<B: BV>(
     paths: &[ResidentPath<B>],
@@ -1030,10 +1049,7 @@ fn solve_next_step<B: BV>(
                             Ok(Exp::Bool(true)) => (),
                             Ok(Exp::Bool(false)) => return StepSolveOutcome::Unsat,
                             Ok(expr) => solver.assert(expr),
-                            Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
-                                return StepSolveOutcome::Cancelled
-                            }
-                            Err(e) => return StepSolveOutcome::SolverError(e.to_string()),
+                            Err(e) => return classify_step_exec_error(e),
                         }
                     }
                 }
@@ -1057,19 +1073,13 @@ fn solve_next_step<B: BV>(
                     Ok(Exp::Bool(true)) => (),
                     Ok(Exp::Bool(false)) => return StepSolveOutcome::Unsat,
                     Ok(expr) => solver.assert(expr),
-                    Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
-                        return StepSolveOutcome::Cancelled
-                    }
-                    Err(e) => return StepSolveOutcome::SolverError(e.to_string()),
+                    Err(e) => return classify_step_exec_error(e),
                 }
             }
 
             // 3. 绑定已知内存快照 current_mem 到读事件（支持真实 Store-to-Load 前递）。
             if let Err(error) = resident.path.bind_step_memory(solver, &state.current_mem, &state.current_tags, None) {
-                return match error {
-                    ExecError::ProgramStopped => StepSolveOutcome::Cancelled,
-                    e => StepSolveOutcome::SolverError(e.to_string()),
-                };
+                return classify_step_exec_error(error);
             }
 
             // 4. 约束活跃访存事件落在平台共同 RAM 内，且禁止覆盖保留区与整条链载荷代码区。
@@ -1103,14 +1113,12 @@ fn solve_next_step<B: BV>(
                 solver,
             ) {
                 Ok(plan) => plan,
-                Err(ExecError::ProgramStopped) => return StepSolveOutcome::Cancelled,
-                Err(e) => return StepSolveOutcome::SolverError(e.to_string()),
+                Err(e) => return classify_step_exec_error(e),
             };
             let retire_hint = match crate::isarch::samples::retirement(&resident.path.result, shared, isa, solver) {
                 Ok(Exp::Bool(_)) => None,
                 Ok(cond) => Some(cond),
-                Err(ExecError::ProgramStopped) => return StepSolveOutcome::Cancelled,
-                Err(e) => return StepSolveOutcome::SolverError(e.to_string()),
+                Err(e) => return classify_step_exec_error(e),
             };
             // 5. 软冒险引导：在子事务内尝试 RAW 寄存器绑定、访存前递/合并地址约束与软退休偏好，UNSAT 即回滚。
             let mut try_solve_with_hints = |extra: &[Exp<Sym>]| -> Result<Option<Sample>, StepSolveOutcome> {
@@ -1142,16 +1150,9 @@ fn solve_next_step<B: BV>(
                 match query {
                     Ok(Some(Ok(sample))) => Ok(Some(sample)),
                     Ok(Some(Err(()))) => Ok(None),
-                    // 单步资源耗尽同样没有可用见证，终止当前候选的所有软引导尝试。
-                    Ok(None)
-                    | Err(
-                        ExecError::Smt(SmtError::Z3ResourceExhausted(_))
-                        | ExecError::Unproven(SmtError::Z3ResourceExhausted(_)),
-                    ) => Err(StepSolveOutcome::Timeout),
-                    Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
-                        Err(StepSolveOutcome::Cancelled)
-                    }
-                    Err(e) => Err(StepSolveOutcome::SolverError(e.to_string())),
+                    // 单步超时、未决或资源耗尽均无可用见证，终止当前候选的所有软引导尝试。
+                    Ok(None) => Err(StepSolveOutcome::Timeout),
+                    Err(e) => Err(classify_step_exec_error(e)),
                 }
             };
 
@@ -1884,5 +1885,40 @@ impl<B: BV> ShadowCatalog<B> {
             )
         );
         ShadowSynthesizeOutcome::Synthesized(child, spec, false, stats)
+    }
+}
+
+#[cfg(test)]
+mod timeout_mapping_tests {
+    use super::*;
+    use isla_lib::error::Z3QueryFailure;
+
+    #[test]
+    fn classify_step_exec_error_maps_interruptible_timeout_and_limits_to_timeout() {
+        let loc = SourceLoc::unknown();
+        let failure = || Z3QueryFailure {
+            reason: "rlimit".into(),
+            source_loc: loc,
+            purpose: "test",
+            wall: Duration::ZERO,
+            limit: None,
+        };
+        for err in [
+            ExecError::Unproven(SmtError::DeferredQuery { source_loc: loc, purpose: "interruptible_timeout" }),
+            ExecError::Smt(SmtError::DeferredQuery { source_loc: loc, purpose: "interruptible_timeout" }),
+            ExecError::Unproven(SmtError::Z3ResourceExhausted(failure())),
+            ExecError::Smt(SmtError::Z3ResourceExhausted(failure())),
+        ] {
+            assert!(matches!(classify_step_exec_error(err), StepSolveOutcome::Timeout));
+        }
+        assert!(matches!(classify_step_exec_error(ExecError::ProgramStopped), StepSolveOutcome::Cancelled));
+        assert!(matches!(
+            classify_step_exec_error(ExecError::Smt(SmtError::ProgramStopped)),
+            StepSolveOutcome::Cancelled
+        ));
+        assert!(matches!(
+            classify_step_exec_error(ExecError::Type("unexpected".into(), loc)),
+            StepSolveOutcome::SolverError(_)
+        ));
     }
 }
