@@ -371,6 +371,58 @@ fn conjunction(parts: impl IntoIterator<Item = Exp<Sym>>) -> Exp<Sym> {
     combine(&mut parts.into_iter().collect::<Vec<_>>()).eval()
 }
 
+fn json_single_str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    let obj = value.as_object()?;
+    (obj.len() == 1).then(|| obj.get(key)?.as_str()).flatten()
+}
+
+fn bits_eq_i64(bits: &str, int_str: &str) -> bool {
+    bits.len() == 64
+        && bits.bytes().all(|b| b == b'0' || b == b'1')
+        && matches!(
+            (u64::from_str_radix(bits, 2), int_str.parse::<i64>()),
+            (Ok(raw), Ok(expected)) if (raw as i64) == expected
+        )
+}
+
+fn bits_eq_i128(bits: &str, int_str: &str) -> bool {
+    bits.len() == 128
+        && bits.bytes().all(|b| b == b'0' || b == b'1')
+        && matches!(
+            (u128::from_str_radix(bits, 2), int_str.parse::<i128>()),
+            (Ok(raw), Ok(expected)) if (raw as i128) == expected
+        )
+}
+
+/// 比较两个具体编码的 JSON 样本值；与 `primop::concrete_scalar_eq` 一致，
+/// 允许 64/128 位位串与同宽有符号十进制整数按二补数等价。
+pub fn concrete_json_eq(lhs: &Value, rhs: &Value) -> bool {
+    if lhs == rhs {
+        return true;
+    }
+    if let (Some(bits), Some(int_str)) = (json_single_str_field(lhs, "bits"), json_single_str_field(rhs, "i64")) {
+        return bits_eq_i64(bits, int_str);
+    }
+    if let (Some(int_str), Some(bits)) = (json_single_str_field(lhs, "i64"), json_single_str_field(rhs, "bits")) {
+        return bits_eq_i64(bits, int_str);
+    }
+    if let (Some(bits), Some(int_str)) = (json_single_str_field(lhs, "bits"), json_single_str_field(rhs, "i128")) {
+        return bits_eq_i128(bits, int_str);
+    }
+    if let (Some(int_str), Some(bits)) = (json_single_str_field(lhs, "i128"), json_single_str_field(rhs, "bits")) {
+        return bits_eq_i128(bits, int_str);
+    }
+    match (lhs, rhs) {
+        (Value::Object(l), Value::Object(r)) => {
+            l.len() == r.len() && l.iter().all(|(k, lv)| r.get(k).is_some_and(|rv| concrete_json_eq(lv, rv)))
+        }
+        (Value::Array(l), Value::Array(r)) => {
+            l.len() == r.len() && l.iter().zip(r).all(|(lv, rv)| concrete_json_eq(lv, rv))
+        }
+        _ => false,
+    }
+}
+
 pub fn leaf_json_to_exp<B: BV>(
     ty: &crate::smt::smtlib::Ty,
     json_val: &Value,
@@ -379,11 +431,21 @@ pub fn leaf_json_to_exp<B: BV>(
     use crate::smt::smtlib::Ty;
     match ty {
         Ty::BitVec(w) => {
-            let bits_str = json_val.get("bits")?.as_str()?;
-            if bits_str.len() != *w as usize || *w == 0 {
-                return None;
+            if let Some(bits_str) = json_val.get("bits").and_then(Value::as_str) {
+                if bits_str.len() != *w as usize || *w == 0 {
+                    return None;
+                }
+                return crate::smt::smtlib::smt_bits_from_str(&format!("#b{bits_str}"));
             }
-            crate::smt::smtlib::smt_bits_from_str(&format!("#b{bits_str}"))
+            if *w == 64 {
+                let n = json_val.get("i64")?.as_str()?.parse::<i64>().ok()?;
+                return Some(Exp::Bits64(B64::new(n as u64, 64)));
+            }
+            if *w == 128 {
+                let n = json_val.get("i128")?.as_str()?.parse::<i128>().ok()?;
+                return Some(crate::primop_util::smt_i128(n));
+            }
+            None
         }
         Ty::Bool => Some(Exp::Bool(json_val.get("bool")?.as_bool()?)),
         Ty::Enum(enum_id) => {
@@ -3179,5 +3241,109 @@ mod tests {
         let bits65 = "1".repeat(65);
         assert_eq!(try_decode_concrete_val(&json!({"bits": bits65}), &shared), None);
         assert_eq!(try_decode_concrete_val(&json!({"bits": "01x0"}), &shared), None);
+    }
+
+    #[test]
+    fn concrete_json_eq_and_leaf_json_to_exp_match_signed_int_and_bits() {
+        use crate::smt::smtlib::Ty;
+
+        let b64_4 = json!({"bits": format!("{:064b}", 4u64)});
+        let b64_8 = json!({"bits": format!("{:064b}", 8u64)});
+        let b64_neg1 = json!({"bits": "1".repeat(64)});
+        let b32_4 = json!({"bits": format!("{:032b}", 4u32)});
+        let i64_4 = json!({"i64": "4"});
+        let i64_neg1 = json!({"i64": "-1"});
+
+        // bits(64) <-> i64 双向二补数等价
+        assert!(concrete_json_eq(&b64_4, &i64_4));
+        assert!(concrete_json_eq(&i64_4, &b64_4));
+        assert!(concrete_json_eq(&b64_neg1, &i64_neg1));
+        assert!(concrete_json_eq(&i64_neg1, &b64_neg1));
+        assert!(!concrete_json_eq(&b64_8, &i64_4));
+        assert!(!concrete_json_eq(&i64_4, &b64_8));
+        assert!(!concrete_json_eq(&b32_4, &i64_4));
+        assert!(!concrete_json_eq(&i64_4, &b32_4));
+
+        // bits(128) <-> i128 双向二补数等价
+        let b128_4 = json!({"bits": format!("{:0128b}", 4u128)});
+        let b128_8 = json!({"bits": format!("{:0128b}", 8u128)});
+        let b128_neg1 = json!({"bits": "1".repeat(128)});
+        let b128_neg2 = json!({"bits": format!("{:0128b}", (-2i128) as u128)});
+        let i128_4 = json!({"i128": "4"});
+        let i128_neg1 = json!({"i128": "-1"});
+        let i128_neg2 = json!({"i128": "-2"});
+
+        assert!(concrete_json_eq(&b128_4, &i128_4));
+        assert!(concrete_json_eq(&i128_4, &b128_4));
+        assert!(concrete_json_eq(&b128_neg1, &i128_neg1));
+        assert!(concrete_json_eq(&i128_neg1, &b128_neg1));
+        assert!(!concrete_json_eq(&b128_8, &i128_4));
+        assert!(!concrete_json_eq(&i128_4, &b128_8));
+        assert!(!concrete_json_eq(&b64_4, &i128_4));
+        assert!(!concrete_json_eq(&i64_4, &i128_4));
+
+        // 嵌套 ctor / struct / vector 递归比较
+        let lhs_nested = json!({
+            "ctor": "LOAD",
+            "value": {
+                "struct": {
+                    "word_width": b64_4,
+                    "offsets": {"vector": [b64_neg1, b128_neg1]},
+                    "flags": {"list": [{"bool": true}]}
+                }
+            }
+        });
+        let rhs_nested = json!({
+            "ctor": "LOAD",
+            "value": {
+                "struct": {
+                    "word_width": i64_4,
+                    "offsets": {"vector": [i64_neg1, i128_neg1]},
+                    "flags": {"list": [{"bool": true}]}
+                }
+            }
+        });
+        let rhs_nested_mismatch = json!({
+            "ctor": "LOAD",
+            "value": {
+                "struct": {
+                    "word_width": b64_8,
+                    "offsets": {"vector": [i64_neg1, i128_neg1]},
+                    "flags": {"list": [{"bool": true}]}
+                }
+            }
+        });
+        let rhs_nested_short_vec = json!({
+            "ctor": "LOAD",
+            "value": {
+                "struct": {
+                    "word_width": i64_4,
+                    "offsets": {"vector": [i64_neg1]},
+                    "flags": {"list": [{"bool": true}]}
+                }
+            }
+        });
+        assert!(concrete_json_eq(&lhs_nested, &rhs_nested));
+        assert!(concrete_json_eq(&rhs_nested, &lhs_nested));
+        assert!(!concrete_json_eq(&lhs_nested, &rhs_nested_mismatch));
+        assert!(!concrete_json_eq(&lhs_nested, &rhs_nested_short_vec));
+
+        // leaf_json_to_exp 对 BitVec(64) <- i64 与 BitVec(128) <- i128 产生与 bits 完全一致的 Exp
+        let shared = SharedState::<B64>::empty(crate::ir::Symtab::new());
+        assert_eq!(leaf_json_to_exp(&Ty::BitVec(64), &i64_4, &shared), Some(Exp::Bits64(B64::new(4, 64))));
+        assert_eq!(
+            leaf_json_to_exp(&Ty::BitVec(64), &i64_neg1, &shared),
+            leaf_json_to_exp(&Ty::BitVec(64), &b64_neg1, &shared)
+        );
+        assert_eq!(leaf_json_to_exp(&Ty::BitVec(32), &i64_4, &shared), None);
+        assert_eq!(
+            leaf_json_to_exp(&Ty::BitVec(128), &i128_4, &shared),
+            leaf_json_to_exp(&Ty::BitVec(128), &b128_4, &shared)
+        );
+        assert_eq!(
+            leaf_json_to_exp(&Ty::BitVec(128), &i128_neg2, &shared),
+            leaf_json_to_exp(&Ty::BitVec(128), &b128_neg2, &shared)
+        );
+        assert_eq!(leaf_json_to_exp(&Ty::BitVec(64), &i128_4, &shared), None);
     }
 }
