@@ -950,7 +950,7 @@ pub(super) fn classify_step<B: BV>(
             )? {
                 match input.pre_registers.get("$instruction") {
                     Some(existing) => {
-                        if *existing != decoded {
+                        if !isla_lib::executor::samples::concrete_json_eq(existing, &decoded) {
                             return Ok(Rejected(JudgeReject::NoMatch));
                         }
                     }
@@ -2821,5 +2821,173 @@ fn zext_decode(zbits) {
     assert_eq!(
         judged.sample.pre_registers["$instruction"],
         json!({"ctor": "ILLEGAL", "value": {"bits": illegal_bits}})
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn classify_step_accepts_i64_bits64_equivalent_decoded_instruction() {
+    use isla_lib::{
+        bitvector::b64::B64,
+        executor::samples::SamplePath,
+        ir::{Def, IRTypeInfo, Symtab},
+        smt::{checkpoint, Context},
+    };
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+
+    let ir_source = r#"
+struct zload_args {
+  zword_width: %i64,
+  zenc: %bv32
+}
+
+union zinstruction {
+  zLOAD: %struct zload_args
+}
+
+register zPC : %bv64
+
+val zext_decode : (%bv32) -> %union zinstruction
+fn zext_decode(zbits) {
+  return : %union zinstruction;
+  args : %struct zload_args;
+  args.zword_width = 4 : %i64;
+  args.zenc = zbits;
+  return = zLOAD(args);
+  end;
+}
+"#;
+    let mut symtab = Symtab::new();
+    let arch: &'static mut [Def<Name, B64>] = Box::leak(
+        isla_lib::ir_parser::IrParser::new()
+            .parse(&mut symtab, isla_lib::ir_lexer::new_ir_lexer(ir_source))
+            .expect("解析含 %i64 字段的译码 IR 失败")
+            .into_boxed_slice(),
+    );
+    let type_info = IRTypeInfo::new(arch);
+    let config_toml = include_str!("../../../test/linearize/base.toml").replace("pc = \"pc\"", "pc = \"PC\"");
+    let isa_config = isla_lib::config::ISAConfig::parse(&config_toml, None, &symtab, &type_info).unwrap();
+    let isla_lib::init::Initialized { regs, lets, shared_state } = isla_lib::init::initialize_architecture(
+        arch,
+        symtab,
+        type_info,
+        &isa_config,
+        isla_lib::ir::AssertionMode::Pessimistic,
+        false,
+    );
+
+    let ctor_load = shared_state.symtab.lookup("zLOAD");
+    let field_word_width = shared_state.symtab.lookup("zword_width");
+    let field_enc = shared_state.symtab.lookup("zenc");
+    let load_word = 0x0000_2083u32;
+    let load_bits = format!("{load_word:032b}");
+
+    let ctx = Context::new(Config::for_model());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let width_sym = solver.declare_bitvector(64, SourceLoc::unknown());
+    let enc_sym = solver.declare_bitvector(32, SourceLoc::unknown());
+    solver.assert(Exp::Eq(Box::new(Exp::Var(width_sym)), Box::new(Exp::Bits64(B64::new(4, 64)))));
+    solver.assert(Exp::Eq(Box::new(Exp::Var(enc_sym)), Box::new(Exp::Bits64(B64::new(load_word as u64, 32)))));
+
+    let load_struct = Val::Struct(
+        [(field_word_width, Val::Symbolic(width_sym)), (field_enc, Val::Symbolic(enc_sym))].into_iter().collect(),
+    );
+    let paths = vec![ResidentPath {
+        coverage: crate::isarch::resident::ClauseCoverage::complete(1),
+        clause_id: "zLOAD".into(),
+        signature: 201,
+        path: SamplePath {
+            terminal: Default::default(),
+            pre: BTreeMap::from([
+                ("$instruction".into(), Val::Ctor(ctor_load, Box::new(load_struct))),
+                ("$encoding".into(), Val::Symbolic(enc_sym)),
+            ]),
+            post: BTreeMap::new(),
+            result: Val::Unit,
+            memory: Vec::new(),
+            memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
+        },
+        records: Default::default(),
+        pure_definitions: Default::default(),
+        checkpoint: checkpoint(&mut solver),
+    }];
+    let facts = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
+    let target = crate::isarch::target::riscv::RV64::<B64>::default();
+    let clauses = live_clauses(&paths, &shared_state, &target);
+    let view = ResidentView {
+        paths: &paths,
+        facts: &facts,
+        clauses: &clauses,
+        decode_env: Some(DecodeEnv { regs: &regs, lets: &lets }),
+    };
+
+    let mut managed = ManagedContext::new(Config::for_model());
+
+    // 1. $instruction 中 word_width 为 64 位 bits(4)，与 zext_decode 返回的 i64(4) 语义等价 -> 精准 Accepted。
+    let mut matching_sample = super::tests::example_sample();
+    matching_sample.clause_id = "zLOAD".into();
+    matching_sample.pre_memory.clear();
+    matching_sample.pre_registers = BTreeMap::from([
+        ("$encoding".into(), json!({"bits": load_bits})),
+        (
+            "$instruction".into(),
+            json!({
+                "ctor": "LOAD",
+                "value": {
+                    "struct": {
+                        "word_width": {"bits": format!("{:064b}", 4u64)},
+                        "enc": {"bits": load_bits}
+                    }
+                }
+            }),
+        ),
+    ]);
+    let outcome = classify_step(
+        &matching_sample,
+        Classification::Certified,
+        view,
+        Solvers::Scan(&mut managed),
+        &shared_state,
+        &target,
+        None,
+        None,
+    )
+    .unwrap();
+    let CertifyOutcome::Accepted((idx, judged, _)) = outcome else {
+        panic!("bits(64) 编码的 4 与译码返回的 i64(4) 应被判定等价并接纳");
+    };
+    assert_eq!(idx, 0);
+    assert_eq!(judged.sample.clause_id, "zLOAD");
+    assert_eq!(judged.sample.path_signature, 201);
+
+    // 2. 将 word_width 改为 64 位 bits(8)，与译码返回的 i64(4) 不等 -> 精准 Rejected(NoMatch)。
+    let mut mismatched_sample = matching_sample;
+    mismatched_sample.pre_registers.insert(
+        "$instruction".into(),
+        json!({
+            "ctor": "LOAD",
+            "value": {
+                "struct": {
+                    "word_width": {"bits": format!("{:064b}", 8u64)},
+                    "enc": {"bits": load_bits}
+                }
+            }
+        }),
+    );
+    let outcome = classify_step(
+        &mismatched_sample,
+        Classification::Certified,
+        view,
+        Solvers::Scan(&mut managed),
+        &shared_state,
+        &target,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        matches!(outcome, CertifyOutcome::Rejected(JudgeReject::NoMatch)),
+        "bits(64) 编码的 8 与译码返回的 i64(4) 必须精准拒绝为 NoMatch"
     );
 }
