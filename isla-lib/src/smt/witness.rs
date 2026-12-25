@@ -8,6 +8,13 @@ pub struct WitnessRandomization {
     pub injected: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WitnessPreferenceOutcome {
+    Sat,
+    BaseUnsat,
+    Inconclusive,
+}
+
 fn draw(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut value = *state;
@@ -225,6 +232,17 @@ impl<B: BV> Solver<'_, B> {
     /// 偏好冲突只能撤销偏好，只有原约束不可满足时才返回 false。
     pub fn check_sat_for_witness(&mut self, preference: Option<Exp<Sym>>) -> Result<bool, ExecError> {
         Ok(self.try_witness_preference(preference)? || self.check_sat(SourceLoc::unknown()).is_sat()?)
+    }
+
+    /// 利用原生 `check_sat_assuming` 与 `unsat_core`/`unsat_assumptions` 逐轮剥离冲突软假设，
+    /// 在单次已验真求解中保持无冲突主偏好成立；次级偏好冲突时优先让位于主偏好，空核直接证明 `BaseUnsat`。
+    pub fn try_witness_preferences_core(
+        &mut self,
+        preferences: &[Exp<Sym>],
+        secondary: Option<&Exp<Sym>>,
+        max_rounds: usize,
+    ) -> Result<WitnessPreferenceOutcome, ExecError> {
+        self.query_witness_preferences_core(preferences, secondary, max_rounds, SourceLoc::unknown())
     }
 
     /// 尝试用满足偏好的完整模型替换已缓存见证。偏好不满足或未证实时保留已认证模型。

@@ -6210,4 +6210,298 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
     }
+
+    pub(super) fn query_witness_preferences_core(
+        &mut self,
+        preferences: &[Exp<Sym>],
+        secondary: Option<&Exp<Sym>>,
+        max_rounds: usize,
+        info: SourceLoc,
+    ) -> Result<WitnessPreferenceOutcome, ExecError> {
+        if preferences.is_empty()
+            || max_rounds == 0
+            || self.no_smt()
+            || (self.deferred_region_queries && !self.ordinary_region_resume_queries)
+        {
+            return Ok(WitnessPreferenceOutcome::Inconclusive);
+        }
+        z3_timeout::check_interruptible_query()?;
+        let normalize_pref = |solver: &Self, exp: &Exp<Sym>| -> Result<Option<Ast<'ctx>>, ExecError> {
+            z3_timeout::check_interruptible_query()?;
+            let mut ast = solver.translate_exp(exp);
+            while ast.rewrite_kind(decl_kind::NOT) {
+                let inner = ast.rewrite_args().pop().unwrap();
+                if inner.rewrite_kind(decl_kind::NOT) {
+                    ast = inner.rewrite_args().pop().unwrap();
+                } else {
+                    break;
+                }
+            }
+            Ok(match ast.get_bool_value() {
+                Some(_) => None,
+                None => Some(ast),
+            })
+        };
+        let mut preference_asts = Vec::with_capacity(preferences.len());
+        let mut seen_prefs = ahash::AHashSet::with_capacity(preferences.len());
+        for exp in preferences {
+            if let Some(ast) = normalize_pref(self, exp)? {
+                if seen_prefs.insert(ast.z3_ast) {
+                    preference_asts.push(ast);
+                }
+            }
+        }
+        if preference_asts.is_empty() {
+            return Ok(WitnessPreferenceOutcome::Inconclusive);
+        }
+        let secondary_ast = match secondary {
+            Some(exp) => normalize_pref(self, exp)?.filter(|ast| !seen_prefs.contains(&ast.z3_ast)),
+            None => None,
+        };
+        let pending = self.transaction_assertions();
+        z3_timeout::check_interruptible_query()?;
+        let pending_asts: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
+        let (complete, _) = self.region_query_complete(&pending_asts, None);
+
+        #[cfg(has_bitwuzla)]
+        {
+            let config = SMT_CONFIG.get().expect("查询前必须初始化SMT");
+            let global_unsat_core = {
+                let lock = Z3_GLOBAL_CONFIG_LOCK.lock().unwrap();
+                let enabled = unsafe { z3_global_bool(c"unsat_core") };
+                drop(lock);
+                enabled
+            };
+            if config.tactic == Tactic::Default
+                && config.backend == Z3Backend::Bitwuzla
+                && !self.ctx.config.proof
+                && !self.ctx.config.unsat_core
+                && !global_unsat_core
+                && self.ctx.config.rlimit.is_none()
+                && z3_global_uint(c"rlimit") == 0
+            {
+                let mut all_terms = Vec::with_capacity(complete.len() + preference_asts.len() + 1);
+                all_terms.extend_from_slice(&complete);
+                all_terms.extend(preference_asts.iter().map(|ast| ast.z3_ast));
+                if let Some(sec) = &secondary_ast {
+                    all_terms.push(sec.z3_ast);
+                }
+                let fragment_opt =
+                    unsafe { sat_lowering_fragment(self.ctx, &all_terms, true) }.map_err(|error| match error {
+                        SmtError::ProgramStopped => ExecError::ProgramStopped,
+                        other => ExecError::Smt(other),
+                    })?;
+                if let Some(mut fragment) = fragment_opt {
+                    if !z3_timeout::continue_probe().map_err(|error| match error {
+                        SmtError::ProgramStopped => ExecError::ProgramStopped,
+                        other => ExecError::Smt(other),
+                    })? {
+                        return Ok(WitnessPreferenceOutcome::Inconclusive);
+                    }
+                    let mut lowering = unsafe { EnumLowering::new(self.ctx, &all_terms, &fragment, &[]) }.map_err(
+                        |error| match error {
+                            SmtError::ProgramStopped => ExecError::ProgramStopped,
+                            other => ExecError::Smt(other),
+                        },
+                    )?;
+                    let sat_model = SatLoweringModel {
+                        enums: mem::take(&mut lowering.model),
+                        array_indices: mem::take(&mut fragment.array_indices),
+                    };
+                    let Some(query) = (unsafe { self.build_sat_lowering_probe(&fragment, &lowering, &complete, None) })
+                        .map_err(|error| match error {
+                            SmtError::ProgramStopped => ExecError::ProgramStopped,
+                            other => ExecError::Smt(other),
+                        })?
+                    else {
+                        return Ok(WitnessPreferenceOutcome::Inconclusive);
+                    };
+                    let z3 = self.ctx.z3_ctx;
+                    let mut lowered_prefs = Vec::with_capacity(preference_asts.len());
+                    let mut lowered_seen = ahash::AHashSet::with_capacity(preference_asts.len());
+                    for pref in &preference_asts {
+                        z3_timeout::check_interruptible_query()?;
+                        let term = lowering.term(pref.z3_ast);
+                        if unsafe { Z3_get_bool_value(z3, term) } == Z3_L_UNDEF && lowered_seen.insert(term) {
+                            lowered_prefs.push(term);
+                        }
+                    }
+                    if lowered_prefs.is_empty() {
+                        return Ok(WitnessPreferenceOutcome::Inconclusive);
+                    }
+                    let lowered_sec =
+                        secondary_ast.as_ref().map(|sec| lowering.term(sec.z3_ast)).filter(|&term| unsafe {
+                            Z3_get_bool_value(z3, term) == Z3_L_UNDEF && !lowered_seen.contains(&term)
+                        });
+                    let started = Instant::now();
+                    let outer_deadline = z3_timeout::query_deadline().or_else(|| {
+                        configured_smt_operation_timeout()
+                            .map(|limit| z3_timeout::QueryDeadline::new(started, limit, info))
+                    });
+                    let local_deadline = z3_timeout::effective_local_deadline()
+                        .filter(|local| outer_deadline.is_none_or(|outer| local.until < outer.until));
+                    let global_ms = z3_global_timeout_ms();
+                    let global_until =
+                        (global_ms != u32::MAX).then(|| started + Duration::from_millis(u64::from(global_ms)));
+                    let native_until = self.ctx.config.native_timeout.map(|d| started + d);
+                    let until =
+                        [local_deadline.map(|d| d.until), outer_deadline.map(|d| d.until), global_until, native_until]
+                            .into_iter()
+                            .flatten()
+                            .min();
+                    let outcome = unsafe {
+                        bitwuzla::check_assuming_relaxing_core(
+                            query.lowering.as_ref().unwrap(),
+                            query.z3_solver,
+                            &lowered_prefs,
+                            lowered_sec,
+                            until,
+                            max_rounds,
+                        )
+                    };
+                    if stopping() {
+                        return Err(ExecError::ProgramStopped);
+                    }
+                    return match outcome {
+                        bitwuzla::CoreOutcome::Sat => {
+                            let verified =
+                                sat_model.record_verified_sat(self, &query, &complete, None).map_err(|error| {
+                                    match error {
+                                        SmtError::ProgramStopped => ExecError::ProgramStopped,
+                                        other => ExecError::Smt(other),
+                                    }
+                                })?;
+                            Ok(if verified {
+                                WitnessPreferenceOutcome::Sat
+                            } else {
+                                WitnessPreferenceOutcome::Inconclusive
+                            })
+                        }
+                        bitwuzla::CoreOutcome::BaseUnsat => {
+                            self.record_check_result(&Unsat, self.z3_solver);
+                            Ok(WitnessPreferenceOutcome::BaseUnsat)
+                        }
+                        bitwuzla::CoreOutcome::Inconclusive => {
+                            z3_timeout::check_interruptible_query()?;
+                            Ok(WitnessPreferenceOutcome::Inconclusive)
+                        }
+                    };
+                }
+            }
+        }
+
+        let z3 = self.ctx.z3_ctx;
+        let explicit_random = matches!(self.seed, SolverSeed::Explicit(_));
+        let z3_solver = unsafe {
+            let solver = new_z3_solver(z3, Tactic::Default.as_c_str(), None);
+            if let Some(seed) = self.seed.value() {
+                set_default_z3_solver_seed(z3, solver, seed, explicit_random);
+            }
+            solver
+        };
+        let Some(query) = (unsafe { QuerySolver::with_assertions(self.ctx, z3_solver, &complete) }) else {
+            z3_timeout::check_interruptible_query()?;
+            return Ok(WitnessPreferenceOutcome::Inconclusive);
+        };
+        let mut active: Vec<Z3_ast> = preference_asts.iter().map(|ast| ast.z3_ast).collect();
+        let mut secondary_raw = secondary_ast.as_ref().map(|ast| ast.z3_ast);
+        let mut assumptions = Vec::with_capacity(active.len() + 1);
+        let mut round = 0usize;
+        while round < max_rounds {
+            round += 1;
+            z3_timeout::check_interruptible_query()?;
+            if active.is_empty() {
+                return Ok(WitnessPreferenceOutcome::Inconclusive);
+            }
+            assumptions.clear();
+            assumptions.extend_from_slice(&active);
+            if let Some(sec) = secondary_raw {
+                assumptions.push(sec);
+            }
+            match timeout_Z3_solver_check_assumptions(z3, query.z3_solver, &assumptions, info) {
+                Ok(Z3_L_TRUE) => {
+                    let recorded = self
+                        .record_check_result_with(
+                            &Sat,
+                            || query.model(),
+                            |model| {
+                                let verified = witness_shadow::verify_complete_query(self.ctx, model, &complete, None);
+                                z3_timeout::check_build_budget()?;
+                                if let Some(error) = z3_timeout::verification_error() {
+                                    return Err(error);
+                                }
+                                Ok(verified)
+                            },
+                        )
+                        .map_err(|error| match error {
+                            SmtError::ProgramStopped => ExecError::ProgramStopped,
+                            other => ExecError::Smt(other),
+                        })?;
+                    return Ok(if recorded {
+                        WitnessPreferenceOutcome::Sat
+                    } else {
+                        WitnessPreferenceOutcome::Inconclusive
+                    });
+                }
+                Ok(Z3_L_FALSE) => match z3_timeout::assumption_core(z3, query.z3_solver, &assumptions, info) {
+                    Ok(Some(core)) => {
+                        if core.is_empty() {
+                            self.record_check_result(&Unsat, self.z3_solver);
+                            return Ok(WitnessPreferenceOutcome::BaseUnsat);
+                        }
+                        if secondary_raw.is_some_and(|sec| core.contains(&sec)) {
+                            secondary_raw = None;
+                            continue;
+                        }
+                        let before = active.len();
+                        active.retain(|ast| !core.contains(ast));
+                        if active.len() == before {
+                            return Ok(WitnessPreferenceOutcome::Inconclusive);
+                        }
+                    }
+                    Ok(None) | Err(Z3TimeoutError::Interrupted(_)) => {
+                        z3_timeout::check_interruptible_query()?;
+                        return Ok(WitnessPreferenceOutcome::Inconclusive);
+                    }
+                    Err(Z3TimeoutError::ProgramStopped) => return Err(ExecError::ProgramStopped),
+                },
+                Ok(_) | Err(Z3TimeoutError::Interrupted(_)) => {
+                    z3_timeout::check_interruptible_query()?;
+                    return Ok(WitnessPreferenceOutcome::Inconclusive);
+                }
+                Err(Z3TimeoutError::ProgramStopped) => return Err(ExecError::ProgramStopped),
+            }
+        }
+        Ok(WitnessPreferenceOutcome::Inconclusive)
+    }
+}
+
+unsafe fn set_default_z3_solver_seed(z3: Z3_context, solver: Z3_solver, seed: u32, random_phase: bool) {
+    static DEFAULT_PARAMS: OnceLock<(Option<&'static CStr>, bool)> = OnceLock::new();
+    let &(seed_param, has_phase_selection) = DEFAULT_PARAMS.get_or_init(|| {
+        let descrs = Z3_solver_get_param_descrs(z3, solver);
+        Z3_param_descrs_inc_ref(z3, descrs);
+        let has_uint = |target: &'static CStr| {
+            let exists = (0..Z3_param_descrs_size(z3, descrs)).any(|i| {
+                let symbol = Z3_param_descrs_get_name(z3, descrs, i);
+                Z3_get_symbol_kind(z3, symbol) == SymbolKind::String
+                    && CStr::from_ptr(Z3_get_symbol_string(z3, symbol)) == target
+            });
+            exists && Z3_param_descrs_get_kind(z3, descrs, Z3_mk_string_symbol(z3, target.as_ptr())) == ParamKind::UInt
+        };
+        let seed_param = [c"random_seed", c"seed"].into_iter().find(|&name| has_uint(name));
+        let has_phase = has_uint(c"phase_selection");
+        Z3_param_descrs_dec_ref(z3, descrs);
+        (seed_param, has_phase)
+    });
+    let params = Z3_mk_params(z3);
+    Z3_params_inc_ref(z3, params);
+    if let Some(name) = seed_param {
+        Z3_params_set_uint(z3, params, Z3_mk_string_symbol(z3, name.as_ptr()), seed);
+    }
+    if random_phase && has_phase_selection {
+        Z3_params_set_uint(z3, params, Z3_mk_string_symbol(z3, c"phase_selection".as_ptr()), 5);
+    }
+    Z3_solver_set_params(z3, solver, params);
+    Z3_params_dec_ref(z3, params);
 }

@@ -8,17 +8,106 @@ use crate::isarch::{
 };
 use isla_lib::{
     bitvector::BV,
-    executor::samples::Sample,
+    error::ExecError,
+    executor::samples::{Sample, SamplePath},
     ir::SharedState,
-    smt::{smtlib::Exp, Context, Model, Solver, Sym},
+    smt::{smtlib::Exp, Context, Event, Model, Solver, Sym, WitnessPreferenceOutcome},
 };
 use std::time::{Duration, Instant};
+
+const MAX_SPARSE_CORE_ROUNDS: usize = 32;
 
 pub(super) struct LazySolver<'ctx, B: BV> {
     solver: Solver<'ctx, B>,
     replay: ReplayPlan,
     idle: Option<Exp<Sym>>,
     retire_cond: Option<Exp<Sym>>,
+    sparse_mem_prefs: Vec<Exp<Sym>>,
+}
+
+/// 收集路径中去重后的非常量符号访存活跃守卫（少于 2 项时零开销跳过）；
+/// 命中多条件访存路径时一并纳入回放安装槽的条件守卫，取反并单次 `define_const` 为原子布尔符号。
+fn sparse_memory_preferences<B: BV>(
+    path: &SamplePath<B>,
+    replay: &ReplayPlan,
+    solver: &mut Solver<B>,
+) -> Result<Vec<Exp<Sym>>, ExecError> {
+    let info = isla_lib::source_loc::SourceLoc::unknown();
+    let mut guards = Vec::new();
+    for (index, event) in path.memory.iter().enumerate() {
+        isla_lib::smt::check_interruptible_query()?;
+        let (count, mut active) = match event {
+            Event::ReadMem { bytes, tag_value, .. } => ((*bytes).max(u32::from(tag_value.is_some())), Exp::Bool(true)),
+            Event::WriteMem { bytes, value, opts, tag_value, .. } => (
+                (*bytes).max(u32::from(tag_value.is_some())),
+                if opts.is_exclusive() { Exp::Var(*value) } else { Exp::Bool(true) },
+            ),
+            _ => continue,
+        };
+        if count == 0 {
+            continue;
+        }
+        if let Some(guard) = path.memory_guards.get(&index) {
+            active = Exp::And(Box::new(guard.clone()), Box::new(active));
+        }
+        let active = active.eval();
+        if !matches!(active, Exp::Bool(_)) && !guards.contains(&active) {
+            guards.push(active);
+        }
+    }
+    if guards.len() < 2 {
+        return Ok(Vec::new());
+    }
+    for (active, _, _) in &replay.slots {
+        let active = active.clone().eval();
+        if !matches!(active, Exp::Bool(_)) && !guards.contains(&active) {
+            guards.push(active);
+        }
+    }
+    let mut prefs = Vec::with_capacity(guards.len());
+    let mut equalities = Vec::new();
+    for guard in guards {
+        isla_lib::smt::check_interruptible_query()?;
+        let neg = match Exp::Not(Box::new(guard)).eval() {
+            simple @ (Exp::Var(_) | Exp::Bool(_)) => simple,
+            complex => {
+                let sym = solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, info);
+                equalities.push(Exp::Eq(Box::new(Exp::Var(sym)), Box::new(complex)));
+                Exp::Var(sym)
+            }
+        };
+        if !matches!(neg, Exp::Bool(_)) && !prefs.contains(&neg) {
+            prefs.push(neg);
+        }
+    }
+    if !equalities.is_empty() {
+        solver.assert_batch(equalities)?;
+    }
+    Ok(prefs)
+}
+
+fn check_sat_with_sparse_preference<B: BV>(
+    solver: &mut Solver<B>,
+    idle: &Option<Exp<Sym>>,
+    sparse_mem_prefs: &[Exp<Sym>],
+    arm_deadline: Instant,
+) -> Result<bool, ExecError> {
+    if !sparse_mem_prefs.is_empty() {
+        let now = Instant::now();
+        let remaining = arm_deadline.saturating_duration_since(now);
+        if !remaining.is_zero() {
+            let sparse_deadline = now + remaining / 2;
+            let outcome = isla_lib::smt::with_interruptible_query_until(sparse_deadline, || {
+                solver.try_witness_preferences_core(sparse_mem_prefs, idle.as_ref(), MAX_SPARSE_CORE_ROUNDS).map(Some)
+            })?;
+            match outcome {
+                Some(WitnessPreferenceOutcome::Sat) => return Ok(true),
+                Some(WitnessPreferenceOutcome::BaseUnsat) => return Ok(false),
+                Some(WitnessPreferenceOutcome::Inconclusive) | None => {}
+            }
+        }
+    }
+    solver.check_sat_for_witness(idle.clone())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -53,9 +142,10 @@ pub(super) fn lazy_prestate<'ctx, B: BV>(
                     },
                     None => None,
                 };
-                Ok(LazySolver { solver, replay, idle, retire_cond })
+                let sparse_mem_prefs = sparse_memory_preferences(path, &replay, &mut solver)?;
+                Ok(LazySolver { solver, replay, idle, retire_cond, sparse_mem_prefs })
             },
-            |LazySolver { solver, replay, idle, retire_cond }| {
+            |LazySolver { solver, replay, idle, retire_cond, sparse_mem_prefs }| {
                 solver.reseed_randomized_witness(seed);
                 // 命中的闲置偏好会提交到外层事务。求解模型与回放输入都必须在回滚前读取。
                 let tx = solver.start_transaction();
@@ -67,16 +157,16 @@ pub(super) fn lazy_prestate<'ctx, B: BV>(
                         let now = Instant::now();
                         let retire_deadline = now + deadline.saturating_duration_since(now) / 2;
                         let retire_sat = isla_lib::smt::with_interruptible_query_until(retire_deadline, || {
-                            solver.check_sat_for_witness(idle.clone()).map(Some)
+                            check_sat_with_sparse_preference(solver, idle, sparse_mem_prefs, retire_deadline).map(Some)
                         })?;
                         if matches!(retire_sat, Some(true)) {
                             true
                         } else {
                             solver.rollback_transaction(retire_tx.take().unwrap());
-                            solver.check_sat_for_witness(idle.clone())?
+                            check_sat_with_sparse_preference(solver, idle, sparse_mem_prefs, deadline)?
                         }
                     } else {
-                        solver.check_sat_for_witness(idle.clone())?
+                        check_sat_with_sparse_preference(solver, idle, sparse_mem_prefs, deadline)?
                     };
                     if !sat {
                         return Ok(Err(MutationMiss::Exhausted(())));
@@ -341,5 +431,352 @@ mod tests {
             Attempt::Deferred => panic!("意外返回 Deferred（外层无退休约束未能在剩余预算内解出）"),
             Attempt::Stopped => panic!("意外返回 Stopped"),
         }
+    }
+
+    #[test]
+    fn lazy_prestate_稀疏内存见证剔除必激活守卫并剪除可选重型分支() {
+        use isla_lib::smt::{ReadOpts, WriteOpts};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let shared = SharedState::<B64>::empty(Symtab::new());
+        let target = RV64::default();
+        let isa = Riscv64Isa::new();
+        let ctx = Context::new(Config::for_model());
+        let info = SourceLoc::unknown();
+
+        // 模拟多访存退休路径：
+        // - 退休臂 (g_ret = true) 串行要求两项条件数据访存 g_req2 -> g_req 必须激活；
+        // - 另有可选条件重型访存 g_opt 为 32 个自由布尔变量的析取（无偏好随机相位以 1 - 2^-32 概率命中 true），
+        //   且 g_opt = true 时绑定 64-bit 素数 (2^64 - 59) 的非平凡因数分解（必超时）；
+        // - 稀疏内存见证通过 unsat_core 精确剥离 !g_req 与 !g_req2、保留 !g_opt，毫秒级产出完整认证样本。
+        let sparse_retirable = {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let g_ret = solver.declare_const(Ty::Bool, info);
+            let g_req = solver.declare_const(Ty::Bool, info);
+            let g_req2 = solver.declare_const(Ty::Bool, info);
+            let g_opt = solver.declare_const(Ty::Bool, info);
+            let write_ok = solver.declare_const(Ty::Bool, info);
+            let read_val = solver.declare_bitvector(32, info);
+            let write_val = solver.declare_bitvector(32, info);
+            let opt_val = solver.declare_bitvector(64, info);
+
+            solver.assert(Exp::Var(write_ok));
+            solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(Exp::Var(g_ret)))), Box::new(Exp::Var(g_req2))));
+            solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(Exp::Var(g_req2)))), Box::new(Exp::Var(g_req))));
+            solver.assert_eq(Exp::Var(read_val), bits64(0x1122_3344, 32));
+            solver.assert_eq(Exp::Var(write_val), bits64(0x5566_7788, 32));
+
+            let opt_flags: Vec<_> = (0..32).map(|_| solver.declare_const(Ty::Bool, info)).collect();
+            let any_opt_flag =
+                opt_flags.into_iter().map(Exp::Var).reduce(|acc, flag| Exp::Or(Box::new(acc), Box::new(flag))).unwrap();
+            solver.assert_eq(Exp::Var(g_opt), any_opt_flag);
+
+            let a = solver.declare_bitvector(64, info);
+            let b = solver.declare_bitvector(64, info);
+            let one = bits64(1, 64);
+            let prime = bits64(0xffff_ffff_ffff_ffc5, 64);
+            let hard = Exp::And(
+                Box::new(Exp::Bvugt(Box::new(Exp::Var(a)), Box::new(one.clone()))),
+                Box::new(Exp::And(
+                    Box::new(Exp::Bvugt(Box::new(Exp::Var(b)), Box::new(one))),
+                    Box::new(Exp::Eq(
+                        Box::new(Exp::Bvmul(Box::new(Exp::Var(a)), Box::new(Exp::Var(b)))),
+                        Box::new(prime),
+                    )),
+                )),
+            );
+            solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(Exp::Var(g_opt)))), Box::new(hard)));
+
+            let memory = vec![
+                Event::ReadMem {
+                    value: Val::Symbolic(read_val),
+                    read_kind: Val::Unit,
+                    address: Val::Bits(B64::new(0x8000_0010, 64)),
+                    bytes: 4,
+                    tag_value: None,
+                    opts: ReadOpts::default(),
+                    region: "ram",
+                },
+                Event::WriteMem {
+                    value: write_ok,
+                    write_kind: Val::Unit,
+                    address: Val::Bits(B64::new(0x8000_0020, 64)),
+                    data: Val::Symbolic(write_val),
+                    bytes: 4,
+                    tag_value: None,
+                    opts: WriteOpts::default(),
+                    region: "ram",
+                },
+                Event::ReadMem {
+                    value: Val::Symbolic(opt_val),
+                    read_kind: Val::Unit,
+                    address: Val::Bits(B64::new(0x8000_1000, 64)),
+                    bytes: 8,
+                    tag_value: None,
+                    opts: ReadOpts::default(),
+                    region: "ram",
+                },
+            ];
+            let memory_guards = BTreeMap::from([(0, Exp::Var(g_req)), (1, Exp::Var(g_req2)), (2, Exp::Var(g_opt))]);
+
+            ResidentPath {
+                coverage: ClauseCoverage::complete(1),
+                clause_id: "sparse_retirable".into(),
+                signature: 501,
+                checkpoint: checkpoint(&mut solver),
+                path: SamplePath {
+                    terminal: Terminal::Normal,
+                    pre: [
+                        ("g_ret".into(), Val::Symbolic(g_ret)),
+                        ("g_req".into(), Val::Symbolic(g_req)),
+                        ("g_req2".into(), Val::Symbolic(g_req2)),
+                        ("g_opt".into(), Val::Symbolic(g_opt)),
+                    ]
+                    .into(),
+                    post: Default::default(),
+                    result: Val::Guarded(g_ret, Box::new((Val::Bool(true), Val::Bool(false)))),
+                    memory,
+                    memory_guards,
+                    register_write_guards: Default::default(),
+                },
+                records: Vec::new().into(),
+                pure_definitions: Vec::new(),
+            }
+        };
+
+        let mut cache = SolverCache::new(8);
+        for seed in 0..4u64 {
+            match lazy_prestate(
+                &mut cache,
+                &ctx,
+                &sparse_retirable,
+                &shared,
+                &target,
+                Some(&isa),
+                seed,
+                500 + seed,
+                Duration::from_secs(2),
+            ) {
+                Attempt::Generated(sample) => {
+                    assert_eq!(sample.sample_id, 500 + seed);
+                    assert_eq!(sample.pre_registers.get("g_ret"), Some(&json!({"bool": true})));
+                    assert_eq!(sample.pre_registers.get("g_req"), Some(&json!({"bool": true})));
+                    assert_eq!(sample.pre_registers.get("g_req2"), Some(&json!({"bool": true})));
+                    assert_eq!(sample.pre_registers.get("g_opt"), Some(&json!({"bool": false})));
+                    let pre_cells: Vec<_> = sample.pre_memory.iter().map(|c| (c.address, c.value, c.bytes)).collect();
+                    assert_eq!(
+                        pre_cells,
+                        vec![
+                            (0x8000_0010, Some(0x44), 1),
+                            (0x8000_0011, Some(0x33), 1),
+                            (0x8000_0012, Some(0x22), 1),
+                            (0x8000_0013, Some(0x11), 1),
+                            (0x8000_0020, None, 1),
+                            (0x8000_0021, None, 1),
+                            (0x8000_0022, None, 1),
+                            (0x8000_0023, None, 1),
+                        ]
+                    );
+                    let post_cells: Vec<_> = sample.post_memory.iter().map(|c| (c.address, c.value, c.bytes)).collect();
+                    assert_eq!(
+                        post_cells,
+                        vec![
+                            (0x8000_0010, Some(0x44), 1),
+                            (0x8000_0011, Some(0x33), 1),
+                            (0x8000_0012, Some(0x22), 1),
+                            (0x8000_0013, Some(0x11), 1),
+                            (0x8000_0020, Some(0x88), 1),
+                            (0x8000_0021, Some(0x77), 1),
+                            (0x8000_0022, Some(0x66), 1),
+                            (0x8000_0023, Some(0x55), 1),
+                        ]
+                    );
+                    assert_eq!(
+                        sample.checks.written_memory,
+                        BTreeSet::from([0x8000_0020, 0x8000_0021, 0x8000_0022, 0x8000_0023])
+                    );
+
+                    // 独立全符号校验：产出样本必须 100% 满足原完整路径公式与访存语义。
+                    let mut check_sample = sample.clone();
+                    check_sample.result = json!({"bool": true});
+                    let mut verifier =
+                        Solver::<B64>::try_from_checkpoint(&ctx, sparse_retirable.checkpoint.clone()).unwrap();
+                    assert_eq!(sparse_retirable.path.check(&mut verifier, &shared, &check_sample).unwrap(), Some(true));
+                }
+                other => panic!(
+                    "稀疏内存见证 seed={seed} 必须毫秒级产出合法退休样本，实际收到 {:?}",
+                    matches!(other, Attempt::Deferred)
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_prestate_稀疏内存见证在全必激活时回落全符号且基础矛盾时返回耗尽() {
+        use isla_lib::smt::{ReadOpts, WriteOpts};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let shared = SharedState::<B64>::empty(Symtab::new());
+        let target = RV64::default();
+        let isa = Riscv64Isa::new();
+        let ctx = Context::new(Config::for_model());
+        let info = SourceLoc::unknown();
+
+        // 1. 所有条件访存守卫均必须激活 (g1 = true, g2 = true)：剥离全部假设后干净回落全符号求解并产出合法样本。
+        let all_mandatory = {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let x = solver.declare_bitvector(4, info);
+            let y = solver.declare_bitvector(4, info);
+            let g1 = solver.declare_const(Ty::Bool, info);
+            let g2 = solver.declare_const(Ty::Bool, info);
+            let write_ok = solver.declare_const(Ty::Bool, info);
+            let r_byte = solver.declare_bitvector(8, info);
+            let w_byte = solver.declare_bitvector(8, info);
+            solver.assert(Exp::Var(write_ok));
+            solver.assert_eq(Exp::Var(x), bits64(0b1100, 4));
+            solver.assert_eq(Exp::Var(y), bits64(0b0011, 4));
+            solver.assert_eq(Exp::Var(g1), Exp::Eq(Box::new(Exp::Var(x)), Box::new(bits64(0b1100, 4))));
+            solver.assert_eq(Exp::Var(g2), Exp::Eq(Box::new(Exp::Var(y)), Box::new(bits64(0b0011, 4))));
+            solver.assert_eq(Exp::Var(r_byte), bits64(0xa5, 8));
+            solver.assert_eq(Exp::Var(w_byte), bits64(0x5a, 8));
+
+            let memory = vec![
+                Event::ReadMem {
+                    value: Val::Symbolic(r_byte),
+                    read_kind: Val::Unit,
+                    address: Val::Bits(B64::new(0x8000_0030, 64)),
+                    bytes: 1,
+                    tag_value: None,
+                    opts: ReadOpts::default(),
+                    region: "ram",
+                },
+                Event::WriteMem {
+                    value: write_ok,
+                    write_kind: Val::Unit,
+                    address: Val::Bits(B64::new(0x8000_0038, 64)),
+                    data: Val::Symbolic(w_byte),
+                    bytes: 1,
+                    tag_value: None,
+                    opts: WriteOpts::default(),
+                    region: "ram",
+                },
+            ];
+            ResidentPath {
+                coverage: ClauseCoverage::complete(1),
+                clause_id: "all_mandatory".into(),
+                signature: 601,
+                checkpoint: checkpoint(&mut solver),
+                path: SamplePath {
+                    terminal: Terminal::Normal,
+                    pre: [
+                        ("x".into(), Val::Symbolic(x)),
+                        ("y".into(), Val::Symbolic(y)),
+                        ("g1".into(), Val::Symbolic(g1)),
+                        ("g2".into(), Val::Symbolic(g2)),
+                    ]
+                    .into(),
+                    post: Default::default(),
+                    result: Val::Unit,
+                    memory,
+                    memory_guards: BTreeMap::from([(0, Exp::Var(g1)), (1, Exp::Var(g2))]),
+                    register_write_guards: Default::default(),
+                },
+                records: Vec::new().into(),
+                pure_definitions: Vec::new(),
+            }
+        };
+
+        // 2. 基础公式本身 UNSAT（同样携带 2 项非常量访存守卫）：空核直接证明 UNSAT 并返回 ProvenExhausted。
+        let base_unsat = {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let x = solver.declare_bitvector(4, info);
+            let g1 = solver.declare_const(Ty::Bool, info);
+            let g2 = solver.declare_const(Ty::Bool, info);
+            let r1 = solver.declare_bitvector(8, info);
+            let r2 = solver.declare_bitvector(8, info);
+            solver.assert_eq(Exp::Var(x), bits64(0b1111, 4));
+            solver.assert_eq(Exp::Var(x), bits64(0b0000, 4));
+            let memory = vec![
+                Event::ReadMem {
+                    value: Val::Symbolic(r1),
+                    read_kind: Val::Unit,
+                    address: Val::Bits(B64::new(0x8000_0040, 64)),
+                    bytes: 1,
+                    tag_value: None,
+                    opts: ReadOpts::default(),
+                    region: "ram",
+                },
+                Event::ReadMem {
+                    value: Val::Symbolic(r2),
+                    read_kind: Val::Unit,
+                    address: Val::Bits(B64::new(0x8000_0048, 64)),
+                    bytes: 1,
+                    tag_value: None,
+                    opts: ReadOpts::default(),
+                    region: "ram",
+                },
+            ];
+            ResidentPath {
+                coverage: ClauseCoverage::complete(1),
+                clause_id: "base_unsat".into(),
+                signature: 602,
+                checkpoint: checkpoint(&mut solver),
+                path: SamplePath {
+                    terminal: Terminal::Normal,
+                    pre: [
+                        ("x".into(), Val::Symbolic(x)),
+                        ("g1".into(), Val::Symbolic(g1)),
+                        ("g2".into(), Val::Symbolic(g2)),
+                    ]
+                    .into(),
+                    post: Default::default(),
+                    result: Val::Unit,
+                    memory,
+                    memory_guards: BTreeMap::from([(0, Exp::Var(g1)), (1, Exp::Var(g2))]),
+                    register_write_guards: Default::default(),
+                },
+                records: Vec::new().into(),
+                pure_definitions: Vec::new(),
+            }
+        };
+
+        let mut cache = SolverCache::new(8);
+        match lazy_prestate(
+            &mut cache,
+            &ctx,
+            &all_mandatory,
+            &shared,
+            &target,
+            Some(&isa),
+            3,
+            600,
+            Duration::from_secs(5),
+        ) {
+            Attempt::Generated(sample) => {
+                assert_eq!(sample.sample_id, 600);
+                assert_eq!(sample.pre_registers.get("x"), Some(&json!({"bits": "1100"})));
+                assert_eq!(sample.pre_registers.get("y"), Some(&json!({"bits": "0011"})));
+                assert_eq!(sample.pre_registers.get("g1"), Some(&json!({"bool": true})));
+                assert_eq!(sample.pre_registers.get("g2"), Some(&json!({"bool": true})));
+                let pre_cells: Vec<_> = sample.pre_memory.iter().map(|c| (c.address, c.value, c.bytes)).collect();
+                assert_eq!(pre_cells, vec![(0x8000_0030, Some(0xa5), 1), (0x8000_0038, None, 1)]);
+                let post_cells: Vec<_> = sample.post_memory.iter().map(|c| (c.address, c.value, c.bytes)).collect();
+                assert_eq!(post_cells, vec![(0x8000_0030, Some(0xa5), 1), (0x8000_0038, Some(0x5a), 1)]);
+                assert_eq!(sample.checks.written_memory, BTreeSet::from([0x8000_0038]));
+
+                let mut check_sample = sample.clone();
+                check_sample.result = json!({"unit": true});
+                let mut verifier = Solver::<B64>::try_from_checkpoint(&ctx, all_mandatory.checkpoint.clone()).unwrap();
+                assert_eq!(all_mandatory.path.check(&mut verifier, &shared, &check_sample).unwrap(), Some(true));
+            }
+            _ => panic!("所有条件访存守卫必激活时必须干净回落全符号求解并产出合法样本"),
+        }
+
+        assert!(matches!(
+            lazy_prestate(&mut cache, &ctx, &base_unsat, &shared, &target, Some(&isa), 5, 601, Duration::from_secs(5),),
+            Attempt::ProvenExhausted(())
+        ));
     }
 }

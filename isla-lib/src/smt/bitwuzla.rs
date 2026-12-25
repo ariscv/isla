@@ -235,6 +235,111 @@ pub(super) enum Outcome<T> {
     Exact(Z3_lbool),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CoreOutcome {
+    Sat,
+    BaseUnsat,
+    Inconclusive,
+}
+
+/// 在单个温会话上利用 `bitwuzla_check_sat_assuming` 与 `bitwuzla_get_unsat_assumptions`
+/// 逐轮剥离冲突软假设；空核证明基础公式本身不可满足，次级偏好冲突时优先让位于主偏好。
+pub(super) unsafe fn check_assuming_relaxing_core(
+    query: &sat::Lowering<'_>,
+    solver: Z3_solver,
+    preferences: &[Z3_ast],
+    secondary: Option<Z3_ast>,
+    until: Option<Instant>,
+    max_rounds: usize,
+) -> CoreOutcome {
+    if preferences.is_empty() || max_rounds == 0 {
+        return CoreOutcome::Inconclusive;
+    }
+    let interrupt = Interrupt { until, cancel: EXACT_DONE.with_borrow(Clone::clone) };
+    let z3 = query.ctx.z3_ctx;
+    let assertions = sat::AstVector::retain(z3, Z3_solver_get_assertions(z3, solver));
+    let roots = (0..Z3_ast_vector_size(z3, assertions.1)).map(|i| Z3_ast_vector_get(z3, assertions.1, i));
+    let mut session = Session::with_options(query.seed, interrupt, query.bitwuzla_abstraction, true);
+    if !session.assert_roots(z3, roots) {
+        return CoreOutcome::Inconclusive;
+    }
+    let true_term = bitwuzla_mk_true(session.tm);
+    let false_term = bitwuzla_mk_false(session.tm);
+    let mut pending = Vec::new();
+    let mut args = Vec::new();
+    let mut active = Vec::with_capacity(preferences.len());
+    let mut seen = ahash::AHashSet::with_capacity(preferences.len());
+    for &pref in preferences {
+        let Some(term) = session.translate_node(z3, pref, &mut pending, &mut args) else {
+            return CoreOutcome::Inconclusive;
+        };
+        if term != true_term && term != false_term && seen.insert(term) {
+            active.push(term);
+        }
+    }
+    if active.is_empty() {
+        return CoreOutcome::Inconclusive;
+    }
+    let mut secondary_term = None;
+    if let Some(sec_ast) = secondary {
+        let Some(term) = session.translate_node(z3, sec_ast, &mut pending, &mut args) else {
+            return CoreOutcome::Inconclusive;
+        };
+        if term != true_term && term != false_term && !seen.contains(&term) {
+            secondary_term = Some(term);
+        }
+    }
+    let mut assumptions = Vec::with_capacity(active.len() + 1);
+    let mut round = 0usize;
+    while round < max_rounds {
+        round += 1;
+        if active.is_empty() || session.interrupt.stopped() || exact_done() {
+            return CoreOutcome::Inconclusive;
+        }
+        assumptions.clear();
+        assumptions.extend_from_slice(&active);
+        if let Some(sec) = secondary_term {
+            assumptions.push(sec);
+        }
+        z3_timeout::count_native_check();
+        let answer = bitwuzla_check_sat_assuming(
+            session.solver,
+            assumptions.len().try_into().expect("Bitwuzla 假设数量超出上限"),
+            assumptions.as_ptr(),
+        );
+        match answer {
+            BITWUZLA_SAT => {
+                return if finish(query, &session, BITWUZLA_SAT, &session.interrupt) == Z3_L_TRUE {
+                    CoreOutcome::Sat
+                } else {
+                    CoreOutcome::Inconclusive
+                };
+            }
+            BITWUZLA_UNSAT => {
+                let mut core_size = 0usize;
+                let core_ptr = bitwuzla_get_unsat_assumptions(session.solver, &mut core_size);
+                if core_size == 0 {
+                    return CoreOutcome::BaseUnsat;
+                }
+                let core: ahash::AHashSet<Term> =
+                    std::slice::from_raw_parts(core_ptr, core_size).iter().copied().collect();
+                if secondary_term.is_some_and(|sec| core.contains(&sec)) {
+                    secondary_term = None;
+                    continue;
+                }
+                let before = active.len();
+                active.retain(|term| !core.contains(term));
+                if active.len() == before {
+                    return CoreOutcome::Inconclusive;
+                }
+            }
+            BITWUZLA_UNKNOWN => return CoreOutcome::Inconclusive,
+            other => panic!("Bitwuzla 返回非法状态 {other}"),
+        }
+    }
+    CoreOutcome::Inconclusive
+}
+
 /// 整式与试探使用相互独立的求解器。试探无结论时等待已经在运行的整式，不重新启动。
 pub(super) unsafe fn compete<'ctx, T>(
     query: &sat::Lowering<'ctx>,
@@ -550,11 +655,23 @@ impl Session {
     }
 
     unsafe fn with_abstraction(seed: Option<u32>, interrupt: Interrupt, abstraction: bool) -> Self {
+        Self::with_options(seed, interrupt, abstraction, false)
+    }
+
+    unsafe fn with_options(
+        seed: Option<u32>,
+        interrupt: Interrupt,
+        abstraction: bool,
+        unsat_assumptions: bool,
+    ) -> Self {
         #[cfg(test)]
         TEST_SESSIONS.set(TEST_SESSIONS.get() + 1);
         let tm = bitwuzla_term_manager_new();
         let options = bitwuzla_options_new();
         bitwuzla_set_option(options, BITWUZLA_OPT_PRODUCE_MODELS, 1);
+        if unsat_assumptions {
+            bitwuzla_set_option(options, BITWUZLA_OPT_PRODUCE_UNSAT_ASSUMPTIONS, 1);
+        }
         if !abstraction {
             bitwuzla_set_option(options, BITWUZLA_OPT_ABSTRACTION, 0);
         }
@@ -572,53 +689,63 @@ impl Session {
         }
     }
 
+    unsafe fn translate_node(
+        &mut self,
+        z3: Z3_context,
+        root: Z3_ast,
+        pending: &mut Vec<(Z3_ast, bool)>,
+        args: &mut Vec<Term>,
+    ) -> Option<Term> {
+        pending.push((root, false));
+        while let Some((node, ready)) = pending.pop() {
+            if exact_done() || self.interrupt.stopped() {
+                return None;
+            }
+            if self.translated.terms.contains_key(&node) {
+                continue;
+            }
+            let (app, kind) = rewrite::application(z3, node).expect("Bitwuzla 只接受无量词的应用项");
+            let arity = Z3_get_app_num_args(z3, app);
+            if !ready && arity > 0 {
+                pending.push((node, true));
+                for i in (0..arity).rev() {
+                    pending.push((Z3_get_app_arg(z3, app, i), false));
+                }
+                continue;
+            }
+            args.clear();
+            for i in 0..arity {
+                let arg = Z3_get_app_arg(z3, app, i);
+                args.push(self.translated.terms[&arg]);
+                if let Some(dag) = &mut self.replay {
+                    dag.args.push(arg);
+                }
+            }
+            let op = self.read_op(z3, node, Z3_get_app_decl(z3, app), kind);
+            let term = self.translate(node, &op, args);
+            if let Some(dag) = &mut self.replay {
+                dag.steps.push((node, op, dag.args.len()));
+            }
+            if matches!(kind, decl_kind::ULEQ | decl_kind::ULT) {
+                self.translated.bounds.push(node);
+            }
+            self.translated.terms.insert(node, term);
+            #[cfg(test)]
+            if let Some(run) = TEST_AFTER_TRANSLATE.take() {
+                run();
+            }
+        }
+        (!self.interrupt.stopped() && !exact_done()).then(|| self.translated.terms[&root])
+    }
+
     unsafe fn assert_roots(&mut self, z3: Z3_context, roots: impl Iterator<Item = Z3_ast>) -> bool {
         let mut pending = Vec::new();
         let mut args = Vec::new();
         for root in roots {
-            pending.push((root, false));
-            while let Some((node, ready)) = pending.pop() {
-                if exact_done() || self.interrupt.stopped() {
-                    return false;
-                }
-                if self.translated.terms.contains_key(&node) {
-                    continue;
-                }
-                let (app, kind) = rewrite::application(z3, node).expect("Bitwuzla 只接受无量词的应用项");
-                let arity = Z3_get_app_num_args(z3, app);
-                if !ready && arity > 0 {
-                    pending.push((node, true));
-                    for i in (0..arity).rev() {
-                        pending.push((Z3_get_app_arg(z3, app, i), false));
-                    }
-                    continue;
-                }
-                args.clear();
-                for i in 0..arity {
-                    let arg = Z3_get_app_arg(z3, app, i);
-                    args.push(self.translated.terms[&arg]);
-                    if let Some(dag) = &mut self.replay {
-                        dag.args.push(arg);
-                    }
-                }
-                let op = self.read_op(z3, node, Z3_get_app_decl(z3, app), kind);
-                let term = self.translate(node, &op, &mut args);
-                if let Some(dag) = &mut self.replay {
-                    dag.steps.push((node, op, dag.args.len()));
-                }
-                if matches!(kind, decl_kind::ULEQ | decl_kind::ULT) {
-                    self.translated.bounds.push(node);
-                }
-                self.translated.terms.insert(node, term);
-                #[cfg(test)]
-                if let Some(run) = TEST_AFTER_TRANSLATE.take() {
-                    run();
-                }
-            }
-            if self.interrupt.stopped() || exact_done() {
+            let Some(term) = self.translate_node(z3, root, &mut pending, &mut args) else {
                 return false;
-            }
-            bitwuzla_assert(self.solver, self.translated.terms[&root]);
+            };
+            bitwuzla_assert(self.solver, term);
             #[cfg(test)]
             {
                 let (tracked, count) = TEST_ASSERTIONS.get();
@@ -1005,4 +1132,54 @@ fn bitwuzla_probe_ignores_shadow_headers() {
         .unwrap();
     fs::remove_dir_all(shadow).unwrap();
     assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn bitwuzla_unsat_assumptions_strip_mandatory_and_prioritize_primary_over_secondary() {
+    use super::{query::tests::parse_assertion, Config, Z3Backend};
+    let ctx = Context::new(Config::new());
+    unsafe {
+        let z3 = ctx.z3_ctx;
+        // 基础公式要求 req1=true 且 req2=true，同时禁止 (not opt) 与 sec 同时成立。
+        let formula = parse_assertion(
+            &ctx,
+            c"(declare-const req1 Bool)
+            (declare-const req2 Bool)
+            (declare-const opt Bool)
+            (declare-const sec Bool)
+            (assert (and req1 req2 (or opt (not sec))))",
+        );
+        let req1 = parse_assertion(&ctx, c"(declare-const req1 Bool) (assert (not req1))");
+        let req2 = parse_assertion(&ctx, c"(declare-const req2 Bool) (assert (not req2))");
+        let not_opt = parse_assertion(&ctx, c"(declare-const opt Bool) (assert (not opt))");
+        let sec = parse_assertion(&ctx, c"(declare-const sec Bool) (assert sec)");
+
+        let solver = super::new_z3_solver(z3, c"skip", None);
+        Z3_solver_assert(z3, solver, formula.z3_ast);
+        let query = sat::Lowering::new(&ctx, None, Z3Backend::Bitwuzla, Some(7));
+        let outcome = check_assuming_relaxing_core(
+            &query,
+            solver,
+            &[req1.z3_ast, req2.z3_ast, not_opt.z3_ast],
+            Some(sec.z3_ast),
+            None,
+            8,
+        );
+        assert_eq!(outcome, CoreOutcome::Sat);
+        let model = query.model.take().unwrap();
+        let not_sec = sec.mk_not();
+        assert!(witness_shadow::verify_complete_query(
+            &ctx,
+            model.model,
+            &[formula.z3_ast, not_opt.z3_ast, not_sec.z3_ast],
+            None,
+        ));
+
+        // 基础公式自身矛盾时，空 unsat_assumptions 立即返回 BaseUnsat。
+        let contradictory = parse_assertion(&ctx, c"(declare-const req1 Bool) (assert (and req1 (not req1)))");
+        Z3_solver_assert(z3, solver, contradictory.z3_ast);
+        let unsat_outcome = check_assuming_relaxing_core(&query, solver, &[not_opt.z3_ast], None, None, 4);
+        assert_eq!(unsat_outcome, CoreOutcome::BaseUnsat);
+        Z3_solver_dec_ref(z3, solver);
+    }
 }

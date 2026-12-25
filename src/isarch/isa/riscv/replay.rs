@@ -993,7 +993,7 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             let width = length_bits(enc, solver, info)?;
             let bits = scalar(enc)?;
             instructions.push((Exp::ZeroExtend(64 - width, bits.into()), u64::from(width / 8), accesses.len()));
-            accesses.extend(path.accesses()?);
+            accesses.extend(path.defined_accesses(solver)?);
         }
         if let Some(suffix) = context.suffix {
             fixed(suffix, &mut instructions, &mut accesses)?;
