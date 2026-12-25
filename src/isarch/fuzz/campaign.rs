@@ -841,6 +841,12 @@ fn test_lazy_deferred_modes() -> &'static Mutex<BTreeMap<String, u8>> {
     MODES.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+#[cfg(test)]
+fn test_certify_timeouts() -> &'static Mutex<BTreeMap<String, Vec<Duration>>> {
+    static TIMEOUTS: std::sync::OnceLock<Mutex<BTreeMap<String, Vec<Duration>>>> = std::sync::OnceLock::new();
+    TIMEOUTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
 struct Schedule {
     classes: Vec<ClassIdentity>,
     initial_classes_len: usize,
@@ -4490,16 +4496,14 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             Scheduled::LazyPrestate { path_index, is_retry, .. } => Some((*path_index, *is_retry)),
                             _ => None,
                         };
+                        let mut candidate_smt_timeout = smt_timeout;
                         let (mut sample, mut record, parent_entry, in_place_judged) = match scheduled {
                             Scheduled::Shadow { .. } => unreachable!("Shadow 分支已提前处理"),
                             Scheduled::LazyPrestate { path_index, sample_id_hint, is_retry } => {
                                 let resident = &paths[path_index];
-                                let base_timeout_secs = options.mut_smt_timeout_secs.unwrap_or(5);
-                                let smt_timeout = if is_retry {
-                                    Duration::from_secs(base_timeout_secs.saturating_mul(6).max(30))
-                                } else {
-                                    Duration::from_secs(base_timeout_secs)
-                                };
+                                if is_retry {
+                                    candidate_smt_timeout = smt_timeout.saturating_mul(6).max(Duration::from_secs(30));
+                                }
                                 let witness_seed = isla_lib::smt::sample_witness_seed(
                                     options.random_seed,
                                     resident.signature,
@@ -4533,7 +4537,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         isa,
                                         witness_seed,
                                         sample_id_hint,
-                                        smt_timeout,
+                                        candidate_smt_timeout,
                                     )
                                 };
                                 preparation.lazy_prestate.solve.record(solve_started.elapsed());
@@ -4955,12 +4959,18 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         let (mut judged, mut judged_sample, pool_certified) = if lazy_retry.is_some()
                             || in_place_judged.is_some()
                         {
+                            #[cfg(test)]
+                            if let Some(recorded) =
+                                test_certify_timeouts().lock().unwrap().get_mut(&options.scenario)
+                            {
+                                recorded.push(candidate_smt_timeout);
+                            }
                             let started = Instant::now();
                             let result = certifier.certify_candidate(
                                 &sample,
                                 &mut record,
                                 Solvers::Cached(ctx, &mut certification),
-                                smt_timeout,
+                                candidate_smt_timeout,
                             );
                             preparation.certify.record(started.elapsed());
                             let Some(proof) = until_program_stop(result, "候选竞争认证失败") else { break };

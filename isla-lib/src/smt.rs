@@ -349,7 +349,7 @@ pub(crate) use deferred_assertions::DeferredArmAssertions;
 #[cfg(test)]
 pub(crate) use deferred_assertions::{reset_test_mandatory_query_count, test_mandatory_query_count};
 mod finite_domain;
-pub(crate) use finite_domain::{FiniteDomain, OperandBounds, ScalarChoice, ScalarLayout};
+pub(crate) use finite_domain::{FiniteDomain, OperandBounds, ScalarChoice, ScalarLayout, TraceGroundEvaluator};
 mod arm_error_proof;
 mod arm_error_replay;
 pub(crate) use arm_error_replay::ArmErrorReplay;

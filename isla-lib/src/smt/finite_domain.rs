@@ -15,6 +15,7 @@ mod scalar;
 pub(super) mod singleton;
 #[cfg(test)]
 mod singleton_tests;
+pub(crate) use ground::TraceGroundEvaluator;
 use prefix_index::{BranchCandidates, Candidate, PathConditions, ProjectionCache, TraceEventLookup};
 pub(super) use prefix_index::{DefinitionInputs, PrefixIndex, PrefixRewindAction, TraceEvents, BUFFERED};
 use projection::{AnchorProjection, ProjectedFact, ProjectionPurpose};
