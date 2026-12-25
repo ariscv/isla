@@ -406,7 +406,7 @@ impl<B: BV> SamplePath<B> {
                 condition = and(condition, eq);
             }
         }
-        let (valid, covered) = self.read_conditions(solver, input)?;
+        let (valid, covered) = self.read_conditions(solver, input, false)?;
         condition = and(condition, valid);
         if strict
             && covered != Exp::Bool(true)

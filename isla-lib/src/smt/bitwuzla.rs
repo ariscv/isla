@@ -328,11 +328,42 @@ pub(super) unsafe fn check_assuming_relaxing_core(
                 if core_size == 0 {
                     return CoreOutcome::BaseUnsat;
                 }
-                let core: ahash::AHashSet<Term> =
+                let mut core: ahash::AHashSet<Term> =
                     std::slice::from_raw_parts(core_ptr, core_size).iter().copied().collect();
                 if secondary_term.is_some_and(|sec| core.contains(&sec)) {
                     secondary_term = None;
                     continue;
+                }
+                if core.len() > 1 && !session.interrupt.stopped() && !exact_done() {
+                    assumptions.clear();
+                    assumptions.extend(active.iter().rev().copied().filter(|term| core.contains(term)));
+                    if assumptions.len() > 1 {
+                        z3_timeout::count_native_check();
+                        let shrink_answer = bitwuzla_check_sat_assuming(
+                            session.solver,
+                            assumptions.len().try_into().expect("Bitwuzla 假设数量超出上限"),
+                            assumptions.as_ptr(),
+                        );
+                        match shrink_answer {
+                            BITWUZLA_UNSAT => {
+                                let mut shrunk_size = 0usize;
+                                let shrunk_ptr = bitwuzla_get_unsat_assumptions(session.solver, &mut shrunk_size);
+                                if shrunk_size == 0 {
+                                    return CoreOutcome::BaseUnsat;
+                                }
+                                let shrunk: ahash::AHashSet<Term> =
+                                    std::slice::from_raw_parts(shrunk_ptr, shrunk_size).iter().copied().collect();
+                                if shrunk.is_empty() {
+                                    return CoreOutcome::BaseUnsat;
+                                }
+                                if shrunk.len() < core.len() {
+                                    core = shrunk;
+                                }
+                            }
+                            BITWUZLA_SAT | BITWUZLA_UNKNOWN => (),
+                            other => panic!("Bitwuzla 返回非法状态 {other}"),
+                        }
+                    }
                 }
                 let before = active.len();
                 active.retain(|term| !core.contains(term));
@@ -1232,6 +1263,53 @@ fn bitwuzla_assuming_core_extracts_model_after_subdeadline_expiry_and_honors_can
         assert_eq!(canceled_outcome, CoreOutcome::Inconclusive);
         assert!(query.model.take().is_none());
 
+        Z3_solver_dec_ref(z3, solver);
+    }
+}
+
+#[test]
+fn bitwuzla_warm_session_shrinks_non_minimal_unsat_core_to_preserve_sparse_preference() {
+    use super::{query::tests::parse_assertion, Config, Z3Backend};
+    let ctx = Context::new(Config::new());
+    unsafe {
+        let z3 = ctx.z3_ctx;
+        // 多元素冲突核 {!req1, !req2} (core.len() == 2 > 1) 与无关稀疏偏好 !opt 并存：
+        // 触发同一温会话上的 core 复查分支，验证切片拷贝与二次 bitwuzla_get_unsat_assumptions 生命周期安全，
+        // 剥离多元素冲突核后保留 !opt（剪除 64 位素数分解重约束）并在下一轮取得完整验证的 SAT 模型。
+        let formula = parse_assertion(
+            &ctx,
+            c"(declare-const opt Bool)
+            (declare-const req1 Bool)
+            (declare-const req2 Bool)
+            (declare-const x (_ BitVec 8))
+            (declare-const a (_ BitVec 64))
+            (declare-const b (_ BitVec 64))
+            (assert (and
+                (= x #x2a)
+                (or req1 req2)
+                (or (not opt)
+                    (and (bvugt a #x0000000000000001)
+                         (bvugt b #x0000000000000001)
+                         (= (bvmul a b) #xffffffffffffffc5)))))",
+        );
+        let not_opt = parse_assertion(&ctx, c"(declare-const opt Bool) (assert (not opt))");
+        let not_req1 = parse_assertion(&ctx, c"(declare-const req1 Bool) (assert (not req1))");
+        let not_req2 = parse_assertion(&ctx, c"(declare-const req2 Bool) (assert (not req2))");
+
+        let solver = super::new_z3_solver(z3, c"skip", None);
+        Z3_solver_assert(z3, solver, formula.z3_ast);
+        let query = sat::Lowering::new(&ctx, None, Z3Backend::Bitwuzla, Some(7));
+        let outcome = check_assuming_relaxing_core(
+            &query,
+            solver,
+            &[not_opt.z3_ast, not_req1.z3_ast, not_req2.z3_ast],
+            None,
+            None,
+            4,
+        );
+        assert_eq!(outcome, CoreOutcome::Sat);
+        let model = query.model.take().unwrap();
+        assert!(witness_shadow::verify_complete_query(&ctx, model.model, &[formula.z3_ast, not_opt.z3_ast], None));
         Z3_solver_dec_ref(z3, solver);
     }
 }

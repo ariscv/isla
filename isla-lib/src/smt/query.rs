@@ -6472,7 +6472,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     });
                 }
                 Ok(Z3_L_FALSE) => match z3_timeout::assumption_core(z3, query.z3_solver, &assumptions, info) {
-                    Ok(Some(core)) => {
+                    Ok(Some(mut core)) => {
                         if core.is_empty() {
                             self.record_check_result(&Unsat, self.z3_solver);
                             return Ok(WitnessPreferenceOutcome::BaseUnsat);
@@ -6480,6 +6480,35 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         if secondary_raw.is_some_and(|sec| core.contains(&sec)) {
                             secondary_raw = None;
                             continue;
+                        }
+                        if core.len() > 1
+                            && !z3_timeout::query_deadline().is_some_and(|deadline| Instant::now() >= deadline.until)
+                        {
+                            assumptions.clear();
+                            assumptions.extend(active.iter().rev().copied().filter(|ast| core.contains(ast)));
+                            if assumptions.len() > 1 {
+                                match timeout_Z3_solver_check_assumptions(z3, query.z3_solver, &assumptions, info) {
+                                    Ok(Z3_L_FALSE) => {
+                                        match z3_timeout::assumption_core(z3, query.z3_solver, &assumptions, info) {
+                                            Ok(Some(shrunk)) => {
+                                                if shrunk.is_empty() {
+                                                    self.record_check_result(&Unsat, self.z3_solver);
+                                                    return Ok(WitnessPreferenceOutcome::BaseUnsat);
+                                                }
+                                                if shrunk.len() < core.len() {
+                                                    core = shrunk;
+                                                }
+                                            }
+                                            Ok(None) | Err(Z3TimeoutError::Interrupted(_)) => (),
+                                            Err(Z3TimeoutError::ProgramStopped) => {
+                                                return Err(ExecError::ProgramStopped);
+                                            }
+                                        }
+                                    }
+                                    Ok(_) | Err(Z3TimeoutError::Interrupted(_)) => (),
+                                    Err(Z3TimeoutError::ProgramStopped) => return Err(ExecError::ProgramStopped),
+                                }
+                            }
                         }
                         let before = active.len();
                         active.retain(|ast| !core.contains(ast));

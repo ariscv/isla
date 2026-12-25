@@ -5648,6 +5648,157 @@ fn campaign_lazy_prestate_retries_deferred_once_and_stops_without_loop() {
 }
 
 #[test]
+fn campaign_lazy_prestate_retry_passes_scaled_timeout_to_certify_candidate() {
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_lazy_prestate_retry_passes_scaled_timeout_to_certify_candidate"
+    )) {
+        return;
+    }
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    use isla_lib::{
+        executor::samples::SamplePath,
+        ir::{SharedState, Symtab, Val},
+        smt::{checkpoint, Config, ManagedContext},
+        source_loc::SourceLoc,
+    };
+
+    struct ScenarioHooksGuard(String);
+    impl ScenarioHooksGuard {
+        fn new(scenario: &str, deferred_mode: u8) -> Self {
+            if deferred_mode != 0 {
+                super::test_lazy_deferred_modes().lock().unwrap().insert(scenario.to_owned(), deferred_mode);
+            }
+            super::test_certify_timeouts().lock().unwrap().insert(scenario.to_owned(), Vec::new());
+            Self(scenario.to_owned())
+        }
+        fn take_timeouts(&self) -> Vec<Duration> {
+            super::test_certify_timeouts().lock().unwrap().get(&self.0).cloned().unwrap_or_default()
+        }
+    }
+    impl Drop for ScenarioHooksGuard {
+        fn drop(&mut self) {
+            super::test_lazy_deferred_modes().lock().unwrap().remove(&self.0);
+            super::test_certify_timeouts().lock().unwrap().remove(&self.0);
+        }
+    }
+
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("isla-lazy-certify-timeout-{nonce}"));
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let mut managed = ManagedContext::new(Config::for_model());
+
+    let paths: Vec<ResidentPath<B64>> = managed.with_context(|ctx| {
+        let mut solver = isla_lib::smt::Solver::<B64>::new(ctx);
+        let x = solver.declare_bitvector(16, SourceLoc::unknown());
+        solver.assert_eq(isla_lib::smt::smtlib::Exp::Var(x), isla_lib::smt::smtlib::bits64(0x2345, 16));
+        let point = checkpoint(&mut solver);
+        vec![ResidentPath {
+            coverage: crate::isarch::resident::ClauseCoverage::complete(1),
+            clause_id: "clause_certify_timeout".into(),
+            signature: 901,
+            checkpoint: point,
+            path: SamplePath {
+                terminal: isla_lib::executor::samples::Terminal::Normal,
+                pre: [("x".into(), Val::Symbolic(x))].into(),
+                post: Default::default(),
+                result: Val::Symbolic(x),
+                memory: Vec::new(),
+                memory_guards: Default::default(),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        }]
+    });
+    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default()).unwrap();
+    let lazy_seed_paths = super::super::classifier::order_lazy_seed_paths(&paths, None);
+    assert_eq!(lazy_seed_paths, vec![0]);
+
+    let run_case = |name: &str, mut_smt_timeout_secs: Option<u64>, deferred_mode: u8| -> Vec<Duration> {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scenario = format!("lazy-certify-timeout-{name}");
+        let guard = ScenarioHooksGuard::new(&scenario, deferred_mode);
+        let directory = Directory::reconfirm(&scenario, &[], &[], &dir, None).unwrap();
+        let options = Options {
+            mode: Mode::Campaign,
+            scenario,
+            corpus: None,
+            inputs: None,
+            mutations: None,
+            output: dir,
+            random_seed: 17,
+            budget: Some(1),
+            fuzz_producers: Some(1),
+            fuzz_init_workers: None,
+            fuzz_core_budget: None,
+            fuzz_control_file: None,
+            class_limit: None,
+            target_scope: super::super::TargetScope::default(),
+            control_percent: 0,
+            certify_all: false,
+            #[cfg(feature = "fuzz-ablation")]
+            ablation: Default::default(),
+            #[cfg(feature = "fuzz-drvfuzz")]
+            drvfuzz_mode: Default::default(),
+            #[cfg(feature = "fuzz-divefuzz")]
+            divefuzz_mode: Default::default(),
+            #[cfg(feature = "fuzz-mab")]
+            mab_mode: Default::default(),
+            #[cfg(feature = "fuzz-simfuzz")]
+            simfuzz_mode: Default::default(),
+            path_jump_mode: crate::isarch::fuzz::PathJumpMode::Off,
+            prior_table_mode: Default::default(),
+            shadow_prob: None,
+            mut_smt_timeout_secs,
+            feedback: FeedbackSelection::None,
+            feedback_mode: crate::isarch::fuzz::FeedbackMode::Scalar,
+            max_rounds: None,
+            stop_on_bugs: None,
+            stall_samples: None,
+            stall_seconds: None,
+            time_limit_seconds: None,
+            known_bug_policy: KnownBugPolicy::Filter,
+            dag_cov_enabled: false,
+            dag_cov_interval_secs: 120,
+            dag_cov_output: None,
+            dag_cov_protected_paths: Vec::new(),
+            difftest: None,
+        };
+        let timing = run(
+            &options,
+            (None, false),
+            &[],
+            &[],
+            &directory,
+            &paths,
+            &facts,
+            &shared,
+            &target,
+            &lazy_seed_paths,
+            &mut NoModel,
+            1,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(timing["corpus_added"], 1);
+        guard.take_timeouts()
+    };
+
+    // 1. 缺省 mut_smt_timeout_secs (3s)：首轮传递 3s（统一外层 unwrap_or(3)），重试轮放大并夹紧至 30s。
+    assert_eq!(run_case("default-initial", None, 0), vec![Duration::from_secs(3)]);
+    assert_eq!(run_case("default-retry", None, 1), vec![Duration::from_secs(30)]);
+
+    // 2. 显式 mut_smt_timeout_secs = 60s：首轮传递 60s，重试轮传递 360s（消除原遮蔽导致的 60s 回落）。
+    assert_eq!(run_case("60s-initial", Some(60), 0), vec![Duration::from_secs(60)]);
+    assert_eq!(run_case("60s-retry", Some(60), 1), vec![Duration::from_secs(360)]);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn fuzz_core_budget_cli_validation_and_initial_values() {
     let mut opts = getopts::Options::new();
     for name in [

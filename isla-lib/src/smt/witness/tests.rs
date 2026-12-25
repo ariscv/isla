@@ -146,7 +146,7 @@ fn 重设见证种子保留基础约束并撤销本轮偏好() {
     }
 }
 
-fn check_preferences_core_scenarios() {
+fn check_preferences_core_scenarios(expect_non_minimal_shrink: bool) {
     let ctx = Context::new(Config::for_model());
     let loc = SourceLoc::unknown();
 
@@ -206,23 +206,110 @@ fn check_preferences_core_scenarios() {
         solver.try_witness_preferences_core(&[Exp::Not(Box::new(Exp::Var(opt)))], None, 4).unwrap(),
         WitnessPreferenceOutcome::Sat,
     );
+
+    // 4. 多元素冲突核温会话复查与 Z3 非极小核单次收缩：
+    //    - 先验证多元素核 {!req3, !req4} (len == 2 > 1) 在全后端均安全走通温会话复查并保留 !opt_multi；
+    //    - 在 Z3 后端进一步构造含冗余项 p_opt 的 3 元素非极小核 {p_opt, p_req3, p_req4}，验证单次逆序复查将其收缩为 2 元素真冲突核。
+    let mut multi_solver = Solver::<B64>::new_for_randomized_witness(&ctx, 21);
+    let opt_multi = multi_solver.declare_const(Ty::Bool, loc);
+    let m_req1 = multi_solver.declare_const(Ty::Bool, loc);
+    let m_req2 = multi_solver.declare_const(Ty::Bool, loc);
+    let ma = multi_solver.declare_bitvector(64, loc);
+    let mb = multi_solver.declare_bitvector(64, loc);
+    let mhard = Exp::And(
+        Box::new(Exp::Bvugt(Box::new(Exp::Var(ma)), Box::new(smtlib::bits64(1, 64)))),
+        Box::new(Exp::And(
+            Box::new(Exp::Bvugt(Box::new(Exp::Var(mb)), Box::new(smtlib::bits64(1, 64)))),
+            Box::new(Exp::Eq(
+                Box::new(Exp::Bvmul(Box::new(Exp::Var(ma)), Box::new(Exp::Var(mb)))),
+                Box::new(smtlib::bits64(0xffff_ffff_ffff_ffc5, 64)),
+            )),
+        )),
+    );
+    multi_solver.assert(Exp::Or(Box::new(Exp::Var(m_req1)), Box::new(Exp::Var(m_req2))));
+    multi_solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(Exp::Var(opt_multi)))), Box::new(mhard)));
+    let multi_prefs = [
+        Exp::Not(Box::new(Exp::Var(opt_multi))),
+        Exp::Not(Box::new(Exp::Var(m_req1))),
+        Exp::Not(Box::new(Exp::Var(m_req2))),
+    ];
+    assert_eq!(
+        multi_solver.try_witness_preferences_core(&multi_prefs, None, 4).unwrap(),
+        WitnessPreferenceOutcome::Sat
+    );
+    let mut multi_model = Model::new(&multi_solver);
+    multi_model.set_complete_model(true);
+    assert_eq!(multi_model.get_var(opt_multi).unwrap().unwrap_exp(), Exp::Bool(false));
+    drop(multi_model);
+
+    if expect_non_minimal_shrink {
+        let mut shrink_solver = Solver::<B64>::new_for_randomized_witness(&ctx, 23);
+        let k_opt = shrink_solver.declare_bitvector(8, loc);
+        let k_req3 = shrink_solver.declare_bitvector(8, loc);
+        let k_req4 = shrink_solver.declare_bitvector(8, loc);
+        let su = shrink_solver.declare_bitvector(8, loc);
+        let sv = shrink_solver.declare_bitvector(8, loc);
+        let p_opt = Exp::Bvult(Box::new(Exp::Var(k_opt)), Box::new(smtlib::bits64(0x40, 8)));
+        let p_req3 = Exp::Bvult(Box::new(Exp::Var(k_req3)), Box::new(smtlib::bits64(0x40, 8)));
+        let p_req4 = Exp::Bvult(Box::new(Exp::Var(k_req4)), Box::new(smtlib::bits64(0x40, 8)));
+        let q_opt = Exp::Bvult(Box::new(Exp::Var(k_opt)), Box::new(smtlib::bits64(0x80, 8)));
+        let q_req3 = Exp::Bvult(Box::new(Exp::Var(k_req3)), Box::new(smtlib::bits64(0x80, 8)));
+        let q_req4 = Exp::Bvult(Box::new(Exp::Var(k_req4)), Box::new(smtlib::bits64(0x80, 8)));
+        let sx = Exp::Bvult(Box::new(Exp::Var(su)), Box::new(smtlib::bits64(0x80, 8)));
+        let sy = Exp::Bvult(Box::new(Exp::Var(sv)), Box::new(smtlib::bits64(0x80, 8)));
+        let a2 = shrink_solver.declare_bitvector(64, loc);
+        let b2 = shrink_solver.declare_bitvector(64, loc);
+        let hard2 = Exp::And(
+            Box::new(Exp::Bvugt(Box::new(Exp::Var(a2)), Box::new(smtlib::bits64(1, 64)))),
+            Box::new(Exp::And(
+                Box::new(Exp::Bvugt(Box::new(Exp::Var(b2)), Box::new(smtlib::bits64(1, 64)))),
+                Box::new(Exp::Eq(
+                    Box::new(Exp::Bvmul(Box::new(Exp::Var(a2)), Box::new(Exp::Var(b2)))),
+                    Box::new(smtlib::bits64(0xffff_ffff_ffff_ffc5, 64)),
+                )),
+            )),
+        );
+        shrink_solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(q_opt.clone()))), Box::new(sx.clone())));
+        shrink_solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(q_req3.clone()))), Box::new(sx.clone())));
+        shrink_solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(q_req3))), Box::new(sy.clone())));
+        shrink_solver.assert(Exp::Or(
+            Box::new(Exp::Not(Box::new(q_req4))),
+            Box::new(Exp::Or(Box::new(Exp::Not(Box::new(sx))), Box::new(Exp::Not(Box::new(sy))))),
+        ));
+        shrink_solver.assert(Exp::Or(Box::new(q_opt), Box::new(hard2)));
+        let shrink_prefs = [p_opt.clone(), p_req3.clone(), p_req4.clone()];
+        let shrink_outcome = shrink_solver.try_witness_preferences_core(&shrink_prefs, None, 4).unwrap();
+        assert_eq!(shrink_outcome, WitnessPreferenceOutcome::Sat);
+        let mut shrink_model = Model::new(&shrink_solver);
+        shrink_model.set_complete_model(true);
+        assert_eq!(shrink_model.get_exp(&p_opt).unwrap().unwrap_exp(), Exp::Bool(true));
+        let r3 = shrink_model.get_exp(&p_req3).unwrap().unwrap_exp();
+        let r4 = shrink_model.get_exp(&p_req4).unwrap().unwrap_exp();
+        assert_eq!(Exp::And(Box::new(r3), Box::new(r4)).eval(), Exp::Bool(false));
+    }
 }
 
 #[test]
 fn 不可满足核引导软偏好在_z3_与_bitwuzla_后端一致剪除可选重型分支() {
     const CHILD_ENV: &str = "ISLA_WITNESS_CORE_BACKEND";
     if let Ok(mode) = std::env::var(CHILD_ENV) {
-        match mode.as_str() {
-            "z3_default" => configure_solver(Tactic::Default, Z3Backend::Z3),
+        let is_z3 = match mode.as_str() {
+            "z3_default" => {
+                configure_solver(Tactic::Default, Z3Backend::Z3);
+                true
+            }
             #[cfg(has_bitwuzla)]
-            "bitwuzla" => configure_solver(Tactic::Default, Z3Backend::Bitwuzla),
+            "bitwuzla" => {
+                configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+                false
+            }
             other => panic!("未知测试后端 {other}"),
-        }
-        check_preferences_core_scenarios();
+        };
+        check_preferences_core_scenarios(is_z3);
         return;
     }
     configure_tastic(Tactic::Qfaufbv);
-    check_preferences_core_scenarios();
+    check_preferences_core_scenarios(true);
 
     let modes: &[&str] = if cfg!(has_bitwuzla) { &["z3_default", "bitwuzla"] } else { &["z3_default"] };
     for mode in modes {

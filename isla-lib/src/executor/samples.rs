@@ -349,6 +349,7 @@ pub struct SamplePath<B: BV> {
 #[cfg(test)]
 thread_local! {
     static TEST_SAT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_GUARD_UNIQUE_SMT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn sat<B: BV>(solver: &mut Solver<B>) -> Result<bool, ExecError> {
@@ -1046,7 +1047,12 @@ impl<B: BV> SamplePath<B> {
     }
 
     /// 已知读值与未提供输入分别建模。只有最近的已提交写可以覆盖入口。
-    fn read_conditions(&self, solver: &mut Solver<B>, input: &Sample) -> Result<(Exp<Sym>, Exp<Sym>), ExecError> {
+    fn read_conditions(
+        &self,
+        solver: &mut Solver<B>,
+        input: &Sample,
+        define_accesses: bool,
+    ) -> Result<(Exp<Sym>, Exp<Sym>), ExecError> {
         let mut constraints = Vec::new();
         let mut covered = Vec::new();
         let data = input
@@ -1055,7 +1061,8 @@ impl<B: BV> SamplePath<B> {
             .filter_map(|cell| cell.value.map(|v| (cell.address, u64::from(v))))
             .collect::<Vec<_>>();
         let tags = input.pre_tags.iter().map(|(&a, &v)| (a, u64::from(v))).collect::<Vec<_>>();
-        for (events, initial, width) in [(self.accesses()?, data, 8), (self.tag_accesses()?, tags, 1)] {
+        let accesses = if define_accesses { self.defined_accesses(solver)? } else { self.accesses()? };
+        for (events, initial, width) in [(accesses, data, 8), (self.tag_accesses()?, tags, 1)] {
             let mut writes = Vec::new();
             for (address, value, active, read) in events {
                 if super::program_control::stopping() {
@@ -1146,7 +1153,7 @@ impl<B: BV> SamplePath<B> {
                 expr => solver.assert(expr),
             }
         }
-        let (valid, covered) = self.read_conditions(solver, sample)?;
+        let (valid, covered) = self.read_conditions(solver, sample, true)?;
         if valid != Exp::Bool(true) {
             solver.assert(valid);
         }
@@ -1337,6 +1344,272 @@ impl<B: BV> SamplePath<B> {
         self.judge_core(solver, shared, input, records, signature, true, consume)
     }
 
+    /// 在 `bind_input` + `bind_incremental` 已证明可满足且所有入口确定后，沿路径定义与顺序访存做一次纯 Rust 惰性具体传播：
+    /// 仅在 `different` 被严格求值为 `Some(false)` 时跳过 `guard_unique` 的 SMT 求解；遇重叠/未知活动写或未决子式一律返回 `false` 回退完整 SMT。
+    fn refutes_different_ground(
+        &self,
+        solver: &Solver<B>,
+        shared: &SharedState<B>,
+        input: &Sample,
+        judged: Option<&Sample>,
+        different: &Exp<Sym>,
+    ) -> Result<bool, ExecError> {
+        fn bind_pre_val<B: BV>(
+            reg: &Val<B>,
+            val: &Value,
+            solver: &Solver<B>,
+            shared: &SharedState<B>,
+            eval: &mut crate::smt::TraceGroundEvaluator<'_>,
+        ) -> bool {
+            match reg {
+                Val::Symbolic(sym) => {
+                    if let Some(ty) = solver.scalar_sort(*sym) {
+                        if let Some(exp) = leaf_json_to_exp(&ty, val, shared) {
+                            return eval.bind_constant_exp(*sym, &exp);
+                        }
+                    }
+                    true
+                }
+                Val::MixedBits(segments) => {
+                    let Some(bits_str) = val.get("bits").and_then(Value::as_str) else {
+                        return true;
+                    };
+                    if !bits_str.bytes().all(|b| b == b'0' || b == b'1') {
+                        return true;
+                    }
+                    let Some(total_width) = segments.iter().try_fold(0usize, |acc, seg| {
+                        let w = match seg {
+                            crate::ir::BitsSegment::Concrete(bv) => bv.len() as usize,
+                            crate::ir::BitsSegment::Symbolic(sym) => solver.length(*sym)? as usize,
+                        };
+                        Some(acc + w)
+                    }) else {
+                        return true;
+                    };
+                    if bits_str.len() != total_width {
+                        return true;
+                    }
+                    let mut offset = 0usize;
+                    for seg in segments {
+                        match seg {
+                            crate::ir::BitsSegment::Concrete(bv) => {
+                                offset += bv.len() as usize;
+                            }
+                            crate::ir::BitsSegment::Symbolic(sym) => {
+                                let w = solver.length(*sym).unwrap() as usize;
+                                let slice = &bits_str[offset..offset + w];
+                                offset += w;
+                                if (1..=129).contains(&w) {
+                                    if let Some(exp) = crate::smt::smtlib::smt_bits_from_str(&format!("#b{slice}")) {
+                                        if !eval.bind_constant_exp(*sym, &exp) {
+                                            return false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    true
+                }
+                Val::Struct(fields) => {
+                    let Some(obj) = val.get("struct").and_then(Value::as_object) else {
+                        return true;
+                    };
+                    if obj.len() != fields.len() {
+                        return true;
+                    }
+                    for (field_name, field_val) in fields {
+                        let key = zencode::decode(shared.symtab.to_str(*field_name));
+                        if let Some(v) = obj.get(&key) {
+                            if !bind_pre_val(field_val, v, solver, shared, eval) {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                }
+                Val::Ctor(ctor_name, inner) => {
+                    if val.get("ctor").and_then(Value::as_str)
+                        == Some(&zencode::decode(shared.symtab.to_str(*ctor_name)))
+                    {
+                        if let Some(v) = val.get("value") {
+                            return bind_pre_val(inner, v, solver, shared, eval);
+                        }
+                    }
+                    true
+                }
+                Val::Vector(elems) | Val::List(elems) => {
+                    let key = if matches!(reg, Val::Vector(_)) { "vector" } else { "list" };
+                    let Some(arr) = val.get(key).and_then(Value::as_array) else {
+                        return true;
+                    };
+                    if arr.len() != elems.len() {
+                        return true;
+                    }
+                    for (elem, item) in elems.iter().zip(arr) {
+                        if !bind_pre_val(elem, item, solver, shared, eval) {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                _ => true,
+            }
+        }
+
+        if *different == Exp::Bool(false) {
+            return Ok(true);
+        }
+        if *different == Exp::Bool(true) {
+            return Ok(false);
+        }
+        let Some(mut eval) = crate::smt::TraceGroundEvaluator::from_trace(solver.trace()).map_err(ExecError::Smt)?
+        else {
+            return Ok(false);
+        };
+        for (name, reg) in &self.pre {
+            if let Some(val) = input.pre_registers.get(name).or_else(|| judged.and_then(|j| j.pre_registers.get(name)))
+            {
+                if !bind_pre_val(reg, val, solver, shared, &mut eval) {
+                    return Ok(false);
+                }
+            }
+        }
+        let mut mem_bytes = ahash::AHashMap::with_capacity(input.pre_memory.len());
+        let mut conflicted_bytes = ahash::AHashSet::new();
+        for cell in &input.pre_memory {
+            if let Some(byte) = cell.value {
+                if cell.bytes != 1 {
+                    return Ok(false);
+                }
+                if conflicted_bytes.contains(&cell.address) {
+                    continue;
+                }
+                if let Some(prev) = mem_bytes.insert(cell.address, byte) {
+                    if prev != byte {
+                        mem_bytes.remove(&cell.address);
+                        conflicted_bytes.insert(cell.address);
+                    }
+                }
+            }
+        }
+        let mut tag_bits: ahash::AHashMap<u64, bool> = input.pre_tags.iter().map(|(&a, &b)| (a, b)).collect();
+        let loc = SourceLoc::unknown();
+        for (index, event) in self.memory.iter().enumerate() {
+            if index % 32 == 0 && super::program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
+            match event {
+                Event::ReadMem { address, value, bytes: count, tag_value, .. } => {
+                    let active = match self.memory_guards.get(&index) {
+                        Some(guard) => eval.eval(guard).map_err(ExecError::Smt)?.and_then(|v| v.boolean()),
+                        None => Some(true),
+                    };
+                    if active != Some(true) {
+                        continue;
+                    }
+                    let Ok(addr_exp) = smt_value(address, loc) else { continue };
+                    let Some(base_addr) = eval.eval(&addr_exp).map_err(ExecError::Smt)?.and_then(|v| v.as_u64(64))
+                    else {
+                        continue;
+                    };
+                    if let Some(Val::Symbolic(tag_sym)) = tag_value {
+                        if solver.length(*tag_sym) == Some(1) {
+                            if let Some(&bit) = tag_bits.get(&base_addr) {
+                                if !eval.bind_u64(*tag_sym, u64::from(bit), 1) {
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                    }
+                    if let Val::Symbolic(val_sym) = value {
+                        if (1..=16).contains(count) && solver.length(*val_sym) == Some(8 * *count) {
+                            let mut buf = [0u8; 16];
+                            let count_usize = *count as usize;
+                            let all_known = (0..count_usize).all(|offset| {
+                                if let Some(&b) = mem_bytes.get(&base_addr.wrapping_add(offset as u64)) {
+                                    buf[offset] = b;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            if all_known && !eval.bind_le_bytes(*val_sym, &buf[..count_usize]) {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                Event::WriteMem { address, data, bytes: count, value, opts, tag_value, .. } => {
+                    let mut commit_exp = if opts.is_exclusive() { Exp::Var(*value) } else { Exp::Bool(true) };
+                    if let Some(guard) = self.memory_guards.get(&index) {
+                        commit_exp = Exp::And(Box::new(guard.clone()), Box::new(commit_exp));
+                    }
+                    let commit = eval.eval(&commit_exp).map_err(ExecError::Smt)?.and_then(|v| v.boolean());
+                    if commit == Some(false) {
+                        continue;
+                    }
+                    let base_addr = match smt_value(address, loc) {
+                        Ok(addr_exp) => eval.eval(&addr_exp).map_err(ExecError::Smt)?.and_then(|v| v.as_u64(64)),
+                        Err(_) => None,
+                    };
+                    if let Some(tag) = tag_value {
+                        match base_addr {
+                            Some(addr) => {
+                                let known_tag = if commit == Some(true) {
+                                    match smt_value(tag, loc) {
+                                        Ok(tag_exp) => eval
+                                            .eval(&tag_exp)
+                                            .map_err(ExecError::Smt)?
+                                            .and_then(|v| v.as_u64(1))
+                                            .map(|b| b != 0),
+                                        Err(_) => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                match known_tag {
+                                    Some(bit) => {
+                                        tag_bits.insert(addr, bit);
+                                    }
+                                    None => {
+                                        tag_bits.remove(&addr);
+                                    }
+                                }
+                            }
+                            None => tag_bits.clear(),
+                        }
+                    }
+                    if *count > 0 {
+                        match base_addr {
+                            Some(addr) => {
+                                let known_data = if commit == Some(true) {
+                                    match smt_value(data, loc) {
+                                        Ok(data_exp) => eval.eval(&data_exp).map_err(ExecError::Smt)?,
+                                        Err(_) => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                for offset in 0..*count {
+                                    let byte_addr = addr.wrapping_add(u64::from(offset));
+                                    if let Some(byte) = known_data.and_then(|v| v.extract_byte(offset)) {
+                                        mem_bytes.insert(byte_addr, byte);
+                                    } else {
+                                        mem_bytes.remove(&byte_addr);
+                                    }
+                                }
+                            }
+                            None => mem_bytes.clear(),
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+        Ok(eval.eval(different).map_err(ExecError::Smt)?.and_then(|v| v.boolean()) == Some(false))
+    }
+
     fn judge_core(
         &self,
         solver: &mut Solver<B>,
@@ -1379,15 +1652,25 @@ impl<B: BV> SamplePath<B> {
                     return Ok(CertifyOutcome::Unknown(UnknownReason::MissingInput));
                 }
             }
+            if strict {
+                // strict 模式下缺失输入已在上方证明唯一，可提前绑定以供 guard_unique 复用。
+                self.bind_incremental(solver, shared, input, &judged.sample)?;
+            }
             let timing = profile::Span::new("guard_unique");
-            match solver.check_sat_with(&different, SourceLoc::unknown()) {
-                SmtResult::Unsat => (),
-                SmtResult::Sat => return Ok(CertifyOutcome::Rejected(JudgeReject::NonUniqueGuard)),
-                SmtResult::Unproven(error) => return Err(ExecError::Unproven(error)),
-                SmtResult::Error(error) => return Err(ExecError::Smt(error)),
+            if !self.refutes_different_ground(solver, shared, input, strict.then_some(&judged.sample), &different)? {
+                #[cfg(test)]
+                TEST_GUARD_UNIQUE_SMT_CALLS.with(|c| c.set(c.get() + 1));
+                match solver.check_sat_with(&different, SourceLoc::unknown()) {
+                    SmtResult::Unsat => (),
+                    SmtResult::Sat => return Ok(CertifyOutcome::Rejected(JudgeReject::NonUniqueGuard)),
+                    SmtResult::Unproven(error) => return Err(ExecError::Unproven(error)),
+                    SmtResult::Error(error) => return Err(ExecError::Smt(error)),
+                }
             }
             drop(timing);
-            self.bind_incremental(solver, shared, input, &judged.sample)?;
+            if !strict {
+                self.bind_incremental(solver, shared, input, &judged.sample)?;
+            }
             let mut nondeterministic = BTreeSet::new();
             if !self.check_post_bound(solver, shared, &judged.sample, &mut nondeterministic, &BTreeMap::new())? {
                 return Ok(CertifyOutcome::Rejected(JudgeReject::NonUniquePostState));
@@ -1510,7 +1793,7 @@ impl<B: BV> SamplePath<B> {
         installed: &BTreeMap<u64, u8>,
     ) -> Result<bool, ExecError> {
         let timing = profile::Span::new("post_prepare");
-        let accesses = self.accesses()?;
+        let accesses = self.defined_accesses(solver)?;
         let mut checks = Vec::new();
         checks.push((None, Exp::Bool(self.terminal == sample.terminal)));
         checks.push((None, equal(&self.result, &sample.result, shared, solver)?));
@@ -3421,5 +3704,305 @@ mod tests {
             leaf_json_to_exp(&Ty::BitVec(128), &b128_neg2, &shared)
         );
         assert_eq!(leaf_json_to_exp(&Ty::BitVec(64), &i128_4, &shared), None);
+    }
+
+    #[test]
+    fn samples_judge_core_ground_refutes_unique_guard_and_falls_back_on_overlap_or_free_guard() {
+        use crate::smt::{smtlib::Ty, WriteOpts};
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let shared = SharedState::empty(crate::ir::Symtab::new());
+        let loc = SourceLoc::unknown();
+
+        // 1. 多级顺序页表读 (pte -> data) + 缺失但路径唯一确定的前态寄存器 y (bind_incremental 补齐)
+        //    + 复杂守卫/地址 (defined_accesses 单次命名且事务回滚零残留) + 失活写不误清空字节表：
+        //    ground 惰性传播将 different 严格求值为 false，跳过 guard_unique 的 SMT 查询。
+        {
+            let mut solver = Solver::<B64>::new(&context);
+            let base = solver.declare_bitvector(64, loc);
+            let y = solver.declare_bitvector(8, loc);
+            // y 未在 input.pre_registers 中显式给出，但由路径约束 base[7:0] == y 唯一决定。
+            solver.assert_eq(Exp::Var(y), Exp::Extract(7, 0, Box::new(Exp::Var(base))));
+            let pte = solver.declare_bitvector(64, loc);
+            let data = solver.declare_bitvector(8, loc);
+            let inactive_guard =
+                solver.define_const(Exp::Eq(Box::new(Exp::Var(y)), Box::new(Exp::Bits64(B64::new(0xff, 8)))), loc);
+            let active_guard = solver.define_const(
+                Exp::And(
+                    Box::new(Exp::Eq(Box::new(Exp::Var(y)), Box::new(Exp::Bits64(B64::new(0x00, 8))))),
+                    Box::new(Exp::Eq(Box::new(Exp::Var(data)), Box::new(Exp::Bits64(B64::new(0x5a, 8))))),
+                ),
+                loc,
+            );
+            let unknown_addr = solver.declare_bitvector(64, loc);
+            let path = SamplePath {
+                terminal: Default::default(),
+                pre: BTreeMap::from([("base".into(), Val::Symbolic(base)), ("y".into(), Val::Symbolic(y))]),
+                post: BTreeMap::from([("base".into(), Val::Symbolic(base)), ("y".into(), Val::Symbolic(y))]),
+                result: Val::Symbolic(data),
+                memory: vec![
+                    // 事件 0：从 base 读出 64 位二级地址 pte = 0x2000。
+                    Event::ReadMem {
+                        value: Val::Symbolic(pte),
+                        read_kind: Val::Unit,
+                        address: Val::Symbolic(base),
+                        bytes: 8,
+                        tag_value: None,
+                        opts: Default::default(),
+                        region: "mem",
+                    },
+                    // 事件 1：失活符号地址写（守卫恒为 false，不得误清空字节表）。
+                    Event::WriteMem {
+                        value: solver.declare_const(Ty::Bool, loc),
+                        write_kind: Val::Unit,
+                        address: Val::Symbolic(unknown_addr),
+                        data: Val::Bits(B64::new(0xee, 8)),
+                        bytes: 1,
+                        tag_value: None,
+                        opts: WriteOpts::default(),
+                        region: "mem",
+                    },
+                    // 事件 2：不重叠活动写 (pte + 8 = 0x2008)，验证复杂地址/守卫走 defined_accesses。
+                    Event::WriteMem {
+                        value: solver.declare_const(Ty::Bool, loc),
+                        write_kind: Val::Unit,
+                        address: Val::Symbolic(solver.define_const(
+                            Exp::Bvadd(Box::new(Exp::Var(pte)), Box::new(Exp::Bits64(B64::new(8, 64)))),
+                            loc,
+                        )),
+                        data: Val::Bits(B64::new(0x77, 8)),
+                        bytes: 1,
+                        tag_value: None,
+                        opts: WriteOpts::default(),
+                        region: "mem",
+                    },
+                    // 事件 3：从 pte (0x2000) 读出字节 data = 0x5a，决定合并守卫 active_guard = true。
+                    Event::ReadMem {
+                        value: Val::Symbolic(data),
+                        read_kind: Val::Unit,
+                        address: Val::Symbolic(pte),
+                        bytes: 1,
+                        tag_value: None,
+                        opts: Default::default(),
+                        region: "mem",
+                    },
+                ],
+                memory_guards: BTreeMap::from([
+                    (1, Exp::Var(inactive_guard)),
+                    (2, Exp::Eq(Box::new(Exp::Var(pte)), Box::new(Exp::Bits64(B64::new(0x2000, 64))))),
+                ]),
+                register_write_guards: BTreeMap::new(),
+            };
+            let mut pre_memory = (0..8u64)
+                .map(|i| MemoryCell {
+                    address: 0x1000 + i,
+                    value: Some(((0x2000u64 >> (8 * i)) & 0xff) as u8),
+                    bytes: 1,
+                })
+                .collect::<Vec<_>>();
+            pre_memory.push(MemoryCell { address: 0x2000, value: Some(0x5a), bytes: 1 });
+            let input = Sample {
+                clause_id: String::new(),
+                terminal: Default::default(),
+                schema_version: 1,
+                sample_id: 21,
+                mode: "merge".into(),
+                path_signature: 33,
+                class_id: None,
+                truncated: false,
+                pre_registers: BTreeMap::from([("base".into(), json!({"bits": format!("{:064b}", 0x1000u64)}))]),
+                post_registers: BTreeMap::new(),
+                checks: Default::default(),
+                isa_state: BTreeMap::new(),
+                pre_tags: Default::default(),
+                post_tags: Default::default(),
+                pre_memory,
+                post_memory: Vec::new(),
+                result: Value::Null,
+                ret_val: String::new(),
+                shadow: None,
+            };
+            let records = [judge_record(1, active_guard)];
+            let trace_before = solver.trace().to_vec().len();
+            TEST_GUARD_UNIQUE_SMT_CALLS.with(|c| c.set(0));
+            let outcome = path.judge_typed(&mut solver, &shared, &input, &records, 33, None, |_, _| Ok(())).unwrap();
+            let CertifyOutcome::Accepted(judged) = outcome else {
+                panic!("多级读确定守卫且缺失前态寄存器唯一确定时必须 Accepted");
+            };
+            assert_eq!(judged.guard_vector, "1");
+            assert_eq!(judged.sample.pre_registers["y"], json!({"bits": "00000000"}));
+            assert_eq!(judged.sample.checks.written_memory, BTreeSet::from([0x2008]));
+            assert_eq!(solver.transaction_depth(), 0);
+            assert_eq!(solver.trace().to_vec().len(), trace_before);
+            // ground 将 different 严格求值为 false，guard_unique 阶段发起的 SMT 查询次数精确为 0。
+            assert_eq!(TEST_GUARD_UNIQUE_SMT_CALLS.with(|c| c.get()), 0);
+        }
+
+        // 2. 活动写地址可能与后续 ReadMem 重叠（符号写地址由路径不等式约束，ground 无法静态排除重叠）：
+        //    ground 清空字节表并返回 false，必须无损回退到完整 SMT 求解器完成唯一性认证。
+        {
+            let mut solver = Solver::<B64>::new(&context);
+            let waddr = solver.declare_bitvector(64, loc);
+            // 路径不等式约束 waddr == 0x3000（不在 self.pre 中，也非字面量等式，ground 视 waddr 为未知地址）。
+            solver.assert(Exp::Bvuge(Box::new(Exp::Var(waddr)), Box::new(Exp::Bits64(B64::new(0x3000, 64)))));
+            solver.assert(Exp::Bvule(Box::new(Exp::Var(waddr)), Box::new(Exp::Bits64(B64::new(0x3000, 64)))));
+            let data = solver.declare_bitvector(8, loc);
+            let guard =
+                solver.define_const(Exp::Eq(Box::new(Exp::Var(data)), Box::new(Exp::Bits64(B64::new(0x42, 8)))), loc);
+            let path = SamplePath {
+                terminal: Default::default(),
+                pre: BTreeMap::new(),
+                post: BTreeMap::new(),
+                result: Val::Symbolic(data),
+                memory: vec![
+                    Event::WriteMem {
+                        value: solver.declare_const(Ty::Bool, loc),
+                        write_kind: Val::Unit,
+                        address: Val::Symbolic(waddr),
+                        data: Val::Bits(B64::new(0x99, 8)),
+                        bytes: 1,
+                        tag_value: None,
+                        opts: WriteOpts::default(),
+                        region: "mem",
+                    },
+                    Event::ReadMem {
+                        value: Val::Symbolic(data),
+                        read_kind: Val::Unit,
+                        address: Val::Bits(B64::new(0x2000, 64)),
+                        bytes: 1,
+                        tag_value: None,
+                        opts: Default::default(),
+                        region: "mem",
+                    },
+                ],
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::new(),
+            };
+            let input = Sample {
+                clause_id: String::new(),
+                terminal: Default::default(),
+                schema_version: 1,
+                sample_id: 22,
+                mode: "merge".into(),
+                path_signature: 34,
+                class_id: None,
+                truncated: false,
+                pre_registers: BTreeMap::new(),
+                post_registers: BTreeMap::new(),
+                checks: Default::default(),
+                isa_state: BTreeMap::new(),
+                pre_tags: Default::default(),
+                post_tags: Default::default(),
+                pre_memory: vec![MemoryCell { address: 0x2000, value: Some(0x42), bytes: 1 }],
+                post_memory: Vec::new(),
+                result: Value::Null,
+                ret_val: String::new(),
+                shadow: None,
+            };
+            let records = [judge_record(1, guard)];
+            TEST_GUARD_UNIQUE_SMT_CALLS.with(|c| c.set(0));
+            let outcome = path.judge_typed(&mut solver, &shared, &input, &records, 34, None, |_, _| Ok(())).unwrap();
+            let CertifyOutcome::Accepted(judged) = outcome else {
+                panic!("回退完整 SMT 后必须证明 waddr=0x3000 不覆盖 0x2000 并 Accepted");
+            };
+            assert_eq!(judged.guard_vector, "1");
+            assert_eq!(TEST_GUARD_UNIQUE_SMT_CALLS.with(|c| c.get()), 1);
+
+            // 若重叠写的数据真实覆盖 0x2000 或其他地址（未知），回退 SMT 必须精确发起 1 次查询并拒绝 NonUniqueGuard。
+            let mut solver_ambig = Solver::<B64>::new(&context);
+            let free_waddr = solver_ambig.declare_bitvector(64, loc);
+            solver_ambig.assert(Exp::Or(
+                Box::new(Exp::Eq(Box::new(Exp::Var(free_waddr)), Box::new(Exp::Bits64(B64::new(0x2000, 64))))),
+                Box::new(Exp::Eq(Box::new(Exp::Var(free_waddr)), Box::new(Exp::Bits64(B64::new(0x3000, 64))))),
+            ));
+            let ambig_data = solver_ambig.declare_bitvector(8, loc);
+            let ambig_guard = solver_ambig
+                .define_const(Exp::Eq(Box::new(Exp::Var(ambig_data)), Box::new(Exp::Bits64(B64::new(0x42, 8)))), loc);
+            let ambig_path = SamplePath {
+                terminal: Default::default(),
+                pre: BTreeMap::new(),
+                post: BTreeMap::new(),
+                result: Val::Unit,
+                memory: vec![
+                    Event::WriteMem {
+                        value: solver_ambig.declare_const(Ty::Bool, loc),
+                        write_kind: Val::Unit,
+                        address: Val::Symbolic(free_waddr),
+                        data: Val::Bits(B64::new(0x99, 8)),
+                        bytes: 1,
+                        tag_value: None,
+                        opts: WriteOpts::default(),
+                        region: "mem",
+                    },
+                    Event::ReadMem {
+                        value: Val::Symbolic(ambig_data),
+                        read_kind: Val::Unit,
+                        address: Val::Bits(B64::new(0x2000, 64)),
+                        bytes: 1,
+                        tag_value: None,
+                        opts: Default::default(),
+                        region: "mem",
+                    },
+                ],
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::new(),
+            };
+            TEST_GUARD_UNIQUE_SMT_CALLS.with(|c| c.set(0));
+            let ambig_outcome = ambig_path
+                .judge_typed(&mut solver_ambig, &shared, &input, &[judge_record(1, ambig_guard)], 35, None, |_, _| {
+                    Ok(())
+                })
+                .unwrap();
+            assert!(matches!(ambig_outcome, CertifyOutcome::Rejected(JudgeReject::NonUniqueGuard)));
+            assert_eq!(TEST_GUARD_UNIQUE_SMT_CALLS.with(|c| c.get()), 1);
+            assert_eq!(solver_ambig.transaction_depth(), 0);
+        }
+
+        // strict == false（SamplePath::judge）遇到缺失自由前态寄存器 x 且守卫依赖 x 时，
+        // 绝不能提前 bind_incremental / 读取 judged.pre_registers 掩盖 NonUniqueGuard。
+        {
+            let mut solver = Solver::<B64>::new(&context);
+            let x_sym = solver.declare_bitvector(64, loc);
+            let g_sym = solver
+                .define_const(Exp::Eq(Box::new(Exp::Var(x_sym)), Box::new(Exp::Bits64(B64::new(0x1234, 64)))), loc);
+            let mut pre = BTreeMap::new();
+            pre.insert("x".into(), Val::Symbolic(x_sym));
+            let path = SamplePath {
+                terminal: Default::default(),
+                pre,
+                post: BTreeMap::new(),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::new(),
+            };
+            let input = Sample {
+                terminal: Default::default(),
+                schema_version: 1,
+                sample_id: 36,
+                mode: "test".into(),
+                path_signature: 0,
+                clause_id: "test".into(),
+                class_id: None,
+                truncated: false,
+                pre_registers: BTreeMap::new(),
+                post_registers: BTreeMap::new(),
+                checks: Default::default(),
+                isa_state: BTreeMap::new(),
+                pre_tags: Default::default(),
+                post_tags: Default::default(),
+                pre_memory: Vec::new(),
+                post_memory: Vec::new(),
+                result: Value::Null,
+                ret_val: String::new(),
+                shadow: None,
+            };
+            let err = path
+                .judge(&mut solver, &shared, &input, &[judge_record(1, g_sym)], 36, |_, _| Ok(()))
+                .err()
+                .expect("strict == false 遇到缺失自由寄存器依赖守卫必须报错");
+            assert!(matches!(err, ExecError::Type(ref msg, _) if msg.contains("类不唯一")), "实际错误: {err:?}");
+            assert_eq!(solver.transaction_depth(), 0);
+        }
     }
 }

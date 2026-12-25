@@ -5,9 +5,10 @@ use std::cell::Cell;
 use std::hash::Hash;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Value {
+pub(crate) enum Value {
     Bool(bool),
     Bits(B129),
+    Enum(EnumMember),
 }
 
 impl Value {
@@ -15,10 +16,11 @@ impl Value {
         match self {
             Self::Bool(truth) => Exp::Bool(truth),
             Self::Bits(bits) => crate::primop_util::smt_sbits(bits),
+            Self::Enum(member) => Exp::Enum(member),
         }
     }
 
-    fn boolean(self) -> Option<bool> {
+    pub(crate) fn boolean(self) -> Option<bool> {
         match self {
             Self::Bool(value) => Some(value),
             _ => None,
@@ -30,6 +32,14 @@ impl Value {
             Self::Bits(value) => Some(value),
             _ => None,
         }
+    }
+
+    pub(crate) fn as_u64(self, width: u32) -> Option<u64> {
+        (width <= 64).then(|| self.bits().filter(|b| b.len() == width).map(B129::lower_u64)).flatten()
+    }
+
+    pub(crate) fn extract_byte(self, offset: u32) -> Option<u8> {
+        Some(self.bits()?.extract(8 * offset + 7, 8 * offset)?.lower_u64() as u8)
     }
 }
 
@@ -477,6 +487,137 @@ pub(super) fn eval_candidate<'a>(
     (value.map(Value::expression), definitions)
 }
 
+/// 基于已提交路径轨迹做惰性具体传播求值；缺失输入、环回边与不支持算子一律返回 `None`。
+pub(crate) struct TraceGroundEvaluator<'a> {
+    definitions: ahash::AHashMap<Sym, &'a Exp<Sym>>,
+    assigned: ahash::AHashMap<Sym, Value>,
+}
+
+impl<'a> TraceGroundEvaluator<'a> {
+    pub(crate) fn from_trace<B: BV>(trace: &'a Trace<B>) -> Result<Option<Self>, SmtError> {
+        if program_control::stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
+        let mut seen = ahash::AHashSet::new();
+        let mut definitions = ahash::AHashMap::new();
+        let mut unit_equations = ahash::AHashMap::new();
+        let mut assigned = ahash::AHashMap::new();
+        for event in trace.events_rev() {
+            if program_control::stopping() {
+                return Err(SmtError::ProgramStopped);
+            }
+            if event.defines().is_some_and(|symbol| !seen.insert(symbol)) {
+                return Ok(None);
+            }
+            match event {
+                Event::Smt(Def::DefineConst(symbol, exp), ..) => {
+                    definitions.insert(*symbol, exp);
+                }
+                Event::Smt(Def::Assert(exp), attrs, _) => {
+                    if attrs.is_abbreviation() {
+                        let (symbol, rhs) = abbreviation_parts(exp);
+                        if definitions.insert(symbol, rhs).is_some() {
+                            return Ok(None);
+                        }
+                    } else {
+                        match exp {
+                            Exp::Var(sym) => {
+                                if let Some(prev) = assigned.insert(*sym, Value::Bool(true)) {
+                                    if prev != Value::Bool(true) {
+                                        return Ok(None);
+                                    }
+                                }
+                            }
+                            Exp::Not(inner) if matches!(**inner, Exp::Var(_)) => {
+                                let Exp::Var(sym) = **inner else { unreachable!() };
+                                if let Some(prev) = assigned.insert(sym, Value::Bool(false)) {
+                                    if prev != Value::Bool(false) {
+                                        return Ok(None);
+                                    }
+                                }
+                            }
+                            Exp::Eq(lhs, rhs) if matches!(**lhs, Exp::Var(_)) => {
+                                let Exp::Var(sym) = **lhs else { unreachable!() };
+                                unit_equations.entry(sym).or_insert(&**rhs);
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+        for (sym, rhs) in unit_equations {
+            definitions.entry(sym).or_insert(rhs);
+        }
+        Ok(Some(Self { definitions, assigned }))
+    }
+
+    pub(crate) fn bind(&mut self, sym: Sym, value: Value) -> bool {
+        match self.assigned.get(&sym) {
+            Some(&prev) => prev == value,
+            None => {
+                self.assigned.insert(sym, value);
+                true
+            }
+        }
+    }
+
+    pub(crate) fn bind_constant_exp(&mut self, sym: Sym, exp: &Exp<Sym>) -> bool {
+        let Some(Term::Constant(value)) = exp_term(exp, |_| (), |_| None) else {
+            return false;
+        };
+        self.bind(sym, value)
+    }
+
+    pub(crate) fn bind_u64(&mut self, sym: Sym, bits: u64, width: u32) -> bool {
+        (1..=64).contains(&width) && self.bind(sym, Value::Bits(B129::new(bits, width)))
+    }
+
+    pub(crate) fn bind_le_bytes(&mut self, sym: Sym, bytes: &[u8]) -> bool {
+        if !(1..=16).contains(&bytes.len()) {
+            return false;
+        }
+        let word = bytes.iter().enumerate().fold(0u128, |acc, (i, &b)| acc | (u128::from(b) << (8 * i)));
+        self.bind(sym, Value::Bits(B129::from_u128(word, (8 * bytes.len()) as u32)))
+    }
+
+    pub(crate) fn eval(&mut self, root: &Exp<Sym>) -> Result<Option<Value>, SmtError> {
+        use CandidateNode::{Expression, Symbol};
+        let mut memo = ahash::AHashMap::new();
+        let key = |node| match node {
+            Expression(exp) => (exp as *const Exp<Sym>, None),
+            Symbol(sym) => (std::ptr::null(), Some(sym)),
+        };
+        let mut visited = Vec::new();
+        let value = evaluate::<true, _, _>(
+            Expression(root),
+            key,
+            |node| match node {
+                Expression(exp) => exp_term(exp, Expression, |sym| Some(Symbol(sym))),
+                Symbol(sym) => {
+                    if let Some(&val) = self.assigned.get(&sym) {
+                        return Some(Term::Constant(val));
+                    }
+                    let exp = self.definitions.get(&sym).copied()?;
+                    visited.push(sym);
+                    Some(Term::Alias(Expression(exp)))
+                }
+            },
+            |_| (),
+            &mut memo,
+        )?;
+        if !program_control::stopping() && !bool_expired() {
+            for sym in visited {
+                if let Some(Some(Some(concrete))) = memo.get(&key(Symbol(sym))).copied() {
+                    self.assigned.insert(sym, concrete);
+                }
+            }
+        }
+        Ok(value)
+    }
+}
+
 fn exp_term<'a, K>(
     exp: &'a Exp<Sym>,
     node: impl Fn(&'a Exp<Sym>) -> K,
@@ -488,6 +629,7 @@ fn exp_term<'a, K>(
     match exp {
         Var(sym) => variable(*sym).map(Term::Alias),
         Bool(b) => Some(Term::Constant(Value::Bool(*b))),
+        Enum(member) => Some(Term::Constant(Value::Enum(*member))),
         Bits64(b) if !b.is_empty() => Some(Term::Constant(Value::Bits(B129::new(b.lower_u64(), b.len())))),
         Bits(bits) if (1..=129).contains(&bits.len()) => {
             let low = bits.iter().take(128).rev().fold(0u128, |word, &bit| (word << 1) | u128::from(bit));
@@ -587,6 +729,7 @@ pub(in crate::smt) fn fold_shallow<'ctx>(input: &Ast<'ctx>) -> Option<Ast<'ctx>>
             let raw: Vec<_> = (0..bits.len()).map(|i| bits.slice(i, 1) == Some(B129::BIT_ONE)).collect();
             Some(Ast::mk_bv(input.ctx, bits.len(), &raw))
         }
+        Value::Enum(_) => None,
     }
 }
 
