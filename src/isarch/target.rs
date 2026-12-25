@@ -459,13 +459,7 @@ where
             }
             let explicit_path = csr.name.contains('.');
             let (field_path, width) = self.symbolic_register_bits(csr, ty, shared_state, lets)?;
-            assert!(
-                csr.pin_mask.bits() <= u64::from(width),
-                "符号化寄存器 {} 的 pin_mask 0x{:x} 含超出 {} 位宽的钉死位",
-                csr.name,
-                csr.pin_mask,
-                width
-            );
+            csr.check_pin_width(width);
 
             // 复用初态字段的符号，保留配置约束及同一结构内已注入的其他字段。
             let existing = self.pre_state().get(&name);
@@ -490,59 +484,8 @@ where
                 }
                 None => solver.declare_const(smtlib::Ty::BitVec(width), SourceLoc::unknown()),
             };
-            if csr.pin_mask.bits() != 0 {
-                let (mask, value) = csr.pin_expressions(width);
-                solver.assert(smtlib::Exp::Eq(
-                    Box::new(smtlib::Exp::Bvand(Box::new(smtlib::Exp::Var(sym)), Box::new(mask))),
-                    Box::new(value),
-                ));
-            }
-            for group in &csr.nonzero_groups {
-                for &bit in group {
-                    if bit >= width {
-                        panic!("防御性编程：符号化 CSR {} 的 nonzero 组位 {} 超出 {} 位宽", csr.name, bit, width);
-                    }
-                }
-                let or_exp = group
-                    .iter()
-                    .map(|&bit| smtlib::Exp::Extract(bit, bit, Box::new(smtlib::Exp::Var(sym))))
-                    .reduce(|lhs, rhs| smtlib::Exp::Bvor(Box::new(lhs), Box::new(rhs)))
-                    .expect("防御性编程：配置解析已拒绝空 nonzero 组");
-                solver.assert(smtlib::Exp::Not(Box::new(smtlib::Exp::Eq(
-                    Box::new(or_exp),
-                    Box::new(smtlib::bits64(0, 1)),
-                ))));
-            }
-            // 派生位等价约束（双向，非单向蕴含）：
-            //   target 位 == OR(每组组内 AND 全 1)
-            // 任一组全 1 则 target 必 1，target 为 1 则必有某组全 1。用于只读
-            // 镜像位（mstatus.SD ⇔ FS=11 ∨ VS=11 ∨ XS=11）：钉 0 与位组自由
-            // 取值矛盾，等价约束保持模型值架构自洽（重放侧 WARL 同一投影）。
-            if let Some(derive) = &csr.derive_bit {
-                if derive.bit >= width {
-                    panic!("防御性编程：符号化 CSR {} 的派生位 {} 超出 {} 位宽", csr.name, derive.bit, width);
-                }
-                for group in &derive.groups {
-                    for &bit in group {
-                        if bit >= width {
-                            panic!("防御性编程：符号化 CSR {} 的派生组位 {} 超出 {} 位宽", csr.name, bit, width);
-                        }
-                    }
-                }
-                let target_exp = smtlib::Exp::Extract(derive.bit, derive.bit, Box::new(smtlib::Exp::Var(sym)));
-                let or_exp = derive
-                    .groups
-                    .iter()
-                    .map(|group| {
-                        group
-                            .iter()
-                            .map(|&bit| smtlib::Exp::Extract(bit, bit, Box::new(smtlib::Exp::Var(sym))))
-                            .reduce(|lhs, rhs| smtlib::Exp::Bvand(Box::new(lhs), Box::new(rhs)))
-                            .expect("防御性编程：配置解析已拒绝空派生组")
-                    })
-                    .reduce(|lhs, rhs| smtlib::Exp::Bvor(Box::new(lhs), Box::new(rhs)))
-                    .expect("防御性编程：配置解析已拒绝空派生 groups");
-                solver.assert(smtlib::Exp::Eq(Box::new(target_exp), Box::new(or_exp)));
+            for assertion in csr.bit_constraint_assertions(sym, width) {
+                solver.assert(assertion);
             }
             let value = if field_path.is_empty() {
                 Val::Symbolic(sym)
