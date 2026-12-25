@@ -753,21 +753,21 @@ mod tests {
 
     #[test]
     fn terminate_requested_tracks_callback_across_return_boundary() {
-        // 1. 求解返回前未触发终止回调，即使返回后截止时间立即到期，terminate_requested 仍为 false，
-        //    不会误将非中断异常码 -1 吞成 UNDEF。
-        let until = Some(Instant::now() + Duration::from_millis(20));
-        let native = Native::new(Z3Backend::Cadical, None, until);
+        // 1. 求解返回前未触发终止回调，即使返回后立即进入停止态（interrupted 为 true），
+        //    terminate_requested 仍为 false，不会误将非中断异常码 -1 吞成 UNDEF。
+        let native = Native::new(Z3Backend::Cadical, None, None);
         unsafe {
             (native.add)(native.handle, 1);
             (native.add)(native.handle, 0);
             assert_eq!((native.solve)(native.handle), 10);
         }
         assert!(!native.terminate_requested());
-        std::thread::sleep(until.unwrap().saturating_duration_since(Instant::now()) + Duration::from_millis(2));
-        assert!(interrupted(until));
-        let requested = native.terminate_requested();
-        assert!(!requested);
-        assert!(std::panic::catch_unwind(|| decode_solve_result(Z3Backend::Cadical, -1, requested)).is_err());
+        program_control::stop_after_checks(0, || {
+            assert!(interrupted(None));
+            let requested = native.terminate_requested();
+            assert!(!requested);
+            assert!(std::panic::catch_unwind(|| decode_solve_result(Z3Backend::Cadical, -1, requested)).is_err());
+        });
 
         // 2. 求解期间实际触发过软停止回调后，即使作用域退出并清除软停止标志，
         //    terminate_requested 仍保持 true，不会误判为无故中断。
