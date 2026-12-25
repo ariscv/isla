@@ -50,79 +50,109 @@ pub(super) unsafe extern "C" fn terminate(state: Handle) -> c_int {
     interrupted(until).into()
 }
 
-fn decode_solve_result(backend: Z3Backend, result: c_int, was_interrupted: bool) -> Z3_lbool {
+struct TerminateState {
+    until: Option<Instant>,
+    requested: Cell<bool>,
+}
+
+unsafe extern "C" fn terminate_native(state: Handle) -> c_int {
+    let state = &*state.cast::<TerminateState>();
+    let stop = terminate(ptr::from_ref(&state.until).cast_mut().cast()) != 0;
+    if stop {
+        state.requested.set(true);
+    }
+    stop.into()
+}
+
+fn decode_solve_result(backend: Z3Backend, result: c_int, terminate_requested: bool) -> Z3_lbool {
     match result {
         20 => Z3_L_FALSE,
         10 => Z3_L_TRUE,
         0 => {
-            assert!(was_interrupted, "SAT 搜索无故中断");
+            assert!(terminate_requested, "SAT 搜索无故中断");
             Z3_L_UNDEF
         }
         -1 if backend == Z3Backend::Cadical => {
-            assert!(was_interrupted, "CaDiCaL 非中断异常返回 -1");
+            assert!(terminate_requested, "CaDiCaL 非中断异常返回 -1");
             Z3_L_UNDEF
         }
         other => panic!("无效 SAT 结果 {other}"),
     }
 }
 
-struct Native<'a> {
+struct Native {
     handle: Handle,
     add: unsafe extern "C" fn(Handle, c_int),
     solve: unsafe extern "C" fn(Handle) -> c_int,
     value: unsafe extern "C" fn(Handle, c_int) -> c_int,
     release: unsafe extern "C" fn(Handle),
-    // 回调状态的生命周期覆盖求解和释放。
-    until: &'a Option<Instant>,
+    // 回调状态的生命周期覆盖求解和释放，且独立于 Native 自身的移动。
+    state: *mut TerminateState,
 }
 
-impl<'a> Native<'a> {
-    fn new(backend: Z3Backend, seed: Option<u32>, until: &'a Option<Instant>) -> Self {
-        let state = ptr::from_ref(until).cast_mut().cast();
+impl Native {
+    fn new(backend: Z3Backend, seed: Option<u32>, until: Option<Instant>) -> Self {
         let seed = (seed.unwrap_or(0) % 2_000_000_001) as i32;
         unsafe {
-            match backend {
+            let (handle, add, solve, value, release) = match backend {
                 Z3Backend::Cadical => {
                     let handle = ccadical_init();
                     assert!(!handle.is_null());
-                    let solver = Self {
+                    (
                         handle,
-                        add: ccadical_add,
-                        solve: ccadical_solve,
-                        value: ccadical_val,
-                        release: ccadical_release,
-                        until,
-                    };
-                    ccadical_set_option(handle, c"seed".as_ptr(), seed);
-                    ccadical_set_option(handle, c"quiet".as_ptr(), 1);
-                    ccadical_set_terminate(handle, state, terminate);
-                    solver
+                        ccadical_add as unsafe extern "C" fn(Handle, c_int),
+                        ccadical_solve as unsafe extern "C" fn(Handle) -> c_int,
+                        ccadical_val as unsafe extern "C" fn(Handle, c_int) -> c_int,
+                        ccadical_release as unsafe extern "C" fn(Handle),
+                    )
                 }
                 Z3Backend::Kissat => {
                     let handle = kissat_init();
                     assert!(!handle.is_null());
-                    let solver = Self {
+                    (
                         handle,
-                        add: kissat_add,
-                        solve: kissat_solve,
-                        value: kissat_value,
-                        release: kissat_release,
-                        until,
-                    };
-                    kissat_set_option(handle, c"seed".as_ptr(), seed);
-                    kissat_set_option(handle, c"quiet".as_ptr(), 1);
-                    kissat_set_terminate(handle, state, terminate);
-                    solver
+                        kissat_add as unsafe extern "C" fn(Handle, c_int),
+                        kissat_solve as unsafe extern "C" fn(Handle) -> c_int,
+                        kissat_value as unsafe extern "C" fn(Handle, c_int) -> c_int,
+                        kissat_release as unsafe extern "C" fn(Handle),
+                    )
                 }
                 Z3Backend::Z3 | Z3Backend::Bitwuzla => unreachable!("该后端不使用 CNF 接口"),
+            };
+            let state = Box::into_raw(Box::new(TerminateState { until, requested: Cell::new(false) }));
+            let solver = Self { handle, add, solve, value, release, state };
+            match backend {
+                Z3Backend::Cadical => {
+                    ccadical_set_option(handle, c"seed".as_ptr(), seed);
+                    ccadical_set_option(handle, c"quiet".as_ptr(), 1);
+                    ccadical_set_terminate(handle, state.cast(), terminate_native);
+                }
+                Z3Backend::Kissat => {
+                    kissat_set_option(handle, c"seed".as_ptr(), seed);
+                    kissat_set_option(handle, c"quiet".as_ptr(), 1);
+                    kissat_set_terminate(handle, state.cast(), terminate_native);
+                }
+                Z3Backend::Z3 | Z3Backend::Bitwuzla => unreachable!(),
             }
+            solver
         }
+    }
+
+    fn until(&self) -> Option<Instant> {
+        unsafe { (*self.state).until }
+    }
+
+    fn terminate_requested(&self) -> bool {
+        unsafe { (*self.state).requested.get() }
     }
 }
 
-impl Drop for Native<'_> {
+impl Drop for Native {
     fn drop(&mut self) {
-        unsafe { (self.release)(self.handle) };
+        unsafe {
+            (self.release)(self.handle);
+            drop(Box::from_raw(self.state));
+        }
     }
 }
 
@@ -418,7 +448,7 @@ impl<'ctx> Lowering<'ctx> {
             Z3_model_inc_ref(ctx, model);
             let partial = ModelCopy { ctx: self.ctx, model };
             if !Z3_goal_is_decided_sat(ctx, subgoal.1) {
-                let native = Native::new(self.backend, self.seed, &until);
+                let native = Native::new(self.backend, self.seed, until);
                 match self.solve_cnf(&native, subgoal.1, partial.model) {
                     Z3_L_FALSE => continue,
                     Z3_L_TRUE => (),
@@ -445,7 +475,7 @@ impl<'ctx> Lowering<'ctx> {
         let mut clause = Vec::new();
         let mut work = 0usize;
         'clauses: for i in 0..Z3_goal_size(ctx, goal) {
-            if i % 256 == 0 && interrupted(*native.until) {
+            if i % 256 == 0 && interrupted(native.until()) {
                 return Z3_L_UNDEF;
             }
             let formula = Z3_goal_formula(ctx, goal, i);
@@ -455,7 +485,7 @@ impl<'ctx> Lowering<'ctx> {
             clause.clear();
             for j in 0..count {
                 work += 1;
-                if work % 1024 == 0 && interrupted(*native.until) {
+                if work % 1024 == 0 && interrupted(native.until()) {
                     return Z3_L_UNDEF;
                 }
                 let literal = if disjunction { Z3_get_app_arg(ctx, app, j) } else { formula };
@@ -483,7 +513,7 @@ impl<'ctx> Lowering<'ctx> {
             }
             for &(atom, negative) in &clause {
                 work += 1;
-                if work % 1024 == 0 && interrupted(*native.until) {
+                if work % 1024 == 0 && interrupted(native.until()) {
                     return Z3_L_UNDEF;
                 }
                 let id = *ids.entry(atom).or_insert_with(|| {
@@ -496,7 +526,8 @@ impl<'ctx> Lowering<'ctx> {
         }
         #[cfg(test)]
         self.variables.set(atoms.len());
-        match decode_solve_result(self.backend, (native.solve)(native.handle), interrupted(*native.until)) {
+        let result = (native.solve)(native.handle);
+        match decode_solve_result(self.backend, result, native.terminate_requested()) {
             Z3_L_FALSE => return Z3_L_FALSE,
             Z3_L_TRUE => (),
             Z3_L_UNDEF => return Z3_L_UNDEF,
@@ -505,7 +536,7 @@ impl<'ctx> Lowering<'ctx> {
         let yes = Ast::mk_bool(self.ctx, true);
         let no = Ast::mk_bool(self.ctx, false);
         for (i, atom) in atoms.into_iter().enumerate() {
-            if i % 256 == 0 && interrupted(*native.until) {
+            if i % 256 == 0 && interrupted(native.until()) {
                 return Z3_L_UNDEF;
             }
             let id = i32::try_from(i + 1).unwrap();
@@ -540,7 +571,7 @@ mod tests {
                 Z3_model_inc_ref(z3, model);
                 let model = ModelCopy { ctx: &ctx, model };
                 for checks in [1, 2] {
-                    let native = Native::new(backend, None, &None);
+                    let native = Native::new(backend, None, None);
                     let result =
                         program_control::stop_after_checks(checks, || lowering.solve_cnf(&native, goal.1, model.model));
                     assert_eq!(result, Z3_L_UNDEF);
@@ -560,7 +591,7 @@ mod tests {
                     let backend = if i % 2 == 0 { Z3Backend::Cadical } else { Z3Backend::Kissat };
                     ready.wait();
                     for n in 0..16 {
-                        let sat = Native::new(backend, Some(n), &None);
+                        let sat = Native::new(backend, Some(n), None);
                         let sign = if (n + i) % 2 == 0 { 1 } else { -1 };
                         unsafe {
                             for lit in [sign, 2, 0, sign, -2, 0, -sign, 2, 0] {
@@ -574,7 +605,7 @@ mod tests {
                     // 鸽巢原理保证进入实际搜索。中断必须经 C 回调返回 0。
                     for stop in [true, false] {
                         let until = (!stop).then(Instant::now);
-                        let solver = Native::new(backend, None, &until);
+                        let solver = Native::new(backend, None, until);
                         let add = |lit| unsafe { (solver.add)(solver.handle, lit) };
                         for pigeon in 0..11 {
                             for hole in 1..=10 {
@@ -715,8 +746,52 @@ mod tests {
             Z3_model_inc_ref(z3, model);
             let model = ModelCopy { ctx: &ctx, model };
             let until = Some(Instant::now());
-            let native = Native::new(Z3Backend::Cadical, None, &until);
+            let native = Native::new(Z3Backend::Cadical, None, until);
             assert_eq!(lowering.solve_cnf(&native, goal.1, model.model), Z3_L_UNDEF);
         }
+    }
+
+    #[test]
+    fn terminate_requested_tracks_callback_across_return_boundary() {
+        // 1. 求解返回前未触发终止回调，即使返回后截止时间立即到期，terminate_requested 仍为 false，
+        //    不会误将非中断异常码 -1 吞成 UNDEF。
+        let until = Some(Instant::now() + Duration::from_millis(20));
+        let native = Native::new(Z3Backend::Cadical, None, until);
+        unsafe {
+            (native.add)(native.handle, 1);
+            (native.add)(native.handle, 0);
+            assert_eq!((native.solve)(native.handle), 10);
+        }
+        assert!(!native.terminate_requested());
+        std::thread::sleep(until.unwrap().saturating_duration_since(Instant::now()) + Duration::from_millis(2));
+        assert!(interrupted(until));
+        let requested = native.terminate_requested();
+        assert!(!requested);
+        assert!(std::panic::catch_unwind(|| decode_solve_result(Z3Backend::Cadical, -1, requested)).is_err());
+
+        // 2. 求解期间实际触发过软停止回调后，即使作用域退出并清除软停止标志，
+        //    terminate_requested 仍保持 true，不会误判为无故中断。
+        let native = Native::new(Z3Backend::Cadical, None, None);
+        for pigeon in 0..11 {
+            for hole in 1..=10 {
+                unsafe { (native.add)(native.handle, pigeon * 10 + hole) };
+            }
+            unsafe { (native.add)(native.handle, 0) };
+            for earlier in 0..pigeon {
+                for hole in 1..=10 {
+                    unsafe {
+                        (native.add)(native.handle, -(pigeon * 10 + hole));
+                        (native.add)(native.handle, -(earlier * 10 + hole));
+                        (native.add)(native.handle, 0);
+                    }
+                }
+            }
+        }
+        let result = program_control::stop_after_checks(0, || unsafe { (native.solve)(native.handle) });
+        assert_eq!(result, 0);
+        assert!(!interrupted(None));
+        assert!(native.terminate_requested());
+        assert_eq!(decode_solve_result(Z3Backend::Cadical, result, native.terminate_requested()), Z3_L_UNDEF);
+        assert_eq!(decode_solve_result(Z3Backend::Cadical, -1, native.terminate_requested()), Z3_L_UNDEF);
     }
 }
