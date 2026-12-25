@@ -8,7 +8,7 @@ use isla_lib::{
     primop_util::{length_bits, smt_value},
     smt::{
         check_interruptible_query,
-        smtlib::{bits64, Exp},
+        smtlib::{bits64, Exp, Ty},
         Solver, Sym,
     },
     source_loc::SourceLoc,
@@ -394,10 +394,30 @@ fn shl(a: &Expr, n: u64) -> Expr {
 fn lt(a: Expr, b: Expr) -> Expr {
     Exp::Bvult(a.into(), b.into()).eval()
 }
-fn define<B: BV>(solver: &mut Solver<B>, e: Expr) -> Expr {
-    match e {
-        Exp::Var(_) | Exp::Bool(_) | Exp::Bits64(_) => e,
-        _ => Exp::Var(solver.define_const(e, SourceLoc::unknown())),
+fn define_into<B: BV>(solver: &mut Solver<B>, assertions: &mut Vec<Expr>, ty: Ty, e: Expr) -> Expr {
+    match e.eval() {
+        simple @ (Exp::Var(_) | Exp::Bool(_) | Exp::Bits64(_)) => simple,
+        complex => {
+            let sym = match ty {
+                Ty::BitVec(w) => solver.declare_bitvector(w, SourceLoc::unknown()),
+                other => solver.declare_const(other, SourceLoc::unknown()),
+            };
+            assertions.push(eq(Exp::Var(sym), complex));
+            Exp::Var(sym)
+        }
+    }
+}
+fn define<B: BV>(solver: &mut Solver<B>, ty: Ty, e: Expr) -> Expr {
+    match e.eval() {
+        simple @ (Exp::Var(_) | Exp::Bool(_) | Exp::Bits64(_)) => simple,
+        complex => {
+            let sym = match ty {
+                Ty::BitVec(w) => solver.declare_bitvector(w, SourceLoc::unknown()),
+                other => solver.declare_const(other, SourceLoc::unknown()),
+            };
+            solver.assert_eq(Exp::Var(sym), complex);
+            Exp::Var(sym)
+        }
     }
 }
 struct State {
@@ -431,7 +451,12 @@ fn allows(ranges: &[Range], a: &Expr, n: u64, perm: u64, machine: Expr, cleared:
 }
 
 impl State {
-    fn ranges<B: BV>(&self, config: &RiscvReplayConfig, solver: &mut Solver<B>) -> Result<Vec<Range>, ExecError> {
+    fn ranges<B: BV>(
+        &self,
+        config: &RiscvReplayConfig,
+        solver: &mut Solver<B>,
+        assertions: &mut Vec<Expr>,
+    ) -> Result<Vec<Range>, ExecError> {
         let mut ranges = Vec::new();
         let Some(p) = &config.pmp else { return Ok(ranges) };
         let mut previous = word(0);
@@ -445,7 +470,7 @@ impl State {
                 }
                 continue;
             }
-            let cfg = define(solver, Exp::ZeroExtend(56, cfg.clone().into()));
+            let cfg = define_into(solver, assertions, Ty::BitVec(64), Exp::ZeroExtend(56, cfg.clone().into()));
             solver.assert(and(field(&cfg, 0x60, 0), not(field(&cfg, 3, 2))));
             if p.grain != 0 {
                 solver.assert(not(field(&cfg, 24, 16)));
@@ -461,14 +486,19 @@ impl State {
                     mask(addr, u64::MAX << p.grain),
                 )
             };
-            let base = define(solver, base);
+            let base = define_into(solver, assertions, Ty::BitVec(64), base);
             let bits = Exp::Bvxor(base.clone().into(), plus(&base, 1).into());
             let lower = Exp::Bvand(base.clone().into(), Exp::Bvnot(bits.clone().into()).into());
             let upper = Exp::Bvor(base.clone().into(), bits.into());
             let start = ite(tor.clone(), previous, shl(&ite(napot.clone(), lower, base.clone()), 2));
             let end = ite(tor, shl(&base, 2), shl(&plus(&ite(napot, upper, base.clone()), 1), 2));
-            let start = define(solver, start);
-            let end = define(solver, ite(and(not(field(&cfg, 24, 0)), lt(start.clone(), end.clone())), end, word(0)));
+            let start = define_into(solver, assertions, Ty::BitVec(64), start);
+            let end = define_into(
+                solver,
+                assertions,
+                Ty::BitVec(64),
+                ite(and(not(field(&cfg, 24, 0)), lt(start.clone(), end.clone())), end, word(0)),
+            );
             ranges.push(Range { cfg, start, end });
             previous = shl(&base, 2);
         }
@@ -505,12 +535,17 @@ impl State {
         // 代理设置 MPP 为原特权级。MRET 则清 MPRV，不能据此丢掉原有的权限依赖。
         solver.assert(or(or(native.clone(), field(&self.status, MPRV, 0)), eq(mpp, self.privilege.clone())));
         solver.assert(field(&self.status, config.mstatus_clear_mask, 0));
-        let ranges = self.ranges(config, solver)?;
-        let entry = define(solver, ite(proxy.clone(), machine.clone(), self.privilege.clone()));
-        let exit = define(solver, ite(proxy.clone(), machine.clone(), post));
-        let [start, end] = config.harness.reserved;
-        // 此后只定义新符号，不重绑已有值。按原顺序一起提交共享访存守卫和页表子图的断言。
+        // 此后只声明新符号，不重绑已有值。按原顺序一起提交共享访存守卫、Tseitin 等式和页表子图的断言。
         let mut assertions = Vec::new();
+        let ranges = self.ranges(config, solver, &mut assertions)?;
+        let entry = define_into(
+            solver,
+            &mut assertions,
+            Ty::BitVec(2),
+            ite(proxy.clone(), machine.clone(), self.privilege.clone()),
+        );
+        let exit = define_into(solver, &mut assertions, Ty::BitVec(2), ite(proxy.clone(), machine.clone(), post));
+        let [start, end] = config.harness.reserved;
         let mut seen = Vec::new();
         for (a, _, guard, read) in accesses {
             check_interruptible_query()?;
@@ -532,7 +567,12 @@ impl State {
             let fetch_priv = if *step_priv == self.privilege {
                 entry.clone()
             } else {
-                define(solver, ite(proxy.clone(), machine.clone(), step_priv.clone()))
+                define_into(
+                    solver,
+                    &mut assertions,
+                    Ty::BitVec(2),
+                    ite(proxy.clone(), machine.clone(), step_priv.clone()),
+                )
             };
             assertions.push(not(lt(pc.clone(), word(start))));
             assertions.push(lt(pc.clone(), word(end - len - 3)));
@@ -571,7 +611,7 @@ impl State {
             accesses.len(),
             false,
         )?;
-        let jump = define(solver, and(retired, not(sequential)));
+        let jump = define_into(solver, &mut assertions, Ty::Bool, and(retired, not(sequential)));
         if jump != Exp::Bool(false) {
             let ram = installation_range(config, &next, 4, |r| r.is_ram() && r.attributes.executable);
             let paged = and(not(eq(exit.clone(), machine)), not(field(&self.satp, 15 << 60, 0)));
@@ -649,7 +689,12 @@ impl State {
         let Some(paging) = &config.paging else {
             return Ok(());
         };
-        let paged = define(solver, and(guard, and(not(machine), not(field(&self.satp, 15 << 60, 0)))));
+        let paged = define_into(
+            solver,
+            assertions,
+            Ty::Bool,
+            and(guard, and(not(machine), not(field(&self.satp, 15 << 60, 0)))),
+        );
         if paged == Exp::Bool(false) {
             return Ok(());
         }
@@ -666,7 +711,7 @@ impl State {
                 continue;
             }
             pages.push((va.clone(), privilege.clone(), writes, enabled.clone()));
-            let va = define(solver, va);
+            let va = define_into(solver, assertions, Ty::BitVec(64), va);
             let sv48 = field(&self.satp, 15 << 60, 9 << 60);
             let canonical = |bits: u32| {
                 eq(va.clone(), Exp::SignExtend(64 - bits, Exp::Extract(bits - 1, 0, va.clone().into()).into()))
@@ -678,12 +723,18 @@ impl State {
             for level in (0..=if paging.sv48 { 3 } else { 2 }).rev() {
                 check_interruptible_query()?;
                 let shift = 12 + level * 9;
-                let visit = define(solver, if level == 3 { and(active.clone(), sv48.clone()) } else { active.clone() });
+                let visit = define_into(
+                    solver,
+                    assertions,
+                    Ty::Bool,
+                    if level == 3 { and(active.clone(), sv48.clone()) } else { active.clone() },
+                );
                 if visit == Exp::Bool(false) {
                     continue;
                 }
                 let offset = mask(&shr(&va, shift - 3), 0xff8);
-                let address = define(solver, Exp::Bvor(table.clone().into(), offset.into()).eval());
+                let address =
+                    define_into(solver, assertions, Ty::BitVec(64), Exp::Bvor(table.clone().into(), offset.into()));
                 assertions
                     .push(or(not(visit.clone()), installation_range(config, &address, 8, sample::Region::is_ram)));
                 if config.pmp.as_ref().is_some_and(|p| p.entries != 0) {
@@ -703,15 +754,30 @@ impl State {
                 let mut pte = initial.clone();
                 for (index, (a, v, commit, read)) in accesses.iter().enumerate() {
                     check_interruptible_query()?;
-                    let hit = define(solver, and(commit.clone(), eq(mask(a, !7), address.clone())));
+                    let hit = define_into(
+                        solver,
+                        assertions,
+                        Ty::Bool,
+                        and(commit.clone(), eq(mask(a, !7), address.clone())),
+                    );
                     let pos = shl(&mask(a, 7), 3);
                     // 只有首次写入之前的读才能确定安装初值。后续读看到的是写后值。
                     let byte_mask = ite(hit.clone(), Exp::Bvshl(word(255).into(), pos.clone().into()), word(0));
                     if *read {
                         let original = Exp::Bvand(byte_mask.into(), Exp::Bvnot(written.clone().into()).into());
-                        observed = define(solver, Exp::Bvor(observed.into(), original.into()));
+                        observed = define_into(
+                            solver,
+                            assertions,
+                            Ty::BitVec(64),
+                            Exp::Bvor(observed.into(), original.into()),
+                        );
                     } else {
-                        written = define(solver, Exp::Bvor(written.into(), byte_mask.into()));
+                        written = define_into(
+                            solver,
+                            assertions,
+                            Ty::BitVec(64),
+                            Exp::Bvor(written.into(), byte_mask.into()),
+                        );
                     }
                     if *read {
                         let byte = Exp::Extract(7, 0, Exp::Bvlshr(current.clone().into(), pos.into()).into());
@@ -720,14 +786,14 @@ impl State {
                         let clear = Exp::Bvnot(Exp::Bvshl(word(255).into(), pos.clone().into()).into());
                         let data = Exp::Bvshl(Exp::ZeroExtend(56, v.clone().into()).into(), pos.into());
                         let updated = Exp::Bvor(Exp::Bvand(current.clone().into(), clear.into()).into(), data.into());
-                        current = define(solver, ite(hit, updated, current));
+                        current = define_into(solver, assertions, Ty::BitVec(64), ite(hit, updated, current));
                         if index < at {
                             pte = current.clone();
                         }
                     }
                 }
                 let nonleaf = field(&pte, 14, 0);
-                let next = define(solver, shl(&mask(&shr(&pte, 10), PPN), 12));
+                let next = define_into(solver, assertions, Ty::BitVec(64), shl(&mask(&shr(&pte, 10), PPN), 12));
                 let valid_flags = if paging.nonleaf_reserved.unwrap_or(paging.standard_paging) { 0xd0 } else { 0 };
                 let directory = and(Exp::Bool(level != 0), field(&pte, (7 << 61) | valid_flags, 0));
                 let user = eq(privilege.clone(), bits64(0, 2));
@@ -761,7 +827,8 @@ impl State {
                 let pointer = (PPN << 10) | 15;
                 let existing =
                     and(field(&observed, pointer, pointer), eq(mask(&initial, pointer), mask(&pte, pointer)));
-                let new_page = define(solver, and(and(visit.clone(), nonleaf.clone()), not(existing)));
+                let new_page =
+                    define_into(solver, assertions, Ty::Bool, and(and(visit.clone(), nonleaf.clone()), not(existing)));
                 ancestors.push(table.clone());
                 assertions
                     .push(or(not(new_page.clone()), installation_range(config, &next, 4096, sample::Region::is_ram)));
@@ -773,8 +840,8 @@ impl State {
                     assertions.push(not(and(and(new_page.clone(), guard.clone()), eq(mask(a, !4095), next.clone()))));
                 }
                 plan.slots.push((visit.clone(), address, initial));
-                table = define(solver, ite(visit.clone(), next, table));
-                active = define(solver, and(active, or(not(visit), nonleaf)));
+                table = define_into(solver, assertions, Ty::BitVec(64), ite(visit.clone(), next, table));
+                active = define_into(solver, assertions, Ty::Bool, and(active, or(not(visit), nonleaf)));
             }
         }
         Ok(())
@@ -861,7 +928,7 @@ fn priv_bits<B: BV>(val: &Val<B>, shared: &SharedState<B>, solver: &mut Solver<B
         result = ite(test, bits64(bits, 2), result);
     }
     solver.assert(not(eq(result.clone(), bits64(2, 2))));
-    Ok(define(solver, result))
+    Ok(define(solver, Ty::BitVec(2), result))
 }
 
 impl<const XLEN: usize> RiscvIsa<XLEN> {
@@ -1122,8 +1189,8 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
                 )));
             }
             if index + 1 < total_insns {
-                tainted_mstatus = define(solver, or(tainted_mstatus, smt_csr_write(&insn, len, 0x300)));
-                tainted_sstatus = define(solver, or(tainted_sstatus, smt_csr_write(&insn, len, 0x100)));
+                tainted_mstatus = define(solver, Ty::Bool, or(tainted_mstatus, smt_csr_write(&insn, len, 0x300)));
+                tainted_sstatus = define(solver, Ty::Bool, or(tainted_sstatus, smt_csr_write(&insn, len, 0x100)));
             }
             let (memory, integer) = proxy_patterns(len);
             let matches = |(m, v): &(u64, u64)| field(&insn, *m, *v);
@@ -1171,7 +1238,11 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             };
             (retired, post, next)
         };
-        proxy = define(solver, and(and(proxy, scalar_access), or(not(retired.clone()), eq(post.clone(), privilege))));
+        proxy = define(
+            solver,
+            Ty::Bool,
+            and(and(proxy, scalar_access), or(not(retired.clone()), eq(post.clone(), privilege))),
+        );
         let mut plan = state.constrain(config, solver, &accesses, proxy, &fetches, post, retired, next)?;
         for fixed in [context.prefix, context.suffix].into_iter().flatten() {
             if fixed.shadow.as_ref().is_some_and(|s| s.is_chained() && s.step_writes.is_empty()) {
@@ -1191,7 +1262,11 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
                     let shift = (cell.address & 7) * 8;
                     let data = word(u64::from(cell.value.unwrap()) << shift);
                     let updated = Exp::Bvor(mask(value, !(255 << shift)).into(), data.into());
-                    *value = define(solver, ite(eq(address.clone(), word(cell.address & !7)), updated, value.clone()));
+                    *value = define(
+                        solver,
+                        Ty::BitVec(64),
+                        ite(eq(address.clone(), word(cell.address & !7)), updated, value.clone()),
+                    );
                 }
             }
         }
