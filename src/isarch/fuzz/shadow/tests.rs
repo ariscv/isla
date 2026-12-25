@@ -4031,9 +4031,19 @@ fn extract_encoding_bytes_timeout_propagates_to_unknown_and_recovers_on_retry() 
     let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
     let mut managed = ManagedContext::new(Config::for_model());
 
-    // 经生产 materialize_node -> materialize_on_solver -> check_sat_and_extract_encoding 路径：
-    // SAT 成功后在模型提取阶段触发 interruptible_timeout，必须返回 Unknown、不污染缓存、
-    // 正确回滚求解器事务（二次调用会断言 transaction_depth == 0），且恢复预算后重试成功。
+    // 1. 直接在同一 solver 上验证 materialize_on_solver 超时后事务深度立即归零，并可复用同一 solver 重试成功。
+    managed.with_isolated_solver(&paths[0].checkpoint, |solver| {
+        TEST_EXPIRE_EXTRACT_TIMEOUT.set(true);
+        let timed_out = materialize_on_solver(&paths[0].path, solver, &[], None, &isa, Duration::from_secs(5));
+        assert!(matches!(timed_out, MaterializeOutcome::Unknown));
+        assert_eq!(solver.transaction_depth(), 0);
+
+        let recovered = materialize_on_solver(&paths[0].path, solver, &[], None, &isa, Duration::from_secs(5));
+        assert!(matches!(recovered, MaterializeOutcome::Sat(_)));
+        assert_eq!(solver.transaction_depth(), 0);
+    });
+
+    // 2. 经生产 materialize_node 路径验证未决结果不污染缓存，恢复预算后重试成功。
     TEST_EXPIRE_EXTRACT_TIMEOUT.set(true);
     let first = catalog.materialize_node(
         0,
