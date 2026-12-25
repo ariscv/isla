@@ -595,11 +595,16 @@ pub(in crate::isarch::fuzz) fn prepare(
         misa_mask |= misa_extension(b'C');
     }
     const MIDELEG_VS_HARDWIRED_ONE: u64 = 0x1444;
+    let h_bit = misa_extension(b'H');
+    let derive_mideleg_hardwired = |hw_h: [bool; 2], sample_h: bool| match (hw_h[0], hw_h[1], sample_h) {
+        (a, b, s) if a == b && a == s => Some(0u64),
+        (true, true, false) => Some(MIDELEG_VS_HARDWIRED_ONE),
+        _ => None,
+    };
     let writable_misa = sys.replay.writable_misa_mask;
     let mut misa_switch = None;
     let mut misa_fixed_difference = false;
-    let mut mideleg_hardwired_one = Some(0u64);
-    if let Some(&sample_misa) = sys.csrs.get("misa") {
+    let (mideleg_init_hardwired_one, mideleg_check_hardwired_one) = if let Some(&sample_misa) = sys.csrs.get("misa") {
         // 可写 misa 在 F=0 时会清零 D，即使载荷不使用浮点也无法装载该前态。
         if writable_misa != 0 && sample_misa & (misa_extension(b'D') | misa_extension(b'F')) == misa_extension(b'D') {
             return Err(unobservable("misa"));
@@ -611,9 +616,9 @@ pub(in crate::isarch::fuzz) fn prepare(
         } else {
             [Some(capability); 2]
         };
-        let h_bit = misa_extension(b'H');
         let sample_has_h = sample_misa & h_bit != 0;
-        let mut hw_h_sides = [false; 2];
+        let mut reset_h_sides = [false; 2];
+        let mut exec_h_sides = [false; 2];
         for (side_idx, value) in values.into_iter().enumerate() {
             let actual = integer(value.ok_or_else(|| unobservable("misa"))?)?;
             let difference = actual ^ sample_misa;
@@ -625,15 +630,31 @@ pub(in crate::isarch::fuzz) fn prepare(
                 misa_switch = Some(sample_misa & writable_misa);
             }
             let effective_actual = (actual & !writable_misa) | (sample_misa & writable_misa);
-            hw_h_sides[side_idx] = effective_actual & h_bit != 0;
+            reset_h_sides[side_idx] = actual & h_bit != 0;
+            exec_h_sides[side_idx] = effective_actual & h_bit != 0;
         }
-        mideleg_hardwired_one = match (hw_h_sides[0], hw_h_sides[1], sample_has_h) {
-            (a, b, s) if a == b && a == s => Some(0),
-            (true, true, false) => Some(MIDELEG_VS_HARDWIRED_ONE),
-            _ => None,
-        };
-    }
-    if mideleg_hardwired_one != Some(0) && (checked_csr(0x303) || writes_register("mideleg")) {
+        let init_hw = derive_mideleg_hardwired(exec_h_sides, sample_has_h);
+        // check_result 在读取 0x303 前已将 misa 恢复为 reset_misa。
+        let check_hw =
+            derive_mideleg_hardwired(if misa_switch.is_some() { reset_h_sides } else { exec_h_sides }, sample_has_h);
+        (init_hw, check_hw)
+    } else {
+        // 样本缺省 misa 时不走 misa_switch，直接从平台 csr_init.misa 推导双侧硬件 H 位（按无 H 样本口径）。
+        let hw = sys.replay.csr_init.get("misa").and_then(|capability| {
+            let values = if let Some(sides) = capability.as_object() {
+                [sides.get("dut"), sides.get("reference")]
+            } else {
+                [Some(capability); 2]
+            };
+            let side0 = integer(values[0]?).ok()?;
+            let side1 = integer(values[1]?).ok()?;
+            derive_mideleg_hardwired([side0 & h_bit != 0, side1 & h_bit != 0], false)
+        });
+        (hw, hw)
+    };
+    if (mideleg_init_hardwired_one != Some(0) || mideleg_check_hardwired_one != Some(0))
+        && (checked_csr(0x303) || writes_register("mideleg"))
+    {
         return Err(unobservable("mideleg"));
     }
     let post_status = if writes_csr(0x300) || writes_csr(0x100) {
@@ -694,7 +715,7 @@ pub(in crate::isarch::fuzz) fn prepare(
             writeln!(csr_setup, "    csrr t1, {number:#x}\n    bne t1, t0, fail_init").unwrap();
         } else {
             let expected_readback = if name == "mideleg" {
-                value | (mideleg_hardwired_one.ok_or_else(|| unobservable("mideleg"))? & mask)
+                value | (mideleg_init_hardwired_one.ok_or_else(|| unobservable("mideleg"))? & mask)
             } else {
                 value
             };
@@ -1154,7 +1175,7 @@ pub(in crate::isarch::fuzz) fn prepare(
                     sys.csrs[name]
                 } & mask;
                 if name == "mideleg" {
-                    value |= mideleg_hardwired_one.ok_or_else(|| unobservable("mideleg"))? & mask;
+                    value |= mideleg_check_hardwired_one.ok_or_else(|| unobservable("mideleg"))? & mask;
                 }
                 if name == "mstatus" {
                     if !written {
@@ -2043,6 +2064,41 @@ mod tests {
             assert!(!unrelated_harness.init.contains(&format!("csrw {csr_num}, t0")), "不应装载残留 {csr_num}");
             assert!(!unrelated_harness.checks.contains(&format!("csrr t1, {csr_num}")), "不应校验残留 {csr_num}");
         }
+
+        // 6. 样本缺省 misa（sys.csrs.get("misa") == None）时，仍从平台 csr_init.misa 推导 H 扩展只读 1 位：
+        //    非直接访问 mideleg 期望 0x1646，直接访问 0x303 报 unobservable("mideleg")。
+        let mut no_misa_non_csr = non_csr.clone();
+        no_misa_non_csr.pre_registers.remove("misa");
+        no_misa_non_csr.post_registers.remove("misa");
+        let no_misa_case = platform.isa().generate_case(&no_misa_non_csr).unwrap();
+        let no_misa_harness = prepare(&no_misa_case, EntryMode::Mret, None, true).unwrap();
+        assert!(no_misa_harness.init.contains(
+            "    li t0, 0x202\n    csrw 0x303, t0\n    li t0, 0x1646\n    csrr t1, 0x303\n    bne t1, t0, fail_init\n"
+        ));
+        assert!(no_misa_harness.checks.contains("    csrr t1, 0x303\n    li t2, 0x1646\n    bne t1, t2, fail_csr\n"));
+
+        let mut no_misa_direct = direct_mideleg.clone();
+        no_misa_direct.pre_registers.remove("misa");
+        no_misa_direct.post_registers.remove("misa");
+        let no_misa_direct_case = platform.isa().generate_case(&no_misa_direct).unwrap();
+        assert_eq!(
+            prepare(&no_misa_direct_case, EntryMode::Mret, None, true).err(),
+            Some(CaseGenerationError::UnobservableState("mideleg".into()))
+        );
+
+        // 7. writable_misa 包含 H 位触发 misa_switch（运行期 H=0，check_result 恢复 reset_misa 后 H=1）：
+        //    init 按运行期 H=0 期望 0x202 回读，check_result 恢复 reset_misa 后按 H=1 期望 0x1646。
+        let mut writable_h_case = platform.isa().generate_case(&non_csr).unwrap();
+        let mut writable_replay = (*writable_h_case.riscv().replay).clone();
+        writable_replay.writable_misa_mask = misa_extension(b'H');
+        writable_h_case.riscv_mut().replay = std::sync::Arc::new(writable_replay);
+        let writable_h_harness = prepare(&writable_h_case, EntryMode::Mret, None, true).unwrap();
+        assert!(writable_h_harness
+            .init
+            .contains("    li t0, 0x202\n    csrw 0x303, t0\n    csrr t1, 0x303\n    bne t1, t0, fail_init\n"));
+        assert!(writable_h_harness
+            .checks
+            .contains("    csrr t1, 0x303\n    li t2, 0x1646\n    bne t1, t2, fail_csr\n"));
     }
 
     #[test]
