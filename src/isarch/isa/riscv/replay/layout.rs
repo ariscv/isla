@@ -132,11 +132,17 @@ impl HarnessLayout {
         assertions: &mut Vec<Expr>,
         ranges: &[Range],
         state: &State,
-        end_of_table: Expr,
         max_words: usize,
     ) -> Result<(), ExecError> {
         let limit = if matches!(self.mailbox, Some(Mailbox::Tsi { .. })) { self.evidence() } else { self.snapshot };
-        assertions.push(not(lt(word(limit), end_of_table.clone())));
+        let Some(table_bytes) = (max_words as u64).checked_mul(16) else {
+            assertions.push(Exp::Bool(false));
+            return Ok(());
+        };
+        if self.expected.checked_add(table_bytes).is_none_or(|end| end > limit) {
+            assertions.push(Exp::Bool(false));
+            return Ok(());
+        }
         let misa_reads = &state.misa_reads;
         for (offset, guard) in [Self::RESET_MISA, Self::INITIAL_MISA].into_iter().zip(misa_reads) {
             if *guard != Exp::Bool(false) {
@@ -171,17 +177,22 @@ impl HarnessLayout {
             }
         };
         self.accesses(|a, n, w, p, c| require(&Exp::Bool(true), a, n, w, p, c));
+        // 检查表最多占用 max_words * 16 字节，直接按常量区间约束 PMP 读权限。
+        if table_bytes > 0 {
+            require(&Exp::Bool(true), self.expected, table_bytes, 8, 1, true);
+        }
         if matches!(self.mailbox, Some(Mailbox::Tsi { .. })) {
             let normal = not(state.hardware_only.clone());
             self.evidence_accesses(None, |a, n, w, p, c| require(&normal, a, n, w, p, c));
             if state.hardware_only != Exp::Bool(false) {
                 let no_float = field(&state.status, 0x6000, 0);
-                for count in 0..=max_words {
-                    check_interruptible_query()?;
-                    let count_matches = eq(end_of_table.clone(), word(self.expected + 16 * count as u64));
-                    for (float, enabled) in [(false, no_float.clone()), (true, not(no_float.clone()))] {
-                        let guard = and(state.hardware_only.clone(), and(count_matches.clone(), enabled));
-                        self.evidence_accesses(Some((float, count)), |a, n, w, p, c| require(&guard, a, n, w, p, c));
+                for (float, enabled) in [(false, no_float.clone()), (true, not(no_float))] {
+                    let guard = and(state.hardware_only.clone(), enabled);
+                    self.evidence_accesses(Some((float, max_words)), |a, n, w, p, c| require(&guard, a, n, w, p, c));
+                    if max_words > 0 && matches!(self.mailbox, Some(Mailbox::Tsi { putchar: false })) {
+                        let max_request = self.evidence() + (Self::retired_words(float, max_words) as u64 + 2) * 8;
+                        require(&guard, max_request + 8, 8, 8, 2, true);
+                        require(&guard, max_request + 32, 32, 1, 2, true);
                     }
                 }
             }
