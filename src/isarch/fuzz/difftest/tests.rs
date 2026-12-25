@@ -4,7 +4,7 @@ use crate::isarch::{
         observation::{MismatchCategory, ObservedSideOutcome, RunStatus},
         SideObservation,
     },
-    isa::ExpectedOutcome,
+    isa::{ExpectedOutcome, Privilege},
 };
 
 pub(in crate::isarch::fuzz) fn mock_comparison(index: usize, sample_id: u64, bucket: &str) -> DifftestObservation {
@@ -14,7 +14,12 @@ pub(in crate::isarch::fuzz) fn mock_comparison(index: usize, sample_id: u64, buc
             ObservedSideOutcome::SyncTrap { cause, tval: None, trap_priv: None, source_priv: None },
         )
     };
-    let expected = ExpectedOutcome::SyncTrap { cause: 13, tval: None, partial_checks: Default::default() };
+    let expected = ExpectedOutcome::SyncTrap {
+        cause: 13,
+        tval: None,
+        source_privilege: Privilege::User,
+        partial_checks: Default::default(),
+    };
     let (dut, reference, status) = match bucket {
         "agree" => (trap("DUT", 13), trap("REF", 13), RunStatus::Completed),
         "dut!=ref" => (trap("DUT", 5), trap("REF", 13), RunStatus::Completed),

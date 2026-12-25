@@ -72,7 +72,7 @@ fn solve(
             &mut solver,
             &accesses,
             Exp::Bool(proxy),
-            &[(word(PC), 4, 0)],
+            &[(word(PC), 4, 0, bits64(privilege, 2))],
             bits64(privilege, 2),
             Exp::Bool(true),
             word(PC + 4),
@@ -284,7 +284,7 @@ fn 额外槽必须关闭且退出取指使用提交后的页表() {
                 &mut solver,
                 &accesses,
                 Exp::Bool(false),
-                &[(word(PC), 4, 0)],
+                &[(word(PC), 4, 0, bits64(0, 2))],
                 bits64(0, 2),
                 Exp::Bool(true),
                 word(PC + 4),
@@ -328,7 +328,7 @@ fn 实际访问仅允许安装到对应权限的内存槽() {
                 &mut solver,
                 &[(word(address), bits64(0, 8), Exp::Bool(active), read)],
                 Exp::Bool(false),
-                &[(word(PC), 4, 0)],
+                &[(word(PC), 4, 0, bits64(3, 2))],
                 bits64(3, 2),
                 Exp::Bool(true),
                 word(PC + 4),
@@ -507,7 +507,7 @@ fn 未来单字节写不能豁免目录页避让() {
                 &mut solver,
                 &accesses,
                 Exp::Bool(false),
-                &[(word(PC), 4, 0)],
+                &[(word(PC), 4, 0, bits64(0, 2))],
                 bits64(0, 2),
                 Exp::Bool(true),
                 word(PC + 4),
@@ -551,7 +551,7 @@ fn 锁定检查页禁止执行时联合求解无解() {
                 &mut solver,
                 &[],
                 Exp::Bool(false),
-                &[(word(PC), 4, 0)],
+                &[(word(PC), 4, 0, bits64(3, 2))],
                 bits64(3, 2),
                 Exp::Bool(true),
                 word(PC + 4),
@@ -710,7 +710,7 @@ fn 回放按同一守卫绑定页表字节与取指权限() {
             &mut solver,
             &accesses,
             Exp::Bool(false),
-            &[(word(PC), 4, 0)],
+            &[(word(PC), 4, 0, bits64(0, 2))],
             bits64(0, 2),
             Exp::Bool(true),
             word(PC + 4),
@@ -816,7 +816,7 @@ fn 非叶页表项高物理页号不视为保留位且按落点与载荷区分()
                 &mut solver,
                 &accesses,
                 Exp::Bool(false),
-                &[(word(PC), 4, 0)],
+                &[(word(PC), 4, 0, bits64(1, 2))],
                 bits64(1, 2),
                 Exp::Bool(true),
                 word(PC + 4),
@@ -870,7 +870,7 @@ fn 多符号访存检查表按静态上界线性约束且不二次膨胀() {
                 &mut solver,
                 &accesses,
                 Exp::Bool(false),
-                &[(word(PC), 4, 0)],
+                &[(word(PC), 4, 0, bits64(3, 2))],
                 bits64(3, 2),
                 Exp::Bool(true),
                 word(PC + 4),
@@ -925,7 +925,7 @@ fn 检查表静态上界超限时拒绝且硬件取证多字仍守卫证据区()
                 &mut solver,
                 &accesses,
                 Exp::Bool(false),
-                &[(word(PC), 4, 0)],
+                &[(word(PC), 4, 0, bits64(3, 2))],
                 bits64(3, 2),
                 Exp::Bool(true),
                 word(PC + 4),
@@ -959,7 +959,7 @@ fn 检查表静态上界超限时拒绝且硬件取证多字仍守卫证据区()
                 &mut solver,
                 &accesses,
                 Exp::Bool(false),
-                &[(word(PC), 4, 0)],
+                &[(word(PC), 4, 0, bits64(3, 2))],
                 bits64(3, 2),
                 Exp::Bool(true),
                 word(PC + 4),
@@ -990,11 +990,98 @@ fn 检查表静态上界超限时拒绝且硬件取证多字仍守卫证据区()
             &mut solver,
             &accesses,
             Exp::Bool(false),
-            &[(word(PC), 4, 0)],
+            &[(word(PC), 4, 0, bits64(3, 2))],
             bits64(3, 2),
             Exp::Bool(true),
             word(PC + 4),
         )
         .unwrap();
     assert_eq!(solver.check_sat_for_witness(None).unwrap(), false, "grain=0 NA4 跨边界 8 字节写必须 UNSAT");
+}
+
+#[test]
+fn 前缀链中途sret降权后继步按降权后特权级约束取指() {
+    use serde_json::json;
+
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let isa = Riscv64Isa::with_replay(config());
+    let (shared, mut path) = user_path();
+    path.pre.insert("PC".into(), Val::Bits(B64::new(PC + 4, 64)));
+    path.pre.insert("nextPC".into(), Val::Bits(B64::new(PC + 8, 64)));
+    path.post.insert("nextPC".into(), Val::Bits(B64::new(PC + 8, 64)));
+
+    let make_prefix = |grant_pmp: bool| -> Sample {
+        let mut pmpaddr = vec![json!({"bits": "0".repeat(64)}); 64];
+        let mut pmpcfg = vec![json!({"struct": {"bits": {"bits": "00000000"}}}); 64];
+        if grant_pmp {
+            pmpaddr[0] = json!({"bits": format!("{:064b}", PMP[0].1)});
+            pmpaddr[1] = json!({"bits": format!("{:064b}", PMP[1].1)});
+            pmpcfg[0] = json!({"struct": {"bits": {"bits": format!("{:08b}", PMP[0].0)}}});
+            pmpcfg[1] = json!({"struct": {"bits": {"bits": format!("{:08b}", PMP[1].0)}}});
+        }
+        let mut pre = BTreeMap::from([
+            ("$encoding".into(), json!({"bits": format!("{:032b}", 0x1020_0073u32)})),
+            ("PC".into(), json!({"bits": format!("{PC:064b}")})),
+            ("nextPC".into(), json!({"bits": format!("{:064b}", PC + 4)})),
+            ("cur_privilege".into(), json!({"enum": "Machine"})),
+            ("mstatus".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0xa00000000u64)}}})),
+            ("satp".into(), json!({"bits": format!("{:064b}", 0u64)})),
+            ("pmpaddr_n".into(), json!({"vector": pmpaddr})),
+            ("pmpcfg_n".into(), json!({"vector": pmpcfg})),
+        ]);
+        let mut post = pre.clone();
+        post.insert("cur_privilege".into(), json!({"enum": "User"}));
+        post.insert("mstatus".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0xa00000020u64)}}}));
+        pre.insert("sepc".into(), json!({"bits": format!("{:064b}", PC + 4)}));
+        let mut checks = isla_lib::executor::samples::ExpectedStateChecks::default();
+        checks.written_registers.extend(["cur_privilege".into(), "mstatus".into(), "nextPC".into()]);
+        Sample {
+            terminal: Default::default(),
+            schema_version: 1,
+            sample_id: 1,
+            mode: "fork".into(),
+            path_signature: 0,
+            clause_id: "zSRET".into(),
+            class_id: None,
+            truncated: false,
+            pre_registers: pre,
+            post_registers: post,
+            checks,
+            isa_state: Default::default(),
+            pre_tags: Default::default(),
+            post_tags: Default::default(),
+            pre_memory: Vec::new(),
+            post_memory: Vec::new(),
+            result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+            ret_val: String::new(),
+            shadow: None,
+        }
+    };
+
+    let ctx = Context::new(Config::for_model());
+    // 前缀 M 态 sret(SPP=0) 降权到 U 态后，若 PMP 全零阻止 0x80001004 U 态取指，bind_replay 必须 UNSAT。
+    let blocked_prefix = make_prefix(false);
+    let mut solver = Solver::new(&ctx);
+    isa.bind_replay(
+        &[&path],
+        ReplayContext { prefix: Some(&blocked_prefix), suffix: None },
+        EntryMode::Mprv,
+        &shared,
+        &mut solver,
+    )
+    .unwrap();
+    assert_eq!(solver.check_sat_for_witness(None).unwrap(), false);
+
+    // PMP 授权可执行窗口后，同一前缀 + U 态后继步必须 SAT。
+    let allowed_prefix = make_prefix(true);
+    let mut solver = Solver::new(&ctx);
+    isa.bind_replay(
+        &[&path],
+        ReplayContext { prefix: Some(&allowed_prefix), suffix: None },
+        EntryMode::Mprv,
+        &shared,
+        &mut solver,
+    )
+    .unwrap();
+    assert_eq!(solver.check_sat_for_witness(None).unwrap(), true);
 }

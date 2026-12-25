@@ -303,7 +303,12 @@ mod tests {
         {
             let mut generated = case("vexiiriscv", &0x00000073u32.to_le_bytes());
             generated.riscv_mut().privilege = privilege;
-            generated.expected = ExpectedOutcome::SyncTrap { cause, tval: Some(0), partial_checks: Default::default() };
+            generated.expected = ExpectedOutcome::SyncTrap {
+                cause,
+                tval: Some(0),
+                source_privilege: privilege,
+                partial_checks: Default::default(),
+            };
             let asm = runner.emit_case(&generated).unwrap().assembly;
             let trap = asm.split_once("payload_trap:\n").unwrap().1.split_once("payload_trap_witness_jump:").unwrap().0;
             assert!(trap.contains(&format!(
@@ -313,7 +318,12 @@ mod tests {
         }
 
         // U 态 ecall 的原因码正确，但 MPP 核验失败，退出码为 (77 << 8) | (128 + 8)。
-        let expected = ExpectedOutcome::SyncTrap { cause: 8, tval: Some(0), partial_checks: Default::default() };
+        let expected = ExpectedOutcome::SyncTrap {
+            cause: 8,
+            tval: Some(0),
+            source_privilege: Privilege::User,
+            partial_checks: Default::default(),
+        };
         let bad = decode_exit("[VEXIIRISCV] exit=0x4d88 cycles=30", "", 0, DUT, None).observation(
             "VexiiRiscv",
             &expected,
@@ -341,7 +351,12 @@ mod tests {
         assert_eq!(compare(&expected, &bad, &good), (ComparisonScope::ThreeWay, SideStatus::Ref, false));
         assert_eq!(compare(&expected, &bad, &bad), (ComparisonScope::ThreeWay, SideStatus::Neither, false));
         // 即使不要求核验 mtval，单独的 MPP 错误也必须导致不一致。
-        let cause_only = ExpectedOutcome::SyncTrap { cause: 8, tval: None, partial_checks: Default::default() };
+        let cause_only = ExpectedOutcome::SyncTrap {
+            cause: 8,
+            tval: None,
+            source_privilege: Privilege::User,
+            partial_checks: Default::default(),
+        };
         let observation =
             DifftestObservation::from_sides(0, String::new(), Some(&cause_only), bad, good, RunStatus::Completed);
         assert!(!observation.agree);
@@ -412,7 +427,12 @@ mod tests {
             let generated = isa.generate_case(&sample).unwrap();
             assert_eq!(
                 generated.expected,
-                ExpectedOutcome::SyncTrap { cause: 13, tval: Some(va), partial_checks: Default::default() }
+                ExpectedOutcome::SyncTrap {
+                    cause: 13,
+                    tval: Some(va),
+                    source_privilege: Privilege::User,
+                    partial_checks: Default::default(),
+                }
             );
             assert!(platform.runner.emit_case(&generated).is_ok());
         }
@@ -602,7 +622,12 @@ val zsail_barrier : (%unit) -> %unit
             let generated = tb_isa.generate_case(&sample).unwrap();
             assert_eq!(
                 generated.expected,
-                ExpectedOutcome::SyncTrap { cause: 13, tval: Some(va), partial_checks: Default::default() }
+                ExpectedOutcome::SyncTrap {
+                    cause: 13,
+                    tval: Some(va),
+                    source_privilege: Privilege::User,
+                    partial_checks: Default::default(),
+                }
             );
             assert!(tb_platform.runner.emit_case(&generated).is_ok());
         }
@@ -621,7 +646,12 @@ val zsail_barrier : (%unit) -> %unit
             let generated = isa.generate_case(&fault).unwrap();
             assert_eq!(
                 generated.expected,
-                ExpectedOutcome::SyncTrap { cause: 5, tval: Some(0x2000_3000), partial_checks: Default::default() }
+                ExpectedOutcome::SyncTrap {
+                    cause: 5,
+                    tval: Some(0x2000_3000),
+                    source_privilege: Privilege::User,
+                    partial_checks: Default::default(),
+                }
             );
             let asm = platform.runner.emit_case(&generated).unwrap().assembly;
             assert!(asm.contains("    li t1, 0x20003000\n    xor t1, t1, s1\n"));
@@ -639,7 +669,12 @@ val zsail_barrier : (%unit) -> %unit
         let bare = isa.generate_case(&load_sample(va, None, Some("E_Load_Access_Fault"))).unwrap();
         assert_eq!(
             bare.expected,
-            ExpectedOutcome::SyncTrap { cause: 5, tval: Some(va), partial_checks: Default::default() }
+            ExpectedOutcome::SyncTrap {
+                cause: 5,
+                tval: Some(va),
+                source_privilege: Privilege::User,
+                partial_checks: Default::default(),
+            }
         );
         let asm = platform.runner.emit_case(&bare).unwrap().assembly;
         let trap = asm.split_once("payload_trap:\n").unwrap().1.split_once("payload_trap_witness_jump:").unwrap().0;
@@ -683,7 +718,12 @@ val zsail_barrier : (%unit) -> %unit
         let generated = isa.generate_case(&sample).unwrap();
         assert_eq!(
             generated.expected,
-            ExpectedOutcome::SyncTrap { cause: 5, tval: Some(va), partial_checks: Default::default() }
+            ExpectedOutcome::SyncTrap {
+                cause: 5,
+                tval: Some(va),
+                source_privilege: Privilege::User,
+                partial_checks: Default::default(),
+            }
         );
         let asm = platform.runner.emit_case(&generated).unwrap().assembly;
         assert!(asm.contains("    li t1, 0x20003000\n    xor t1, t1, s1\n"));

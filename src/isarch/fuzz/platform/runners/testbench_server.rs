@@ -716,7 +716,7 @@ SECTIONS {{
         let mut perf_counters = BTreeMap::new();
         let mut run = || -> Result<DifftestObservation, String> {
             if stop.load(Ordering::SeqCst) || cancelled_requested() {
-                let source = riscv::payload_privilege(case, self.entry_mode);
+                let source = riscv::trap_source_privilege(case, self.entry_mode);
                 let mut observation = DifftestObservation::from_sides(
                     sample.sample_id,
                     "cancelled".into(),
@@ -800,7 +800,7 @@ SECTIONS {{
             }
 
             let elapsed = started.elapsed().as_secs_f64();
-            let source = riscv::payload_privilege(case, self.entry_mode);
+            let source = riscv::trap_source_privilege(case, self.entry_mode);
             let mut dut_evidence = json!({
                 "command": command_line,
                 "log": log_path,
@@ -877,7 +877,7 @@ SECTIONS {{
     }
 }
 
-fn expected_side(name: &str, expected: &ExpectedOutcome, source_privilege: Privilege) -> SideObservation {
+pub(super) fn expected_side(name: &str, expected: &ExpectedOutcome, source_privilege: Privilege) -> SideObservation {
     let outcome = match expected {
         ExpectedOutcome::Retired { .. } => ObservedSideOutcome::Retired,
         ExpectedOutcome::SyncTrap { cause, tval, .. } => ObservedSideOutcome::SyncTrap {
@@ -1258,8 +1258,12 @@ pub(super) mod tests {
 
     #[test]
     fn comparison_against_isla_expected_reports_agree_and_mismatch_cleanly() {
-        let expected =
-            ExpectedOutcome::SyncTrap { cause: 5, tval: Some(0x2000_3000), partial_checks: Default::default() };
+        let expected = ExpectedOutcome::SyncTrap {
+            cause: 5,
+            tval: Some(0x2000_3000),
+            source_privilege: Privilege::User,
+            partial_checks: Default::default(),
+        };
         let ref_side = expected_side("Isla", &expected, Privilege::User);
 
         let agree_dut = decode_response("I=0000000000000085\n[Done] Simulation done in 12 ms\n", 100_000).observation(

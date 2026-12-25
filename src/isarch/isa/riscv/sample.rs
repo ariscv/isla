@@ -751,6 +751,35 @@ pub(crate) fn effective_data_privilege(privilege: Privilege, status: u64) -> Pri
     }
 }
 
+pub(crate) fn advance_xret_state(
+    bytes: &[u8],
+    privilege: Privilege,
+    status: u64,
+    has_u: bool,
+) -> Result<(Privilege, u64), &'static str> {
+    const MPRV: u64 = 1 << 17;
+    if bytes == [0x73, 0, 0x20, 0x30] {
+        let next_priv = match (status >> 11) & 3 {
+            0 => Privilege::User,
+            1 => Privilege::Supervisor,
+            3 => Privilege::Machine,
+            _ => return Err("mstatus.MPP 为保留值"),
+        };
+        let cleared_mpp = if has_u { 0 } else { 3 << 11 };
+        let mut next_status = (status & !((3 << 11) | (1 << 3))) | cleared_mpp | ((status >> 4) & (1 << 3)) | (1 << 7);
+        if next_priv != Privilege::Machine {
+            next_status &= !MPRV;
+        }
+        Ok((next_priv, next_status))
+    } else if bytes == [0x73, 0, 0x20, 0x10] {
+        let next_priv = if (status >> 8) & 1 != 0 { Privilege::Supervisor } else { Privilege::User };
+        let next_status = (status & !((1 << 8) | (1 << 1) | MPRV)) | ((status >> 4) & (1 << 1)) | (1 << 5);
+        Ok((next_priv, next_status))
+    } else {
+        Ok((privilege, status))
+    }
+}
+
 pub(crate) fn pte_address(table: u64, va: u64, level: usize) -> u64 {
     table + ((va >> (12 + 9 * level)) & 511) * 8
 }
@@ -859,13 +888,27 @@ pub(super) fn expected_outcome(sample: &Sample, xlen: usize) -> Result<ExpectedO
         Terminal::ExecutionError { .. } => return Err("执行错误的路径不可回放".into()),
     }
     if let Some((cause, tval)) = decode_trap(&sample.result, xlen)? {
+        if sample.checks.nondeterministic_registers.contains("cur_privilege") {
+            return Err(CaseGenerationError::UnobservableState("cur_privilege".into()));
+        }
+        let source_privilege = if sample.checks.written_registers.contains("cur_privilege") {
+            privilege(sample.post_registers.get("cur_privilege").ok_or("缺少陷入来源特权级")?)?
+        } else {
+            privilege(
+                sample
+                    .pre_registers
+                    .get("cur_privilege")
+                    .or_else(|| sample.post_registers.get("cur_privilege"))
+                    .ok_or("缺少陷入来源特权级")?,
+            )?
+        };
         let mut partial_checks = checks;
         // execute 返回的是陷入请求。陷入后的状态栈及入口寄存器由硬件更新。
         for name in ["mstatus", "mepc", "mcause", "mtval", "sepc", "scause", "stval", "cur_privilege", "nextPC"] {
             partial_checks.written_registers.remove(name);
             partial_checks.preserved_registers.remove(name);
         }
-        return Ok(ExpectedOutcome::SyncTrap { cause, tval, partial_checks });
+        return Ok(ExpectedOutcome::SyncTrap { cause, tval, source_privilege, partial_checks });
     }
     let ctor = sample.result["ctor"].as_str().ok_or("缺少 Sail 结局构造子")?;
     match ctor {
@@ -1129,9 +1172,13 @@ pub(super) fn generate_case(
     let mut seen = BTreeSet::new();
     let (pte_addresses, pte_levels): (Vec<u64>, Vec<usize>) =
         pages.iter().filter(|entry| seen.insert(entry.address)).map(|entry| (entry.address, entry.level)).unzip();
-    let paged = satp >> 60 != 0 && effective_data_privilege(privilege, status) != Privilege::Machine;
+    let has_u = csrs.get("misa").is_none_or(|misa| misa & super::fuzz_support::misa_extension(b'U') != 0);
     let retired = matches!(expected, ExpectedOutcome::Retired { .. });
-    let validate_static_access = |access: ScalarAccess, atomic: Option<u8>| -> Result<(), CaseGenerationError> {
+    let validate_static_access = |access: ScalarAccess,
+                                  atomic: Option<u8>,
+                                  eff_priv: Privilege,
+                                  paged: bool|
+     -> Result<(), CaseGenerationError> {
         let misaligned = access.va % access.width != 0;
         if retired || paged && matches!(expected.trap_cause(), Some(4..=7)) {
             for (va, width) in access.page_segments(paged) {
@@ -1178,7 +1225,7 @@ pub(super) fn generate_case(
                 // 固定输入若预期成功，真实 PMP 必须允许数据访问。异常见证保留原来的拒绝结果。
                 if let Some(p) = platform.pmp.as_ref().filter(|p| p.entries != 0) {
                     let perm = if access.store { 2 } else { 1 };
-                    let allowed = if effective_data_privilege(privilege, status) == Privilege::Machine {
+                    let allowed = if eff_priv == Privilege::Machine {
                         pmp_allows_machine(&pmp_entries, p.address_bits, p.grain, pa, pa + width, perm)
                     } else {
                         !pmp_entries.is_empty()
@@ -1230,14 +1277,21 @@ pub(super) fn generate_case(
         runs
     };
     let mut clobbered_gprs: u32 = 0;
+    let mut step_priv = privilege;
+    let mut step_status = status;
+    let mut any_paged = satp >> 60 != 0 && effective_data_privilege(privilege, status) != Privilege::Machine;
+    let chain_len = 1 + chained_suffix.len();
     for (idx, insn) in all_chain_insns().enumerate() {
+        let eff_priv = effective_data_privilege(step_priv, step_status);
+        let step_paged = satp >> 60 != 0 && eff_priv != Privilege::Machine;
+        any_paged |= step_paged;
         let atomic = match insn {
             [a, _, _, d] if a & 127 == 0x2f => Some(d >> 3),
             _ => None,
         };
         if let Some((base, offset, width, store)) = decode_scalar_access(insn, xlen) {
             if idx == 0 {
-                validate_static_access(scalar_access.expect("主指令已解析标量访存"), atomic)?;
+                validate_static_access(scalar_access.expect("主指令已解析标量访存"), atomic, eff_priv, step_paged)?;
             } else if base == 0 || (clobbered_gprs & (1u32 << base)) == 0 {
                 let value = if base == 0 {
                     0
@@ -1246,7 +1300,7 @@ pub(super) fn generate_case(
                 };
                 let access =
                     ScalarAccess { va: value.wrapping_add_signed(offset) & (u64::MAX >> (64 - xlen)), width, store };
-                validate_static_access(access, atomic)?;
+                validate_static_access(access, atomic, eff_priv, step_paged)?;
             } else if retired {
                 let runs = data_runs();
                 if runs.is_empty() {
@@ -1278,8 +1332,11 @@ pub(super) fn generate_case(
             }
         }
         clobbered_gprs |= instruction_written_gpr_mask(insn, xlen);
+        if idx + 1 < chain_len {
+            (step_priv, step_status) = advance_xret_state(insn, step_priv, step_status, has_u)?;
+        }
     }
-    if !chained_suffix.is_empty() && !retired && paged && matches!(expected.trap_cause(), Some(4..=7)) {
+    if !chained_suffix.is_empty() && !retired && any_paged && matches!(expected.trap_cause(), Some(4..=7)) {
         if let Some(paging) = platform.paging.as_ref() {
             for entry in &pages {
                 let pte = RiscvPte { bits: entry.value };
@@ -1412,7 +1469,11 @@ pub(super) fn generate_case(
             replay: Arc::clone(platform),
         }),
     };
-    if !case.chained_suffix.is_empty() && !sample.checks.written_memory.is_empty() && !replay::proxy_allowed(&case) {
+    if !case.chained_suffix.is_empty()
+        && (!sample.checks.written_memory.is_empty()
+            || privilege == Privilege::Machine && step_priv != Privilege::Machine)
+        && !replay::proxy_allowed(&case)
+    {
         replay::validate_payload(&case, privilege)?;
     }
     if !case.prelude.is_empty() {

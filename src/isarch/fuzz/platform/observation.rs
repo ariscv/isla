@@ -256,8 +256,12 @@ mod outcome_tests {
 
     #[test]
     fn equal_cause_and_tval_with_different_source_privileges_disagree() {
-        let expected =
-            ExpectedOutcome::SyncTrap { cause: 5, tval: Some(0x81000000), partial_checks: Default::default() };
+        let expected = ExpectedOutcome::SyncTrap {
+            cause: 5,
+            tval: Some(0x81000000),
+            source_privilege: Privilege::User,
+            partial_checks: Default::default(),
+        };
         let trap = |source| {
             SideObservation::new(
                 "测试",

@@ -885,7 +885,7 @@ fn observed_trap(dut_cause: u64) -> super::platform::DifftestObservation {
         observation::{ObservedSideOutcome, RunStatus},
         DifftestObservation, SideObservation,
     };
-    use crate::isarch::isa::ExpectedOutcome;
+    use crate::isarch::isa::{ExpectedOutcome, Privilege};
     let side = |name, cause| {
         SideObservation::new(
             name,
@@ -895,7 +895,12 @@ fn observed_trap(dut_cause: u64) -> super::platform::DifftestObservation {
     let mut observation = DifftestObservation::from_sides(
         10,
         "dut!=ref".into(),
-        Some(&ExpectedOutcome::SyncTrap { cause: 15, tval: None, partial_checks: Default::default() }),
+        Some(&ExpectedOutcome::SyncTrap {
+            cause: 15,
+            tval: None,
+            source_privilege: Privilege::User,
+            partial_checks: Default::default(),
+        }),
         side("DUT", dut_cause),
         side("REF", 15),
         RunStatus::Completed,

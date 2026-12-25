@@ -182,18 +182,35 @@ pub(in crate::isarch::fuzz::platform) fn payload_privilege(case: &GeneratedCase,
     if sys.privilege == Privilege::Machine {
         return Privilege::Machine;
     }
-    let post_privilege = match case.expected {
+    let end_privilege = match case.expected {
         ExpectedOutcome::Retired { post_privilege, .. } => post_privilege,
+        ExpectedOutcome::SyncTrap { source_privilege, .. } => source_privilege,
         _ => sys.privilege,
     };
     let mprv_proxy = sys.replay.xlen == 64
         && mode == EntryMode::Mprv
         && replay::proxy_allowed(case)
-        && post_privilege == sys.privilege;
+        && end_privilege == sys.privilege;
     if mprv_proxy {
         Privilege::Machine
     } else {
         sys.privilege
+    }
+}
+
+/// 载荷同步陷入时硬件写入 `mstatus.MPP` 的实际来源特权级：
+/// - `MPRV` 代理下硬件始终在 M 态执行载荷，`MPP = Machine`；
+/// - 其余情况下（含链式序列中途经 `mret`/`sret` 切换特权级后在末步陷入），取末步真实执行特权级。
+pub(in crate::isarch::fuzz::platform) fn trap_source_privilege(case: &GeneratedCase, mode: EntryMode) -> Privilege {
+    let sys = case.riscv();
+    let entry_priv = payload_privilege(case, mode);
+    if sys.privilege != Privilege::Machine && entry_priv == Privilege::Machine {
+        return Privilege::Machine;
+    }
+    match case.expected {
+        ExpectedOutcome::SyncTrap { source_privilege, .. } => source_privilege,
+        ExpectedOutcome::Retired { post_privilege, .. } => post_privilege,
+        _ => entry_priv,
     }
 }
 
@@ -500,9 +517,11 @@ pub(in crate::isarch::fuzz) fn prepare(
     }
     let post_privilege = match case.expected {
         ExpectedOutcome::Retired { post_privilege, .. } => post_privilege,
+        ExpectedOutcome::SyncTrap { source_privilege, .. } => source_privilege,
         _ => sys.privilege,
     };
     let source_priv = payload_privilege(case, mode);
+    let trap_priv = trap_source_privilege(case, mode);
     let uses_mret = source_priv != Privilege::Machine;
     let mprv_proxy = sys.privilege != Privilege::Machine && !uses_mret;
     if mode == EntryMode::S && sys.privilege != Privilege::Supervisor {
@@ -808,9 +827,9 @@ pub(in crate::isarch::fuzz) fn prepare(
             // 可能在载荷前陷入。保留直接访问、模型写入及计数器的间接依赖。
             let user_counter = csrs.iter().any(|&(address, _)| matches!(address, 0xc00..=0xc1f | 0xc80..=0xc9f));
             let indirect = match name {
-                "scounteren" => source_priv == Privilege::User && user_counter,
+                "scounteren" => (source_priv == Privilege::User || trap_priv == Privilege::User) && user_counter,
                 "mcounteren" => {
-                    source_priv != Privilege::Machine
+                    (source_priv != Privilege::Machine || trap_priv != Privilege::Machine)
                         && (user_counter || csrs.iter().any(|&(address, _)| matches!(address, 0x14d | 0x15d)))
                 } // stimecmp、stimecmph
                 "mcountinhibit" => {
@@ -1080,8 +1099,8 @@ pub(in crate::isarch::fuzz) fn prepare(
         capture.push_str("    mv a1, a0\n");
     }
     capture.push_str("    li a2, 0\n");
-    // MPRV 只改变数据访问权限，载荷仍在 M 态执行。
-    capture.push_str(&check_mpp(trap_source(source_priv)));
+    // MPRV 只改变数据访问权限，载荷仍在 M 态执行；非代理路径（含链中途 mret/sret 降权）校验陷入步真实特权级。
+    capture.push_str(&check_mpp(trap_source(trap_priv)));
     if let ExpectedOutcome::SyncTrap { cause, tval, .. } = &case.expected {
         // 将原因差异留到后态检查之后，避免规则掩盖同时发生的写回失败。
         writeln!(capture, "    li t1, {cause}\n    xor a2, s0, t1").unwrap();
@@ -2238,6 +2257,214 @@ mod tests {
         assert!(with_flush.init.contains(
             "1:  beq t0, t3, 2f\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    fence iorw, iorw\n    .4byte 0x0023200f # cbo.flush 0(t1)\n    addi t0, t0, 16\n    j 1b\n2:\n    fence iorw, iorw\n    fence.i\n"
         ));
+    }
+
+    #[cfg(feature = "fuzz-shadow")]
+    #[test]
+    fn chained_xret_sync_trap_uses_trapping_step_source_privilege_across_platforms() {
+        use crate::isarch::fuzz::platform::observation::{compare, ComparisonScope, ObservedSideOutcome, SideStatus};
+        use crate::isarch::fuzz::platform::runners::spike::{decode_exit, Backend};
+        use crate::isarch::fuzz::platform::runners::testbench_server;
+        use isla_lib::executor::samples::ShadowSpec;
+
+        let make_chained_xret_trap_sample = |first_insn: u32,
+                                             clause_id: &str,
+                                             pre_mstatus: u64,
+                                             post_mstatus: u64,
+                                             post_priv: &str,
+                                             medeleg: u64,
+                                             grant_pmp: bool| {
+            let mut pre = BTreeMap::new();
+            pre.insert("$encoding".into(), json!({"bits": format!("{first_insn:032b}")}));
+            pre.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)}));
+            pre.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)}));
+            pre.insert("cur_privilege".into(), json!({"enum": "Machine"}));
+            pre.insert("mstatus".into(), json!({"struct": {"bits": {"bits": format!("{pre_mstatus:064b}")}}}));
+            pre.insert("medeleg".into(), json!({"struct": {"bits": {"bits": format!("{medeleg:064b}")}}}));
+            pre.insert("mideleg".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0u64)}}}));
+            pre.insert("mie".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0u64)}}}));
+            pre.insert("satp".into(), json!({"bits": format!("{:064b}", 0u64)}));
+            pre.insert("sepc".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)}));
+            pre.insert("mepc".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)}));
+            pre.insert("stvec".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0u64)}}}));
+            pre.insert("menvcfg".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0u64)}}}));
+            pre.insert("senvcfg".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0u64)}}}));
+            let mut pmpaddr = vec![json!({"bits": "0".repeat(64)}); 64];
+            let mut pmpcfg = vec![json!({"struct": {"bits": {"bits": "00000000"}}}); 64];
+            if grant_pmp {
+                pmpaddr[0]["bits"] = json!(format!("{:064b}", 0x2000_3fffu64));
+                pmpcfg[0]["struct"]["bits"]["bits"] = json!("00011111");
+            }
+            pre.insert("pmpaddr_n".into(), json!({"vector": pmpaddr}));
+            pre.insert("pmpcfg_n".into(), json!({"vector": pmpcfg}));
+            pre.insert("__isla_use_extra_ops".into(), json!({"bool": false}));
+
+            let mut post = pre.clone();
+            post.insert("cur_privilege".into(), json!({"enum": post_priv}));
+            post.insert("mstatus".into(), json!({"struct": {"bits": {"bits": format!("{post_mstatus:064b}")}}}));
+            post.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1008u64)}));
+
+            let mut checks = isla_lib::executor::samples::ExpectedStateChecks::default();
+            checks.written_registers.extend(["cur_privilege".into(), "mstatus".into(), "nextPC".into()]);
+            checks.preserved_registers.extend(["medeleg".into(), "mideleg".into(), "mie".into(), "satp".into()]);
+
+            Sample {
+                terminal: Terminal::Normal,
+                schema_version: 1,
+                sample_id: 297,
+                mode: "merge".into(),
+                path_signature: 0,
+                clause_id: clause_id.into(),
+                class_id: Some(0),
+                truncated: false,
+                pre_registers: pre,
+                post_registers: post,
+                checks,
+                isa_state: BTreeMap::new(),
+                pre_tags: Default::default(),
+                post_tags: Default::default(),
+                pre_memory: Vec::new(),
+                post_memory: Vec::new(),
+                result: json!({"ctor": "Illegal_Instruction", "value": {"unit": true}}),
+                ret_val: "Illegal_Instruction(())".into(),
+                shadow: Some(ShadowSpec {
+                    topology: "chained_sequence".into(),
+                    // 0x00005263 (bge x0, x0, +4) -> 0x30200073 (mret)
+                    chained_suffix: vec![0x0000_5263u32.to_le_bytes().to_vec(), 0x3020_0073u32.to_le_bytes().to_vec()],
+                    main_certified: true,
+                    chain_certified: true,
+                    actual_certified: true,
+                    installed: true,
+                    ..Default::default()
+                }),
+            }
+        };
+
+        // 1. 复现 sample_id=297：M 态 sret(SPP=0) -> bge x0,x0,+4 -> U 态 mret 触发 Illegal_Instruction(cause=2)。
+        // 即使前态 mstatus.MPP = 3 (Machine)，sret 不会清零 MPP，post_registers["mstatus"] 仍带 MPP=3，
+        // 真实陷入来源特权级必须从末步活跃特权级精确推导为 User (MPP=0)，绝不能误取 Machine (MPP=3)。
+        let sret_u_sample = make_chained_xret_trap_sample(
+            0x1020_0073,
+            "zSRET",
+            0x0000_000a_0000_1800,
+            0x0000_000a_0000_1820,
+            "User",
+            0,
+            true,
+        );
+        // 2. M 态 mret(MPP=Supervisor) -> bge x0,x0,+4 -> S 态 mret 触发 Illegal_Instruction(cause=2)。
+        // mret 执行后 post_registers["mstatus"] 的 MPP=0、SPP=0 均已被清零，真实陷入来源特权级仍必须精确为 Supervisor (MPP=1)。
+        let mret_s_sample = make_chained_xret_trap_sample(
+            0x3020_0073,
+            "zMRET",
+            0x0000_000a_0000_0800,
+            0x0000_000a_0000_0080,
+            "Supervisor",
+            0,
+            true,
+        );
+
+        for (config_rel, dummy_root) in [
+            ("configs/riscv64_vexiiriscv_testbench.toml", Some(Path::new("/platforms"))),
+            ("configs/riscv64_xiangshan.toml", None),
+            ("configs/riscv64_boom.toml", Some(Path::new("/platforms"))),
+        ] {
+            let cfg_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(config_rel);
+            let cfg = PlatformConfig::load(&cfg_path, dummy_root).unwrap().unwrap();
+            let platform = Platform::from_config(cfg, &Default::default()).unwrap();
+
+            for (sample, expected_priv, expected_mpp) in
+                [(&sret_u_sample, Privilege::User, 0u64), (&mret_s_sample, Privilege::Supervisor, 1u64)]
+            {
+                let case = platform.isa().generate_case(sample).unwrap();
+                assert_eq!(case.riscv().privilege, Privilege::Machine);
+                assert!(matches!(
+                    case.expected,
+                    ExpectedOutcome::SyncTrap { cause: 2, tval: None, source_privilege, .. }
+                        if source_privilege == expected_priv
+                ));
+                for mode in [EntryMode::Mprv, EntryMode::Mret] {
+                    assert_eq!(payload_privilege(&case, mode), Privilege::Machine);
+                    assert_eq!(trap_source_privilege(&case, mode), expected_priv);
+                    let harness = prepare(&case, mode, None, true).unwrap();
+                    assert!(harness.init.contains("    j payload_ins\n"));
+                    assert!(!harness.init.contains("    mret\n"));
+                    assert!(harness.capture.contains("    li t1, 0x80001008\n    beq s2, t1, payload_trap\n"));
+                    let trap_block = harness
+                        .capture
+                        .split_once("payload_trap:\n")
+                        .unwrap()
+                        .1
+                        .split_once("payload_trap_witness_jump:")
+                        .unwrap()
+                        .0;
+                    assert!(trap_block.contains(&format!(
+                        "    ld t1, 256(t0)\n    srli t1, t1, 11\n    andi t1, t1, 3\n    li t2, {expected_mpp}\n    bne t1, t2, fail_privilege\n"
+                    )));
+                }
+
+                // 验证观测层（testbench_server 与 spike）双方 source_priv 一致为陷入步真实特权级且 agree == true。
+                let trap_priv = trap_source_privilege(&case, EntryMode::Mprv);
+                let dut_tb =
+                    testbench_server::decode_response("I=0000000000000082\n[Done] Simulation done in 10 ms\n", 100_000)
+                        .observation("VexiiRiscv", &case.expected, trap_priv, json!({}), None);
+                let ref_tb = testbench_server::expected_side("Isla", &case.expected, trap_priv);
+                assert_eq!(
+                    dut_tb.outcome,
+                    ObservedSideOutcome::SyncTrap {
+                        cause: 2,
+                        tval: None,
+                        trap_priv: Some(Privilege::Machine),
+                        source_priv: Some(expected_priv),
+                    }
+                );
+                assert_eq!(
+                    compare(&case.expected, &dut_tb, &ref_tb),
+                    (ComparisonScope::ThreeWay, SideStatus::Both, true)
+                );
+
+                let spike_side = decode_exit("*** FAILED *** (tohost = 130)", "", 130, Backend::Spike, None)
+                    .observation("Spike", &case.expected, trap_priv, json!({}), None);
+                assert_eq!(spike_side.outcome, dut_tb.outcome);
+                assert_eq!(
+                    compare(&case.expected, &dut_tb, &spike_side),
+                    (ComparisonScope::ThreeWay, SideStatus::Both, true)
+                );
+            }
+
+            // S 态异常委托校验：链中途降权至 U/S 后若 medeleg 委托了 cause=2，测试桩必须拒绝（否则会陷入 stvec 而非 mtvec）。
+            let delegated_sample = make_chained_xret_trap_sample(
+                0x1020_0073,
+                "zSRET",
+                0x0000_000a_0000_0000,
+                0x0000_000a_0000_0020,
+                "User",
+                1 << 2,
+                true,
+            );
+            let delegated_case = platform.isa().generate_case(&delegated_sample).unwrap();
+            assert_eq!(
+                prepare(&delegated_case, EntryMode::Mprv, None, true).err(),
+                Some(CaseGenerationError::UnobservableState("medeleg".into()))
+            );
+
+            // 启用 PMP 的平台（XiangShan / Chipyard）：链中途降权至 U 态后若 PMP 全零阻止 0x80001004 取指，必须拒绝回放。
+            if !config_rel.ends_with("riscv64_vexiiriscv_testbench.toml") {
+                let zero_pmp_sample = make_chained_xret_trap_sample(
+                    0x1020_0073,
+                    "zSRET",
+                    0x0000_000a_0000_0000,
+                    0x0000_000a_0000_0020,
+                    "User",
+                    0,
+                    false,
+                );
+                assert_eq!(
+                    platform.isa().generate_case(&zero_pmp_sample).err(),
+                    Some(CaseGenerationError::UnobservableState("PMP 阻止测试桩取指或写入快照".into()))
+                );
+            }
+        }
     }
 }
 

@@ -427,7 +427,7 @@ pub enum Privilege {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExpectedOutcome {
     Retired { next_pc: u64, post_privilege: Privilege, checks: ExpectedStateChecks },
-    SyncTrap { cause: u64, tval: Option<u64>, partial_checks: ExpectedStateChecks },
+    SyncTrap { cause: u64, tval: Option<u64>, source_privilege: Privilege, partial_checks: ExpectedStateChecks },
     WaitForEvent,
     UnmodeledSailException { location: String },
 }

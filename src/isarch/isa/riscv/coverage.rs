@@ -329,7 +329,13 @@ pub(super) fn walked_ptes(
         _ => return Ok(Vec::new()),
     };
     let status = bits(&pre["mstatus"]["struct"]["bits"], 64).unwrap();
-    let machine = effective_data_privilege(privilege(&pre["cur_privilege"])?, status) == Privilege::Machine;
+    let end_priv = if sample.checks.written_registers.contains("cur_privilege") {
+        sample.post_registers.get("cur_privilege").unwrap_or(&pre["cur_privilege"])
+    } else {
+        &pre["cur_privilege"]
+    };
+    let machine = effective_data_privilege(privilege(&pre["cur_privilege"])?, status) == Privilege::Machine
+        && (!is_chained || privilege(end_priv)? == Privilege::Machine);
     if levels == 0 || machine {
         return Ok(Vec::new());
     }

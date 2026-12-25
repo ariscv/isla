@@ -301,6 +301,7 @@ fn abort_requires_dut_payload_boundary_and_an_independent_nemu_exit() {
     let expected = crate::isarch::isa::ExpectedOutcome::SyncTrap {
         cause: 13,
         tval: Some(0x1000),
+        source_privilege: crate::isarch::isa::Privilege::User,
         partial_checks: Default::default(),
     };
     let comparison = super::DifftestObservation::from_sides(
@@ -340,8 +341,12 @@ fn fault_rules_require_synchronous_exceptions_without_extra_check_failures() {
     let isa = Riscv64Isa::with_replay(Riscv64Isa::replay_config(&platform.architecture, &platform.harness).unwrap());
     let mut case = isa.generate_case(&sample).unwrap();
     let access = case.riscv().scalar_access.unwrap();
-    let expected_trap =
-        |cause, tval| ExpectedOutcome::SyncTrap { cause, tval: Some(tval), partial_checks: Default::default() };
+    let expected_trap = |cause, tval| ExpectedOutcome::SyncTrap {
+        cause,
+        tval: Some(tval),
+        source_privilege: crate::isarch::isa::Privilege::User,
+        partial_checks: Default::default(),
+    };
     let sync = |cause, tval| ObservedSideOutcome::SyncTrap { cause, tval, trap_priv: None, source_priv: None };
     let rules = MismatchRules::new(&platform.rules, observe::predicates());
     let comparison = |case: &crate::isarch::isa::GeneratedCase, dut, reference, failure: Option<&str>| {
@@ -1002,7 +1007,12 @@ fn chained_suffix_sync_trap_and_abort_match_chain_instruction_boundaries() {
     // 2 步链：[addi x1, x1, 1 @ 0x80001000, ld x2, 0(x1) @ 0x80001004]，后缀指令在 0x80001004 触发 SyncTrap(cause=13)。
     let mut case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0x0010_8093u32.to_le_bytes());
     case.chained_suffix = vec![0x0000_b103u32.to_le_bytes().to_vec()];
-    case.expected = ExpectedOutcome::SyncTrap { cause: 13, tval: Some(0x1000), partial_checks: Default::default() };
+    case.expected = ExpectedOutcome::SyncTrap {
+        cause: 13,
+        tval: Some(0x1000),
+        source_privilege: Privilege::Supervisor,
+        partial_checks: Default::default(),
+    };
 
     let classified_good = json!({"trap_symbol": "good_trap_ins", "trap_pc": 0x8000_1200u64});
     let trace_start = json!({"event": "start", "pc": 0x8000_1000u64, "guided_exec": false});
