@@ -2724,6 +2724,11 @@ enum ExtractError {
     InvalidEncoding,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_EXPIRE_EXTRACT_TIMEOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn extract_encoding_bytes<B: BV>(
     path: &SamplePath<B>,
     solver: &mut Solver<B>,
@@ -2732,6 +2737,16 @@ fn extract_encoding_bytes<B: BV>(
     let enc_val = path.pre.get("$encoding").ok_or(ExtractError::MissingEncoding)?;
     if let Val::Bits(bits) = enc_val {
         return isa.encoding_word_to_le_bytes(bits.lower_u64(), bits.len()).ok_or(ExtractError::InvalidEncoding);
+    }
+    #[cfg(test)]
+    if TEST_EXPIRE_EXTRACT_TIMEOUT.replace(false) {
+        return isla_lib::smt::with_interruptible_timeout(Duration::ZERO, || {
+            let mut model = Model::new(solver);
+            model.set_complete_model(true);
+            let sym_exp = smt_value(enc_val, SourceLoc::unknown()).map_err(ExtractError::Exec)?;
+            model.get_exp(&sym_exp).map_err(ExtractError::Exec)?;
+            Err(ExtractError::InvalidEncoding)
+        });
     }
     let mut model = Model::new(solver);
     model.set_complete_model(true);

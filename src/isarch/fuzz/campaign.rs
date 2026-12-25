@@ -18,14 +18,12 @@ use super::{
 };
 use crate::isarch::{resident::ResidentPath, target::Target};
 use crossbeam::channel::{Receiver, Select, Sender, TryRecvError};
-#[cfg(feature = "fuzz-shadow")]
-use isla_lib::executor::samples::CertifyFatal;
 use isla_lib::{
     bitvector::BV,
     error::{ExecError, SmtError},
     executor::{
         program_control,
-        samples::{fast::FastFacts, mutation::ExhaustionReason, CertifyOutcome, Sample, UnknownReason},
+        samples::{fast::FastFacts, mutation::ExhaustionReason, CertifyFatal, CertifyOutcome, Sample, UnknownReason},
     },
     ir::SharedState,
     log,
@@ -4794,9 +4792,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         }
                                         _ => (),
                                     }
-                                    let exhausted = matches!(candidate, Attempt::ProvenExhausted(_));
-                                    reservation.generated(exhausted.then_some(eligibility));
                                     if let Attempt::Generated((sample, judged, changes)) = candidate {
+                                        reservation.generated(None);
                                         if job.parent.shadow.is_some() {
                                             shadow_parent = Some(job.parent);
                                         } else if !schedule.claim_candidate(&sample, within_id.path_signature) {
@@ -4814,12 +4811,14 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                             )
                                             && schedule.claim_seed(&job.parent, within_id.path_signature, parent_entry);
                                         if direct_seed {
+                                            // 认证取得确定结果后再提交耗尽状态，避免未决认证永久消耗唯一一次直送机会。
                                             direct_seed_claim = Some((parent_entry, within_id.path_signature));
                                             let mut direct = job.parent.clone();
                                             direct.sample_id = 0;
                                             job.record["changes"] = json!([{"seed_direct": true}]);
                                             (direct, job.record, Some(parent_entry), None)
                                         } else {
+                                            reservation.generated(Some(eligibility));
                                             preparation.exhausted += 1;
                                             continue;
                                         }
@@ -4880,10 +4879,10 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     Attempt::Generated(generated) => Ok(generated),
                                     Attempt::ProvenExhausted(reason) => Err(reason),
                                 };
-                                reservation.generated(candidate.is_err().then_some(eligibility));
                                 #[allow(unused_mut)]
                                 match candidate {
                                     Ok((mut sample, mut judged, changes)) => {
+                                        reservation.generated(None);
                                         #[cfg(feature = "fuzz-prelude")]
                                         {
                                             #[cfg(feature = "fuzz-ablation")]
@@ -4935,12 +4934,14 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 parent_entry,
                                             );
                                         if direct_seed {
+                                            // 认证取得确定结果后再提交耗尽状态，避免未决认证永久消耗唯一一次直送机会。
                                             direct_seed_claim = Some((parent_entry, target_identity.path_signature));
                                             let mut direct = job.parent.clone();
                                             direct.sample_id = 0;
                                             job.record["changes"] = json!([{"seed_direct": true}]);
                                             (direct, job.record, Some(parent_entry), None)
                                         } else {
+                                            reservation.generated(Some(eligibility));
                                             preparation.exhausted += 1;
                                             continue;
                                         }
@@ -5093,6 +5094,9 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         } else {
                             None
                         };
+                        if direct_seed_claim.is_some() {
+                            reservation.generated(Some(eligibility));
+                        }
                         record["actual_certified"] = json!(certificate.is_some());
                         if certificate.is_some() {
                             super::classifier::record_chain_proof(&mut sample, replay_isa.is_some());
