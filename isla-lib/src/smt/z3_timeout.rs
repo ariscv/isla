@@ -1217,7 +1217,7 @@ pub(super) fn timeout_Z3_model_eval(
     if matches!(evaluated, Ok(Some(None))) && crate::executor::program_control::stopping() {
         return Err(Z3TimeoutError::ProgramStopped);
     }
-    evaluated.map(|value| value.expect("直接模型求值不能参与整式竞速"))
+    evaluated.map(Option::flatten)
 }
 
 pub(super) enum ModelEvalMode {
@@ -1312,6 +1312,32 @@ fn optional_bool_proof_has_250ms_budget() {
     assert_eq!(deadline.until, deadline.started + Duration::from_millis(250));
     drop(proof);
     assert!(query_deadline().is_none());
+}
+
+#[test]
+fn timeout_model_eval_returns_none_on_expired_soft_deadline_and_keeps_model_usable() {
+    use crate::bitvector::b64::B64;
+    use crate::smt::{configure_tastic, Config, Context, Def, Exp, Solver, Tactic, Ty};
+
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_const(Ty::Bool, info);
+    solver.add(Def::Assert(Exp::Var(x)));
+    assert!(solver.check_sat(info).is_sat().unwrap());
+    let x_ast = solver.translate_exp(&Exp::Var(x));
+    let model = solver.stashed_model.expect("Sat 查询后应缓存模型");
+    let mut out = std::ptr::null_mut();
+
+    let expired = with_interruptible_timeout(Duration::ZERO, || {
+        timeout_Z3_model_eval(ctx.z3_ctx, model, x_ast.z3_ast, true, &mut out, info)
+    });
+    assert_eq!(expired, Ok(None));
+
+    let recovered = timeout_Z3_model_eval(ctx.z3_ctx, model, x_ast.z3_ast, true, &mut out, info);
+    assert_eq!(recovered, Ok(Some(true)));
+    assert_eq!(unsafe { z3_sys::Z3_get_bool_value(ctx.z3_ctx, out) }, z3_sys::Z3_L_TRUE);
 }
 
 #[cfg(all(test, not(feature = "smt-thread-interrupt")))]
