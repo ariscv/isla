@@ -334,7 +334,7 @@ pub(crate) use logical_arm::{LogicalArm, SliceSuffix};
 pub(crate) use transaction::EventGuard;
 pub use transaction::SolverTransaction;
 use transaction::{DeclarationUndoLog, DeclarationUndoOp, SolverSavepoint};
-pub use witness::{sample_witness_seed, WitnessRandomization};
+pub use witness::{sample_witness_seed, WitnessPreferenceOutcome, WitnessRandomization};
 pub(crate) use witness_shadow::WitnessPool;
 mod dependencies;
 pub mod smtlib;

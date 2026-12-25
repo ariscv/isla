@@ -760,6 +760,82 @@ impl<B: BV> SamplePath<B> {
         Ok(accesses)
     }
 
+    /// 按执行顺序返回字节访存序列，但先将事件级复杂基址、数据与提交守卫单次缩写为独立原生符号（Tseitin 等式），
+    /// 阻断 `DefineConst` 内联展开导致多级回放约束上对巨型合并守卫 DAG 反复触发 `Z3_simplify`。
+    pub fn defined_accesses(&self, solver: &mut Solver<B>) -> Result<Vec<MemoryAccess>, ExecError> {
+        use crate::smt::smtlib::Ty;
+        let info = SourceLoc::unknown();
+        for index in self.memory_guards.keys() {
+            assert!(self.memory.get(*index).expect("访存条件的序号必须存在").is_memory_read_or_write());
+        }
+        let mut equalities = Vec::new();
+        let mut intern = |solver: &mut Solver<B>, exp: Exp<Sym>, ty: Ty| -> Exp<Sym> {
+            match exp.eval() {
+                simple @ (Exp::Var(_) | Exp::Bool(_) | Exp::Bits64(_) | Exp::Bits(_)) => simple,
+                complex => {
+                    let sym = match ty {
+                        Ty::BitVec(w) => solver.declare_bitvector(w, info),
+                        other => solver.declare_const(other, info),
+                    };
+                    equalities.push(Exp::Eq(Box::new(Exp::Var(sym)), Box::new(complex)));
+                    Exp::Var(sym)
+                }
+            }
+        };
+        let mut accesses = Vec::new();
+        let mut defined_guards: Vec<(Exp<Sym>, Exp<Sym>)> = Vec::new();
+        for (index, event) in self.memory.iter().enumerate() {
+            if index % 32 == 0 && super::program_control::stopping() {
+                return Err(ExecError::ProgramStopped);
+            }
+            let (address, value, count, mut commit, read) = match event {
+                Event::ReadMem { address, value, bytes, .. } => (address, value, *bytes, Exp::Bool(true), true),
+                Event::WriteMem { address, data, bytes, value, opts, .. } => {
+                    (address, data, *bytes, if opts.is_exclusive() { Exp::Var(*value) } else { Exp::Bool(true) }, false)
+                }
+                _ => panic!("只允许访存事件"),
+            };
+            if count == 0 {
+                continue;
+            }
+            if let Some(guard) = self.memory_guards.get(&index) {
+                commit = Exp::And(Box::new(guard.clone()), Box::new(commit));
+            }
+            let commit = commit.eval();
+            let commit = if let Some((_, cached)) = defined_guards.iter().find(|(raw, _)| *raw == commit) {
+                cached.clone()
+            } else {
+                let sym_exp = intern(solver, commit.clone(), Ty::Bool);
+                defined_guards.push((commit, sym_exp.clone()));
+                sym_exp
+            };
+            let base_addr = intern(solver, smt_value(address, info)?, Ty::BitVec(64));
+            let raw_val = smt_value(value, info)?;
+            let sized_val = Exp::Extract(8 * count - 1, 0, Box::new(raw_val)).eval();
+            let data_val = intern(solver, sized_val, Ty::BitVec(8 * count));
+            for i in 0..count {
+                if i % 32 == 0 && super::program_control::stopping() {
+                    return Err(ExecError::ProgramStopped);
+                }
+                let byte_addr = if i == 0 {
+                    base_addr.clone()
+                } else {
+                    Exp::Bvadd(Box::new(base_addr.clone()), Box::new(Exp::Bits64(B64::new(u64::from(i), 64))))
+                };
+                let byte_val = if count == 1 {
+                    data_val.clone()
+                } else {
+                    Exp::Extract(8 * i + 7, 8 * i, Box::new(data_val.clone()))
+                };
+                accesses.push((byte_addr, byte_val, commit.clone(), read));
+            }
+        }
+        if !equalities.is_empty() {
+            solver.assert_batch(equalities)?;
+        }
+        Ok(accesses)
+    }
+
     fn tag_accesses(&self) -> Result<Vec<MemoryAccess>, ExecError> {
         let mut tags = Vec::new();
         for (index, event) in self.memory.iter().enumerate() {

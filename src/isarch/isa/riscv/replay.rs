@@ -1092,7 +1092,7 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
                 accesses.len(),
                 path_priv.clone(),
             ));
-            accesses.extend(path.accesses()?);
+            accesses.extend(path.defined_accesses(solver)?);
         }
         if let Some(suffix) = context.suffix {
             fixed(suffix, &mut instructions, &mut accesses)?;
