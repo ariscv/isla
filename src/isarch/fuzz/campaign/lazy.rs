@@ -34,7 +34,8 @@ pub(super) fn lazy_prestate<'ctx, B: BV>(
     timeout: Duration,
 ) -> Attempt<Sample, ()> {
     let path = &resident.path;
-    solve_mutation(Instant::now() + timeout, || {
+    let deadline = Instant::now() + timeout;
+    solve_mutation(deadline, || {
         cache.with(
             (&resident.clause_id, resident.signature),
             || {
@@ -63,7 +64,12 @@ pub(super) fn lazy_prestate<'ctx, B: BV>(
                     let sat = if let Some(cond) = retire_cond {
                         retire_tx = Some(solver.start_transaction());
                         solver.assert(cond.clone());
-                        if solver.check_sat_for_witness(idle.clone())? {
+                        let now = Instant::now();
+                        let retire_deadline = now + deadline.saturating_duration_since(now) / 2;
+                        let retire_sat = isla_lib::smt::with_interruptible_query_until(retire_deadline, || {
+                            solver.check_sat_for_witness(idle.clone()).map(Some)
+                        })?;
+                        if matches!(retire_sat, Some(true)) {
                             true
                         } else {
                             solver.rollback_transaction(retire_tx.take().unwrap());
@@ -257,6 +263,83 @@ mod tests {
                 assert_eq!(sample.sample_id, 300);
             }
             _ => panic!("纯异常路径必须正常产出异常样本"),
+        }
+    }
+
+    #[test]
+    fn lazy_prestate_退休子事务超时回滚后外层无退休约束正常产出样本() {
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let shared = SharedState::<B64>::empty(Symtab::new());
+        let target = RV64::default();
+        let isa = Riscv64Isa::new();
+        let ctx = Context::new(Config::for_model());
+        let info = SourceLoc::unknown();
+
+        // 退休臂 (g = true) 要求 64-bit 素数 (2^64 - 59) 的非平凡因数分解，bit-blast 仅数毫秒但求解必然超时；
+        // g 由多个自由布尔变量合取构成，回滚 retire_tx 后外层无退休约束可将 g 置 false 迅速解出合法样本。
+        let mixed_retire_timeout = {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let x = solver.declare_bitvector(4, info);
+            let g = solver.declare_const(Ty::Bool, info);
+            let flags: Vec<_> = (0..16).map(|_| solver.declare_const(Ty::Bool, info)).collect();
+            let all_flags =
+                flags.into_iter().map(Exp::Var).reduce(|acc, flag| Exp::And(Box::new(acc), Box::new(flag))).unwrap();
+            solver.assert_eq(Exp::Var(g), all_flags);
+            let a = solver.declare_bitvector(64, info);
+            let b = solver.declare_bitvector(64, info);
+            let one = bits64(1, 64);
+            let prime = bits64(0xffff_ffff_ffff_ffc5, 64);
+            let hard = Exp::And(
+                Box::new(Exp::Bvugt(Box::new(Exp::Var(a)), Box::new(one.clone()))),
+                Box::new(Exp::And(
+                    Box::new(Exp::Bvugt(Box::new(Exp::Var(b)), Box::new(one))),
+                    Box::new(Exp::Eq(
+                        Box::new(Exp::Bvmul(Box::new(Exp::Var(a)), Box::new(Exp::Var(b)))),
+                        Box::new(prime),
+                    )),
+                )),
+            );
+            solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(Exp::Var(g)))), Box::new(hard)));
+            solver.assert_eq(Exp::Var(x), bits64(0b1010, 4));
+            ResidentPath {
+                coverage: ClauseCoverage::complete(1),
+                clause_id: "mixed_retire_timeout".into(),
+                signature: 4,
+                checkpoint: checkpoint(&mut solver),
+                path: SamplePath {
+                    terminal: Terminal::Normal,
+                    pre: [("x".into(), Val::Symbolic(x)), ("g".into(), Val::Symbolic(g))].into(),
+                    post: Default::default(),
+                    result: Val::Guarded(g, Box::new((Val::Unit, Val::Bool(false)))),
+                    memory: Vec::new(),
+                    memory_guards: Default::default(),
+                    register_write_guards: Default::default(),
+                },
+                records: Vec::new().into(),
+                pure_definitions: Vec::new(),
+            }
+        };
+
+        let mut cache = SolverCache::new(8);
+        match lazy_prestate(
+            &mut cache,
+            &ctx,
+            &mixed_retire_timeout,
+            &shared,
+            &target,
+            Some(&isa),
+            7,
+            400,
+            Duration::from_millis(400),
+        ) {
+            Attempt::Generated(sample) => {
+                assert_eq!(sample.pre_registers.get("g"), Some(&json!({"bool": false})));
+                assert_eq!(sample.pre_registers.get("x"), Some(&json!({"bits": "1010"})));
+                assert_eq!(sample.sample_id, 400);
+            }
+            Attempt::ProvenExhausted(()) => panic!("意外返回 ProvenExhausted"),
+            Attempt::Deferred => panic!("意外返回 Deferred（外层无退休约束未能在剩余预算内解出）"),
+            Attempt::Stopped => panic!("意外返回 Stopped"),
         }
     }
 }

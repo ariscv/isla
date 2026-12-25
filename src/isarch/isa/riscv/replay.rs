@@ -577,31 +577,9 @@ impl State {
             }
         }
         if let Some(layout) = layout {
-            // 每个实际安装的字只占一个地址和值对，重复访问不增加检查表长度。
             if !ranges.is_empty() {
-                let mut words: Vec<(Expr, Expr)> = Vec::new();
-                let mut offset = word(layout.expected);
-                for (slot, guard) in
-                    seen.iter().map(|(a, g, _)| (a, g)).chain(plan.slots.iter().map(|(g, a, _)| (a, g)))
-                {
-                    let mut first = guard.clone();
-                    check_interruptible_query()?;
-                    for (a, g) in &words {
-                        check_interruptible_query()?;
-                        first = and(first, not(and(g.clone(), eq(a.clone(), slot.clone()))));
-                    }
-                    let first = define(solver, first);
-                    words.push((slot.clone(), guard.clone()));
-                    // 仅硬件取证时只读取地址，常规后态检查还读取期望值。
-                    for (a, guard) in [
-                        (offset.clone(), first.clone()),
-                        (plus(&offset, 8), and(first.clone(), not(self.hardware_only.clone()))),
-                    ] {
-                        assertions.push(or(not(guard), allows(&ranges, &a, 8, 1, Exp::Bool(true), true)));
-                    }
-                    offset = define(solver, ite(first, plus(&offset, 16), offset));
-                }
-                layout.constrain(&mut assertions, &ranges, self, offset, words.len())?;
+                let max_words = seen.len() + plan.slots.len();
+                layout.constrain(&mut assertions, &ranges, self, max_words)?;
             }
         }
         solver.assert_batch(assertions)?;

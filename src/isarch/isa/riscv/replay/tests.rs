@@ -837,3 +837,134 @@ fn 非叶页表项高物理页号不视为保留位且按落点与载荷区分()
     let leaf_pc = RiscvPte::new((PC & !((1 << 21) - 1)) >> 12, 0xc9).bits;
     assert!(check_state_fetch(&extended_ram_cfg, Some((l1_high_slot, leaf_pc))));
 }
+
+#[test]
+fn 多符号访存检查表按静态上界线性约束且不二次膨胀() {
+    use isla_lib::smt::{smtlib::Def, Event};
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let cfg = config();
+    let measure = |count: usize| {
+        let ctx = Context::new(Config::for_model());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let state = State {
+            hardware_only: Exp::Bool(false),
+            misa_reads: [Exp::Bool(false), Exp::Bool(false)],
+            privilege: bits64(3, 2),
+            status: word(0),
+            satp: word(0),
+            menvcfg: word(0),
+            pmp: PMP.map(|(c, a)| (bits64(c.into(), 8), word(a))).to_vec(),
+        };
+        let accesses: Vec<MemoryAccess> = (0..count)
+            .map(|_| {
+                let addr = Exp::Var(solver.declare_bitvector(64, info));
+                let val = Exp::Var(solver.declare_bitvector(8, info));
+                let guard = Exp::Var(solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, info));
+                (addr, val, guard, true)
+            })
+            .collect();
+        state
+            .constrain(
+                &cfg,
+                &mut solver,
+                &accesses,
+                Exp::Bool(false),
+                &[(word(PC), 4, 0)],
+                bits64(3, 2),
+                Exp::Bool(true),
+                word(PC + 4),
+            )
+            .unwrap();
+        let trace = solver.trace().to_vec();
+        let defines = trace.iter().filter(|e| matches!(e, Event::Smt(Def::DefineConst(..), ..))).count();
+        let asserts = trace.iter().filter(|e| matches!(e, Event::Smt(Def::Assert(..), ..))).count();
+        assert!(solver.check_sat_for_witness(None).unwrap());
+        (defines, asserts)
+    };
+    let (defines_4, asserts_4) = measure(4);
+    let (defines_16, asserts_16) = measure(16);
+    let (defines_32, asserts_32) = measure(32);
+    // 检查表按常量区间一次性约束，不再随访存数二次膨胀，总定义数与断言数随 M 严格线性增长。
+    assert_eq!((defines_4, asserts_4), (318, 714));
+    assert_eq!((defines_16, asserts_16), (894, 1326));
+    assert_eq!((defines_32, asserts_32), (1662, 2142));
+}
+
+#[test]
+fn 检查表静态上界超限时拒绝且硬件取证多字仍守卫证据区() {
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::for_model());
+    let arch =
+        isla_lib::config::read_merged_config(&Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_boom.toml"))
+            .unwrap();
+    let cfg = Riscv64Isa::replay_config(&arch, &arch["platform"]["harness"]).unwrap();
+
+    // 1. 静态上界 expected + 16 * max_words > limit 时直接 UNSAT。
+    let mut tight = cfg.clone();
+    tight.paging = None;
+    let layout = tight.harness_layout(4).unwrap();
+    // 使 evidence() = reserved[1] - 0x8000 == expected + 16，容许 1 字、拒绝 2 字。
+    tight.harness.reserved[1] = layout.expected + 0x8010;
+    let state = State {
+        hardware_only: Exp::Bool(false),
+        misa_reads: [Exp::Bool(false), Exp::Bool(false)],
+        privilege: bits64(3, 2),
+        status: word(0xa00000000),
+        satp: word(0),
+        menvcfg: word(0),
+        pmp: vec![(bits64(0x9c, 8), word(0x2000_09ff))],
+    };
+    for (words, expected) in [(0usize, true), (1usize, true), (2usize, false)] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let accesses: Vec<MemoryAccess> =
+            (0..words).map(|i| (word(0x8020_0000 + i as u64 * 8), bits64(0, 8), Exp::Bool(true), true)).collect();
+        state
+            .constrain(
+                &tight,
+                &mut solver,
+                &accesses,
+                Exp::Bool(false),
+                &[(word(PC), 4, 0)],
+                bits64(3, 2),
+                Exp::Bool(true),
+                word(PC + 4),
+            )
+            .unwrap();
+        assert_eq!(solver.check_sat_for_witness(None).unwrap(), expected, "words={words}");
+    }
+
+    // 2. Mailbox::Tsi(putchar=false) + hardware_only=true + 多字访存时，
+    //    锁定 max_request + 8 处禁止写仍必须 UNSAT，放开写后 SAT。
+    let layout = cfg.harness_layout(4).unwrap();
+    let max_words = 4usize;
+    let max_request = layout.evidence() + (HarnessLayout::retired_words(false, max_words) as u64 + 2) * 8;
+    let blocked_napot = (max_request + 8) >> 2;
+    for (perm, expected) in [(0x99u64, false), (0x9bu64, true)] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let state = State {
+            hardware_only: Exp::Bool(true),
+            misa_reads: [Exp::Bool(false), Exp::Bool(false)],
+            privilege: bits64(3, 2),
+            status: word(0xa00000000),
+            satp: word(0),
+            menvcfg: word(0),
+            pmp: vec![(bits64(perm, 8), word(blocked_napot))],
+        };
+        let accesses: Vec<MemoryAccess> =
+            (0..max_words).map(|i| (word(0x8020_0000 + i as u64 * 8), bits64(0, 8), Exp::Bool(true), true)).collect();
+        state
+            .constrain(
+                &cfg,
+                &mut solver,
+                &accesses,
+                Exp::Bool(false),
+                &[(word(PC), 4, 0)],
+                bits64(3, 2),
+                Exp::Bool(true),
+                word(PC + 4),
+            )
+            .unwrap();
+        assert_eq!(solver.check_sat_for_witness(None).unwrap(), expected, "perm={perm:#x}");
+    }
+}
