@@ -967,4 +967,34 @@ fn 检查表静态上界超限时拒绝且硬件取证多字仍守卫证据区()
             .unwrap();
         assert_eq!(solver.check_sat_for_witness(None).unwrap(), expected, "perm={perm:#x}");
     }
+
+    // 3. grain=0 下用锁定 NA4（cfg=0x93, L|NA4|R|W）仅覆盖 [max_request+8, max_request+12) 时，
+    //    8 字节写跨 NA4 边界必须返回 UNSAT（不得误用 width=1 放行）。
+    let mut cfg_g0 = cfg.clone();
+    cfg_g0.pmp.as_mut().unwrap().grain = 0;
+    let mut solver = Solver::<B64>::new(&ctx);
+    let na4_state = State {
+        hardware_only: Exp::Bool(true),
+        misa_reads: [Exp::Bool(false), Exp::Bool(false)],
+        privilege: bits64(3, 2),
+        status: word(0xa00000000),
+        satp: word(0),
+        menvcfg: word(0),
+        pmp: vec![(bits64(0x93, 8), word((max_request + 8) >> 2))],
+    };
+    let accesses: Vec<MemoryAccess> =
+        (0..max_words).map(|i| (word(0x8020_0000 + i as u64 * 8), bits64(0, 8), Exp::Bool(true), true)).collect();
+    na4_state
+        .constrain(
+            &cfg_g0,
+            &mut solver,
+            &accesses,
+            Exp::Bool(false),
+            &[(word(PC), 4, 0)],
+            bits64(3, 2),
+            Exp::Bool(true),
+            word(PC + 4),
+        )
+        .unwrap();
+    assert_eq!(solver.check_sat_for_witness(None).unwrap(), false, "grain=0 NA4 跨边界 8 字节写必须 UNSAT");
 }

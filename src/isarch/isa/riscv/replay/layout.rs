@@ -191,7 +191,8 @@ impl HarnessLayout {
                     self.evidence_accesses(Some((float, max_words)), |a, n, w, p, c| require(&guard, a, n, w, p, c));
                     if max_words > 0 && matches!(self.mailbox, Some(Mailbox::Tsi { putchar: false })) {
                         let max_request = self.evidence() + (Self::retired_words(float, max_words) as u64 + 2) * 8;
-                        require(&guard, max_request + 8, 56, 1, 2, true);
+                        require(&guard, max_request + 8, 8, 8, 2, true);
+                        require(&guard, max_request + 32, 32, 1, 2, true);
                     }
                 }
             }
