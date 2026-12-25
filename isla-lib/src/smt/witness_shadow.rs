@@ -3244,14 +3244,23 @@ pub(super) fn verify_complete_query(
     original_target: Option<&Ast<'_>>,
 ) -> bool {
     unsafe {
+        if z3_timeout::rewrite_stopped() {
+            return false;
+        }
+        let Some(unknowns) = fast_eval::filter_unknown_complete_query(
+            ctx,
+            model,
+            terms.iter().copied().chain(original_target.map(|target| target.z3_ast)),
+        ) else {
+            return false;
+        };
+        if unknowns.is_empty() {
+            return true;
+        }
         let Some(model) = copy_model_while(ctx, model, || !z3_timeout::rewrite_stopped()) else {
             return false;
         };
-        terms
-            .iter()
-            .copied()
-            .chain(original_target.map(|target| target.z3_ast))
-            .all(|term| evaluate_bool(ctx, model.model, term, true) == Some(true))
+        unknowns.into_iter().all(|term| evaluate_bool(ctx, model.model, term, true) == Some(true))
     }
 }
 

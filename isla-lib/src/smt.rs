@@ -4934,8 +4934,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         Ok(solver)
     }
 
-    /// 竞争认证只需判定给定输入，允许联合改写整个基础层。生成随机见证时仍逐条
-    /// 提交，以免改变固定种子下求解器选择的代表值。
+    /// 竞争认证只需判定给定输入，允许联合改写整个基础层。非中断版 `from_randomized_witness_checkpoint`
+    /// 仍逐条提交，以免改变固定种子锁定测试中求解器选择的代表值。
     pub fn from_checkpoint_for_scan(ctx: &'ctx Context, point: Checkpoint<B>) -> Result<Self, SmtError> {
         z3_timeout::check_query()?;
         let solver = Self::new(ctx).restore_checkpoint(point, ReplayMode::Checkpoint, true)?;
@@ -4948,7 +4948,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         Self::new_for_randomized_witness(ctx, seed).restore_checkpoint(point, ReplayMode::History, false).unwrap()
     }
 
-    /// 可中断的随机见证恢复。中断时丢弃未完成的求解器。
+    /// 可中断的随机见证恢复，走单次批量基础层缩窄。中断时丢弃未完成的求解器。
     pub fn try_from_randomized_witness_checkpoint(
         ctx: &'ctx Context,
         point: Checkpoint<B>,
@@ -4956,7 +4956,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     ) -> Result<Self, ExecError> {
         z3_timeout::check_build_budget().map_err(ExecError::Smt)?;
         let solver = Self::new_for_randomized_witness(ctx, seed)
-            .restore_checkpoint(point, ReplayMode::History, true)
+            .restore_checkpoint(point, ReplayMode::Checkpoint, true)
             .map_err(ExecError::Smt)?;
         z3_timeout::check_build_budget().map_err(ExecError::Smt)?;
         Ok(solver)
@@ -4991,11 +4991,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             // 全部根同属不可撤销的基础层。共享一次代入和位宽缩减，原始断言仍按迹顺序保留。
             let mut roots = Vec::with_capacity(self.native_assertions.len());
             for root in self.native_assertion_asts() {
-                z3_timeout::check_query()?;
+                if interruptible {
+                    z3_timeout::check_build_budget()?;
+                }
+                if let Some(error) = z3_timeout::expired_bool_proof() {
+                    return Err(error);
+                }
                 roots.push(root);
             }
             // 扫描求解器尚未交给调用方，安装中断时连同已提交的部分一起丢弃。
             if !unsafe { rewrite::narrow::assert_all(self.ctx, self.z3_solver, &roots) } {
+                if interruptible {
+                    z3_timeout::check_build_budget()?;
+                }
                 z3_timeout::check_query()?;
                 return Err(SmtError::ProgramStopped);
             }

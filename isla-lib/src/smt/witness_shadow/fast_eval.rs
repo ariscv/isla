@@ -65,6 +65,7 @@ struct FastEvaluator<'m> {
     model: Z3_model,
     memo: &'m mut AHashMap<Z3_ast, EvalVal>,
     definitions: Option<&'m AHashMap<Z3_func_decl, Option<Z3_ast>>>,
+    stop_on_probe: bool,
     aborted: bool,
 }
 
@@ -72,7 +73,13 @@ impl<'m> FastEvaluator<'m> {
     unsafe fn new(ctx: &Context, model: Z3_model, memo: &'m mut AHashMap<Z3_ast, EvalVal>) -> Self {
         let z3 = ctx.z3_ctx;
         memo.clear();
-        Self { z3, model, memo, definitions: None, aborted: false }
+        Self { z3, model, memo, definitions: None, stop_on_probe: false, aborted: false }
+    }
+
+    unsafe fn new_for_complete_query(ctx: &Context, model: Z3_model, memo: &'m mut AHashMap<Z3_ast, EvalVal>) -> Self {
+        let z3 = ctx.z3_ctx;
+        memo.clear();
+        Self { z3, model, memo, definitions: None, stop_on_probe: true, aborted: false }
     }
 
     /// 递归惰性求值（按 `stacker::maybe_grow` 防止深层 DAG 栈溢出），`ITE`/`AND`/`OR`/`IMPLIES` 仅求值活动分支。
@@ -83,11 +90,16 @@ impl<'m> FastEvaluator<'m> {
         if let Some(&cached) = self.memo.get(&node) {
             return cached;
         }
-        if z3_timeout::check_query().is_err() {
+        let stopped =
+            if self.stop_on_probe { z3_timeout::rewrite_stopped() } else { z3_timeout::check_query().is_err() };
+        if stopped {
             self.aborted = true;
             return EvalVal::Unknown;
         }
         let val = stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || self.eval_inner(node));
+        if self.aborted {
+            return EvalVal::Unknown;
+        }
         self.memo.insert(node, val);
         val
     }
@@ -525,6 +537,41 @@ pub(super) unsafe fn eval_bool_fast(ctx: &Context, model: Z3_model, ast: Z3_ast)
     })
 }
 
+/// 单会话共享 `EVAL_MEMO` 批量无锁求值完整查询断言：
+/// - 任一项在任意模型补全下必为 `Bool(false)`（或途中触发 `rewrite_stopped` 中断）时返回 `None`；
+/// - 必为 `Bool(true)` 的项直接放行；
+/// - 仅将无法在已绑定标量子集上决断的 `Unknown` 项收集返回，交由原生补全求值。
+pub(super) unsafe fn filter_unknown_complete_query(
+    ctx: &Context,
+    model: Z3_model,
+    roots: impl IntoIterator<Item = Z3_ast>,
+) -> Option<Vec<Z3_ast>> {
+    #[cfg(test)]
+    if z3_timeout::model_eval_test_hook_armed() {
+        return Some(roots.into_iter().collect());
+    }
+    EVAL_MEMO.with(|cell| {
+        let mut memo = cell.borrow_mut();
+        let mut evaluator = FastEvaluator::new_for_complete_query(ctx, model, &mut memo);
+        let mut unknowns = Vec::new();
+        for root in roots {
+            if z3_timeout::rewrite_stopped() {
+                return None;
+            }
+            let val = evaluator.eval(root);
+            if evaluator.aborted || z3_timeout::rewrite_stopped() {
+                return None;
+            }
+            match val {
+                EvalVal::Bool(true) => {}
+                EvalVal::Bool(false) => return None,
+                _ => unknowns.push(root),
+            }
+        }
+        Some(unknowns)
+    })
+}
+
 pub(super) unsafe fn eval_bv_fast<'ctx>(ctx: &'ctx Context, model: Z3_model, ast: Z3_ast) -> Option<Ast<'ctx>> {
     let EvalVal::Bv { width, val } = EVAL_MEMO.with(|cell| {
         let mut memo = cell.borrow_mut();
@@ -700,6 +747,71 @@ mod tests {
             }
             // 未绑定变量单独求值必须返回 None（不猜测默认值）
             assert_eq!(eval_bool_fast(&ctx, model, u_ast.mk_eq(&bv64(0)).z3_ast), None);
+        }
+    }
+
+    #[test]
+    fn verify_complete_query_共享无锁求值缓存并仅对未决项回退模型补全() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let a = solver.declare_const(Ty::BitVec(64), info);
+        let b = solver.declare_const(Ty::BitVec(64), info);
+        let flag = solver.declare_const(Ty::Bool, info);
+        let unassigned = solver.declare_const(Ty::BitVec(64), info);
+
+        let a_ast = solver.translate_exp(&Exp::Var(a));
+        let b_ast = solver.translate_exp(&Exp::Var(b));
+        let flag_ast = solver.translate_exp(&Exp::Var(flag));
+        let u_ast = solver.translate_exp(&Exp::Var(unassigned));
+
+        solver.remember_witness_inputs(&[
+            (a, ConstantValue::Bv64(64, 0x1234_5678_9abc_def0)),
+            (b, ConstantValue::Bv64(64, 0x0000_0000_0000_000f)),
+            (flag, ConstantValue::Bool(true)),
+        ]);
+        let model = *solver.shadow_witnesses.models.last().unwrap();
+
+        let bv64 = |v| Ast::mk_bv_u64(&ctx, 64, v);
+        let shared = a_ast.mk_bvand(&b_ast).mk_bvadd(&bv64(1));
+        let t_eq = shared.mk_eq(&bv64(1));
+        let t_short_circuit = flag_ast.mk_or(&u_ast.mk_eq(&bv64(0xff)));
+        let target_ite = flag_ast.ite(&shared, &u_ast).mk_eq(&bv64(1));
+        let f_bad = shared.mk_eq(&bv64(2));
+        let u_taut = u_ast.mk_bvule(&bv64(u64::MAX));
+        let u_eq_1 = u_ast.mk_eq(&bv64(1));
+        let u_eq_2 = u_ast.mk_eq(&bv64(2));
+
+        // 1. 全部根在任意补全下均为 Bool(true)：共享单次 EVAL_MEMO，零 copy_model、零 Z3_model_eval。
+        let copies_before = TEST_MODEL_COPIES.get();
+        assert!(verify_complete_query(&ctx, model, &[t_eq.z3_ast, t_short_circuit.z3_ast], Some(&target_ite)));
+        assert_eq!(TEST_MODEL_COPIES.get() - copies_before, 0);
+        let memo_shared = EVAL_MEMO.with(|cell| {
+            let memo = cell.borrow();
+            [t_eq.z3_ast, t_short_circuit.z3_ast, target_ite.z3_ast, shared.z3_ast]
+                .into_iter()
+                .all(|node| memo.contains_key(&node))
+        });
+        assert!(memo_shared, "同一轮 verify_complete_query 必须共享单次 EVAL_MEMO 而非逐项清空");
+
+        // 2. 即使前序存在 Unknown 项，后续出现必假的 Bool(false) 项也必须立即返回 false，零 copy_model。
+        let copies_before = TEST_MODEL_COPIES.get();
+        assert!(!verify_complete_query(&ctx, model, &[t_eq.z3_ast, u_taut.z3_ast, f_bad.z3_ast], None));
+        assert_eq!(TEST_MODEL_COPIES.get() - copies_before, 0);
+
+        // 3. 含未赋值自由常量的 Unknown 项：仅复制一次模型并回退原生 Z3_model_eval(..., true) 精确补全判定，且不篡改源模型。
+        let copies_before = TEST_MODEL_COPIES.get();
+        assert!(verify_complete_query(&ctx, model, &[t_eq.z3_ast, u_taut.z3_ast], Some(&target_ite)));
+        assert_eq!(TEST_MODEL_COPIES.get() - copies_before, 1);
+
+        let copies_before = TEST_MODEL_COPIES.get();
+        assert!(!verify_complete_query(&ctx, model, &[t_eq.z3_ast, u_eq_1.z3_ast, u_eq_2.z3_ast], None));
+        assert_eq!(TEST_MODEL_COPIES.get() - copies_before, 1);
+
+        unsafe {
+            let u_decl = Z3_get_app_decl(ctx.z3_ctx, Z3_to_app(ctx.z3_ctx, u_ast.z3_ast));
+            assert!(Z3_model_get_const_interp(ctx.z3_ctx, model, u_decl).is_null());
         }
     }
 }

@@ -34,6 +34,7 @@ thread_local! {
     pub(super) static TEST_SESSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_ASSERTIONS: std::cell::Cell<(Z3_ast, usize)> = const { std::cell::Cell::new((ptr::null_mut(), 0)) };
     static TEST_AFTER_TRANSLATE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    static TEST_AFTER_ASSUMING_SAT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static TEST_MODEL_RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static TEST_RACE: std::cell::Cell<Option<(usize, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_START_SEARCH: std::cell::Cell<Option<std::sync::mpsc::Receiver<()>>> = const { std::cell::Cell::new(None) };
@@ -309,7 +310,13 @@ pub(super) unsafe fn check_assuming_relaxing_core(
         );
         match answer {
             BITWUZLA_SAT => {
-                return if finish(query, &session, BITWUZLA_SAT, &session.interrupt) == Z3_L_TRUE {
+                #[cfg(test)]
+                if let Some(run) = TEST_AFTER_ASSUMING_SAT.take() {
+                    run();
+                }
+                // 已取得 SAT 解后不再受探针子时限约束，仅响应外层竞速取消与整场停止。
+                let extract_interrupt = Interrupt { until: None, cancel: session.interrupt.cancel.clone() };
+                return if finish(query, &session, BITWUZLA_SAT, &extract_interrupt) == Z3_L_TRUE {
                     CoreOutcome::Sat
                 } else {
                     CoreOutcome::Inconclusive
@@ -1180,6 +1187,51 @@ fn bitwuzla_unsat_assumptions_strip_mandatory_and_prioritize_primary_over_second
         Z3_solver_assert(z3, solver, contradictory.z3_ast);
         let unsat_outcome = check_assuming_relaxing_core(&query, solver, &[not_opt.z3_ast], None, None, 4);
         assert_eq!(unsat_outcome, CoreOutcome::BaseUnsat);
+        Z3_solver_dec_ref(z3, solver);
+    }
+}
+
+#[test]
+fn bitwuzla_assuming_core_extracts_model_after_subdeadline_expiry_and_honors_cancel() {
+    use super::{query::tests::parse_assertion, Config, Z3Backend};
+    if !crate::run_in_test_process(concat!(
+        module_path!(),
+        "::bitwuzla_assuming_core_extracts_model_after_subdeadline_expiry_and_honors_cancel"
+    )) {
+        return;
+    }
+    let ctx = Context::new(Config::new());
+    unsafe {
+        let z3 = ctx.z3_ctx;
+        let formula = parse_assertion(
+            &ctx,
+            c"(declare-const x (_ BitVec 8))
+            (declare-const opt Bool)
+            (assert (= x #x2a))",
+        );
+        let not_opt = parse_assertion(&ctx, c"(declare-const opt Bool) (assert (not opt))");
+        let solver = super::new_z3_solver(z3, c"skip", None);
+        Z3_solver_assert(z3, solver, formula.z3_ast);
+        let query = sat::Lowering::new(&ctx, None, Z3Backend::Bitwuzla, Some(11));
+
+        // 1. bitwuzla_check_sat_assuming 已返回 BITWUZLA_SAT 后探针子时限才刚到期：必须完整提取并交付 SAT 模型。
+        let until = Instant::now() + std::time::Duration::from_secs(60);
+        TEST_AFTER_ASSUMING_SAT.set(Some(Box::new(move || sat::TEST_EXPIRED.set(until).unwrap())));
+        let outcome = check_assuming_relaxing_core(&query, solver, &[not_opt.z3_ast], None, Some(until), 4);
+        assert_eq!(outcome, CoreOutcome::Sat);
+        let model = query.model.take().unwrap();
+        assert!(witness_shadow::verify_complete_query(&ctx, model.model, &[formula.z3_ast, not_opt.z3_ast], None,));
+
+        // 2. 外层竞速取消信号 (EXACT_DONE) 已置位时，仍必须严格放弃提取并返回 Inconclusive。
+        let cancel = Arc::new(AtomicBool::new(false));
+        EXACT_DONE.set(Some(cancel.clone()));
+        let cancel_on_sat = cancel.clone();
+        TEST_AFTER_ASSUMING_SAT.set(Some(Box::new(move || cancel_on_sat.store(true, Ordering::Relaxed))));
+        let canceled_outcome = check_assuming_relaxing_core(&query, solver, &[not_opt.z3_ast], None, None, 4);
+        EXACT_DONE.set(None);
+        assert_eq!(canceled_outcome, CoreOutcome::Inconclusive);
+        assert!(query.model.take().is_none());
+
         Z3_solver_dec_ref(z3, solver);
     }
 }
