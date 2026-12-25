@@ -787,6 +787,9 @@ mod tests {
             entry_mode = "mret"
             [platform.runner_config]
             entry_mode = "mprv"
+            fork_server = false
+            server_command = ["mill", "TestBenchServer"]
+            observer = "nemu_native_observer.so"
             [platform.rules]
             known_bugs = "configs/rules/known-bugs.json"
             [[pma_regions]]
@@ -803,6 +806,9 @@ mod tests {
             initial = ["= x #x00"]
             [const_primops]
             feature = true
+            sys_pmp_count = 16
+            [default_registers]
+            misa = "0x800000000014112d"
             [symbolic_registers]
             x = "symbolic"
         "#;
@@ -829,7 +835,10 @@ mod tests {
             ("25000", "50000", true),
             ("300", "600", true),
             ("mret", "s", true),
-            ("mprv", "mret", false),
+            ("mprv", "mret", true),
+            ("fork_server = false", "fork_server = true", true),
+            (r#"["mill", "TestBenchServer"]"#, r#"["mill", "TestBenchServer", "--with-lsu-l1"]"#, true),
+            ("nemu_native_observer.so", "other_observer.so", true),
             ("8192", "12288", false),
             ("Zvbb", "Zvbc", false),
             ("cv64a6_imafdc_sv39", "profile_rva20s64", false),
@@ -837,6 +846,8 @@ mod tests {
             ("1024", "2048", false),
             ("= x #x00", "= x #x01", false),
             ("true", "false", false),
+            ("sys_pmp_count = 16", "sys_pmp_count = 64", false),
+            ("0x800000000014112d", "0x8000000000141129", false),
             (r#"x = "symbolic""#, r#"y = "symbolic""#, false),
         ] {
             let changed = config.replace(before, after);
@@ -905,6 +916,32 @@ mod tests {
         let expected = dag_config_hash(base);
         assert_eq!(dag_config_hash(enabled), expected);
         assert_eq!(dag_config_hash(disabled), expected);
+    }
+
+    #[test]
+    fn runner_config_does_not_change_dag_config_hash() {
+        let base: toml::Value = r#"
+            [platform.harness]
+            reserved = [4096, 8192]
+        "#
+        .parse()
+        .unwrap();
+        let with_runner: toml::Value = r#"
+            [platform.harness]
+            reserved = [4096, 8192]
+            [platform.runner_config]
+            entry_mode = "mprv"
+            fork_server = true
+            observer = "nemu_native_observer.so"
+            server_command = ["mill", "TestBenchServer", "--with-lsu-l1"]
+            startup_timeout_seconds = 120
+            pass_symbol = "isla_pass"
+            fail_symbol = "isla_fail"
+            putc_addr = 0x10000000
+        "#
+        .parse()
+        .unwrap();
+        assert_eq!(dag_config_hash(with_runner), dag_config_hash(base));
     }
 
     #[test]
@@ -2608,6 +2645,7 @@ fn dag_config_hash(mut config: toml::Value) -> String {
     // 只排除回放与报告分类参数。reserved 注入禁探区间，disabled_extensions 和 profile 会改写模型。
     if let Some(platform) = config.get_mut("platform").and_then(toml::Value::as_table_mut) {
         platform.remove("rules");
+        platform.remove("runner_config");
         if let Some(harness) = platform.get_mut("harness").and_then(toml::Value::as_table_mut) {
             for key in [
                 "mstatus_clear_mask",
