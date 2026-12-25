@@ -1085,3 +1085,203 @@ fn 前缀链中途sret降权后继步按降权后特权级约束取指() {
     .unwrap();
     assert_eq!(solver.check_sat_for_witness(None).unwrap(), true);
 }
+
+#[test]
+fn 显式写sstatus或mstatus后接xret被generate_case与bind_replay一致拒绝() {
+    use crate::isarch::isa::SampleCodec;
+    use isla_lib::smt::EnumMember;
+    use serde_json::json;
+
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let isa = Riscv64Isa::with_replay(config());
+    let ctx = Context::new(Config::for_model());
+
+    let make_chain = |first_enc: u32, second_enc: u32, cur_priv: &str, post_priv: &str| -> Sample {
+        let mut pmpaddr = vec![json!({"bits": "0".repeat(64)}); 64];
+        let mut pmpcfg = vec![json!({"struct": {"bits": {"bits": "00000000"}}}); 64];
+        pmpaddr[0] = json!({"bits": format!("{:064b}", PMP[0].1)});
+        pmpaddr[1] = json!({"bits": format!("{:064b}", PMP[1].1)});
+        pmpcfg[0] = json!({"struct": {"bits": {"bits": format!("{:08b}", PMP[0].0)}}});
+        pmpcfg[1] = json!({"struct": {"bits": {"bits": format!("{:08b}", PMP[1].0)}}});
+        let pre = BTreeMap::from([
+            ("$encoding".into(), json!({"bits": format!("{first_enc:032b}")})),
+            ("PC".into(), json!({"bits": format!("{PC:064b}")})),
+            ("nextPC".into(), json!({"bits": format!("{:064b}", PC + 4)})),
+            ("cur_privilege".into(), json!({"enum": cur_priv})),
+            ("mstatus".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0xa00000800u64)}}})),
+            ("satp".into(), json!({"bits": format!("{:064b}", 0u64)})),
+            ("x1".into(), json!({"bits": format!("{:064b}", 0xa00000000u64)})),
+            ("mepc".into(), json!({"bits": format!("{:064b}", PC + 8)})),
+            ("sepc".into(), json!({"bits": format!("{:064b}", PC + 8)})),
+            ("pmpaddr_n".into(), json!({"vector": pmpaddr})),
+            ("pmpcfg_n".into(), json!({"vector": pmpcfg})),
+        ]);
+        let mut post = pre.clone();
+        post.insert("cur_privilege".into(), json!({"enum": post_priv}));
+        post.insert("nextPC".into(), json!({"bits": format!("{:064b}", PC + 8)}));
+        let mut checks = isla_lib::executor::samples::ExpectedStateChecks::default();
+        checks.written_registers.extend(["cur_privilege".into(), "mstatus".into(), "nextPC".into()]);
+        Sample {
+            terminal: Default::default(),
+            schema_version: 1,
+            sample_id: 1,
+            mode: "fork".into(),
+            path_signature: 0,
+            clause_id: "zCSR".into(),
+            class_id: None,
+            truncated: false,
+            pre_registers: pre,
+            post_registers: post,
+            checks,
+            isa_state: Default::default(),
+            pre_tags: Default::default(),
+            post_tags: Default::default(),
+            pre_memory: Vec::new(),
+            post_memory: Vec::new(),
+            result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+            ret_val: String::new(),
+            shadow: Some(isla_lib::executor::samples::ShadowSpec {
+                topology: "chained_suffix".into(),
+                chained_suffix: vec![second_enc.to_le_bytes().to_vec()],
+                main_certified: true,
+                chain_certified: true,
+                actual_certified: true,
+                installed: true,
+                ..Default::default()
+            }),
+        }
+    };
+
+    // 1) csrrw sstatus(0x100) -> sret、csrrw mstatus(0x300) -> mret/sret、以及 M 态 csrrw mstatus(0x300) -> ld
+    for (csr_write, second, cur_priv, post_priv, member) in [
+        (0x1000_9073u32, 0x1020_0073u32, "Supervisor", "User", 1usize),
+        (0x3000_9073u32, 0x3020_0073u32, "Machine", "User", 3usize),
+        (0x3000_9073u32, 0x1020_0073u32, "Machine", "User", 3usize),
+        (0x3000_9073u32, 0x0001_b103u32, "Machine", "Machine", 3usize),
+    ] {
+        let mut chained = make_chain(csr_write, second, cur_priv, post_priv);
+        if second == 0x0001_b103 {
+            chained.pre_registers.insert("x3".into(), json!({"bits": format!("{:064b}", 0x8020_0000u64)}));
+            chained.pre_memory = cells(0x8020_0000, 0x1122_3344_5566_7788);
+            chained.post_memory = chained.pre_memory.clone();
+        }
+        assert_eq!(isa.generate_case(&chained).err(), Some(CaseGenerationError::UnobservableState("mstatus".into())));
+
+        // bind_replay 形式 A：单步 CSR 写作为 prefix，后继指令作为当前求解路径 -> 返回 Ok 且 UNSAT。
+        let mut single_prefix = chained.clone();
+        single_prefix.shadow = None;
+        single_prefix.pre_memory.clear();
+        single_prefix.post_memory.clear();
+        single_prefix.post_registers.insert("cur_privilege".into(), json!({"enum": cur_priv}));
+        single_prefix.post_registers.insert("nextPC".into(), json!({"bits": format!("{:064b}", PC + 4)}));
+        let (mut shared, mut next_path) = user_path();
+        let priv_id = shared.symtab.intern("zPrivilege");
+        let priv_val = Val::Enum(EnumMember { enum_id: isla_lib::smt::EnumId::from_name(priv_id), member });
+        next_path.pre.remove("pmpcfg_n");
+        next_path.pre.insert("cur_privilege".into(), priv_val);
+        next_path.pre.insert("$encoding".into(), Val::Bits(B64::new(u64::from(second), 32)));
+        next_path.pre.insert("PC".into(), Val::Bits(B64::new(PC + 4, 64)));
+        next_path.pre.insert("nextPC".into(), Val::Bits(B64::new(PC + 8, 64)));
+        next_path.post.insert("nextPC".into(), Val::Bits(B64::new(PC + 8, 64)));
+        let mut solver = Solver::new(&ctx);
+        isa.bind_replay(
+            &[&next_path],
+            ReplayContext { prefix: Some(&single_prefix), suffix: None },
+            EntryMode::Mprv,
+            &shared,
+            &mut solver,
+        )
+        .unwrap();
+        assert_eq!(solver.check_sat_for_witness(None).unwrap(), false);
+
+        // bind_replay 形式 B：两步污染链作为 prefix，后接普通指令 -> 同样返回 Ok 且 UNSAT。
+        let (shared, mut tail_path) = user_path();
+        tail_path.pre.remove("pmpcfg_n");
+        tail_path.pre.insert("PC".into(), Val::Bits(B64::new(PC + 8, 64)));
+        tail_path.pre.insert("nextPC".into(), Val::Bits(B64::new(PC + 12, 64)));
+        tail_path.post.insert("nextPC".into(), Val::Bits(B64::new(PC + 12, 64)));
+        let mut solver = Solver::new(&ctx);
+        isa.bind_replay(
+            &[&tail_path],
+            ReplayContext { prefix: Some(&chained), suffix: None },
+            EntryMode::Mprv,
+            &shared,
+            &mut solver,
+        )
+        .unwrap();
+        assert_eq!(solver.check_sat_for_witness(None).unwrap(), false);
+    }
+
+    // 2) 对照：写 sstatus(0x100) 后接无 sret 的普通指令（addi x2, x2, 1 = 0x00110113）保持放行。
+    let valid_sstatus_chain = make_chain(0x1000_9073, 0x0011_0113, "Supervisor", "Supervisor");
+    assert_eq!(isa.generate_case(&valid_sstatus_chain).is_ok(), true);
+}
+
+#[test]
+fn s态sret降权至u态的无内存写链在sv39_pte_u为0时被generate_case拒绝() {
+    use crate::isarch::isa::SampleCodec;
+    use serde_json::json;
+
+    let isa = Riscv64Isa::with_replay(config());
+    let mut pmpaddr = vec![json!({"bits": "0".repeat(64)}); 64];
+    let mut pmpcfg = vec![json!({"struct": {"bits": {"bits": "00000000"}}}); 64];
+    pmpaddr[0] = json!({"bits": format!("{:064b}", PMP[0].1)});
+    pmpaddr[1] = json!({"bits": format!("{:064b}", PMP[1].1)});
+    pmpcfg[0] = json!({"struct": {"bits": {"bits": format!("{:08b}", PMP[0].0)}}});
+    pmpcfg[1] = json!({"struct": {"bits": {"bits": format!("{:08b}", PMP[1].0)}}});
+
+    // Sv39 1GiB 恒等叶 PTE = 0x2000_00cb（V|R|X|A|D，PTE.U=0）：S 态取指合法，U 态后继取指页异常。
+    let s_only_pte = cells(ROOT, 0x2000_00cb);
+    let pre = BTreeMap::from([
+        ("$encoding".into(), json!({"bits": format!("{:032b}", 0x1020_0073u32)})),
+        ("PC".into(), json!({"bits": format!("{PC:064b}")})),
+        ("nextPC".into(), json!({"bits": format!("{:064b}", PC + 4)})),
+        ("cur_privilege".into(), json!({"enum": "Supervisor"})),
+        ("mstatus".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0xa00000000u64)}}})),
+        ("satp".into(), json!({"bits": format!("{SATP:064b}")})),
+        ("sepc".into(), json!({"bits": format!("{:064b}", PC + 4)})),
+        ("pmpaddr_n".into(), json!({"vector": pmpaddr})),
+        ("pmpcfg_n".into(), json!({"vector": pmpcfg})),
+    ]);
+    let mut post = pre.clone();
+    post.insert("cur_privilege".into(), json!({"enum": "User"}));
+    post.insert("mstatus".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0xa00000020u64)}}}));
+    post.insert("nextPC".into(), json!({"bits": format!("{:064b}", PC + 8)}));
+    let mut checks = isla_lib::executor::samples::ExpectedStateChecks::default();
+    checks.written_registers.extend(["cur_privilege".into(), "mstatus".into(), "nextPC".into()]);
+
+    let sample = Sample {
+        terminal: Default::default(),
+        schema_version: 1,
+        sample_id: 1,
+        mode: "fork".into(),
+        path_signature: 0,
+        clause_id: "zSRET".into(),
+        class_id: None,
+        truncated: false,
+        pre_registers: pre,
+        post_registers: post,
+        checks,
+        isa_state: Default::default(),
+        pre_tags: Default::default(),
+        post_tags: Default::default(),
+        pre_memory: s_only_pte.clone(),
+        post_memory: s_only_pte,
+        result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+        ret_val: String::new(),
+        shadow: Some(isla_lib::executor::samples::ShadowSpec {
+            topology: "chained_suffix".into(),
+            chained_suffix: vec![0x0010_8093u32.to_le_bytes().to_vec()],
+            main_certified: true,
+            chain_certified: true,
+            actual_certified: true,
+            installed: true,
+            ..Default::default()
+        }),
+    };
+
+    assert_eq!(
+        isa.generate_case(&sample).err(),
+        Some(CaseGenerationError::UnobservableState("U 态测试桩取指映射".into()))
+    );
+}

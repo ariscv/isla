@@ -780,6 +780,44 @@ pub(crate) fn advance_xret_state(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ChainPrivState {
+    pub privilege: Privilege,
+    pub status: u64,
+    has_u: bool,
+    xlen: usize,
+    mstatus_tainted: bool,
+    sstatus_tainted: bool,
+}
+
+impl ChainPrivState {
+    pub(crate) fn new(privilege: Privilege, status: u64, has_u: bool, xlen: usize) -> Self {
+        Self { privilege, status, has_u, xlen, mstatus_tainted: false, sstatus_tainted: false }
+    }
+
+    pub(crate) fn check_step(&self, bytes: &[u8]) -> Result<(), CaseGenerationError> {
+        let is_mret = bytes == [0x73, 0, 0x20, 0x30];
+        let is_sret = bytes == [0x73, 0, 0x20, 0x10];
+        let is_m_scalar = self.privilege == Privilege::Machine && is_scalar_access(bytes, self.xlen);
+        if (self.mstatus_tainted && (is_mret || is_sret || is_m_scalar)) || (self.sstatus_tainted && is_sret) {
+            return Err(CaseGenerationError::UnobservableState("mstatus".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn advance(&mut self, bytes: &[u8], advance_xret: bool) -> Result<(), CaseGenerationError> {
+        match instruction_csr(bytes) {
+            Some((0x300, true)) => self.mstatus_tainted = true,
+            Some((0x100, true)) => self.sstatus_tainted = true,
+            _ => (),
+        }
+        if advance_xret {
+            (self.privilege, self.status) = advance_xret_state(bytes, self.privilege, self.status, self.has_u)?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn pte_address(table: u64, va: u64, level: usize) -> u64 {
     table + ((va >> (12 + 9 * level)) & 511) * 8
 }
@@ -1277,12 +1315,12 @@ pub(super) fn generate_case(
         runs
     };
     let mut clobbered_gprs: u32 = 0;
-    let mut step_priv = privilege;
-    let mut step_status = status;
+    let mut step_state = ChainPrivState::new(privilege, status, has_u, xlen);
     let mut any_paged = satp >> 60 != 0 && effective_data_privilege(privilege, status) != Privilege::Machine;
     let chain_len = 1 + chained_suffix.len();
     for (idx, insn) in all_chain_insns().enumerate() {
-        let eff_priv = effective_data_privilege(step_priv, step_status);
+        step_state.check_step(insn)?;
+        let eff_priv = effective_data_privilege(step_state.privilege, step_state.status);
         let step_paged = satp >> 60 != 0 && eff_priv != Privilege::Machine;
         any_paged |= step_paged;
         let atomic = match insn {
@@ -1332,9 +1370,7 @@ pub(super) fn generate_case(
             }
         }
         clobbered_gprs |= instruction_written_gpr_mask(insn, xlen);
-        if idx + 1 < chain_len {
-            (step_priv, step_status) = advance_xret_state(insn, step_priv, step_status, has_u)?;
-        }
+        step_state.advance(insn, idx + 1 < chain_len)?;
     }
     if !chained_suffix.is_empty() && !retired && any_paged && matches!(expected.trap_cause(), Some(4..=7)) {
         if let Some(paging) = platform.paging.as_ref() {
@@ -1470,8 +1506,7 @@ pub(super) fn generate_case(
         }),
     };
     if !case.chained_suffix.is_empty()
-        && (!sample.checks.written_memory.is_empty()
-            || privilege == Privilege::Machine && step_priv != Privilege::Machine)
+        && (!sample.checks.written_memory.is_empty() || step_state.privilege != privilege)
         && !replay::proxy_allowed(&case)
     {
         replay::validate_payload(&case, privilege)?;

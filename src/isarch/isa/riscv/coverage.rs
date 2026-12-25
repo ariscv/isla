@@ -329,13 +329,19 @@ pub(super) fn walked_ptes(
         _ => return Ok(Vec::new()),
     };
     let status = bits(&pre["mstatus"]["struct"]["bits"], 64).unwrap();
+    let first_machine = effective_data_privilege(privilege(&pre["cur_privilege"])?, status) == Privilege::Machine;
     let end_priv = if sample.checks.written_registers.contains("cur_privilege") {
-        sample.post_registers.get("cur_privilege").unwrap_or(&pre["cur_privilege"])
+        &sample.post_registers["cur_privilege"]
     } else {
         &pre["cur_privilege"]
     };
-    let machine = effective_data_privilege(privilege(&pre["cur_privilege"])?, status) == Privilege::Machine
-        && (!is_chained || privilege(end_priv)? == Privilege::Machine);
+    let end_status = if sample.checks.written_registers.contains("mstatus") {
+        csr_value(&sample.post_registers["mstatus"])?
+    } else {
+        status
+    };
+    let machine = first_machine
+        && (!is_chained || effective_data_privilege(privilege(end_priv)?, end_status) == Privilege::Machine);
     if levels == 0 || machine {
         return Ok(Vec::new());
     }
@@ -350,7 +356,7 @@ pub(super) fn walked_ptes(
     let trap = decode_trap(&sample.result, 64)?;
     let cause = trap.map(|(cause, _)| cause);
     let fault_tval = trap.and_then(|(_, tval)| tval);
-    if let Some(access) = access.filter(|access| is_canonical(access.va, 12 + 9 * levels)) {
+    if let Some(access) = access.filter(|access| !first_machine && is_canonical(access.va, 12 + 9 * levels)) {
         for (page_va, width) in access.page_segments(true) {
             let stop_after_page = fault_tval.is_some_and(|tval| tval.wrapping_sub(page_va) < width);
             if !is_canonical(page_va, 12 + 9 * levels) {
@@ -678,5 +684,96 @@ mod tests {
         let cov = extract(&sample, Some(&platform), 64);
         assert!(cov.buckets.contains("outcome:Retire_Success"));
         assert!(cov.buckets.contains("privilege:Supervisor"));
+    }
+
+    #[test]
+    fn m_mode_unpaged_load_then_sret_to_u_retired_with_nonzero_satp_does_not_panic() {
+        use isla_lib::executor::samples::{MemoryCell, ShadowSpec};
+        let data_pa = 0x8000_2000u64;
+        let data_cells: Vec<MemoryCell> =
+            (0..8).map(|i| MemoryCell { address: data_pa + i, bytes: 1, value: Some(0x42) }).collect();
+        let mut pre_registers = BTreeMap::new();
+        // 第 0 步：M 态 ld x1, 0(x2)（MPRV=0，物理直访 0x8000_2000，不读取页表）。
+        pre_registers.insert("$encoding".into(), json!({"bits": format!("{:032b}", 0x0001_3083u32)}));
+        pre_registers.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)}));
+        pre_registers.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)}));
+        pre_registers.insert("x2".into(), json!({"bits": format!("{data_pa:064b}")}));
+        pre_registers.insert("cur_privilege".into(), json!({"enum": "Machine"}));
+        pre_registers.insert("mstatus".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0u64)}}}));
+        pre_registers.insert("satp".into(), json!({"bits": format!("{:064b}", (8u64 << 60) | 0x80003u64)}));
+
+        let mut post_registers = BTreeMap::new();
+        post_registers.insert("cur_privilege".into(), json!({"enum": "User"}));
+        post_registers.insert("mstatus".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0x20u64)}}}));
+        post_registers.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1008u64)}));
+        post_registers.insert("x1".into(), json!({"bits": format!("{:064b}", 0x4242_4242_4242_4242u64)}));
+
+        let mut checks = ExpectedStateChecks::default();
+        checks.written_registers.extend(["cur_privilege".into(), "mstatus".into(), "nextPC".into(), "x1".into()]);
+
+        let sample = Sample {
+            terminal: Default::default(),
+            schema_version: 1,
+            sample_id: 1,
+            mode: "fork".into(),
+            clause_id: "zLOAD".into(),
+            path_signature: 1,
+            class_id: Some(0),
+            truncated: false,
+            pre_registers,
+            pre_tags: Default::default(),
+            post_tags: Default::default(),
+            pre_memory: data_cells.clone(),
+            post_registers,
+            post_memory: data_cells,
+            result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+            ret_val: "Retire_Success".into(),
+            isa_state: BTreeMap::new(),
+            checks,
+            shadow: Some(ShadowSpec {
+                topology: "chained_suffix".into(),
+                // 后继步：sret(SPP=0) -> U 态 addi x1, x1, 1 正常退休，pre_memory 不含第 0 步地址的 PTE。
+                chained_suffix: vec![0x1020_0073u32.to_le_bytes().to_vec(), 0x0010_8093u32.to_le_bytes().to_vec()],
+                ..Default::default()
+            }),
+        };
+
+        let access = scalar_access(&0x0001_3083u32.to_le_bytes(), &sample.pre_registers, 64).unwrap();
+        let walked = walked_ptes(&sample, None, access).unwrap();
+        assert_eq!(walked.len(), 0);
+        let cov = extract(&sample, None, 64);
+        assert_eq!(cov.context.outcome.as_deref(), Some("Retire_Success"));
+        assert_eq!(cov.context.privilege.as_deref(), Some("Machine"));
+        assert_eq!(cov.buckets.contains("outcome:Retire_Success"), true);
+        assert_eq!(cov.buckets.contains("privilege:Machine"), true);
+        assert_eq!(cov.buckets.contains("access:aligned"), true);
+
+        // 链中途在 M 态改写 mstatus.MPRV=1, MPP=1（cur_privilege 仍为 Machine）后执行分页访存时，
+        // end_status 必须从 post_registers["mstatus"] 识别末态有效数据特权级并由根页表 BFS 提取 PTE。
+        let mut mprv_sample = sample;
+        mprv_sample.pre_registers.insert("$encoding".into(), json!({"bits": format!("{:032b}", 0x3000_9073u32)}));
+        mprv_sample.post_registers.insert("cur_privilege".into(), json!({"enum": "Machine"}));
+        mprv_sample
+            .post_registers
+            .insert("mstatus".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0x20800u64)}}}));
+        mprv_sample.checks.written_registers.remove("cur_privilege");
+        let leaf_pte = (0x80000u64 << 10) | 0xcfu64;
+        mprv_sample.pre_memory = leaf_pte
+            .to_le_bytes()
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| MemoryCell { address: 0x8000_3010 + i as u64, bytes: 1, value: Some(b) })
+            .collect();
+        mprv_sample.post_memory = mprv_sample.pre_memory.clone();
+        mprv_sample.shadow = Some(ShadowSpec {
+            topology: "chained_suffix".into(),
+            chained_suffix: vec![0x0001_3083u32.to_le_bytes().to_vec()],
+            ..Default::default()
+        });
+        let mprv_walked = walked_ptes(&mprv_sample, None, None).unwrap();
+        assert_eq!(mprv_walked.len(), 1);
+        assert_eq!(mprv_walked[0].level, 2);
+        assert_eq!(mprv_walked[0].address, 0x8000_3010);
+        assert_eq!(mprv_walked[0].value, leaf_pte);
     }
 }
