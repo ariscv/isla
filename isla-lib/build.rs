@@ -146,16 +146,29 @@ fn configure_z3() {
 
 fn build_sat_library(solver: &str) {
     use std::env;
+    use std::fs;
     use std::path::PathBuf;
 
     let source = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("third_party");
+    let makefile = source.join("Makefile");
+    let solver_src = source.join(solver).join("src");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(solver);
-    std::fs::create_dir_all(&out).unwrap();
+    fs::create_dir_all(&out).unwrap();
     println!("cargo:rerun-if-changed={}", source.display());
+    println!("cargo:rerun-if-changed={}", makefile.display());
+    println!("cargo:rerun-if-changed={}", solver_src.display());
+    let mut entries = fs::read_dir(&solver_src)
+        .unwrap_or_else(|error| panic!("无法读取 {solver} 源码目录 {}：{error}", solver_src.display()))
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    entries.sort();
+    for path in entries {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
     let status = Command::new("make")
         .current_dir(&out)
         .arg("-f")
-        .arg(source.join("Makefile"))
+        .arg(&makefile)
         .env("MAKEFLAGS", env::var("CARGO_MAKEFLAGS").unwrap())
         .arg(format!("solver={solver}"))
         .arg(format!("lib{solver}.a"))
