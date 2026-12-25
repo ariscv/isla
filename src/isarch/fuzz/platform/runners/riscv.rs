@@ -594,9 +594,11 @@ pub(in crate::isarch::fuzz) fn prepare(
     if xret || checked_csr(0x341) || checked_csr(0x141) {
         misa_mask |= misa_extension(b'C');
     }
+    const MIDELEG_VS_HARDWIRED_ONE: u64 = 0x1444;
     let writable_misa = sys.replay.writable_misa_mask;
     let mut misa_switch = None;
     let mut misa_fixed_difference = false;
+    let mut mideleg_hardwired_one = Some(0u64);
     if let Some(&sample_misa) = sys.csrs.get("misa") {
         // 可写 misa 在 F=0 时会清零 D，即使载荷不使用浮点也无法装载该前态。
         if writable_misa != 0 && sample_misa & (misa_extension(b'D') | misa_extension(b'F')) == misa_extension(b'D') {
@@ -609,7 +611,10 @@ pub(in crate::isarch::fuzz) fn prepare(
         } else {
             [Some(capability); 2]
         };
-        for value in values {
+        let h_bit = misa_extension(b'H');
+        let sample_has_h = sample_misa & h_bit != 0;
+        let mut hw_h_sides = [false; 2];
+        for (side_idx, value) in values.into_iter().enumerate() {
             let actual = integer(value.ok_or_else(|| unobservable("misa"))?)?;
             let difference = actual ^ sample_misa;
             if difference & mask & !writable_misa != 0 {
@@ -619,7 +624,17 @@ pub(in crate::isarch::fuzz) fn prepare(
             if difference & writable_misa != 0 {
                 misa_switch = Some(sample_misa & writable_misa);
             }
+            let effective_actual = (actual & !writable_misa) | (sample_misa & writable_misa);
+            hw_h_sides[side_idx] = effective_actual & h_bit != 0;
         }
+        mideleg_hardwired_one = match (hw_h_sides[0], hw_h_sides[1], sample_has_h) {
+            (a, b, s) if a == b && a == s => Some(0),
+            (true, true, false) => Some(MIDELEG_VS_HARDWIRED_ONE),
+            _ => None,
+        };
+    }
+    if mideleg_hardwired_one != Some(0) && (checked_csr(0x303) || writes_register("mideleg")) {
+        return Err(unobservable("mideleg"));
     }
     let post_status = if writes_csr(0x300) || writes_csr(0x100) {
         sys.post_values.get("mstatus").map(csr_value).transpose()?.unwrap_or(sys.status)
@@ -638,7 +653,7 @@ pub(in crate::isarch::fuzz) fn prepare(
             checks.preserved_registers.contains(name) && !checks.nondeterministic_registers.contains(name)
         })
     };
-    for (name, number, mask) in [
+    for (name, number, csr_mask) in [
         ("medeleg", 0x302, sys.replay.harness.medeleg_mask()),
         ("mideleg", 0x303, sys.replay.harness.mideleg_mask()),
         ("mie", 0x304, sys.replay.harness.mie_mask()),
@@ -648,21 +663,27 @@ pub(in crate::isarch::fuzz) fn prepare(
         let value = expected_value.unwrap_or(0);
         let writes = writes_csr(number) || name == "mie" && writes_csr(0x104);
         let post = if writes { sys.post_values.get(name).map(csr_value).transpose()? } else { expected_value };
-        let reads_alias = (checked_csr(0x104) || writes_register("sie")) && matches!(name, "mideleg" | "mie");
-        if name == "medeleg" && supervisor && (value | post.unwrap_or(0)) & trap_mask != 0 {
-            return Err(unobservable("medeleg"));
-        }
-        if name == "mie" && interrupt_enabled && (value | post.unwrap_or(0)) != 0 {
-            return Err(unobservable("mie"));
-        }
-        let load_preserved = preserved(name)
+        let reads_alias = ((checked_csr(0x104) || writes_register("sie")) && matches!(name, "mideleg" | "mie"))
+            || ((checked_csr(0x144) || writes_register("sip")) && name == "mideleg");
+        // _start 已无条件清零 mie/medeleg/mideleg；当 !csrs.is_empty() 时，与下方通用 CSR 循环对齐，
+        // 仅在直接访问、模型写入或别名依赖时才装载，跳过合并路径残留的无关委托寄存器。
+        let load_preserved = csrs.is_empty()
+            && preserved(name)
             && expected_value.is_some()
             && (name == "mie" || has_s && matches!(name, "medeleg" | "mideleg"));
+        if csrs.is_empty() || checked_csr(number) || reads_alias || writes_register(name) {
+            if name == "medeleg" && supervisor && (value | post.unwrap_or(0)) & trap_mask != 0 {
+                return Err(unobservable("medeleg"));
+            }
+            if name == "mie" && interrupt_enabled && (value | post.unwrap_or(0)) != 0 {
+                return Err(unobservable("mie"));
+            }
+        }
         if !checked_csr(number) && !reads_alias && !writes_register(name) && !load_preserved {
             continue;
         }
         let value = expected_value.ok_or_else(|| unobservable(name))?;
-        if value & !mask != 0 || (writes && post.is_none()) {
+        if value & !csr_mask != 0 || (writes && post.is_none()) {
             return Err(unobservable(name));
         }
         if name == "misa" {
@@ -670,10 +691,19 @@ pub(in crate::isarch::fuzz) fn prepare(
                 return Err(unobservable(name));
             }
             writeln!(csr_setup, "    li t0, {value:#x}").unwrap();
+            writeln!(csr_setup, "    csrr t1, {number:#x}\n    bne t1, t0, fail_init").unwrap();
         } else {
+            let expected_readback = if name == "mideleg" {
+                value | (mideleg_hardwired_one.ok_or_else(|| unobservable("mideleg"))? & mask)
+            } else {
+                value
+            };
             writeln!(csr_setup, "    li t0, {value:#x}\n    csrw {number:#x}, t0").unwrap();
+            if expected_readback != value {
+                writeln!(csr_setup, "    li t0, {expected_readback:#x}").unwrap();
+            }
+            writeln!(csr_setup, "    csrr t1, {number:#x}\n    bne t1, t0, fail_init").unwrap();
         }
-        writeln!(csr_setup, "    csrr t1, {number:#x}\n    bne t1, t0, fail_init").unwrap();
         loaded_csrs.insert(name);
     }
     // 入口清零不算装载样本前态。sie 只反映 mie 中由 mideleg 委托的位。
@@ -1123,6 +1153,9 @@ pub(in crate::isarch::fuzz) fn prepare(
                 } else {
                     sys.csrs[name]
                 } & mask;
+                if name == "mideleg" {
+                    value |= mideleg_hardwired_one.ok_or_else(|| unobservable("mideleg"))? & mask;
+                }
                 if name == "mstatus" {
                     if !written {
                         value = status;
@@ -1770,7 +1803,12 @@ mod tests {
     #[test]
     fn custom_csr_masks_from_platform_harness_override_defaults() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml");
-        let load_config = || PlatformConfig::load(&path, None).unwrap().unwrap();
+        let load_config = || {
+            let mut config = PlatformConfig::load(&path, None).unwrap().unwrap();
+            // 保持平台 misa 与样本 misa（无 H 位）一致以独立验证 medeleg_mask/mideleg_mask/mie_mask。
+            config.harness["csr_init"]["misa"] = toml::Value::String("0x800000000034112f".into());
+            config
+        };
 
         let make_csr_case = |config: PlatformConfig, csr_name: &str, csr_num: u32, csr_val: u64| {
             let platform = Platform::from_config(config, &Default::default()).unwrap();
@@ -1862,6 +1900,149 @@ mod tests {
             .insert("medeleg_mask".into(), toml::Value::String("0x100000000".into()));
         assert!(crate::isarch::isa::riscv::Riscv32Isa::replay_config(&rv32_config.architecture, &rv32_config.harness)
             .is_err());
+    }
+
+    #[test]
+    fn h_extension_mideleg_hardwired_bits_and_unrelated_csr_delegation_pruning() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml");
+        let config = PlatformConfig::load(&path, None).unwrap().unwrap();
+        assert_eq!(config.harness["csr_init"]["misa"].as_str(), Some("0x80000000003411af"));
+        let platform = Platform::from_config(config, &Default::default()).unwrap();
+
+        let base_sample = |encoding: u32, instruction: &str| {
+            let mut pre = BTreeMap::new();
+            pre.insert("$encoding".into(), json!({"bits": format!("{encoding:032b}")}));
+            pre.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)}));
+            pre.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)}));
+            pre.insert("cur_privilege".into(), json!({"enum": "Machine"}));
+            pre.insert(
+                "mstatus".into(),
+                json!({"struct": {"bits": {"bits": format!("{:064b}", 0x0000_000a_0000_0000u64)}}}),
+            );
+            // Sail 样本不含 H 位（bit 7 == 0），平台 csr_init.misa 含 H 位（0x...af）。
+            pre.insert(
+                "misa".into(),
+                json!({"struct": {"bits": {"bits": format!("{:064b}", 0x8000_0000_0034_112fu64)}}}),
+            );
+            pre.insert("satp".into(), json!({"bits": format!("{:064b}", 0u64)}));
+            pre.insert("pmpaddr_n".into(), json!({"vector": vec![json!({"bits": "0".repeat(64)}); 64]}));
+            pre.insert(
+                "pmpcfg_n".into(),
+                json!({"vector": vec![json!({"struct": {"bits": {"bits": "00000000"}}}); 64]}),
+            );
+            pre.insert("x1".into(), json!({"bits": format!("{:064b}", 41u64)}));
+            pre.insert("__isla_use_extra_ops".into(), json!({"bool": false}));
+            let mut post = pre.clone();
+            post.insert("x3".into(), json!({"bits": format!("{:064b}", 42u64)}));
+            let mut sample = Sample {
+                terminal: Terminal::Normal,
+                schema_version: 1,
+                sample_id: 10,
+                mode: "fast".into(),
+                path_signature: 0,
+                clause_id: "zITYPE".into(),
+                class_id: Some(0),
+                truncated: false,
+                pre_registers: pre,
+                post_registers: post,
+                checks: Default::default(),
+                isa_state: BTreeMap::from([("$instruction".into(), instruction.into())]),
+                pre_tags: Default::default(),
+                post_tags: Default::default(),
+                pre_memory: Vec::new(),
+                post_memory: Vec::new(),
+                result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+                ret_val: "Retire_Success(())".into(),
+                shadow: None,
+            };
+            sample.checks.written_registers.insert("x3".into());
+            sample
+        };
+
+        // 1. 非 CSR 样本保持 mideleg=0x202、mie=0xa2、sie：
+        //    init 写入 0x202 后按 0x202 | 0x1444 = 0x1646 回读校验；checks 中 mideleg 期望 0x1646，sie 保持 0xa2 & 0x202 = 0x2。
+        let mut non_csr = base_sample(0x0010_8193, "addi x3, x1, 1");
+        non_csr
+            .pre_registers
+            .insert("mideleg".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0x202u64)}}}));
+        non_csr.pre_registers.insert("mie".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0xa2u64)}}}));
+        non_csr.pre_registers.insert("sie".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0x2u64)}}}));
+        for reg in ["mideleg", "mie", "sie"] {
+            non_csr.checks.preserved_registers.insert(reg.into());
+        }
+        let non_csr_case = platform.isa().generate_case(&non_csr).unwrap();
+        let non_csr_harness = prepare(&non_csr_case, EntryMode::Mret, None, true).unwrap();
+        assert!(non_csr_harness.init.contains(
+            "    li t0, 0x202\n    csrw 0x303, t0\n    li t0, 0x1646\n    csrr t1, 0x303\n    bne t1, t0, fail_init\n"
+        ));
+        assert!(non_csr_harness.checks.contains("    csrr t1, 0x303\n    li t2, 0x1646\n    bne t1, t2, fail_csr\n"));
+        assert!(non_csr_harness.checks.contains("    csrr t1, 0x104\n    li t2, 0x2\n    bne t1, t2, fail_csr\n"));
+
+        // 2. 读取别名 sie (0x104) 时装载 mideleg=0x0、mie=0x0，mideleg 回读与后态校验均为 0x1444，sie 为 0x0。
+        let mut read_sie = base_sample(0x1040_21f3, "csrrs x3, sie, x0");
+        read_sie.post_registers.insert("x3".into(), json!({"bits": format!("{:064b}", 0u64)}));
+        read_sie
+            .pre_registers
+            .insert("mideleg".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0u64)}}}));
+        read_sie.pre_registers.insert("mie".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0u64)}}}));
+        read_sie.pre_registers.insert("sie".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0u64)}}}));
+        read_sie.checks.preserved_registers.insert("mideleg".into());
+        read_sie.checks.preserved_registers.insert("sie".into());
+        let read_sie_case = platform.isa().generate_case(&read_sie).unwrap();
+        let read_sie_harness = prepare(&read_sie_case, EntryMode::Mret, None, true).unwrap();
+        assert!(read_sie_harness.init.contains(
+            "    li t0, 0x0\n    csrw 0x303, t0\n    li t0, 0x1444\n    csrr t1, 0x303\n    bne t1, t0, fail_init\n"
+        ));
+        assert!(read_sie_harness.checks.contains("    csrr t1, 0x303\n    li t2, 0x1444\n    bne t1, t2, fail_csr\n"));
+        assert!(read_sie_harness.checks.contains("    csrr t1, 0x104\n    li t2, 0x0\n    bne t1, t2, fail_csr\n"));
+
+        // 3. 载荷直接访问 0x303 (mideleg) 必须像直接访问 0x301 (misa) 一样返回 unobservable("mideleg")。
+        let mut direct_mideleg = base_sample(0x3030_21f3, "csrrs x3, mideleg, x0");
+        direct_mideleg
+            .pre_registers
+            .insert("mideleg".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0u64)}}}));
+        direct_mideleg.post_registers.insert("x3".into(), json!({"bits": format!("{:064b}", 0u64)}));
+        let direct_case = platform.isa().generate_case(&direct_mideleg).unwrap();
+        assert_eq!(
+            prepare(&direct_case, EntryMode::Mret, None, true).err(),
+            Some(CaseGenerationError::UnobservableState("mideleg".into()))
+        );
+
+        // 4. 双侧 csr_init.misa 对 H 位不一致时，任何需装载校验 mideleg 的样本均返回 unobservable("mideleg")。
+        let mut asym_config = PlatformConfig::load(&path, None).unwrap().unwrap();
+        asym_config.harness["csr_init"]["misa"] = toml::Value::Table(toml::map::Map::from_iter([
+            ("dut".into(), toml::Value::String("0x80000000003411af".into())),
+            ("reference".into(), toml::Value::String("0x800000000034112f".into())),
+        ]));
+        let asym_platform = Platform::from_config(asym_config, &Default::default()).unwrap();
+        let asym_case = asym_platform.isa().generate_case(&non_csr).unwrap();
+        assert_eq!(
+            prepare(&asym_case, EntryMode::Mret, None, true).err(),
+            Some(CaseGenerationError::UnobservableState("mideleg".into()))
+        );
+
+        // 5. 执行无关 CSR 指令（如 csrrs x3, fflags, x0）时，不装载也不校验合并残留的 preserved medeleg/mideleg/mie。
+        let mut unrelated_csr = base_sample(0x0010_21f3, "csrrs x3, fflags, x0");
+        unrelated_csr.pre_registers.insert("fcsr".into(), json!({"bits": "00010101"}));
+        unrelated_csr.post_registers.insert("x3".into(), json!({"bits": format!("{:064b}", 0x15u64)}));
+        unrelated_csr
+            .pre_registers
+            .insert("medeleg".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0x100u64)}}}));
+        unrelated_csr
+            .pre_registers
+            .insert("mideleg".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0x202u64)}}}));
+        unrelated_csr
+            .pre_registers
+            .insert("mie".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0xa2u64)}}}));
+        for reg in ["medeleg", "mideleg", "mie"] {
+            unrelated_csr.checks.preserved_registers.insert(reg.into());
+        }
+        let unrelated_case = platform.isa().generate_case(&unrelated_csr).unwrap();
+        let unrelated_harness = prepare(&unrelated_case, EntryMode::Mret, None, true).unwrap();
+        for csr_num in ["0x302", "0x303", "0x304"] {
+            assert!(!unrelated_harness.init.contains(&format!("csrw {csr_num}, t0")), "不应装载残留 {csr_num}");
+            assert!(!unrelated_harness.checks.contains(&format!("csrr t1, {csr_num}")), "不应校验残留 {csr_num}");
+        }
     }
 
     #[test]

@@ -204,15 +204,8 @@ fn retired_and_exception_zero_use_distinct_exit_evidence() {
     let trace_end = json!({"event":"step","pc":0x80001200u64,"mcause":9,"mepc":0x80001002u64,
         "mtval":0,"outcome":64,"mstatus":0x800});
     let log = "ECFG3_NATIVE child_status=0\nECFG3_REF pc=0x800011e0 mcause=0 mtval=0x10 mepc=0x80001000 x2=0x0 outcome=128 mstatus=0x1800";
-    let (dut, reference) = observe::sides(
-        "香山",
-        "NEMU",
-        &symbols,
-        &0x0000b103u32.to_le_bytes(),
-        &classified,
-        &[trace_start, trace_end],
-        log,
-    );
+    let case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0x0000b103u32.to_le_bytes());
+    let (dut, reference) = observe::sides("香山", "NEMU", &symbols, &case, &classified, &[trace_start, trace_end], log);
     assert_eq!(
         dut.outcome,
         ObservedSideOutcome::SyncTrap {
@@ -289,16 +282,15 @@ fn abort_requires_dut_payload_boundary_and_an_independent_nemu_exit() {
         json!({"event":"step","pc":0x80001200u64,"mepc":0x80001000u64,"mcause":13,"mtval":0x1000,"outcome":141,"mstatus":0x800}),
     ];
     let log = "ECFG3_NATIVE child_status=0\nECFG3_REF pc=0x80001008 mcause=13 mtval=0x1000 mepc=0x80001000 x2=0x0 outcome=141 mstatus=0x800\nmcause different at pc = 0x80000000, right = 0xd, wrong = 0x5\nCore 0: ABORT at pc = 0x80000000\n";
-    let (dut, reference) =
-        observe::sides("香山", "NEMU", &symbols, &0x0000b103u32.to_le_bytes(), &classified, &trace, log);
+    let case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0x0000b103u32.to_le_bytes());
+    let (dut, reference) = observe::sides("香山", "NEMU", &symbols, &case, &classified, &trace, log);
     assert!(!dut.outcome.observed());
     assert!(matches!(observe::status(&dut, &reference), super::RunStatus::InfraError(_)));
     assert!(matches!(reference.outcome, ObservedSideOutcome::SyncTrap { cause: 13, .. }));
     let commit = "[31] exception pc 0000000080001000 inst 0000b103 cause 0000000000000005 <--\n";
     let inline_reference_differs = log.replace("right = 0xd", "right = 0x7");
     let observed_log = format!("{commit}{inline_reference_differs}");
-    let observe =
-        |log| observe::sides("香山", "NEMU", &symbols, &0x0000b103u32.to_le_bytes(), &classified, &trace, log);
+    let observe = |log| observe::sides("香山", "NEMU", &symbols, &case, &classified, &trace, log);
     let wrong_encoding = observed_log.replace("inst 0000b103", "inst 0000a103");
     let (dut, reference) = observe(&wrong_encoding);
     assert!(matches!(observe::status(&dut, &reference), super::RunStatus::InfraError(_)));
@@ -489,6 +481,7 @@ fn supervisor_payload_ecall_and_harness_ecall_have_distinct_outcomes() {
     ]);
     let classified = json!({"trap_symbol":"good_trap_ins"});
     let start = json!({"event":"start","guided_exec":false,"pc":0x80001000u64});
+    let case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0x00000073u32.to_le_bytes());
     for (mepc, code, outcome) in [
         (
             0x80001000u64,
@@ -505,15 +498,8 @@ fn supervisor_payload_ecall_and_harness_ecall_have_distinct_outcomes() {
         let exit =
             json!({"event":"step","pc":0x80001200u64,"mcause":9,"mtval":0,"mepc":mepc,"outcome":code,"mstatus":0x800});
         let log = format!("ECFG3_NATIVE child_status=0\nECFG3_REF pc=0x800011e0 mcause=9 mtval=0x0 mepc={mepc:#x} x2=0x0 outcome={code} mstatus=0x800\n");
-        let (dut, reference) = observe::sides(
-            "香山",
-            "NEMU",
-            &symbols,
-            &0x00000073u32.to_le_bytes(),
-            &classified,
-            &[start.clone(), exit],
-            &log,
-        );
+        let (dut, reference) =
+            observe::sides("香山", "NEMU", &symbols, &case, &classified, &[start.clone(), exit], &log);
         assert_eq!(dut.outcome, outcome);
         assert_eq!(reference.outcome, outcome);
     }
@@ -970,8 +956,136 @@ fn fullpma_config_loads_real_xiangshan_pma_and_pmp_without_low_forbidden() {
     assert_eq!(dram.size, 0x0000_07ff_8000_0000);
     assert!(dram.is_ram());
 
+    let sym_regs = &config.architecture["symbolic_registers"];
+    assert_eq!(sym_regs["mstatus"]["pin_mask"].as_str(), Some("0x7fffffffff818055"));
+    assert_eq!(sym_regs["mstatus"]["pin_value"].as_str(), Some("0x0000000a00000000"));
+    assert_eq!(sym_regs["mstatus"]["derive_bit"]["bit"].as_integer(), Some(63));
+    assert_eq!(
+        sym_regs["mstatus"]["derive_bit"]["groups"],
+        toml::Value::Array(vec![
+            toml::Value::Array(vec![toml::Value::Integer(14), toml::Value::Integer(13)]),
+            toml::Value::Array(vec![toml::Value::Integer(10), toml::Value::Integer(9)]),
+        ])
+    );
+    assert_eq!(sym_regs["menvcfg"]["pin_mask"].as_str(), Some("0x3fffffffffffff0f"));
+    assert_eq!(sym_regs["menvcfg"]["pin_value"].as_str(), Some("0x0000000000000000"));
+    assert_eq!(sym_regs["senvcfg"]["pin_mask"].as_str(), Some("0xffffffffffffff0f"));
+    assert_eq!(sym_regs["senvcfg"]["pin_value"].as_str(), Some("0x0000000000000000"));
+    assert_eq!(sym_regs["mseccfg"]["pin_mask"].as_str(), Some("0xffffffffffffffff"));
+    assert_eq!(sym_regs["mseccfg"]["pin_value"].as_str(), Some("0x0000000000000000"));
+
+    let extra = config.architecture["constraints"]["initial_extra"].as_array().unwrap();
+    for rule in extra {
+        isla_lib::smt_parser::ExpParser::new().parse(rule.as_str().unwrap()).unwrap();
+    }
+    assert!(extra.contains(&toml::Value::String("not (= ((_ extract 5 4) menvcfg.bits) #b10)".into())));
+    assert!(extra.contains(&toml::Value::String("not (= ((_ extract 5 4) senvcfg.bits) #b10)".into())));
+
     let runner = XiangShanRunner::new(Arc::new(config), &CliOverrides::default()).unwrap();
     assert_eq!(runner.entry_mode, EntryMode::Mret);
+}
+
+#[test]
+fn chained_suffix_sync_trap_and_abort_match_chain_instruction_boundaries() {
+    use crate::isarch::{
+        fuzz::platform::observation::ObservedSideOutcome,
+        isa::{ExpectedOutcome, Privilege},
+    };
+
+    let symbols = BTreeMap::from([
+        ("payload_ins".into(), 0x8000_1000u64),
+        ("after_test".into(), 0x8000_1008u64),
+        ("capture_retired".into(), 0x8000_1010u64),
+        ("trap_handler".into(), 0x8000_1020u64),
+        ("good_trap_ins".into(), 0x8000_1200u64),
+    ]);
+    // 2 步链：[addi x1, x1, 1 @ 0x80001000, ld x2, 0(x1) @ 0x80001004]，后缀指令在 0x80001004 触发 SyncTrap(cause=13)。
+    let mut case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0x0010_8093u32.to_le_bytes());
+    case.chained_suffix = vec![0x0000_b103u32.to_le_bytes().to_vec()];
+    case.expected = ExpectedOutcome::SyncTrap { cause: 13, tval: Some(0x1000), partial_checks: Default::default() };
+
+    let classified_good = json!({"trap_symbol": "good_trap_ins", "trap_pc": 0x8000_1200u64});
+    let trace_start = json!({"event": "start", "pc": 0x8000_1000u64, "guided_exec": false});
+    let trace_step_suffix = json!({
+        "event": "step",
+        "pc": 0x8000_1200u64,
+        "mcause": 13,
+        "mepc": 0x8000_1004u64,
+        "mtval": 0x1000u64,
+        "outcome": 141,
+        "mstatus": 0x800u64,
+    });
+    let log_suffix_trap = "ECFG3_NATIVE child_status=0\nECFG3_REF pc=0x800011e0 mcause=13 mtval=0x1000 mepc=0x80001004 x2=0x0 outcome=141 mstatus=0x800\n";
+    let (dut, reference) = observe::sides(
+        "香山",
+        "NEMU",
+        &symbols,
+        &case,
+        &classified_good,
+        &[trace_start.clone(), trace_step_suffix.clone()],
+        log_suffix_trap,
+    );
+    let expected_outcome = ObservedSideOutcome::SyncTrap {
+        cause: 13,
+        tval: Some(0x1000),
+        trap_priv: Some(Privilege::Machine),
+        source_priv: Some(Privilege::Supervisor),
+    };
+    assert_eq!(dut.outcome, expected_outcome);
+    assert_eq!(reference.outcome, expected_outcome);
+    assert_eq!(observe::status(&dut, &reference), super::RunStatus::Completed);
+
+    // ExpectedOutcome::SyncTrap 时若 mepc 落在首条指令 0x80001000（而非末条后缀指令 0x80001004），绝不能误判为已观测合法载荷结局。
+    let log_wrong_step = log_suffix_trap.replace("mepc=0x80001004", "mepc=0x80001000");
+    let (dut_wrong, ref_ok) = observe::sides(
+        "香山",
+        "NEMU",
+        &symbols,
+        &case,
+        &classified_good,
+        &[trace_start.clone(), trace_step_suffix.clone()],
+        &log_wrong_step,
+    );
+    assert!(!dut_wrong.outcome.observed());
+    assert_eq!(observe::status(&dut_wrong, &ref_ok), super::RunStatus::InfraError("缺少载荷结局证据".into()));
+
+    // 2 步链后缀指令在 0x80001004 触发真 dut!=ref ABORT（DUT cause=5 vs NEMU cause=13）：必须匹配后缀 (insn_pc, insn_bytes)。
+    let classified_abort = json!({"abort": true});
+    let abort_log = "[31] exception pc 0000000080001004 inst 0000b103 cause 0000000000000005 <--\nECFG3_NATIVE child_status=0\nmcause different at pc = 0x80000000, right = 0x7, wrong = 0x5\nCore 0: ABORT at pc = 0x80000000\n";
+    let (dut_abort, ref_abort) = observe::sides(
+        "香山",
+        "NEMU",
+        &symbols,
+        &case,
+        &classified_abort,
+        &[trace_start.clone(), trace_step_suffix.clone()],
+        abort_log,
+    );
+    assert_eq!(
+        dut_abort.outcome,
+        ObservedSideOutcome::SyncTrap { cause: 5, tval: None, trap_priv: Some(Privilege::Machine), source_priv: None }
+    );
+    assert_eq!(dut_abort.evidence["exception_pc"], json!(0x8000_1004u64));
+    assert_eq!(ref_abort.outcome, expected_outcome);
+    assert_eq!(observe::status(&dut_abort, &ref_abort), super::RunStatus::Completed);
+
+    // 后缀 PC 但机器码写成首条指令（00108093）或非指令边界 PC（80001002）均必须拒绝观测。
+    for bad_log in [
+        abort_log.replace("inst 0000b103", "inst 00108093"),
+        abort_log.replace("pc 0000000080001004", "pc 0000000080001002"),
+    ] {
+        let (dut_bad, ref_ok) = observe::sides(
+            "香山",
+            "NEMU",
+            &symbols,
+            &case,
+            &classified_abort,
+            &[trace_start.clone(), trace_step_suffix.clone()],
+            &bad_log,
+        );
+        assert!(!dut_bad.outcome.observed());
+        assert_eq!(observe::status(&dut_bad, &ref_ok), super::RunStatus::InfraError("缺少载荷结局证据".into()));
+    }
 }
 
 #[test]

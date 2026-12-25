@@ -370,15 +370,8 @@ SECTIONS {{
                     } else {
                         Vec::new()
                     };
-                    let (dut, reference) = observe::sides(
-                        &self.dut_name,
-                        &self.ref_name,
-                        &built.symbols,
-                        &case.instruction_bytes,
-                        &classified,
-                        &trace,
-                        &log,
-                    );
+                    let (dut, reference) =
+                        observe::sides(&self.dut_name, &self.ref_name, &built.symbols, case, &classified, &trace, &log);
                     let status = observe::status(&dut, &reference);
                     let mut observation = DifftestObservation::from_sides(
                         sample.sample_id,
@@ -1437,19 +1430,34 @@ pub(super) mod observe {
         ObservedSideOutcome::SyncTrap { cause, tval, trap_priv: Some(Privilege::Machine), source_priv }
     }
 
-    fn exit_side(name: &str, symbol: &str, record: &Value, payload: u64) -> SideObservation {
+    fn payload_trap_mepc_matches(case: &GeneratedCase, payload: u64, mepc: Option<u64>) -> bool {
+        let Some(mepc) = mepc else {
+            return false;
+        };
+        if case.chained_suffix.is_empty() {
+            mepc == payload
+        } else if matches!(case.expected, crate::isarch::isa::ExpectedOutcome::SyncTrap { .. }) {
+            mepc == case.last_instruction_pc(payload)
+        } else {
+            case.instructions_with_pc(payload).any(|(insn_pc, _)| insn_pc == mepc)
+        }
+    }
+
+    fn exit_side(name: &str, symbol: &str, record: &Value, payload: u64, case: &GeneratedCase) -> SideObservation {
         if matches!(symbol, "fail_init_trap" | "fail_observation_trap" | "fail_unknown_trap") {
             return SideObservation::unobserved(name, "execute", symbol);
         }
         let outcome = match record["outcome"].as_u64() {
             Some(RETIRED) => ObservedSideOutcome::Retired,
             Some(code @ TRAP_BASE..INTERRUPT_BASE)
-                if record["mepc"] == payload && record["mcause"] == code - TRAP_BASE =>
+                if payload_trap_mepc_matches(case, payload, record["mepc"].as_u64())
+                    && record["mcause"] == code - TRAP_BASE =>
             {
                 trap(code - TRAP_BASE, record["mtval"].as_u64(), record["mstatus"].as_u64())
             }
             Some(code @ INTERRUPT_BASE..256)
-                if record["mepc"] == payload && record["mcause"] == ((1u64 << 63) | (code - INTERRUPT_BASE)) =>
+                if payload_trap_mepc_matches(case, payload, record["mepc"].as_u64())
+                    && record["mcause"] == ((1u64 << 63) | (code - INTERRUPT_BASE)) =>
             {
                 ObservedSideOutcome::Interrupt { cause: code - INTERRUPT_BASE }
             }
@@ -1474,7 +1482,7 @@ pub(super) mod observe {
         dut_name: &str,
         reference_name: &str,
         symbols: &BTreeMap<String, u64>,
-        instruction: &[u8],
+        case: &GeneratedCase,
         classified: &Value,
         trace: &[Value],
         log: &str,
@@ -1517,23 +1525,27 @@ pub(super) mod observe {
                 (mismatches.next(), exceptions.next(), aborts.next())
             {
                 let cause = parse_hex(&mismatch[3]);
-                let mut encoding = [0; 4];
-                encoding[..instruction.len()].copy_from_slice(instruction);
+                let exception_pc = parse_hex(&exception[1]);
+                let exception_inst = parse_hex(&exception[2]);
+                let matched_insn = case.instructions_with_pc(payload).any(|(insn_pc, insn_bytes)| {
+                    let mut encoding = [0; 4];
+                    encoding[..insn_bytes.len()].copy_from_slice(insn_bytes);
+                    insn_pc == exception_pc && u64::from(u32::from_le_bytes(encoding)) == exception_inst
+                });
                 // 差分器的 PC 可以指向旧提交，提交追踪中的异常行才标记 DUT 被测指令的边界。
                 if mismatches.next().is_none()
                     && exceptions.next().is_none()
                     && aborts.next().is_none()
                     && exception.get(0).unwrap().end() < mismatch.get(0).unwrap().start()
                     && mismatch.get(0).unwrap().end() < abort.get(0).unwrap().start()
-                    && parse_hex(&exception[1]) == payload
-                    && parse_hex(&exception[2]) == u64::from(u32::from_le_bytes(encoding))
+                    && matched_insn
                     && parse_hex(&exception[3]) == cause
                     && parse_hex(&mismatch[2]) != cause
                     && parse_hex(&mismatch[1]) == parse_hex(&abort[1])
                 {
                     dut = SideObservation::new(dut_name, trap(cause, None, None));
                     dut.evidence.insert("difftest_pc".into(), json!(parse_hex(&mismatch[1])));
-                    dut.evidence.insert("exception_pc".into(), json!(payload));
+                    dut.evidence.insert("exception_pc".into(), json!(exception_pc));
                 }
             }
         } else if let Some(symbol) = classified["trap_symbol"].as_str() {
@@ -1546,7 +1558,7 @@ pub(super) mod observe {
                 let record = json!({"pc":parse_hex(&row[1]),"mcause":row[2].parse::<u64>().unwrap(),
                     "mtval":parse_hex(&row[3]),"mepc":parse_hex(&row[4]),"outcome":row[5].parse::<u64>().unwrap(),
                     "mstatus":parse_hex(&row[6])});
-                dut = exit_side(dut_name, symbol, &record, payload);
+                dut = exit_side(dut_name, symbol, &record, payload, case);
             }
         }
         let status = CHILD_STATUS.captures_iter(log).last().map(|row| row[1].parse::<i32>().unwrap());
@@ -1561,7 +1573,7 @@ pub(super) mod observe {
             (Some(0), [start], Some(last), Some(exit))
                 if start["pc"] == payload && start["guided_exec"] == false && last["event"] == "step" =>
             {
-                exit_side(reference_name, &exit, last, payload)
+                exit_side(reference_name, &exit, last, payload, case)
             }
             _ => SideObservation::unobserved(reference_name, "execute", "独立 NEMU 缺少经验证的出口"),
         };

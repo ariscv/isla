@@ -217,6 +217,84 @@ impl SymbolicRegisterConfig {
         Self::mask_expressions(width, &self.pin_mask, &self.pin_value)
     }
 
+    pub fn has_bit_constraints(&self) -> bool {
+        self.pin_mask.bits() != 0 || !self.nonzero_groups.is_empty() || self.derive_bit.is_some()
+    }
+
+    pub fn check_pin_width(&self, width: u32) {
+        assert!(
+            self.pin_mask.bits() <= u64::from(width),
+            "符号化寄存器 {} 的 pin_mask 0x{:x} 含超出 {} 位宽的钉死位",
+            self.name,
+            self.pin_mask,
+            width
+        );
+    }
+
+    /// 构造符号寄存器位级钉死（`pin_mask`/`pin_value`）、位组非全零域（`nonzero_groups`）
+    /// 与派生位双向等价（`derive_bit`）的 SMT 断言列表，供执行期初态注入与 DAG 路径缓存适配共用。
+    pub fn bit_constraint_assertions<V: Copy>(&self, sym: V, width: u32) -> Vec<Exp<V>> {
+        self.check_pin_width(width);
+        assert!(
+            &self.pin_value & &self.pin_mask == self.pin_value,
+            "符号化寄存器 {} 的 pin_value 0x{:x} 含 pin_mask 0x{:x} 之外的位",
+            self.name,
+            self.pin_value,
+            self.pin_mask
+        );
+        let mut assertions = Vec::new();
+        if self.pin_mask.bits() != 0 {
+            let (mask, value) = self.pin_expressions(width);
+            let full_mask = (0..u64::from(width)).all(|bit| self.pin_mask.bit(bit));
+            let assertion = if full_mask {
+                Exp::Eq(Box::new(Exp::Var(sym)), Box::new(value))
+            } else {
+                Exp::Eq(Box::new(Exp::Bvand(Box::new(Exp::Var(sym)), Box::new(mask))), Box::new(value))
+            };
+            assertions.push(assertion);
+        }
+        for group in &self.nonzero_groups {
+            for &bit in group {
+                if bit >= width {
+                    panic!("防御性编程：符号化 CSR {} 的 nonzero 组位 {} 超出 {} 位宽", self.name, bit, width);
+                }
+            }
+            let or_exp = group
+                .iter()
+                .map(|&bit| Exp::Extract(bit, bit, Box::new(Exp::Var(sym))))
+                .reduce(|lhs, rhs| Exp::Bvor(Box::new(lhs), Box::new(rhs)))
+                .expect("防御性编程：配置解析已拒绝空 nonzero 组");
+            assertions.push(Exp::Not(Box::new(Exp::Eq(Box::new(or_exp), Box::new(crate::smt::smtlib::bits64(0, 1))))));
+        }
+        if let Some(derive) = &self.derive_bit {
+            if derive.bit >= width {
+                panic!("防御性编程：符号化 CSR {} 的派生位 {} 超出 {} 位宽", self.name, derive.bit, width);
+            }
+            for group in &derive.groups {
+                for &bit in group {
+                    if bit >= width {
+                        panic!("防御性编程：符号化 CSR {} 的派生组位 {} 超出 {} 位宽", self.name, bit, width);
+                    }
+                }
+            }
+            let target_exp = Exp::Extract(derive.bit, derive.bit, Box::new(Exp::Var(sym)));
+            let or_exp = derive
+                .groups
+                .iter()
+                .map(|group| {
+                    group
+                        .iter()
+                        .map(|&bit| Exp::Extract(bit, bit, Box::new(Exp::Var(sym))))
+                        .reduce(|lhs, rhs| Exp::Bvand(Box::new(lhs), Box::new(rhs)))
+                        .expect("防御性编程：配置解析已拒绝空派生组")
+                })
+                .reduce(|lhs, rhs| Exp::Bvor(Box::new(lhs), Box::new(rhs)))
+                .expect("防御性编程：配置解析已拒绝空派生 groups");
+            assertions.push(Exp::Eq(Box::new(target_exp), Box::new(or_exp)));
+        }
+        assertions
+    }
+
     pub fn check_idle_width(&self, width: u32) {
         assert!(
             self.idle_mask.bits() <= u64::from(width),

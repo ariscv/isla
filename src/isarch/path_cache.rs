@@ -1579,6 +1579,134 @@ mod tests {
     }
 
     #[test]
+    fn adapt_paths_injects_derive_bit_and_nonzero_groups_even_without_pin_mask() {
+        use isla_lib::{
+            config::{DerivedBitConfig, SymbolicRegisterConfig},
+            executor::samples::{SamplePath, Terminal},
+            ir::{SharedState, Val},
+            smt::{
+                checkpoint,
+                smtlib::{bits64, Exp, Ty},
+                Config, Model, SmtResult,
+            },
+            source_loc::SourceLoc,
+        };
+        use std::collections::BTreeMap;
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+
+        let bits_enc = isla_lib::zencode::encode("bits");
+        let mut symtab = Symtab::new();
+        let bits_field = symtab.intern(&bits_enc);
+        let shared = SharedState::<B64>::empty(symtab);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mstatus_sym = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let nonzero_only_sym = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let ckpt = checkpoint(&mut solver);
+
+        let resident = ResidentPath {
+            clause_id: "zCSRReg".into(),
+            signature: 12,
+            checkpoint: ckpt,
+            path: SamplePath {
+                pre: BTreeMap::from([
+                    // pin_mask == 0，仅配置 derive_bit：SD[63] <=> (FS[14:13]==11 || VS[10:9]==11)
+                    ("mstatus".into(), Val::Struct([(bits_field, Val::Symbolic(mstatus_sym))].into_iter().collect())),
+                    // pin_mask == 0，仅配置 nonzero_groups：bits[1:0] != 00
+                    ("group_reg".into(), Val::Symbolic(nonzero_only_sym)),
+                ]),
+                post: BTreeMap::new(),
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::new(),
+                result: Val::Unit,
+                terminal: Terminal::Normal,
+            },
+            records: Default::default(),
+            pure_definitions: Vec::new(),
+            coverage: Default::default(),
+        };
+
+        let target = AdaptTestTarget {
+            payload_addr: None,
+            csrs: vec![
+                SymbolicRegisterConfig {
+                    name: "mstatus".into(),
+                    pin_mask: Default::default(),
+                    pin_value: Default::default(),
+                    idle_mask: Default::default(),
+                    idle_value: Default::default(),
+                    nonzero_groups: Vec::new(),
+                    derive_bit: Some(DerivedBitConfig { bit: 63, groups: vec![vec![14, 13], vec![10, 9]] }),
+                    allowed: None,
+                },
+                SymbolicRegisterConfig {
+                    name: "group_reg".into(),
+                    pin_mask: Default::default(),
+                    pin_value: Default::default(),
+                    idle_mask: Default::default(),
+                    idle_value: Default::default(),
+                    nonzero_groups: vec![vec![1, 0]],
+                    derive_bit: None,
+                    allowed: None,
+                },
+            ],
+            pre: Default::default(),
+        };
+
+        let mut paths = vec![resident];
+        adapt_paths_to_target(&mut paths, &shared, &target, None);
+
+        let mut replayed = Solver::<B64>::from_checkpoint(&ctx, paths[0].checkpoint.clone());
+        assert_eq!(replayed.check_sat(SourceLoc::unknown()), SmtResult::Sat);
+
+        let sd = Exp::Extract(63, 63, Box::new(Exp::Var(mstatus_sym)));
+        let fs = Exp::Extract(14, 13, Box::new(Exp::Var(mstatus_sym)));
+        let vs = Exp::Extract(10, 9, Box::new(Exp::Var(mstatus_sym)));
+
+        // 1. FS == 11 时 SD 必为 1（SD == 0 必 Unsat，且模型 SD == 1）。
+        let fs_dirty = Exp::Eq(Box::new(fs.clone()), Box::new(bits64(0b11, 2)));
+        let fs_dirty_sd0 =
+            Exp::And(Box::new(fs_dirty.clone()), Box::new(Exp::Eq(Box::new(sd.clone()), Box::new(bits64(0, 1)))));
+        assert_eq!(replayed.check_sat_with(&fs_dirty_sd0, SourceLoc::unknown()), SmtResult::Unsat);
+        assert_eq!(replayed.check_sat_with(&fs_dirty, SourceLoc::unknown()), SmtResult::Sat);
+        {
+            let mut model = Model::new(&replayed);
+            model.set_complete_model(true);
+            let Exp::Bits64(mstatus_bits) = model.get_var(mstatus_sym).unwrap().unwrap_exp() else {
+                panic!("mstatus 应为 64 位位向量");
+            };
+            assert_eq!((mstatus_bits.lower_u64() >> 63) & 1, 1);
+        }
+
+        // 2. FS == 10 && VS == 00 时 SD 必为 0（SD == 1 必 Unsat，且模型 SD == 0）。
+        let fs_clean_vs_off = Exp::And(
+            Box::new(Exp::Eq(Box::new(fs), Box::new(bits64(0b10, 2)))),
+            Box::new(Exp::Eq(Box::new(vs), Box::new(bits64(0b00, 2)))),
+        );
+        let clean_sd1 =
+            Exp::And(Box::new(fs_clean_vs_off.clone()), Box::new(Exp::Eq(Box::new(sd), Box::new(bits64(1, 1)))));
+        assert_eq!(replayed.check_sat_with(&clean_sd1, SourceLoc::unknown()), SmtResult::Unsat);
+        assert_eq!(replayed.check_sat_with(&fs_clean_vs_off, SourceLoc::unknown()), SmtResult::Sat);
+        {
+            let mut model = Model::new(&replayed);
+            model.set_complete_model(true);
+            let Exp::Bits64(mstatus_bits) = model.get_var(mstatus_sym).unwrap().unwrap_exp() else {
+                panic!("mstatus 应为 64 位位向量");
+            };
+            assert_eq!((mstatus_bits.lower_u64() >> 63) & 1, 0);
+        }
+
+        // 3. nonzero_groups：group_reg[1:0] == 00 必 Unsat，非零可满足。
+        let group_zero =
+            Exp::Eq(Box::new(Exp::Extract(1, 0, Box::new(Exp::Var(nonzero_only_sym)))), Box::new(bits64(0b00, 2)));
+        assert_eq!(replayed.check_sat_with(&group_zero, SourceLoc::unknown()), SmtResult::Unsat);
+        let group_two =
+            Exp::Eq(Box::new(Exp::Extract(1, 0, Box::new(Exp::Var(nonzero_only_sym)))), Box::new(bits64(0b10, 2)));
+        assert_eq!(replayed.check_sat_with(&group_two, SourceLoc::unknown()), SmtResult::Sat);
+    }
+
+    #[test]
     fn adapt_paths_injects_commit_implies_valid_ram_bounds() {
         use isla_lib::{
             executor::samples::{SamplePath, Terminal},
@@ -3785,7 +3913,7 @@ pub fn memory_layout_assertions(
 }
 
 /// 将从通用缓存读回的路径按当前目标配置的 `payload_addr` 处理可证明独立的具体入口。符号位置只在查询时绑定，
-/// 为当前目标 `[symbolic_registers]` 中带有 `pin_mask != 0` 的符号寄存器注入位级固定约束，
+/// 为当前目标 `[symbolic_registers]` 中带有位级约束（`pin_mask` / `nonzero_groups` / `derive_bit`）的符号寄存器注入断言，
 /// 并在启用 `difftest`（提供 `memory_layout`）时为活跃访存事件注入 `commit => memory_layout_ok` 约束。
 /// 完全基于通用 IR/事件流数据流无关性，不硬编码任何 ISA 指令名或寄存器名。
 pub fn adapt_paths_to_target<B: BV>(
@@ -3796,9 +3924,9 @@ pub fn adapt_paths_to_target<B: BV>(
 ) {
     use isla_lib::{ir::Val, smt::smtlib::Exp};
     let pc_entry = target.instruction_entry_registers().and_then(|entry| entry.payload_addr.map(|pc| (entry, pc)));
-    let pinned_csrs: Vec<&isla_lib::config::SymbolicRegisterConfig> =
-        target.symbolic_csrs().iter().filter(|csr| csr.pin_mask.bits() != 0).collect();
-    if pc_entry.is_none() && pinned_csrs.is_empty() && memory_layout.is_none() {
+    let constrained_csrs: Vec<&isla_lib::config::SymbolicRegisterConfig> =
+        target.symbolic_csrs().iter().filter(|csr| csr.has_bit_constraints()).collect();
+    if pc_entry.is_none() && constrained_csrs.is_empty() && memory_layout.is_none() {
         return;
     }
 
@@ -3855,25 +3983,25 @@ pub fn adapt_paths_to_target<B: BV>(
             }
         }
 
-        let mut pinned_targets: Vec<(&isla_lib::config::SymbolicRegisterConfig, Sym)> = Vec::new();
-        for &csr in &pinned_csrs {
+        let mut csr_targets: Vec<(&isla_lib::config::SymbolicRegisterConfig, Sym)> = Vec::new();
+        for &csr in &constrained_csrs {
             if let Some(Val::Symbolic(sym)) = resident
                 .path
                 .pre
                 .get(csr.register_name())
                 .and_then(|value| super::target::register_value(csr, &shared.symtab, value))
             {
-                pinned_targets.push((csr, *sym));
+                csr_targets.push((csr, *sym));
             }
         }
 
         let ram_mem_events = if memory_layout.is_some() { resident.path.active_memory_events() } else { Vec::new() };
-        if concrete_pc_candidate.is_none() && pinned_targets.is_empty() && ram_mem_events.is_empty() {
+        if concrete_pc_candidate.is_none() && csr_targets.is_empty() && ram_mem_events.is_empty() {
             continue;
         }
 
         let mut pc_touched_in_body = concrete_pc_candidate.is_some() && !can_trace_pc;
-        let mut pinned_widths: Vec<Option<u32>> = vec![None; pinned_targets.len()];
+        let mut csr_widths: Vec<Option<u32>> = vec![None; csr_targets.len()];
         if let Some(trace) = resident.checkpoint.trace() {
             let events = trace.to_vec();
             let entry_events = resident.coverage.entry_events;
@@ -3898,7 +4026,7 @@ pub fn adapt_paths_to_target<B: BV>(
                     ..,
                 ) = event
                 {
-                    for ((_, target_sym), width_slot) in pinned_targets.iter().zip(pinned_widths.iter_mut()) {
+                    for ((_, target_sym), width_slot) in csr_targets.iter().zip(csr_widths.iter_mut()) {
                         if *sym == *target_sym {
                             *width_slot = Some(*w);
                         }
@@ -3926,22 +4054,15 @@ pub fn adapt_paths_to_target<B: BV>(
         }
 
         let mut extra_assertions: Vec<Exp<Sym>> = Vec::new();
-        for ((csr, sym), width_opt) in pinned_targets.into_iter().zip(pinned_widths.into_iter()) {
+        for ((csr, sym), width_opt) in csr_targets.into_iter().zip(csr_widths.into_iter()) {
             let Some(width) = width_opt else {
                 continue;
             };
-            let (mask_exp, value_exp) = csr.pin_expressions(width);
-            let full_mask = (0..u64::from(width)).all(|bit| csr.pin_mask.bit(bit));
-            let assertion = if full_mask {
-                Exp::Eq(Box::new(Exp::Var(sym)), Box::new(value_exp))
-            } else {
-                Exp::Eq(
-                    Box::new(Exp::Bvand(Box::new(Exp::Var(sym)), Box::new(mask_exp.clone()))),
-                    Box::new(Exp::Bvand(Box::new(value_exp), Box::new(mask_exp))),
-                )
-            };
-            extra_assertions.push(assertion);
-            constrained_symbolic_registers += 1;
+            let assertions = csr.bit_constraint_assertions(sym, width);
+            if !assertions.is_empty() {
+                extra_assertions.extend(assertions);
+                constrained_symbolic_registers += 1;
+            }
         }
         if let Some(layout) = memory_layout {
             for (addr_exp, commit, count, is_write) in &ram_mem_events {

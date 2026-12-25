@@ -480,6 +480,14 @@ impl GeneratedCase {
     pub fn all_instructions(&self) -> impl Iterator<Item = &[u8]> {
         std::iter::once(self.instruction_bytes.as_slice()).chain(self.chained_suffix.iter().map(Vec::as_slice))
     }
+    pub fn instructions_with_pc(&self, start_pc: u64) -> impl Iterator<Item = (u64, &[u8])> {
+        let mut pc = start_pc;
+        self.all_instructions().map(move |bytes| {
+            let current = pc;
+            pc = pc.wrapping_add(bytes.len() as u64);
+            (current, bytes)
+        })
+    }
     pub fn last_instruction_bytes(&self) -> &[u8] {
         self.chained_suffix.last().map(Vec::as_slice).unwrap_or(self.instruction_bytes.as_slice())
     }

@@ -15,10 +15,34 @@ PC = "0x0000000080001000"
 pin_mask = "0xffffffffffffffff"
 pin_value = "0x800000000034112f"
 
+[symbolic_registers.mstatus]
+# 香山/Sail 交集 WARL：SXL[35:34]=10、UXL[33:32]=10，固定小端及未实现/取证保留位为 0；SD[63] 由 FS/VS Dirty 双向派生。
+pin_mask = "0x7fffffffff818055"
+pin_value = "0x0000000a00000000"
+derive_bit = { bit = 63, groups = [[14, 13], [10, 9]] }
+
+[symbolic_registers.menvcfg]
+# 仅放行香山与 Sail 均实现的 STCE[63]、PBMTE[62] 及 Zicboz/Zicbom (CBZE[7]、CBCFE[6]、CBIE[5:4])。
+pin_mask = "0x3fffffffffffff0f"
+pin_value = "0x0000000000000000"
+
+[symbolic_registers.senvcfg]
+# 仅放行香山与 Sail 均实现的 Zicboz/Zicbom (CBZE[7]、CBCFE[6]、CBIE[5:4])。
+pin_mask = "0xffffffffffffff0f"
+pin_value = "0x0000000000000000"
+
+[symbolic_registers.mseccfg]
+# 香山未实现 Smepmp mseccfg，固定只读恒零。
+pin_mask = "0xffffffffffffffff"
+pin_value = "0x0000000000000000"
+
 [constraints]
 initial_extra = [
     # 香山 satp.MODE 硬件 WARL：仅支持 Bare(0)、Sv39(8)、Sv48(9)，其余 satp 位保持符号自由。
     "or (= ((_ extract 63 60) satp) #x0) (= ((_ extract 63 60) satp) #x8) (= ((_ extract 63 60) satp) #x9)",
+    # 香山 EnvCBIE 硬件 WARL：排除 CBIE[5:4] 保留编码 0b10。
+    "not (= ((_ extract 5 4) menvcfg.bits) #b10)",
+    "not (= ((_ extract 5 4) senvcfg.bits) #b10)",
     # IALIGN>=16：EPC 最低位硬连线为零。
     "= ((_ extract 0 0) mepc) #b0",
     "= ((_ extract 0 0) sepc) #b0",
