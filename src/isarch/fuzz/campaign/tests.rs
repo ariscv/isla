@@ -7179,6 +7179,116 @@ fn prepend_concrete_timeout与纯异常类未命中倒接配额时不强塞倒�
     assert_eq!(skipped, 92);
 }
 
+#[cfg(feature = "fuzz-shadow")]
+#[test]
+fn shadow_skip_无smt目标或mab阴影臂必须跳过且全池仅剩倒接类回退不误判耗尽() {
+    // 1. 无 SMT 目标时（!has_smt_target）必须跳过，绝不落入 neighbor.expect(...) panic；
+    //    MAB 选中 Shadow 臂时也必须跳过，绝不落入 SMT 路径造成错账。
+    assert!(Schedule::should_continue_after_shadow_skip(
+        false,
+        #[cfg(feature = "fuzz-mab")]
+        None,
+    ));
+    assert!(!Schedule::should_continue_after_shadow_skip(
+        true,
+        #[cfg(feature = "fuzz-mab")]
+        None,
+    ));
+    #[cfg(feature = "fuzz-mab")]
+    {
+        assert!(Schedule::should_continue_after_shadow_skip(true, Some(super::super::mab::MutationArm::Shadow)));
+        assert!(!Schedule::should_continue_after_shadow_skip(true, Some(super::super::mab::MutationArm::WithinClass)));
+        assert!(Schedule::should_continue_after_shadow_skip(false, Some(super::super::mab::MutationArm::Neighbor)));
+    }
+
+    // 2. 全池仅剩 1 个纯异常 ChainedOnly 可倒接类（无 SMT 目标、无前向延伸父本）：
+    //    扫描期间未命中倒接配额时记录 skipped_prepend 并跳过（不 panic），整轮无其他目标时回退调度该倒接任务，
+    //    绝不误判 candidates-exhausted。
+    let class = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "zSTORE".into(),
+        path_signature: 9,
+        guard_vector: "0".into(),
+    };
+    let mut exc_only =
+        CorpusEntry::new(super::super::tests::example_sample(), "0".into(), "initial", ShadowSlots::ChainedOnly, true);
+    exc_only.chain_available = true;
+    exc_only.forward_chain_available = false;
+
+    let mut state =
+        Schedule::new(vec![vec![exc_only]], FeedbackState::new(&FeedbackSelection::None), false, Instant::now());
+    state.classes = vec![class];
+    state.shadow_enabled = true;
+    state.chain_limit = 4;
+    state.prepend_enabled = true;
+    state.prefix_chain_percent = 70;
+    for _ in 0..68 {
+        state.record_chain_direction_outcome(true, false);
+    }
+    for i in 0..12 {
+        state.record_chain_direction_outcome(false, i < 5);
+    }
+
+    let mut rng = random_stream(0, "only-prepend-class", 0);
+    let mut direct_prepends = 0usize;
+    let mut fallback_prepends = 0usize;
+    for attempt in 0..20u64 {
+        let mut selected = None;
+        let mut skipped_prepend: Option<(usize, usize)> = None;
+        for parent in 0..state.classes.len() {
+            let entry = 0;
+            let has_smt_target = false;
+            if let Some(sched) = state.schedule_shadow(
+                parent,
+                entry,
+                attempt,
+                &mut rng,
+                false,
+                true,
+                #[cfg(feature = "fuzz-mab")]
+                None,
+            ) {
+                selected = Some(sched);
+                direct_prepends += 1;
+                break;
+            }
+            skipped_prepend.get_or_insert((parent, entry));
+            if Schedule::should_continue_after_shadow_skip(
+                has_smt_target,
+                #[cfg(feature = "fuzz-mab")]
+                None,
+            ) {
+                continue;
+            }
+            panic!("无 SMT 目标时绝不应落入 SMT/neighbor 调度分支");
+        }
+        if selected.is_none() {
+            let (parent, entry) = skipped_prepend.expect("全池仅剩倒接类时必须记录 skipped_prepend");
+            selected = Some(state.schedule_skipped_prepend(
+                parent,
+                entry,
+                attempt,
+                &rng,
+                true,
+                #[cfg(feature = "fuzz-mab")]
+                None,
+            ));
+            fallback_prepends += 1;
+        }
+        match selected {
+            Some((
+                Scheduled::Shadow { slots: ShadowAttempt::Chained, prepend: true, parent_entry: (0, 0), .. },
+                Some(0),
+                None,
+            )) => {}
+            _ => panic!("回退后必须调度 (0, 0) 的倒接任务，绝不为空"),
+        }
+    }
+    assert_eq!(direct_prepends, 1);
+    assert_eq!(fallback_prepends, 19);
+    assert_eq!(state.entries[0][0].selections, 20);
+}
+
 #[test]
 fn classify_until_stop_and_solve_jump_target_defer_nonfatal_smt_errors() {
     use isla_lib::error::{Z3QueryFailure, Z3Timeout};

@@ -1544,6 +1544,108 @@ impl Schedule {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn build_shadow_scheduled(
+        &mut self,
+        parent: usize,
+        chosen_entry: usize,
+        slots: ShadowAttempt,
+        prepend: bool,
+        attempt: u64,
+        rng: &rand_chacha::ChaCha8Rng,
+        use_vec_credit: bool,
+        #[cfg(feature = "fuzz-mab")] mab_arm: Option<super::mab::MutationArm>,
+    ) -> (Scheduled, Option<usize>, Option<MutationKey>) {
+        let vec_credit = (use_vec_credit && self.feedback.mode.is_vector()).then(|| {
+            let w = self.feedback.dim_weights();
+            let e_ref = &self.entries[parent][chosen_entry];
+            let vec_e: f64 = w.iter().zip(&e_ref.children_vector_gain).map(|(wd, gd)| wd * gd).sum();
+            vec_e.round() as usize
+        });
+        let base = self.classes[parent].clone();
+        let item = &mut self.entries[parent][chosen_entry];
+        item.selections += 1;
+        let novelty_credit = match slots {
+            ShadowAttempt::Chained => item.chain_credit,
+            ShadowAttempt::Dead(_) => {
+                vec_credit.unwrap_or(item.children_novel_buckets) + item.children_new_disagreements
+            }
+        };
+        let sample = &item.sample;
+        #[allow(unused_mut)]
+        let mut record = json!({
+            "sample_id": attempt, "operator": "S", "form": "shadow_within_class",
+            "parent_sample_id": sample.sample_id, "parent_clause_id": base.clause_id,
+            "parent_path_signature": base.path_signature, "parent_class_id": sample.class_id,
+            "parent_corpus_entry": {"identity": base, "input_id": item.input_id},
+            "target_identity": base,
+        });
+        #[cfg(feature = "fuzz-mab")]
+        if let Some(arm) = mab_arm {
+            record["mab_arm"] = json!(arm.as_str());
+        }
+        let job = Job { parent: sample.clone(), record, rng: rng.clone() };
+        #[cfg(not(feature = "fuzz-shadow"))]
+        let _ = prepend;
+        (
+            Scheduled::Shadow {
+                job,
+                slots,
+                #[cfg(feature = "fuzz-shadow")]
+                prepend,
+                novelty_credit,
+                parent_entry: (parent, chosen_entry),
+                identity: base,
+                #[cfg(feature = "fuzz-mab")]
+                mab_arm,
+            },
+            Some(parent),
+            None,
+        )
+    }
+
+    /// `schedule_shadow` 因未命中倒接配额返回 `None` 后，决定是否必须直接 `continue` 跳过当前父本：
+    /// 无可用 SMT 目标时避免落入 `neighbor.expect(...)` panic；MAB 选中 `Shadow` 臂时避免落入 SMT 路径造成错账。
+    fn should_continue_after_shadow_skip(
+        has_smt_target: bool,
+        #[cfg(feature = "fuzz-mab")] mab_chosen: Option<super::mab::MutationArm>,
+    ) -> bool {
+        let mab_shadow_only = {
+            #[cfg(feature = "fuzz-mab")]
+            {
+                mab_chosen == Some(super::mab::MutationArm::Shadow)
+            }
+            #[cfg(not(feature = "fuzz-mab"))]
+            {
+                false
+            }
+        };
+        !has_smt_target || mab_shadow_only
+    }
+
+    /// 整轮扫描无其他可调度目标时，回退调度首个因倒接配额跳过的可倒接任务，避免误判 `candidates-exhausted`。
+    fn schedule_skipped_prepend(
+        &mut self,
+        parent: usize,
+        entry: usize,
+        attempt: u64,
+        rng: &rand_chacha::ChaCha8Rng,
+        use_vec_credit: bool,
+        #[cfg(feature = "fuzz-mab")] mab_arm: Option<super::mab::MutationArm>,
+    ) -> (Scheduled, Option<usize>, Option<MutationKey>) {
+        self.build_shadow_scheduled(
+            parent,
+            entry,
+            ShadowAttempt::Chained,
+            true,
+            attempt,
+            rng,
+            use_vec_credit,
+            #[cfg(feature = "fuzz-mab")]
+            mab_arm,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn schedule_shadow(
         &mut self,
         parent: usize,
@@ -1586,51 +1688,16 @@ impl Schedule {
                 }
             }
         };
-        let vec_credit = (use_vec_credit && self.feedback.mode.is_vector()).then(|| {
-            let w = self.feedback.dim_weights();
-            let e_ref = &self.entries[parent][chosen_entry];
-            let vec_e: f64 = w.iter().zip(&e_ref.children_vector_gain).map(|(wd, gd)| wd * gd).sum();
-            vec_e.round() as usize
-        });
-        let base = self.classes[parent].clone();
-        let item = &mut self.entries[parent][chosen_entry];
-        item.selections += 1;
-        let novelty_credit = match slots {
-            ShadowAttempt::Chained => item.chain_credit,
-            ShadowAttempt::Dead(_) => {
-                vec_credit.unwrap_or(item.children_novel_buckets) + item.children_new_disagreements
-            }
-        };
-        let sample = &item.sample;
-        #[allow(unused_mut)]
-        let mut record = json!({
-            "sample_id": attempt, "operator": "S", "form": "shadow_within_class",
-            "parent_sample_id": sample.sample_id, "parent_clause_id": base.clause_id,
-            "parent_path_signature": base.path_signature, "parent_class_id": sample.class_id,
-            "parent_corpus_entry": {"identity": base, "input_id": item.input_id},
-            "target_identity": base,
-        });
-        #[cfg(feature = "fuzz-mab")]
-        if let Some(arm) = mab_arm {
-            record["mab_arm"] = json!(arm.as_str());
-        }
-        let job = Job { parent: sample.clone(), record, rng: rng.clone() };
-        #[cfg(not(feature = "fuzz-shadow"))]
-        let _ = prepend;
-        Some((
-            Scheduled::Shadow {
-                job,
-                slots,
-                #[cfg(feature = "fuzz-shadow")]
-                prepend,
-                novelty_credit,
-                parent_entry: (parent, chosen_entry),
-                identity: base,
-                #[cfg(feature = "fuzz-mab")]
-                mab_arm,
-            },
-            Some(parent),
-            None,
+        Some(self.build_shadow_scheduled(
+            parent,
+            chosen_entry,
+            slots,
+            prepend,
+            attempt,
+            rng,
+            use_vec_credit,
+            #[cfg(feature = "fuzz-mab")]
+            mab_arm,
         ))
     }
 
@@ -3201,6 +3268,15 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         }
                                     }
                                     let feedback_none = selection == &FeedbackSelection::None && !external_only;
+                                    #[cfg(feature = "fuzz-mab")]
+                                    let mut skipped_prepend: Option<(
+                                        usize,
+                                        usize,
+                                        bool,
+                                        Option<super::mab::MutationArm>,
+                                    )> = None;
+                                    #[cfg(not(feature = "fuzz-mab"))]
+                                    let mut skipped_prepend: Option<(usize, usize, bool)> = None;
                                     if selected.is_none() && path_jump_active {
                                         let dag_avail = state.unexhausted_paths_count > 0;
                                         for pos in 0..order_len {
@@ -3240,6 +3316,13 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 ) {
                                                     selected = Some(sched);
                                                     break;
+                                                }
+                                                #[cfg(feature = "fuzz-mab")]
+                                                skipped_prepend.get_or_insert((parent, entry, false, None));
+                                                #[cfg(not(feature = "fuzz-mab"))]
+                                                skipped_prepend.get_or_insert((parent, entry, false));
+                                                if !has_path_move {
+                                                    continue;
                                                 }
                                             }
                                             // 无普通冲刷槽位的单指令父本在剩余调度中留出 1/2 做类内变异。
@@ -3619,6 +3702,17 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                         selected = Some(sched);
                                                         break;
                                                     }
+                                                    #[cfg(feature = "fuzz-mab")]
+                                                    skipped_prepend.get_or_insert((parent, entry, true, mab_chosen));
+                                                    #[cfg(not(feature = "fuzz-mab"))]
+                                                    skipped_prepend.get_or_insert((parent, entry, true));
+                                                    if Schedule::should_continue_after_shadow_skip(
+                                                        has_smt_target,
+                                                        #[cfg(feature = "fuzz-mab")]
+                                                        mab_chosen,
+                                                    ) {
+                                                        continue;
+                                                    }
                                                 }
                                                 let within = is_available(&state, entry, parent, operator);
                                                 let neighbor = neighbor_list
@@ -3699,6 +3793,29 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                     None,
                                                 ));
                                             }
+                                        }
+                                    }
+                                    if selected.is_none() {
+                                        #[cfg(feature = "fuzz-mab")]
+                                        if let Some((parent, entry, use_vec_credit, mab_arm)) = skipped_prepend {
+                                            selected = Some(state.schedule_skipped_prepend(
+                                                parent,
+                                                entry,
+                                                attempt,
+                                                &rng,
+                                                use_vec_credit,
+                                                mab_arm,
+                                            ));
+                                        }
+                                        #[cfg(not(feature = "fuzz-mab"))]
+                                        if let Some((parent, entry, use_vec_credit)) = skipped_prepend {
+                                            selected = Some(state.schedule_skipped_prepend(
+                                                parent,
+                                                entry,
+                                                attempt,
+                                                &rng,
+                                                use_vec_credit,
+                                            ));
                                         }
                                     }
                                 }
