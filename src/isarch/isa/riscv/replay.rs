@@ -29,16 +29,31 @@ impl RiscvReplayConfig {
     }
 }
 
+pub(crate) fn satp_installable(config: &RiscvReplayConfig, satp: u64) -> bool {
+    let mode = satp >> 60;
+    (mode == 0 || config.paging.as_ref().is_some_and(|p| mode == 8 || mode == 9 && p.sv48))
+        && satp & ((1 << 60) - 1) & !config.satp_mask() == 0
+}
+
+fn satp_valid(config: &RiscvReplayConfig, satp: &Expr) -> Expr {
+    let mode = shr(satp, 60);
+    let mut modes = eq(mode.clone(), word(0));
+    if let Some(p) = &config.paging {
+        modes = or(modes, eq(mode.clone(), word(8)));
+        if p.sv48 {
+            modes = or(modes, eq(mode, word(9)));
+        }
+    }
+    and(modes, field(satp, ((1 << 60) - 1) & !config.satp_mask(), 0))
+}
+
 pub(crate) fn validate_state(
     config: &RiscvReplayConfig,
     satp: u64,
     status: u64,
     entries: &[PmpEntry],
 ) -> Result<(), String> {
-    let mode = satp >> 60;
-    if !(mode == 0 || config.paging.as_ref().is_some_and(|p| mode == 8 || mode == 9 && p.sv48))
-        || satp & ((1 << 60) - 1) & !config.satp_mask() != 0
-    {
+    if !satp_installable(config, satp) {
         return Err(format!("satp {satp:#x} 的 MODE、ASID 或 PPN 无法原值安装"));
     }
     if status & config.mstatus_clear_mask != 0 {
@@ -547,15 +562,14 @@ impl State {
         let exit = define_into(solver, &mut assertions, Ty::BitVec(2), ite(proxy.clone(), machine.clone(), post));
         let [start, end] = config.harness.reserved;
         let mut seen = Vec::new();
-        for (a, _, guard, read) in accesses {
+        for (a, _, guard, _) in accesses {
             check_interruptible_query()?;
             let slot = mask(a, !7);
-            if seen.contains(&(slot.clone(), guard.clone(), *read)) {
+            if seen.contains(&(slot.clone(), guard.clone())) {
                 continue;
             }
-            seen.push((slot.clone(), guard.clone(), *read));
-            let allowed =
-                installation_range(config, &slot, 8, |r| if *read { r.is_readable_memory() } else { r.is_ram() });
+            seen.push((slot.clone(), guard.clone()));
+            let allowed = installation_range(config, &slot, 8, sample::Region::is_ram);
             assertions.push(or(not(guard.clone()), allowed));
             if !ranges.is_empty() {
                 assertions.push(or(not(guard.clone()), allows(&ranges, &slot, 8, 1, Exp::Bool(true), true)));
@@ -617,7 +631,7 @@ impl State {
             let paged = and(not(eq(exit.clone(), machine)), not(field(&self.satp, 15 << 60, 0)));
             assertions.push(or(not(and(jump.clone(), paged)), lt(mask(&next, 4095), word(4093))));
             assertions.push(or(not(jump.clone()), and(ram, field(&next, 1, 0))));
-            for (slot, active, _) in &seen {
+            for (slot, active) in &seen {
                 check_interruptible_query()?;
                 assertions.push(not(and(
                     and(jump.clone(), active.clone()),
@@ -1141,9 +1155,11 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
         };
         for (index, path) in paths.iter().enumerate() {
             check_interruptible_query()?;
-            // 桩只安装一次地址空间。链内改变翻译或权限控制的路径无法用该布局证明。
+            // 桩只安装一次地址空间。链内改变翻译或权限控制的路径无法用该布局证明；
+            // 末步写 satp 在下方按退出特权级与平台 WARL 约束精确放行（仅 M 态退出允许）。
+            let is_last = index + 1 == paths.len() && context.suffix.is_none();
             for name in ["satp", "pmpcfg_n", "pmpaddr_n", "menvcfg", "cur_privilege"] {
-                if name == "cur_privilege" && index + 1 == paths.len() && context.suffix.is_none() {
+                if is_last && matches!(name, "cur_privilege" | "satp") {
                     continue;
                 }
                 if let Some(guard) = path.register_write_guards.get(name) {
@@ -1173,7 +1189,7 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
         let mut proxy = Exp::Bool(XLEN == 64 && mode == EntryMode::Mprv);
         let mut scalar_access = Exp::Bool(false);
         let total_insns = instructions.len();
-        if reject_fixed {
+        if reject_fixed || context.prefix.is_some_and(|p| p.checks.written_registers.contains("satp")) {
             solver.assert(Exp::Bool(false));
         }
         let mut tainted_mstatus = Exp::Bool(false);
@@ -1243,6 +1259,21 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             Ty::Bool,
             and(and(proxy, scalar_access), or(not(retired.clone()), eq(post.clone(), privilege))),
         );
+        if context.suffix.is_none() {
+            if let Some(satp_guard) = last.register_write_guards.get("satp") {
+                if *satp_guard != Exp::Bool(false) {
+                    let exit_is_machine = or(proxy.clone(), eq(post.clone(), bits64(3, 2)));
+                    solver.assert(or(not(satp_guard.clone()), exit_is_machine));
+                    match last.post.get("satp") {
+                        Some(post_satp) => {
+                            let post_satp = wide(scalar(post_satp)?);
+                            solver.assert(or(not(satp_guard.clone()), satp_valid(config, &post_satp)));
+                        }
+                        None => solver.assert(not(satp_guard.clone())),
+                    }
+                }
+            }
+        }
         let mut plan = state.constrain(config, solver, &accesses, proxy, &fetches, post, retired, next)?;
         for fixed in [context.prefix, context.suffix].into_iter().flatten() {
             if fixed.shadow.as_ref().is_some_and(|s| s.is_chained() && s.step_writes.is_empty()) {

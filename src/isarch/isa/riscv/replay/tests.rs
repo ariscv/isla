@@ -258,6 +258,124 @@ fn 支持的模式与地址空间标识符按平台限宽() {
 }
 
 #[test]
+fn bind_replay放行m态写satp并施加平台warl约束() {
+    use crate::isarch::{
+        samples::bind_export,
+        target::{Target, RV64},
+    };
+    use isla_lib::smt::EnumMember;
+
+    let (mut shared, base_path) = user_path();
+    let priv_id = shared.symtab.lookup("zPrivilege");
+    let illegal = shared.symtab.intern("zIllegal_Instruction");
+    let enum_val = |member| Val::Enum(EnumMember { enum_id: isla_lib::smt::EnumId::from_name(priv_id), member });
+
+    // 构造 0-bit ASID、20-bit PPN、Sv39-only 平台配置（对齐 VexiiRiscv WARL 规格）。
+    let mut cfg = config();
+    cfg.harness.leaf_ppn_bits = Some(20);
+    let paging = cfg.paging.as_mut().unwrap();
+    paging.sv48 = false;
+    paging.asid_bits = 0;
+
+    let run = |priv_member: usize, writes_satp: bool, retired: bool, post_satp: u64| -> bool {
+        let context = Context::new(Config::for_model());
+        let mut solver = Solver::<B64>::new(&context);
+        let mut target = RV64::default();
+        target.isa = Riscv64Isa::with_replay(cfg.clone());
+        let mut path = base_path.clone();
+        let priv_val = enum_val(priv_member);
+        path.pre.insert("cur_privilege".into(), priv_val.clone());
+        path.pre.insert("satp".into(), Val::Bits(B64::new(0, 64)));
+        path.pre.insert("$encoding".into(), Val::Bits(B64::new(0x1800_9073, 32)));
+        path.post.insert("cur_privilege".into(), priv_val);
+        path.register_write_guards.insert("satp".into(), Exp::Bool(writes_satp));
+        if writes_satp {
+            let sym = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+            solver.assert_eq(Exp::Var(sym), word(post_satp));
+            path.post.insert("satp".into(), Val::Symbolic(sym));
+        }
+        if !retired {
+            path.result = Val::Ctor(illegal, Box::new(Val::Unit));
+        }
+        bind_export(&path, &target, &shared, &mut solver).unwrap().is_some()
+    };
+
+    // 1. M 态退休写可实现的 Sv39 satp：SAT。
+    assert_eq!(run(2, true, true, (8u64 << 60) | 0x80200), true);
+    // 2. M 态退休写不可实现的 satp（非零 ASID / 越界 PPN / Sv48）：UNSAT。
+    assert_eq!(run(2, true, true, (8u64 << 60) | (1u64 << 44) | 0x80200), false);
+    assert_eq!(run(2, true, true, (8u64 << 60) | (1u64 << 20)), false);
+    assert_eq!(run(2, true, true, (9u64 << 60) | 0x80200), false);
+    // 3. S 态退休写 satp（退出仍需 S 态取指）：UNSAT。
+    assert_eq!(run(1, true, true, (8u64 << 60) | 0x80200), false);
+    // 4. S 态 / U 态陷入（未写 satp）：SAT。
+    assert_eq!(run(1, false, false, 0), true);
+    assert_eq!(run(0, false, false, 0), true);
+
+    // 5. 固定前缀含已提交写 satp 时，bind_replay 必须拒绝追加后缀指令（UNSAT）。
+    let run_with_prefix_satp_write = |prefix_writes_satp: bool| -> bool {
+        let context = Context::new(Config::for_model());
+        let mut solver = Solver::<B64>::new(&context);
+        let mut target = RV64::default();
+        target.isa = Riscv64Isa::with_replay(cfg.clone());
+
+        let mut prefix: isla_lib::executor::samples::Sample = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "sample_id": 1,
+            "mode": "test",
+            "path_signature": 0,
+            "class_id": null,
+            "truncated": false,
+            "pre_registers": {
+                "$encoding": {"bits": format!("{:032b}", if prefix_writes_satp { 0x1800_9073u32 } else { 0x0000_0013u32 })},
+                "PC": {"bits": format!("{PC:064b}")},
+                "nextPC": {"bits": format!("{:064b}", PC + 4)},
+                "cur_privilege": {"enum": "Machine"},
+                "mstatus": {"struct": {"bits": {"bits": format!("{:064b}", 0xa00000000u64)}}},
+                "satp": {"bits": "0".repeat(64)}
+            },
+            "post_registers": {
+                "nextPC": {"bits": format!("{:064b}", PC + 4)},
+                "cur_privilege": {"enum": "Machine"}
+            },
+            "checks": {"written_registers": if prefix_writes_satp { vec!["satp"] } else { vec![] }},
+            "isa_state": {},
+            "pre_memory": [],
+            "post_memory": [],
+            "result": {"ctor": "Retire_Success", "value": {"unit": true}},
+            "ret_val": ""
+        }))
+        .unwrap();
+        if prefix_writes_satp {
+            prefix
+                .post_registers
+                .insert("satp".into(), serde_json::json!({"bits": format!("{:064b}", (8u64 << 60) | 0x80200)}));
+        }
+
+        let mut suffix_path = base_path.clone();
+        let machine = enum_val(2);
+        suffix_path.pre.insert("PC".into(), Val::Bits(B64::new(PC + 4, 64)));
+        suffix_path.pre.insert("nextPC".into(), Val::Bits(B64::new(PC + 8, 64)));
+        suffix_path.pre.insert("cur_privilege".into(), machine.clone());
+        suffix_path.pre.insert("satp".into(), Val::Bits(B64::new(0, 64)));
+        suffix_path.post.insert("nextPC".into(), Val::Bits(B64::new(PC + 8, 64)));
+        suffix_path.post.insert("cur_privilege".into(), machine);
+
+        target
+            .bind_replay(
+                &[&suffix_path],
+                crate::isarch::samples::ReplayContext { prefix: Some(&prefix), suffix: None },
+                &shared,
+                &mut solver,
+            )
+            .unwrap();
+        solver.check_sat_for_witness(None).unwrap()
+    };
+    assert_eq!(run_with_prefix_satp_write(false), true);
+    assert_eq!(run_with_prefix_satp_write(true), false);
+}
+
+#[test]
 fn 额外槽必须关闭且退出取指使用提交后的页表() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::for_model());
@@ -315,8 +433,9 @@ fn 实际访问仅允许安装到对应权限的内存槽() {
         pmp: vec![],
     };
     for (address, read, active, expected) in [
-        (0x4000_0000, true, true, true),
+        (0x4000_0000, true, true, false),
         (0x4000_0000, false, true, false),
+        (0x8010_0000, true, true, true),
         (0x8010_0000, false, true, true),
         (u64::MAX, true, true, false),
         (u64::MAX, true, false, true),

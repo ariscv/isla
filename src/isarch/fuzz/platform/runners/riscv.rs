@@ -463,7 +463,6 @@ pub(in crate::isarch::fuzz) fn prepare(
             0x140 => Some("sscratch"),
             0x105 if write && sys.csrs.get("medeleg").copied().unwrap_or(0) != 0 => Some("stvec"),
             0x305 if write => Some("mtvec"),
-            0x180 if write => Some("satp"),
             0x3a0..=0x3ef if write => Some("PMP"),
             0x300 | 0x100
                 if write
@@ -547,9 +546,21 @@ pub(in crate::isarch::fuzz) fn prepare(
         }
     }
 
+    let exit_privilege = if mprv_proxy { Privilege::Machine } else { post_privilege };
+    let writes_register =
+        |name: &str| case.expected.checks().is_some_and(|checks| checks.written_registers.contains(name));
+    if writes_register("satp") {
+        if exit_privilege != Privilege::Machine {
+            return Err(unobservable("satp"));
+        }
+        let post_satp = csr_value(sys.post_values.get("satp").ok_or_else(|| unobservable("satp"))?)? & mask;
+        if !replay::satp_installable(&sys.replay, post_satp) {
+            return Err(unobservable("satp"));
+        }
+    }
+
     let (writes, landing, untaken_shadow) = prepare_memory(case, mode)?;
     let supervisor = sys.privilege != Privilege::Machine || post_privilege != Privilege::Machine;
-    let exit_privilege = if mprv_proxy { Privilege::Machine } else { post_privilege };
     let exit_ecall_cause = 8 + trap_source(exit_privilege);
     let hardware_only = matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. });
     let trap_mask = if hardware_only {
@@ -564,8 +575,6 @@ pub(in crate::isarch::fuzz) fn prepare(
     };
     let checked_csr = |number| csrs.iter().any(|&(address, _)| number == address);
     let writes_csr = |number| csrs.iter().any(|&(address, write)| address == number && write);
-    let writes_register =
-        |name: &str| case.expected.checks().is_some_and(|checks| checks.written_registers.contains(name));
     let mret = case.all_instructions().any(|b| b == [0x73, 0, 0x20, 0x30]);
     let xret = mret || case.all_instructions().any(|b| b == [0x73, 0, 0x20, 0x10]);
     if rv32 && mret {
@@ -2491,4 +2500,149 @@ fn compressed_float_dispatch_uses_xlen_and_quadrant() {
     }
     assert!(!uses_float(&[1, 0x60], None, 32));
     assert!(uses_float(&[2, 0x20], None, 64));
+}
+
+#[cfg(test)]
+#[test]
+fn satp_write_allows_machine_and_traps_but_rejects_non_machine_retire() {
+    use crate::isarch::fuzz::platform::{Platform, PlatformConfig};
+    use crate::isarch::isa::riscv::EntryMode;
+    use isla_lib::executor::samples::Sample;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    let cfg_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_cva6.toml");
+    let cfg = PlatformConfig::load(&cfg_path, None).unwrap().unwrap();
+    let platform = Platform::from_config(cfg, &Default::default()).unwrap();
+
+    // csrrw x0, satp, x1 (0x1800_9073)
+    let make_satp_sample = |priv_name: &str, mstatus: u64, retired: bool, post_satp: u64| -> Sample {
+        let mut pre: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        pre.insert("$encoding".into(), json!({"bits": format!("{:032b}", 0x1800_9073u32)}));
+        pre.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)}));
+        pre.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)}));
+        pre.insert("cur_privilege".into(), json!({"enum": priv_name}));
+        pre.insert("misa".into(), json!({"bits": format!("{:064b}", 0x8000_0000_0014_112fu64)}));
+        pre.insert("mstatus".into(), json!({"struct": {"bits": {"bits": format!("{mstatus:064b}")}}}));
+        pre.insert("menvcfg".into(), json!({"struct": {"bits": {"bits": "0".repeat(64)}}}));
+        pre.insert("satp".into(), json!({"bits": "0".repeat(64)}));
+        pre.insert("medeleg".into(), json!({"bits": "0".repeat(64)}));
+        pre.insert("x1".into(), json!({"bits": format!("{post_satp:064b}")}));
+        let mut pmpcfg = vec![json!({"struct": {"bits": {"bits": "0".repeat(8)}}}); 64];
+        let mut pmpaddr = vec![json!({"bits": "0".repeat(64)}); 64];
+        pmpcfg[0] = json!({"struct": {"bits": {"bits": format!("{:08b}", 0x1fu8)}}});
+        pmpaddr[0] = json!({"bits": format!("{:064b}", (1u64 << 54) - 1)});
+        pre.insert("pmpcfg_n".into(), json!({"vector": pmpcfg}));
+        pre.insert("pmpaddr_n".into(), json!({"vector": pmpaddr}));
+
+        let mut post: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        post.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)}));
+        post.insert("cur_privilege".into(), json!({"enum": priv_name}));
+        let (checks, result) = if retired {
+            post.insert("satp".into(), json!({"bits": format!("{post_satp:064b}")}));
+            (json!({"written_registers": ["satp"]}), json!({"ctor": "Retire_Success", "value": {"unit": true}}))
+        } else {
+            (
+                json!({"written_registers": [], "preserved_registers": ["satp"]}),
+                json!({"ctor": "Illegal_Instruction", "value": {"unit": true}}),
+            )
+        };
+
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "sample_id": 1,
+            "mode": "test",
+            "path_signature": 0,
+            "class_id": null,
+            "truncated": false,
+            "pre_registers": pre,
+            "post_registers": post,
+            "checks": checks,
+            "isa_state": {"$instruction": "csrw satp, x1"},
+            "pre_memory": [],
+            "post_memory": [],
+            "result": result,
+            "ret_val": ""
+        }))
+        .unwrap()
+    };
+
+    let mstatus_base = 0x0000_000a_0000_0000u64;
+    let new_satp = (8u64 << 60) | (0x1234u64 << 44) | 0x80200u64;
+
+    // 1. M 态退休写 satp：正常放行并在 check_result 中精确校验 satp 后态。
+    let m_case = platform.isa().generate_case(&make_satp_sample("Machine", mstatus_base, true, new_satp)).unwrap();
+    let m_harness = prepare(&m_case, EntryMode::Mprv, None, true).unwrap();
+    assert_eq!(
+        m_harness.checks.split_once("    j observe_memory\n").unwrap().0,
+        format!("check_result:\n    csrr t1, 0x180\n    li t2, {new_satp:#x}\n    bne t1, t2, fail_csr\n")
+    );
+
+    // 2. M 态写不可实现的 satp（如 Sv39-only 平台写 Sv48，或 0-bit ASID / 20-bit PPN 平台越界）：被 WARL 拦截。
+    let bad_sv48 = (9u64 << 60) | 0x80200u64;
+    let m_bad_sv48 = platform.isa().generate_case(&make_satp_sample("Machine", mstatus_base, true, bad_sv48)).unwrap();
+    assert_eq!(
+        prepare(&m_bad_sv48, EntryMode::Mprv, None, true).err(),
+        Some(CaseGenerationError::UnobservableState("satp".into()))
+    );
+    let vexii_cfg_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_vexiiriscv_testbench.toml");
+    let vexii_cfg = PlatformConfig::load(&vexii_cfg_path, Some(Path::new("/platforms"))).unwrap().unwrap();
+    let vexii_platform = Platform::from_config(vexii_cfg, &Default::default()).unwrap();
+    for bad_satp in [(8u64 << 60) | (1u64 << 44) | 0x80200u64, (8u64 << 60) | (1u64 << 20)] {
+        let mut vexii_sample = make_satp_sample("Machine", mstatus_base, true, bad_satp);
+        vexii_sample.pre_registers.remove("misa");
+        vexii_sample.pre_registers.insert("pmpcfg_n".into(), json!({"vector": []}));
+        vexii_sample.pre_registers.insert("pmpaddr_n".into(), json!({"vector": []}));
+        let bad_case = vexii_platform.isa().generate_case(&vexii_sample).unwrap();
+        assert_eq!(
+            prepare(&bad_case, EntryMode::Mprv, None, true).err(),
+            Some(CaseGenerationError::UnobservableState("satp".into()))
+        );
+    }
+
+    // 3. U 态写 satp 触发 Illegal_Instruction：正常放行观测，精确核对陷入原因 2 与来源特权级 MPP=0。
+    let u_trap_case = platform.isa().generate_case(&make_satp_sample("User", mstatus_base, false, new_satp)).unwrap();
+    let u_harness = prepare(&u_trap_case, EntryMode::Mret, None, true).unwrap();
+    assert_eq!(
+        u_harness.checks.split_once("    j observe_memory\n").unwrap().0,
+        "check_result:\n    li t1, 64\n    beq a0, t1, fail_cause\n    csrr t1, 0x180\n    li t2, 0x0\n    bne t1, t2, fail_csr\n"
+    );
+    let u_trap_block =
+        u_harness.capture.split_once("payload_trap:\n").unwrap().1.split_once("payload_trap_witness_jump:").unwrap().0;
+    assert_eq!(
+        u_trap_block,
+        "    bltz s0, payload_interrupt\n    li t1, 64\n    bgeu s0, t1, fail_unknown\n    addi a0, s0, 128\n    li a2, 0\n    ld t1, 256(t0)\n    srli t1, t1, 11\n    andi t1, t1, 3\n    li t2, 0\n    bne t1, t2, fail_privilege\n    li t1, 2\n    xor a2, s0, t1\n    mv a1, a0\n"
+    );
+
+    // 4. S 态 mstatus.TVM=1 写 satp 触发 Illegal_Instruction：正常放行观测，精确核对陷入原因 2 与来源特权级 MPP=1。
+    let s_tvm_case = platform
+        .isa()
+        .generate_case(&make_satp_sample("Supervisor", mstatus_base | (1 << 20), false, new_satp))
+        .unwrap();
+    let s_tvm_harness = prepare(&s_tvm_case, EntryMode::Mret, None, true).unwrap();
+    assert_eq!(
+        s_tvm_harness.checks.split_once("    j observe_memory\n").unwrap().0,
+        "check_result:\n    li t1, 64\n    beq a0, t1, fail_cause\n    csrr t1, 0x180\n    li t2, 0x0\n    bne t1, t2, fail_csr\n"
+    );
+    let s_trap_block = s_tvm_harness
+        .capture
+        .split_once("payload_trap:\n")
+        .unwrap()
+        .1
+        .split_once("payload_trap_witness_jump:")
+        .unwrap()
+        .0;
+    assert_eq!(
+        s_trap_block,
+        "    bltz s0, payload_interrupt\n    li t1, 64\n    bgeu s0, t1, fail_unknown\n    addi a0, s0, 128\n    li a2, 0\n    ld t1, 256(t0)\n    srli t1, t1, 11\n    andi t1, t1, 3\n    li t2, 1\n    bne t1, t2, fail_privilege\n    li t1, 2\n    xor a2, s0, t1\n    mv a1, a0\n"
+    );
+
+    // 5. S 态退休提交写 satp：因退出仍需 S 态取指，继续拦截为 UnobservableState("satp")。
+    let s_retire_case =
+        platform.isa().generate_case(&make_satp_sample("Supervisor", mstatus_base, true, new_satp)).unwrap();
+    assert_eq!(
+        prepare(&s_retire_case, EntryMode::Mret, None, true).err(),
+        Some(CaseGenerationError::UnobservableState("satp".into()))
+    );
 }

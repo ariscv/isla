@@ -1,6 +1,6 @@
 //! RISC-V 平台配置及 PMA 的模型生命周期。
 use super::pma::{self, PmaRegionConfig, PmaSize};
-use super::{page_table_config, pmp, PageTableConfig, PmpConfig, RISCV};
+use super::{pmp, PmpConfig, RISCV};
 use isla_lib::bitvector::BV;
 use isla_lib::config::{ISAConfig, MemoryRegionType};
 use isla_lib::ir::{
@@ -279,7 +279,6 @@ pub struct RiscvPlatformConfig {
     pub pma_regions: Option<Vec<PmaRegionConfig>>,
     pub(super) pmp: Option<PmpConfig>,
     pub(super) clint_enabled: Option<bool>,
-    pub(super) page_table: Option<PageTableConfig>,
     pub(super) payload_addr: Option<u64>,
     pub(super) harness_reserved: Option<[u64; 2]>,
 }
@@ -320,7 +319,6 @@ impl RiscvPlatformConfig {
             pma_regions: pma::get_pma_regions(merged)?,
             pmp: pmp::get_pmp_config(merged)?,
             clint_enabled: pmp::get_clint_enabled(merged)?,
-            page_table: page_table_config::get_page_table_config(merged)?,
             payload_addr: merged
                 .get("platform")
                 .and_then(|platform| platform.get("harness"))
