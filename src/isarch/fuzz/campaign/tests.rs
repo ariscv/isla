@@ -6890,16 +6890,18 @@ fn 前向链父本只从可顺序退休样本中选择且不破坏死路径阴�
 
     // 对混合类的 ChainedOnly 退休样本调度阴影时，直接选中 retire_entry 进行前向链合成。
     let mut rng_chain = random_stream(1, "s", 0);
-    let (scheduled, _, _) = state.schedule_shadow(
-        0,
-        2,
-        100,
-        &mut rng_chain,
-        false,
-        false,
-        #[cfg(feature = "fuzz-mab")]
-        None,
-    );
+    let (scheduled, _, _) = state
+        .schedule_shadow(
+            0,
+            2,
+            100,
+            &mut rng_chain,
+            false,
+            false,
+            #[cfg(feature = "fuzz-mab")]
+            None,
+        )
+        .expect("退休样本应可调度前向链");
     match scheduled {
         Scheduled::Shadow { job, slots, prepend, parent_entry, .. } => {
             assert!(matches!(slots, ShadowAttempt::Chained));
@@ -6917,7 +6919,7 @@ fn 前向链父本只从可顺序退休样本中选择且不破坏死路径阴�
     let mut rng_forward = random_stream(0, "s", 0);
     let mut picked_forward_parent = None;
     for attempt in 0..64 {
-        let (scheduled, _, _) = state.schedule_shadow(
+        let Some((scheduled, _, _)) = state.schedule_shadow(
             0,
             0,
             attempt,
@@ -6926,7 +6928,9 @@ fn 前向链父本只从可顺序退休样本中选择且不破坏死路径阴�
             false,
             #[cfg(feature = "fuzz-mab")]
             None,
-        );
+        ) else {
+            continue;
+        };
         if let Scheduled::Shadow { job, slots: ShadowAttempt::Chained, prepend: false, parent_entry, .. } = scheduled {
             picked_forward_parent = Some((parent_entry, job.parent.sample_id));
             break;
@@ -6942,16 +6946,18 @@ fn 前向链父本只从可顺序退休样本中选择且不破坏死路径阴�
     assert!(!state.shadow_eligible(1, 1, true));
     assert_eq!(state.entry_shadow_choices(&state.entries[1][0]), (true, false));
     for attempt in 0..8 {
-        let (scheduled, _, _) = state.schedule_shadow(
-            1,
-            0,
-            attempt,
-            &mut rng_forward,
-            false,
-            false,
-            #[cfg(feature = "fuzz-mab")]
-            None,
-        );
+        let (scheduled, _, _) = state
+            .schedule_shadow(
+                1,
+                0,
+                attempt,
+                &mut rng_forward,
+                false,
+                false,
+                #[cfg(feature = "fuzz-mab")]
+                None,
+            )
+            .expect("带 FlushSlots 的异常样本应可调度 Dead");
         match scheduled {
             Scheduled::Shadow { slots, prepend, parent_entry, .. } => {
                 assert!(matches!(slots, ShadowAttempt::Dead(_)));
@@ -7073,16 +7079,18 @@ fn schedule_shadow根据链方向实测计数自适应下调倒接配比() {
         let mut rng = random_stream(0, "adaptive", 0);
         let mut prepends = 0usize;
         for attempt in 0..100 {
-            let (scheduled, _, _) = state.schedule_shadow(
-                0,
-                0,
-                attempt,
-                &mut rng,
-                false,
-                false,
-                #[cfg(feature = "fuzz-mab")]
-                None,
-            );
+            let (scheduled, _, _) = state
+                .schedule_shadow(
+                    0,
+                    0,
+                    attempt,
+                    &mut rng,
+                    false,
+                    false,
+                    #[cfg(feature = "fuzz-mab")]
+                    None,
+                )
+                .expect("可前向延伸样本应可调度 Chained");
             match scheduled {
                 Scheduled::Shadow { slots: ShadowAttempt::Chained, prepend, .. } => {
                     if prepend {
@@ -7112,7 +7120,63 @@ fn schedule_shadow根据链方向实测计数自适应下调倒接配比() {
     assert_eq!(state.forward_successes, 5);
 
     let adapted_prepends = count_prepend(&mut state);
-    assert_eq!(adapted_prepends, 20);
+    assert_eq!(adapted_prepends, 8);
+}
+
+#[cfg(feature = "fuzz-shadow")]
+#[test]
+fn prepend_concrete_timeout与纯异常类未命中倒接配额时不强塞倒接() {
+    assert_eq!(Schedule::prepend_concrete_timeout(Duration::from_secs(60)), Duration::from_secs(30));
+    assert_eq!(Schedule::prepend_concrete_timeout(Duration::from_secs(10)), Duration::from_secs(5));
+    assert_eq!(Schedule::prepend_concrete_timeout(Duration::from_secs(3)), Duration::from_secs(2));
+    assert_eq!(Schedule::prepend_concrete_timeout(Duration::from_secs(1)), Duration::from_secs(1));
+
+    let class = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "zSTORE".into(),
+        path_signature: 2,
+        guard_vector: "0".into(),
+    };
+    let mut exc_only =
+        CorpusEntry::new(super::super::tests::example_sample(), "0".into(), "initial", ShadowSlots::ChainedOnly, true);
+    exc_only.chain_available = true;
+    exc_only.forward_chain_available = false;
+
+    let mut state =
+        Schedule::new(vec![vec![exc_only]], FeedbackState::new(&FeedbackSelection::None), false, Instant::now());
+    state.classes = vec![class];
+    state.shadow_enabled = true;
+    state.chain_limit = 4;
+    state.prepend_enabled = true;
+    state.prefix_chain_percent = 70;
+    for _ in 0..68 {
+        state.record_chain_direction_outcome(true, false);
+    }
+    for i in 0..12 {
+        state.record_chain_direction_outcome(false, i < 5);
+    }
+
+    let mut rng = random_stream(0, "exc-no-fallback", 0);
+    let mut prepends = 0usize;
+    let mut skipped = 0usize;
+    for attempt in 0..100 {
+        match state.schedule_shadow(
+            0,
+            0,
+            attempt,
+            &mut rng,
+            false,
+            false,
+            #[cfg(feature = "fuzz-mab")]
+            None,
+        ) {
+            Some((Scheduled::Shadow { slots: ShadowAttempt::Chained, prepend: true, .. }, _, _)) => prepends += 1,
+            None => skipped += 1,
+            _ => panic!("纯异常类只应按配额走倒接或返回 None"),
+        }
+    }
+    assert_eq!(prepends, 8);
+    assert_eq!(skipped, 92);
 }
 
 #[test]
