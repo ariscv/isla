@@ -347,7 +347,9 @@ impl<'ctx, B: BV> ScanSolver<'ctx, B> {
             let (active, peak, attempts) = TEST_SCAN.get();
             TEST_SCAN.set((active, peak, attempts + 1));
         }
+        isla_lib::smt::check_interruptible_query()?;
         let solver = Solver::from_checkpoint_for_scan(ctx, path.checkpoint.clone()).map_err(scan_error)?;
+        isla_lib::smt::check_interruptible_query()?;
         #[cfg(test)]
         {
             let (active, peak, attempts) = TEST_SCAN.get();
@@ -493,6 +495,7 @@ impl<'ctx, B: BV> Solvers<'_, 'ctx, B> {
         self.with_path_solver(
             path,
             |solver| {
+                assert_eq!(solver.transaction_depth(), 0, "检查点求解必须在顶层事务外发起");
                 let tx = solver.start_transaction();
                 let outcome = run(solver);
                 solver.rollback_transaction(tx);

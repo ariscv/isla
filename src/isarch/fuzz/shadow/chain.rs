@@ -1131,7 +1131,7 @@ fn solve_next_step<B: BV>(
     max_chain_bytes: u64,
     shared: &SharedState<B>,
     isa: &dyn Isa,
-    context: &mut ManagedContext,
+    mut solvers: Solvers<'_, '_, B>,
     step_timeout: Duration,
     chain_deadline: Instant,
 ) -> StepSolveOutcome {
@@ -1163,276 +1163,305 @@ fn solve_next_step<B: BV>(
         return StepSolveOutcome::Timeout;
     }
     let step_deadline = Instant::now() + step_budget;
-    context.with_context(|ctx| {
-        let mut solver = match isla_lib::smt::with_interruptible_query_until(step_deadline, || {
-            Solver::try_from_checkpoint_for_scan(ctx, resident.checkpoint.clone()).map(Some)
-        }) {
-            Ok(Some(solver)) => solver,
-            Ok(None) => return StepSolveOutcome::Timeout,
-            Err(e) => return classify_step_exec_error(e),
-        };
-        let solver = &mut solver;
-        assert_eq!(solver.transaction_depth(), 0, "链式步骤求解必须在顶层事务外发起");
-        let tx = solver.start_transaction();
-        let outcome = (|| -> StepSolveOutcome {
-            let (conflict, partial) = resident.register_access_conditions(shared, &state.nondeterministic_registers);
-            if conflict != Exp::Bool(false) {
-                solver.assert(Exp::Not(Box::new(conflict)));
-            }
-            // 1. 绑定入口 PC / nextPC（符号 PC 直接约束，常量 PC 在 pc_independent 下后置平移）。
-            if matches!(pc_mode, PcMode::Exact) {
-                let pc_val = u64_to_json_bits(state.current_pc, state.pc_width);
-                let next_val = u64_to_json_bits(state.current_pc + insn_len, state.pc_width);
-                for (name, val) in [(pc_name, &pc_val), (next_name, &next_val)] {
-                    if let Some(reg_val) = resident.path.pre.get(name) {
-                        match equal(reg_val, val, shared, solver) {
-                            Ok(Exp::Bool(true)) => (),
-                            Ok(Exp::Bool(false)) => return StepSolveOutcome::Unsat,
-                            Ok(expr) => solver.assert(expr),
-                            Err(e) => return classify_step_exec_error(e),
+    let outcome = isla_lib::smt::with_interruptible_query_until(step_deadline, || {
+        solvers
+            .with_checkpoint_solver(
+                resident,
+                |solver| {
+                    let mut saw_interruption = false;
+                    let outcome = (|| -> StepSolveOutcome {
+                        let (conflict, partial) =
+                            resident.register_access_conditions(shared, &state.nondeterministic_registers);
+                        if conflict != Exp::Bool(false) {
+                            solver.assert(Exp::Not(Box::new(conflict)));
                         }
-                    }
-                }
-            }
-
-            // 2. 绑定当前具体寄存器表 current_regs 到候选路径 pre。
-            for (name, reg_val) in &resident.path.pre {
-                if matches!(name.as_str(), "$instruction" | "$encoding")
-                    || name == pc_name
-                    || name == next_name
-                    || state.nondeterministic_registers.contains(name)
-                    || is_untraced_register(shared, name)
-                {
-                    continue;
-                }
-                let Some(cur_val) = state.current_regs.get(name) else { continue };
-                if !super::super::corpus::value_shape(cur_val, Some(reg_val), shared) {
-                    return StepSolveOutcome::Unsat;
-                }
-                match equal(reg_val, cur_val, shared, solver) {
-                    Ok(Exp::Bool(true)) => (),
-                    Ok(Exp::Bool(false)) => return StepSolveOutcome::Unsat,
-                    Ok(expr) => solver.assert(expr),
-                    Err(e) => return classify_step_exec_error(e),
-                }
-            }
-
-            // 3. 绑定已知内存快照 current_mem 到读事件（支持真实 Store-to-Load 前递）。
-            if let Err(error) = resident.path.bind_step_memory(solver, &state.current_mem, &state.current_tags, None) {
-                return classify_step_exec_error(error);
-            }
-
-            // 4. 约束活跃访存事件落在平台共同 RAM 内，且禁止覆盖保留区与整条链载荷代码区。
-            let mem_events = resident.path.active_memory_events();
-            let code_end = state.start_pc.saturating_add(max_chain_bytes);
-            let mut layout = isa.memory_layout_constraint().unwrap_or_default();
-            if state.start_pc < code_end {
-                layout.read_only_ranges.push((state.start_pc, code_end));
-            }
-            if !layout.allowed_ram_ranges.is_empty()
-                || !layout.read_only_ranges.is_empty()
-                || !layout.excluded_ranges.is_empty()
-            {
-                for (addr_exp, commit, count, is_write) in &mem_events {
-                    solver.assert(crate::isarch::path_cache::memory_layout_assertions(
-                        addr_exp, commit, *count, *is_write, &layout,
-                    ));
-                }
-            }
-
-            let mut prefix = state.clone().finalize(base_sample, pc_name, next_name);
-            prefix.shadow = Some(ShadowSpec {
-                chained_suffix: state.suffix.clone(),
-                step_writes: state.step_writes.clone(),
-                ..Default::default()
-            });
-            let replay = match target.bind_replay(
-                &[&resident.path],
-                crate::isarch::samples::ReplayContext { prefix: Some(&prefix), suffix: None },
-                shared,
-                solver,
-            ) {
-                Ok(plan) => plan,
-                Err(e) => return classify_step_exec_error(e),
-            };
-            let retire_hint = if prefer_retire {
-                match crate::isarch::samples::retirement(&resident.path.result, shared, isa, solver) {
-                    Ok(Exp::Bool(_)) => None,
-                    Ok(cond) => Some(cond),
-                    Err(e) => return classify_step_exec_error(e),
-                }
-            } else {
-                None
-            };
-            let sparse_mem_prefs =
-                match crate::isarch::samples::sparse_memory_preferences(&[&resident.path], &replay, solver) {
-                    Ok(prefs) => prefs,
-                    Err(e) => return classify_step_exec_error(e),
-                };
-            // 5. 软冒险引导：在子事务内尝试 RAW 寄存器绑定、访存前递/合并地址约束与软退休偏好，UNSAT 或单组超时均回滚继续下一组。
-            let mut try_solve_with_hints = |extra: &[Exp<Sym>],
-                                            group_budget: Duration|
-             -> Result<Option<Sample>, StepSolveOutcome> {
-                if group_budget.is_zero() {
-                    return Err(StepSolveOutcome::Timeout);
-                }
-                let group_deadline = Instant::now() + group_budget;
-                let sub = solver.start_transaction();
-                for e in extra {
-                    solver.assert(e.clone());
-                }
-                let query = isla_lib::smt::with_interruptible_query_until(group_deadline, || {
-                    let idle = crate::isarch::target::idle_register_preference(
-                        target.symbolic_csrs(),
-                        &shared.symtab,
-                        solver,
-                        |name| resident.path.pre.get(name),
-                    );
-                    if !crate::isarch::samples::check_sat_with_sparse_preference(
-                        solver,
-                        &idle,
-                        &sparse_mem_prefs,
-                        Some(group_deadline),
-                    )? {
-                        return Ok(Some(Err(())));
-                    }
-                    let mode = if resident.records.is_empty() { "fork" } else { "merge" };
-                    let mut model = Model::new(solver);
-                    let mut sample = resident.path.materialize(&mut model, shared, mode, resident.signature, None)?;
-                    replay.concretize(&mut sample, &mut model)?;
-                    Ok(Some(Ok(sample)))
-                });
-                solver.rollback_transaction(sub);
-                match query {
-                    Ok(Some(Ok(sample))) => Ok(Some(sample)),
-                    Ok(Some(Err(()))) => Ok(None),
-                    Ok(None) => Err(StepSolveOutcome::Timeout),
-                    Err(e) => Err(classify_step_exec_error(e)),
-                }
-            };
-
-            let mut raw_exprs = Vec::new();
-            let mut raw_guided = false;
-            if let Some(reg) = desired_raw_reg {
-                if let Some(role) = sig.srcs.iter().find(|r| r.domain.contains_key(reg)) {
-                    let bits = &role.domain[reg];
-                    raw_exprs.push(Exp::Eq(
-                        Box::new(Exp::Var(role.sym)),
-                        Box::new(Exp::Bits64(B64::new(parse_msb_bits(bits), role.width))),
-                    ));
-                    raw_guided = true;
-                } else if sig.implicit_srcs.contains(reg) {
-                    raw_guided = true;
-                }
-            }
-
-            // 优先尝试（最多 3 组）：
-            // - 有写内存前序时：首组按 primary_mode（真实字节重叠 / 同 32B 非同址 / 同 64B 非同址等权轮换）(+RAW+retire)
-            //   -> 次组按 secondary_mode (+RAW+retire) -> 无引导基础组；
-            // - 无写内存前序时：RAW (+retire) 或 retire -> 无引导基础组。
-            let mut candidate_attempts: Vec<(Vec<Exp<Sym>>, bool)> = Vec::new();
-            let mut added_mem_hints = false;
-            if let Some((target_addr, primary_mode)) = target_mem_addr {
-                let has_read = mem_events.iter().any(|(_, _, _, is_write)| !*is_write);
-                let matched_events: Vec<_> = mem_events
-                    .iter()
-                    .filter(|(_, _, _, is_write)| if has_read { !*is_write } else { *is_write })
-                    .collect();
-                if !matched_events.is_empty() {
-                    for mode in [primary_mode, primary_mode.secondary()] {
-                        let Some(disj) = matched_events
-                            .iter()
-                            .filter(|(_, _, count, _)| mode != MemAddrHintMode::ByteOverlap || *count > 0)
-                            .map(|(addr_exp, commit, count, _)| {
-                                Exp::And(
-                                    Box::new(commit.clone()),
-                                    Box::new(mode.constraint(addr_exp, target_addr, *count)),
-                                )
-                                .eval()
-                            })
-                            .reduce(|a, b| Exp::Or(Box::new(a), Box::new(b)))
-                            .map(Exp::eval)
-                        else {
-                            continue;
-                        };
-                        let mut attempt_hints = raw_exprs.clone();
-                        attempt_hints.push(disj);
-                        if let Some(retire) = &retire_hint {
-                            attempt_hints.push(retire.clone());
-                        }
-                        candidate_attempts.push((attempt_hints, raw_guided));
-                        added_mem_hints = true;
-                    }
-                }
-            }
-            if !added_mem_hints {
-                if !raw_exprs.is_empty() {
-                    let mut raw_attempt = raw_exprs;
-                    if let Some(retire) = &retire_hint {
-                        raw_attempt.push(retire.clone());
-                    }
-                    candidate_attempts.push((raw_attempt, true));
-                } else if let Some(retire) = retire_hint {
-                    candidate_attempts.push((vec![retire], false));
-                }
-            }
-            candidate_attempts.push((Vec::new(), false));
-
-            let total_groups = candidate_attempts.len();
-            for (group_idx, (hints, raw_hit)) in candidate_attempts.into_iter().enumerate() {
-                if isla_lib::executor::program_control::stopping() {
-                    return StepSolveOutcome::Cancelled;
-                }
-                let remaining = step_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return StepSolveOutcome::Timeout;
-                }
-                let remaining_groups = total_groups - group_idx;
-                let is_base_group = group_idx + 1 == total_groups;
-                let group_budget = {
-                    let default_budget = hint_group_budget(remaining, remaining_groups);
-                    #[cfg(test)]
-                    {
-                        TEST_HINT_GROUP_BUDGETS.with_borrow_mut(|q| q.pop_front()).unwrap_or(default_budget)
-                    }
-                    #[cfg(not(test))]
-                    default_budget
-                };
-                match try_solve_with_hints(&hints, group_budget) {
-                    Ok(Some(sample)) => {
-                        let Some(bytes) = encoding_bytes_from_sample(&sample, isa) else { continue };
-                        if bytes.len() as u64 != insn_len || !isa.chain_encoding_allowed(base_sample, &bytes) {
-                            continue;
-                        }
-                        let mut sample = sample;
-                        for (name, fields) in &partial {
-                            if fields.values().any(|uncovered| *uncovered != Exp::Bool(false))
-                                && sample.checks.written_registers.contains(name)
-                            {
-                                sample.checks.nondeterministic_registers.insert(name.clone());
+                        // 1. 绑定入口 PC / nextPC（符号 PC 直接约束，常量 PC 在 pc_independent 下后置平移）。
+                        if matches!(pc_mode, PcMode::Exact) {
+                            let pc_val = u64_to_json_bits(state.current_pc, state.pc_width);
+                            let next_val = u64_to_json_bits(state.current_pc + insn_len, state.pc_width);
+                            for (name, val) in [(pc_name, &pc_val), (next_name, &next_val)] {
+                                if let Some(reg_val) = resident.path.pre.get(name) {
+                                    match equal(reg_val, val, shared, solver) {
+                                        Ok(Exp::Bool(true)) => (),
+                                        Ok(Exp::Bool(false)) => return StepSolveOutcome::Unsat,
+                                        Ok(expr) => solver.assert(expr),
+                                        Err(e) => return classify_step_exec_error(e),
+                                    }
+                                }
                             }
                         }
-                        apply_pc_translation(&mut sample, pc_name, next_name, pc_mode);
-                        let stl_hit = sample
-                            .pre_memory
-                            .iter()
-                            .any(|cell| cell.value.is_some() && state.written_addrs.contains(&cell.address));
-                        let sts_hit =
-                            sample.checks.written_memory.iter().any(|addr| state.written_addrs.contains(addr));
-                        return StepSolveOutcome::Solved { sample, bytes, raw_hit, stl_hit, sts_hit };
-                    }
-                    Ok(None) => continue,
-                    // 软引导子组超时仅回滚并继续下一组；无引导基础组超时或整场停止才退出。
-                    Err(StepSolveOutcome::Timeout) if !is_base_group => continue,
-                    Err(other) => return other,
-                }
-            }
-            StepSolveOutcome::Unsat
-        })();
-        solver.rollback_transaction(tx);
-        // 此处只生成见证。完整路径池使用整链最终安装入口统一认证。
-        outcome
-    })
+
+                        // 2. 绑定当前具体寄存器表 current_regs 到候选路径 pre。
+                        for (name, reg_val) in &resident.path.pre {
+                            if matches!(name.as_str(), "$instruction" | "$encoding")
+                                || name == pc_name
+                                || name == next_name
+                                || state.nondeterministic_registers.contains(name)
+                                || is_untraced_register(shared, name)
+                            {
+                                continue;
+                            }
+                            let Some(cur_val) = state.current_regs.get(name) else { continue };
+                            if !super::super::corpus::value_shape(cur_val, Some(reg_val), shared) {
+                                return StepSolveOutcome::Unsat;
+                            }
+                            match equal(reg_val, cur_val, shared, solver) {
+                                Ok(Exp::Bool(true)) => (),
+                                Ok(Exp::Bool(false)) => return StepSolveOutcome::Unsat,
+                                Ok(expr) => solver.assert(expr),
+                                Err(e) => return classify_step_exec_error(e),
+                            }
+                        }
+
+                        // 3. 绑定已知内存快照 current_mem 到读事件（支持真实 Store-to-Load 前递）。
+                        if let Err(error) =
+                            resident.path.bind_step_memory(solver, &state.current_mem, &state.current_tags, None)
+                        {
+                            return classify_step_exec_error(error);
+                        }
+
+                        // 4. 约束活跃访存事件落在平台共同 RAM 内，且禁止覆盖保留区与整条链载荷代码区。
+                        let mem_events = resident.path.active_memory_events();
+                        let code_end = state.start_pc.saturating_add(max_chain_bytes);
+                        let mut layout = isa.memory_layout_constraint().unwrap_or_default();
+                        if state.start_pc < code_end {
+                            layout.read_only_ranges.push((state.start_pc, code_end));
+                        }
+                        if !layout.allowed_ram_ranges.is_empty()
+                            || !layout.read_only_ranges.is_empty()
+                            || !layout.excluded_ranges.is_empty()
+                        {
+                            for (addr_exp, commit, count, is_write) in &mem_events {
+                                solver.assert(crate::isarch::path_cache::memory_layout_assertions(
+                                    addr_exp, commit, *count, *is_write, &layout,
+                                ));
+                            }
+                        }
+
+                        let mut prefix = state.clone().finalize(base_sample, pc_name, next_name);
+                        prefix.shadow = Some(ShadowSpec {
+                            chained_suffix: state.suffix.clone(),
+                            step_writes: state.step_writes.clone(),
+                            ..Default::default()
+                        });
+                        let replay = match target.bind_replay(
+                            &[&resident.path],
+                            crate::isarch::samples::ReplayContext { prefix: Some(&prefix), suffix: None },
+                            shared,
+                            solver,
+                        ) {
+                            Ok(plan) => plan,
+                            Err(e) => return classify_step_exec_error(e),
+                        };
+                        let retire_hint = if prefer_retire {
+                            match crate::isarch::samples::retirement(&resident.path.result, shared, isa, solver) {
+                                Ok(Exp::Bool(_)) => None,
+                                Ok(cond) => Some(cond),
+                                Err(e) => return classify_step_exec_error(e),
+                            }
+                        } else {
+                            None
+                        };
+                        let sparse_mem_prefs =
+                            match crate::isarch::samples::sparse_memory_preferences(&[&resident.path], &replay, solver)
+                            {
+                                Ok(prefs) => prefs,
+                                Err(e) => return classify_step_exec_error(e),
+                            };
+                        // 5. 软冒险引导：在子事务内尝试 RAW 寄存器绑定、访存前递/合并地址约束与软退休偏好，UNSAT 或单组超时均回滚继续下一组。
+                        let mut try_solve_with_hints =
+                            |extra: &[Exp<Sym>],
+                             group_budget: Duration,
+                             saw_interruption: &mut bool|
+                             -> Result<Option<Sample>, StepSolveOutcome> {
+                                if group_budget.is_zero() {
+                                    return Err(StepSolveOutcome::Timeout);
+                                }
+                                let group_deadline = Instant::now() + group_budget;
+                                let sub = solver.start_transaction();
+                                for e in extra {
+                                    solver.assert(e.clone());
+                                }
+                                let query = isla_lib::smt::with_interruptible_query_until(group_deadline, || {
+                                    let idle = crate::isarch::target::idle_register_preference(
+                                        target.symbolic_csrs(),
+                                        &shared.symtab,
+                                        solver,
+                                        |name| resident.path.pre.get(name),
+                                    );
+                                    let sparse = crate::isarch::samples::check_sat_with_sparse_preference_checked(
+                                        solver,
+                                        &idle,
+                                        &sparse_mem_prefs,
+                                        Some(group_deadline),
+                                    )?;
+                                    if sparse.pref_interrupted {
+                                        *saw_interruption = true;
+                                    }
+                                    if !sparse.sat {
+                                        return Ok(Some(Err(())));
+                                    }
+                                    let mode = if resident.records.is_empty() { "fork" } else { "merge" };
+                                    let mut model = Model::new(solver);
+                                    let mut sample = resident.path.materialize(
+                                        &mut model,
+                                        shared,
+                                        mode,
+                                        resident.signature,
+                                        None,
+                                    )?;
+                                    replay.concretize(&mut sample, &mut model)?;
+                                    Ok(Some(Ok(sample)))
+                                });
+                                solver.rollback_transaction(sub);
+                                match query {
+                                    Ok(Some(Ok(sample))) => Ok(Some(sample)),
+                                    Ok(Some(Err(()))) => Ok(None),
+                                    Ok(None) => Err(StepSolveOutcome::Timeout),
+                                    Err(e) => Err(classify_step_exec_error(e)),
+                                }
+                            };
+
+                        let mut raw_exprs = Vec::new();
+                        let mut raw_guided = false;
+                        if let Some(reg) = desired_raw_reg {
+                            if let Some(role) = sig.srcs.iter().find(|r| r.domain.contains_key(reg)) {
+                                let bits = &role.domain[reg];
+                                raw_exprs.push(Exp::Eq(
+                                    Box::new(Exp::Var(role.sym)),
+                                    Box::new(Exp::Bits64(B64::new(parse_msb_bits(bits), role.width))),
+                                ));
+                                raw_guided = true;
+                            } else if sig.implicit_srcs.contains(reg) {
+                                raw_guided = true;
+                            }
+                        }
+
+                        // 优先尝试（最多 3 组）：
+                        // - 有写内存前序时：首组按 primary_mode（真实字节重叠 / 同 32B 非同址 / 同 64B 非同址等权轮换）(+RAW+retire)
+                        //   -> 次组按 secondary_mode (+RAW+retire) -> 无引导基础组；
+                        // - 无写内存前序时：RAW (+retire) 或 retire -> 无引导基础组。
+                        let mut candidate_attempts: Vec<(Vec<Exp<Sym>>, bool)> = Vec::new();
+                        let mut added_mem_hints = false;
+                        if let Some((target_addr, primary_mode)) = target_mem_addr {
+                            let has_read = mem_events.iter().any(|(_, _, _, is_write)| !*is_write);
+                            let matched_events: Vec<_> = mem_events
+                                .iter()
+                                .filter(|(_, _, _, is_write)| if has_read { !*is_write } else { *is_write })
+                                .collect();
+                            if !matched_events.is_empty() {
+                                for mode in [primary_mode, primary_mode.secondary()] {
+                                    let Some(disj) = matched_events
+                                        .iter()
+                                        .filter(|(_, _, count, _)| mode != MemAddrHintMode::ByteOverlap || *count > 0)
+                                        .map(|(addr_exp, commit, count, _)| {
+                                            Exp::And(
+                                                Box::new(commit.clone()),
+                                                Box::new(mode.constraint(addr_exp, target_addr, *count)),
+                                            )
+                                            .eval()
+                                        })
+                                        .reduce(|a, b| Exp::Or(Box::new(a), Box::new(b)))
+                                        .map(Exp::eval)
+                                    else {
+                                        continue;
+                                    };
+                                    let mut attempt_hints = raw_exprs.clone();
+                                    attempt_hints.push(disj);
+                                    if let Some(retire) = &retire_hint {
+                                        attempt_hints.push(retire.clone());
+                                    }
+                                    candidate_attempts.push((attempt_hints, raw_guided));
+                                    added_mem_hints = true;
+                                }
+                            }
+                        }
+                        if !added_mem_hints {
+                            if !raw_exprs.is_empty() {
+                                let mut raw_attempt = raw_exprs;
+                                if let Some(retire) = &retire_hint {
+                                    raw_attempt.push(retire.clone());
+                                }
+                                candidate_attempts.push((raw_attempt, true));
+                            } else if let Some(retire) = retire_hint {
+                                candidate_attempts.push((vec![retire], false));
+                            }
+                        }
+                        candidate_attempts.push((Vec::new(), false));
+
+                        let total_groups = candidate_attempts.len();
+                        for (group_idx, (hints, raw_hit)) in candidate_attempts.into_iter().enumerate() {
+                            if isla_lib::executor::program_control::stopping() {
+                                return StepSolveOutcome::Cancelled;
+                            }
+                            let remaining = step_deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                return StepSolveOutcome::Timeout;
+                            }
+                            let remaining_groups = total_groups - group_idx;
+                            let is_base_group = group_idx + 1 == total_groups;
+                            let group_budget = {
+                                let default_budget = hint_group_budget(remaining, remaining_groups);
+                                #[cfg(test)]
+                                {
+                                    TEST_HINT_GROUP_BUDGETS.with_borrow_mut(|q| q.pop_front()).unwrap_or(default_budget)
+                                }
+                                #[cfg(not(test))]
+                                default_budget
+                            };
+                            match try_solve_with_hints(&hints, group_budget, &mut saw_interruption) {
+                                Ok(Some(sample)) => {
+                                    let Some(bytes) = encoding_bytes_from_sample(&sample, isa) else { continue };
+                                    if bytes.len() as u64 != insn_len
+                                        || !isa.chain_encoding_allowed(base_sample, &bytes)
+                                    {
+                                        continue;
+                                    }
+                                    let mut sample = sample;
+                                    for (name, fields) in &partial {
+                                        if fields.values().any(|uncovered| *uncovered != Exp::Bool(false))
+                                            && sample.checks.written_registers.contains(name)
+                                        {
+                                            sample.checks.nondeterministic_registers.insert(name.clone());
+                                        }
+                                    }
+                                    apply_pc_translation(&mut sample, pc_name, next_name, pc_mode);
+                                    let stl_hit = sample.pre_memory.iter().any(|cell| {
+                                        cell.value.is_some() && state.written_addrs.contains(&cell.address)
+                                    });
+                                    let sts_hit = sample
+                                        .checks
+                                        .written_memory
+                                        .iter()
+                                        .any(|addr| state.written_addrs.contains(addr));
+                                    return StepSolveOutcome::Solved { sample, bytes, raw_hit, stl_hit, sts_hit };
+                                }
+                                Ok(None) => continue,
+                                // 软引导子组超时仅回滚并继续下一组；但标记中断以防污染缓存，无引导基础组超时或整场停止才退出。
+                                Err(StepSolveOutcome::Timeout) if !is_base_group => {
+                                    saw_interruption = true;
+                                    continue;
+                                }
+                                Err(other) => return other,
+                            }
+                        }
+                        StepSolveOutcome::Unsat
+                    })();
+                    let reusable = !saw_interruption
+                        && !isla_lib::executor::program_control::stopping()
+                        && matches!(outcome, StepSolveOutcome::Solved { .. } | StepSolveOutcome::Unsat);
+                    // 此处只生成见证。完整路径池使用整链最终安装入口统一认证。
+                    Ok((outcome, reusable))
+                },
+                |(_, reusable)| *reusable,
+            )
+            .map(|(outcome, _)| Some(outcome))
+    });
+    match outcome {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => StepSolveOutcome::Timeout,
+        Err(e) => classify_step_exec_error(e),
+    }
 }
 
 fn register_origins<B: BV>(value: &Val<B>, step: usize) -> BTreeMap<Vec<Name>, (usize, &Val<B>)> {
@@ -1780,7 +1809,7 @@ impl<B: BV> ShadowCatalog<B> {
         isa: &dyn Isa,
         rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
-        context: &mut ManagedContext,
+        mut solvers: Solvers<'_, '_, B>,
         metrics: &mut ChainMetrics,
         smt_timeout: Duration,
     ) -> ShadowSynthesizeOutcome {
@@ -1947,7 +1976,7 @@ impl<B: BV> ShadowCatalog<B> {
                     max_chain_bytes,
                     shared,
                     isa,
-                    context,
+                    solvers.reborrow(),
                     smt_timeout,
                     chain_deadline,
                 );
@@ -2351,7 +2380,7 @@ mod timeout_mapping_tests {
             16,
             &shared,
             &isa,
-            &mut managed,
+            Solvers::Scan(&mut managed),
             Duration::from_secs(5),
             Instant::now() + Duration::from_secs(5),
         );
@@ -2388,7 +2417,7 @@ mod timeout_mapping_tests {
             16,
             &shared,
             &isa,
-            &mut managed,
+            Solvers::Scan(&mut managed),
             Duration::from_secs(5),
             Instant::now() + Duration::from_secs(5),
         );
@@ -2533,7 +2562,7 @@ mod timeout_mapping_tests {
             16,
             &shared,
             &isa,
-            &mut managed,
+            Solvers::Scan(&mut managed),
             Duration::from_secs(5),
             Instant::now() + Duration::from_secs(5),
         );
@@ -2694,7 +2723,7 @@ mod timeout_mapping_tests {
             16,
             &shared,
             &isa,
-            &mut managed,
+            Solvers::Scan(&mut managed),
             Duration::from_secs(5),
             Instant::now() + Duration::from_secs(5),
         );
@@ -2724,7 +2753,7 @@ mod timeout_mapping_tests {
             16,
             &shared,
             &isa,
-            &mut managed,
+            Solvers::Scan(&mut managed),
             Duration::from_secs(5),
             Instant::now() + Duration::from_secs(5),
         );
@@ -2736,5 +2765,504 @@ mod timeout_mapping_tests {
             }
             _ => panic!("prefer_retire=false 时不得注入 retire_hint，必须自然产出异常见证"),
         }
+    }
+
+    #[test]
+    fn solve_next_step_复用缓存求解器交替绑定不同前态与冷求解完全一致() {
+        use crate::isarch::{
+            fuzz::{classifier::TEST_SCAN, solver_cache::SolverCache},
+            isa::riscv::Riscv64Isa,
+            resident::{ClauseCoverage, ResidentPath},
+            target::riscv::RV64,
+        };
+        use isla_lib::{
+            bitvector::b64::B64,
+            executor::samples::{MemoryCell, SamplePath, Terminal},
+            ir::{Symtab, Val},
+            smt::{checkpoint, smtlib::Exp, Config, Context, Event, ReadOpts, Solver},
+            zencode,
+        };
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let mut symtab = Symtab::new();
+        let intern = |symtab: &mut Symtab<'static>, raw: &str| {
+            let encoded: &'static str = Box::leak(zencode::encode(raw).into_boxed_str());
+            symtab.intern(encoded)
+        };
+        let ctor_retire = intern(&mut symtab, "Retire_Success");
+        intern(&mut symtab, "PC");
+        intern(&mut symtab, "nextPC");
+        intern(&mut symtab, "x5");
+        intern(&mut symtab, "x6");
+        let shared = SharedState::<B64>::empty(symtab);
+        let isa = Riscv64Isa::new();
+        let target = RV64::<B64>::default();
+        let build_ctx = Context::new(Config::for_model());
+        let loc = SourceLoc::unknown();
+
+        // 构造一条 lb x6, 0(x5)：addr == x5，x6_post == zero_extend(56, mem[addr])。
+        let load_path = {
+            let mut solver = Solver::<B64>::new(&build_ctx);
+            let x5 = solver.declare_bitvector(64, loc);
+            let val = solver.declare_bitvector(8, loc);
+            let x6_post = solver.declare_bitvector(64, loc);
+            solver.assert(Exp::Eq(Box::new(Exp::Var(x6_post)), Box::new(Exp::ZeroExtend(56, Box::new(Exp::Var(val))))));
+            let pre = BTreeMap::from([
+                ("$encoding".into(), Val::Bits(B64::new(0x0002_8303, 32))), // lb x6, 0(x5)
+                ("PC".into(), Val::Bits(B64::new(0x8000_1004, 64))),
+                ("nextPC".into(), Val::Bits(B64::new(0x8000_1008, 64))),
+                ("x5".into(), Val::Symbolic(x5)),
+            ]);
+            let mut post = pre.clone();
+            post.insert("x6".into(), Val::Symbolic(x6_post));
+            ResidentPath {
+                coverage: ClauseCoverage::complete(1),
+                clause_id: "zLOAD_CACHE_REUSE".into(),
+                checkpoint: checkpoint(&mut solver),
+                path: SamplePath {
+                    terminal: Terminal::Normal,
+                    pre,
+                    post,
+                    result: Val::Ctor(ctor_retire, Box::new(Val::Unit)),
+                    memory: vec![Event::ReadMem {
+                        value: Val::Symbolic(val),
+                        read_kind: Val::Unit,
+                        address: Val::Symbolic(x5),
+                        bytes: 1,
+                        tag_value: None,
+                        opts: ReadOpts::default(),
+                        region: "ram",
+                    }],
+                    memory_guards: BTreeMap::new(),
+                    register_write_guards: BTreeMap::new(),
+                },
+                records: Vec::new().into(),
+                signature: 801,
+                pure_definitions: Vec::new(),
+            }
+        };
+
+        let paths = vec![load_path];
+        let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+        let sig = &catalog.signatures[0];
+        let mk_base_and_state = |addr: u64, byte: u8| {
+            let base = Sample {
+                schema_version: 1,
+                sample_id: 10,
+                clause_id: "zSTORE_BASE".into(),
+                mode: "fork".into(),
+                path_signature: 800,
+                class_id: None,
+                terminal: Terminal::Normal,
+                truncated: false,
+                pre_registers: BTreeMap::from([
+                    ("$encoding".into(), json!({"bits": format!("{:032b}", 0x0062_8023u32)})),
+                    ("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)})),
+                    ("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)})),
+                    ("x5".into(), json!({"bits": format!("{addr:064b}")})),
+                ]),
+                post_registers: BTreeMap::from([
+                    ("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)})),
+                    ("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)})),
+                    ("x5".into(), json!({"bits": format!("{addr:064b}")})),
+                ]),
+                pre_memory: Vec::new(),
+                post_memory: vec![MemoryCell { address: addr, value: Some(byte), bytes: 1 }],
+                pre_tags: BTreeMap::new(),
+                post_tags: BTreeMap::new(),
+                result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+                ret_val: String::new(),
+                isa_state: BTreeMap::new(),
+                checks: Default::default(),
+                shadow: None,
+            };
+            let mut state = ChainState::from_parent(&base, "PC", "nextPC", &isa).unwrap();
+            state.written_addrs.insert(addr);
+            state.recent_written_addrs.push(addr);
+            state.current_mem.insert(addr, byte);
+            (base, state)
+        };
+
+        let (base_a, state_a) = mk_base_and_state(0x8000_2000, 0x11);
+        let (base_b, state_b) = mk_base_and_state(0x8000_2040, 0x22);
+
+        let cache_ctx = Context::new(Config::for_model());
+        let mut cache = SolverCache::for_scan();
+        let mut cold_ctx = ManagedContext::new(Config::for_model());
+        TEST_SCAN.set((0, 0, 0));
+
+        for (base, state, expected_addr, expected_byte) in [
+            (&base_a, &state_a, 0x8000_2000u64, 0x11u8),
+            (&base_b, &state_b, 0x8000_2040u64, 0x22u8),
+            (&base_a, &state_a, 0x8000_2000u64, 0x11u8),
+            (&base_b, &state_b, 0x8000_2040u64, 0x22u8),
+        ] {
+            let cached_out = solve_next_step(
+                &paths,
+                0,
+                sig,
+                &catalog.chain_profiles,
+                &target,
+                state,
+                base,
+                "PC",
+                "nextPC",
+                true,
+                None,
+                Some((expected_addr, MemAddrHintMode::ByteOverlap)),
+                16,
+                &shared,
+                &isa,
+                Solvers::Cached(&cache_ctx, &mut cache),
+                Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(5),
+            );
+            assert_eq!(cache.len(), 1);
+            let depth = Solvers::Cached(&cache_ctx, &mut cache)
+                .with_path_solver(&paths[0], |solver| Ok(solver.transaction_depth()), |_| true)
+                .unwrap();
+            assert_eq!(depth, 0);
+
+            let cold_out = solve_next_step(
+                &paths,
+                0,
+                sig,
+                &catalog.chain_profiles,
+                &target,
+                state,
+                base,
+                "PC",
+                "nextPC",
+                true,
+                None,
+                Some((expected_addr, MemAddrHintMode::ByteOverlap)),
+                16,
+                &shared,
+                &isa,
+                Solvers::Scan(&mut cold_ctx),
+                Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(5),
+            );
+            match (cached_out, cold_out) {
+                (
+                    StepSolveOutcome::Solved { sample: cs, bytes: cb, raw_hit: cr, stl_hit: cl, sts_hit: ct },
+                    StepSolveOutcome::Solved { sample: ks, bytes: kb, raw_hit: kr, stl_hit: kl, sts_hit: kt },
+                ) => {
+                    assert_eq!(cb, kb);
+                    assert_eq!(cr, kr);
+                    assert_eq!(cl, kl);
+                    assert_eq!(ct, kt);
+                    assert!(cl);
+                    assert_eq!(cs.pre_registers, ks.pre_registers);
+                    assert_eq!(cs.post_registers, ks.post_registers);
+                    let mem_tuples =
+                        |cells: &[MemoryCell]| cells.iter().map(|c| (c.address, c.value, c.bytes)).collect::<Vec<_>>();
+                    assert_eq!(mem_tuples(&cs.pre_memory), mem_tuples(&ks.pre_memory));
+                    assert_eq!(mem_tuples(&cs.pre_memory), vec![(expected_addr, Some(expected_byte), 1)]);
+                    assert_eq!(cs.post_registers.get("x6"), Some(&json!({"bits": format!("{expected_byte:064b}")})));
+                }
+                _ => panic!("缓存复用与冷求解均必须成功求解"),
+            }
+        }
+        // 4 次缓存复用 + 4 次冷求解 = 总共仅打开 5 次（其中缓存实例只冷打开 1 次）。
+        assert_eq!(TEST_SCAN.get(), (1, 2, 5));
+        drop(cache);
+        assert_eq!(TEST_SCAN.get(), (0, 2, 5));
+    }
+
+    #[test]
+    fn solve_next_step_引导子组或步骤或软偏好超时未决时准确驱逐缓存() {
+        use crate::isarch::{
+            fuzz::{classifier::TEST_SCAN, solver_cache::SolverCache},
+            isa::riscv::Riscv64Isa,
+            resident::{ClauseCoverage, ResidentPath},
+            target::riscv::RV64,
+        };
+        use isla_lib::{
+            bitvector::b64::B64,
+            executor::samples::{MemoryCell, SamplePath, Terminal},
+            ir::{Symtab, Val},
+            smt::{
+                checkpoint,
+                smtlib::{Exp, Ty},
+                Config, Context, Event, ReadOpts, Solver,
+            },
+            zencode,
+        };
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let mut symtab = Symtab::new();
+        let intern = |symtab: &mut Symtab<'static>, raw: &str| {
+            let encoded: &'static str = Box::leak(zencode::encode(raw).into_boxed_str());
+            symtab.intern(encoded)
+        };
+        let ctor_retire = intern(&mut symtab, "Retire_Success");
+        intern(&mut symtab, "PC");
+        intern(&mut symtab, "nextPC");
+        let shared = SharedState::<B64>::empty(symtab);
+        let isa = Riscv64Isa::new();
+        let target = RV64::<B64>::default();
+        let build_ctx = Context::new(Config::for_model());
+        let loc = SourceLoc::unknown();
+
+        let target_addr: u64 = 0x8000_2000;
+        let same_line_addr: u64 = 0x8000_2008;
+        let load_path = {
+            let mut solver = Solver::<B64>::new(&build_ctx);
+            let addr = solver.declare_bitvector(64, loc);
+            let val = solver.declare_bitvector(8, loc);
+            solver.assert(Exp::Or(
+                Box::new(Exp::Eq(Box::new(Exp::Var(addr)), Box::new(Exp::Bits64(B64::new(same_line_addr, 64))))),
+                Box::new(Exp::Eq(Box::new(Exp::Var(addr)), Box::new(Exp::Bits64(B64::new(0x8000_3000, 64))))),
+            ));
+            let pre = BTreeMap::from([
+                ("$encoding".into(), Val::Bits(B64::new(0x0002_8303, 32))),
+                ("PC".into(), Val::Bits(B64::new(0x8000_1004, 64))),
+                ("nextPC".into(), Val::Bits(B64::new(0x8000_1008, 64))),
+            ]);
+            let post = pre.clone();
+            ResidentPath {
+                coverage: ClauseCoverage::complete(1),
+                clause_id: "zLOAD_EVICT".into(),
+                checkpoint: checkpoint(&mut solver),
+                path: SamplePath {
+                    terminal: Terminal::Normal,
+                    pre,
+                    post,
+                    result: Val::Ctor(ctor_retire, Box::new(Val::Unit)),
+                    memory: vec![Event::ReadMem {
+                        value: Val::Symbolic(val),
+                        read_kind: Val::Unit,
+                        address: Val::Symbolic(addr),
+                        bytes: 1,
+                        tag_value: None,
+                        opts: ReadOpts::default(),
+                        region: "ram",
+                    }],
+                    memory_guards: BTreeMap::new(),
+                    register_write_guards: BTreeMap::new(),
+                },
+                records: Vec::new().into(),
+                signature: 802,
+                pure_definitions: Vec::new(),
+            }
+        };
+
+        let paths = vec![load_path];
+        let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+        let sig = &catalog.signatures[0];
+        let base_sample = Sample {
+            schema_version: 1,
+            sample_id: 11,
+            clause_id: "zSTORE_BASE".into(),
+            mode: "fork".into(),
+            path_signature: 800,
+            class_id: None,
+            terminal: Terminal::Normal,
+            truncated: false,
+            pre_registers: BTreeMap::from([
+                ("$encoding".into(), json!({"bits": format!("{:032b}", 0x0062_8023u32)})),
+                ("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)})),
+                ("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)})),
+            ]),
+            post_registers: BTreeMap::from([
+                ("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)})),
+                ("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)})),
+            ]),
+            pre_memory: Vec::new(),
+            post_memory: vec![MemoryCell { address: target_addr, value: Some(0xab), bytes: 1 }],
+            pre_tags: BTreeMap::new(),
+            post_tags: BTreeMap::new(),
+            result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+            ret_val: String::new(),
+            isa_state: BTreeMap::new(),
+            checks: Default::default(),
+            shadow: None,
+        };
+        let mut state = ChainState::from_parent(&base_sample, "PC", "nextPC", &isa).unwrap();
+        state.written_addrs.insert(target_addr);
+        state.recent_written_addrs.push(target_addr);
+        state.current_mem.insert(target_addr, 0xab);
+
+        let cache_ctx = Context::new(Config::for_model());
+        let mut cache = SolverCache::for_scan();
+        TEST_SCAN.set((0, 0, 0));
+
+        // 1. 正常求解预热缓存。
+        let warm = solve_next_step(
+            &paths,
+            0,
+            sig,
+            &catalog.chain_profiles,
+            &target,
+            &state,
+            &base_sample,
+            "PC",
+            "nextPC",
+            true,
+            None,
+            Some((target_addr, MemAddrHintMode::ByteOverlap)),
+            16,
+            &shared,
+            &isa,
+            Solvers::Cached(&cache_ctx, &mut cache),
+            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(matches!(warm, StepSolveOutcome::Solved { .. }));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(TEST_SCAN.get(), (1, 1, 1));
+
+        // 2. 引导首组超时，即使次组成功求解，也必须驱逐该实例不回池。
+        TEST_HINT_GROUP_BUDGETS.replace(std::collections::VecDeque::from([Duration::ZERO, Duration::from_secs(5)]));
+        let hint_timeout_solved = solve_next_step(
+            &paths,
+            0,
+            sig,
+            &catalog.chain_profiles,
+            &target,
+            &state,
+            &base_sample,
+            "PC",
+            "nextPC",
+            true,
+            None,
+            Some((target_addr, MemAddrHintMode::ByteOverlap)),
+            16,
+            &shared,
+            &isa,
+            Solvers::Cached(&cache_ctx, &mut cache),
+            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(TEST_HINT_GROUP_BUDGETS.with_borrow(|q| q.is_empty()));
+        assert!(matches!(hint_timeout_solved, StepSolveOutcome::Solved { .. }));
+        assert_eq!(cache.len(), 0);
+        assert_eq!(TEST_SCAN.get(), (0, 1, 1));
+
+        // 3. 再次正常求解触发重新冷恢复（opens == 2）并入池，随后基础组超时必须驱逐。
+        let rewarm = solve_next_step(
+            &paths,
+            0,
+            sig,
+            &catalog.chain_profiles,
+            &target,
+            &state,
+            &base_sample,
+            "PC",
+            "nextPC",
+            true,
+            None,
+            Some((target_addr, MemAddrHintMode::ByteOverlap)),
+            16,
+            &shared,
+            &isa,
+            Solvers::Cached(&cache_ctx, &mut cache),
+            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(matches!(rewarm, StepSolveOutcome::Solved { .. }));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(TEST_SCAN.get(), (1, 1, 2));
+
+        TEST_HINT_GROUP_BUDGETS.replace(std::collections::VecDeque::from([
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+        ]));
+        let step_timeout = solve_next_step(
+            &paths,
+            0,
+            sig,
+            &catalog.chain_profiles,
+            &target,
+            &state,
+            &base_sample,
+            "PC",
+            "nextPC",
+            true,
+            None,
+            Some((target_addr, MemAddrHintMode::ByteOverlap)),
+            16,
+            &shared,
+            &isa,
+            Solvers::Cached(&cache_ctx, &mut cache),
+            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(TEST_HINT_GROUP_BUDGETS.with_borrow(|q| q.is_empty()));
+        assert!(matches!(step_timeout, StepSolveOutcome::Timeout));
+        assert_eq!(cache.len(), 0);
+        assert_eq!(TEST_SCAN.get(), (0, 1, 2));
+
+        // 4. 软偏好阶段未决（33 个必真条件访存守卫超出 MAX_SPARSE_CORE_ROUNDS=32，确定性回退裸求解成功），
+        //    仍必须判定 can_reuse == false 不回池。
+        let sparse_path = {
+            let mut solver = Solver::<B64>::new(&build_ctx);
+            let mut memory = Vec::new();
+            let mut memory_guards = BTreeMap::new();
+            for i in 0..33usize {
+                let g = solver.declare_const(Ty::Bool, loc);
+                solver.assert(Exp::Var(g));
+                let val = solver.declare_bitvector(8, loc);
+                memory.push(Event::ReadMem {
+                    value: Val::Symbolic(val),
+                    read_kind: Val::Unit,
+                    address: Val::Bits(B64::new(0x8000_3000 + i as u64, 64)),
+                    bytes: 1,
+                    tag_value: None,
+                    opts: ReadOpts::default(),
+                    region: "ram",
+                });
+                memory_guards.insert(i, Exp::Var(g));
+            }
+            let pre = BTreeMap::from([
+                ("$encoding".into(), Val::Bits(B64::new(0x0002_8303, 32))),
+                ("PC".into(), Val::Bits(B64::new(0x8000_1004, 64))),
+                ("nextPC".into(), Val::Bits(B64::new(0x8000_1008, 64))),
+            ]);
+            let post = pre.clone();
+            ResidentPath {
+                coverage: ClauseCoverage::complete(1),
+                clause_id: "zLOAD_SPARSE_INCONCLUSIVE".into(),
+                checkpoint: checkpoint(&mut solver),
+                path: SamplePath {
+                    terminal: Terminal::Normal,
+                    pre,
+                    post,
+                    result: Val::Ctor(ctor_retire, Box::new(Val::Unit)),
+                    memory,
+                    memory_guards,
+                    register_write_guards: BTreeMap::new(),
+                },
+                records: Vec::new().into(),
+                signature: 803,
+                pure_definitions: Vec::new(),
+            }
+        };
+        let sparse_paths = vec![sparse_path];
+        let sparse_catalog = ShadowCatalog::from_paths(&sparse_paths, &shared, 1, &isa);
+        let sparse_sig = &sparse_catalog.signatures[0];
+        let sparse_out = solve_next_step(
+            &sparse_paths,
+            0,
+            sparse_sig,
+            &sparse_catalog.chain_profiles,
+            &target,
+            &state,
+            &base_sample,
+            "PC",
+            "nextPC",
+            true,
+            None,
+            None,
+            16,
+            &shared,
+            &isa,
+            Solvers::Cached(&cache_ctx, &mut cache),
+            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(matches!(sparse_out, StepSolveOutcome::Solved { .. }));
+        assert_eq!(cache.len(), 0);
+        assert_eq!(TEST_SCAN.get(), (0, 1, 3));
     }
 }

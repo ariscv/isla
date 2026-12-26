@@ -515,7 +515,7 @@ impl<B: BV> super::shadow::ChainQuery<'_, '_, B> {
             self.isa,
             rng,
             &self.paths,
-            &mut self.context,
+            Solvers::Scan(&mut self.context),
             &mut Default::default(),
             smt_timeout,
         );
@@ -4165,7 +4165,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 isa.unwrap(),
                                                 &mut job.rng,
                                                 paths,
-                                                &mut context,
+                                                Solvers::Cached(ctx, &mut certification),
                                                 &mut preparation.chain_metrics,
                                                 smt_timeout,
                                             )
