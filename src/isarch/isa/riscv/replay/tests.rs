@@ -2070,3 +2070,63 @@ fn 固定后缀提交非法satp写被bind_replay拒绝() {
         assert_eq!(solver.check_sat_for_witness(None).unwrap(), expect_sat);
     }
 }
+
+#[test]
+fn 未分页半字跨界ram末尾与forbidden边界均被拒绝() {
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let mut cfg = config();
+    // 将 RAM 收窄为 [0x8000_0000, 0x8020_0000)，后接未映射空隙；另在未映射区间中放置 forbidden 区 [0x3900_4000, 0x3900_5000)。
+    let ram_end = 0x8020_0000u64;
+    let forbidden_pa = 0x3900_4000u64;
+    cfg.regions.retain(|r| !(r.base <= 0x3900_2000 && 0x3900_2000 < r.base + r.size));
+    for r in &mut cfg.regions {
+        if r.base == 0x8000_0000 {
+            r.size = ram_end - r.base;
+        }
+    }
+    let mut forbidden_region = cfg.regions[0].clone();
+    forbidden_region.base = forbidden_pa;
+    forbidden_region.size = 0x1000;
+    forbidden_region.attributes.readable = false;
+    forbidden_region.attributes.writable = false;
+    forbidden_region.attributes.executable = false;
+    forbidden_region.attributes.cacheable = false;
+    forbidden_region.forbidden = true;
+    cfg.regions.insert(0, forbidden_region);
+
+    let ram_boundary = ram_end - 2;
+    let forbidden_boundary = forbidden_pa - 2;
+    assert!(cfg.region(ram_boundary, 2).is_some_and(|r| r.is_ram() && r.attributes.executable));
+    assert!(cfg.region(ram_boundary, 4).is_none());
+    assert!(cfg.region(forbidden_boundary, 2).is_none());
+    assert!(cfg.region(forbidden_boundary + 2, 2).is_some_and(|r| r.forbidden));
+
+    let ctx = Context::new(Config::for_model());
+    let entries = [PmpEntry { cfg: 0, address: 0 }, PmpEntry { cfg: 0, address: 0 }];
+    for target in [ram_boundary, forbidden_boundary] {
+        let state = State {
+            hardware_only: Exp::Bool(false),
+            misa_reads: [Exp::Bool(false), Exp::Bool(false)],
+            privilege: bits64(3, 2),
+            status: word(0),
+            satp: word(0),
+            menvcfg: word(0),
+            pmp: vec![(bits64(0, 8), word(0)), (bits64(0, 8), word(0))],
+        };
+        let mut solver = Solver::<B64>::new(&ctx);
+        state
+            .constrain(
+                &cfg,
+                &mut solver,
+                &[],
+                Exp::Bool(false),
+                &[(word(PC), 4, 0, bits64(3, 2))],
+                bits64(3, 2),
+                Exp::Bool(true),
+                word(target),
+            )
+            .unwrap();
+        assert_eq!(solver.check_sat_for_witness(None).unwrap(), false);
+        assert!(validate_fetch(&cfg, &entries, 0, 0, Privilege::Machine, target, 4, &[], FetchStage::Landing).is_err());
+    }
+}

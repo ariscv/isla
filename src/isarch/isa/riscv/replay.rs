@@ -224,17 +224,18 @@ pub(crate) fn validate_fetch(
         }
     }
     if landing {
-        if physical >> (12 + config.harness.leaf_ppn_bits()) != 0 {
-            return Ok((FetchOutcome::Fault(1), visited));
-        }
-        let Some(region) = config.region(physical, bytes) else {
-            return Ok((FetchOutcome::Fault(1), visited));
-        };
-        if region.forbidden {
+        let first_half = config.region(physical, 2);
+        let second_half = (bytes > 2).then(|| physical.checked_add(2).and_then(|a| config.region(a, 2))).flatten();
+        if first_half.is_some_and(|r| r.forbidden) || second_half.is_some_and(|r| r.forbidden) {
             return Err(error());
         }
-        if !region.attributes.executable || !allowed(physical, 2) {
+        let pa_width = 12 + config.harness.leaf_ppn_bits();
+        if physical >> pa_width != 0 || first_half.is_none_or(|r| !r.attributes.executable) || !allowed(physical, 2) {
             return Ok((FetchOutcome::Fault(1), visited));
+        }
+        let last_byte = physical.checked_add(bytes - 1).ok_or_else(error)?;
+        if last_byte >> pa_width != 0 || config.region(physical, bytes).is_none_or(|r| !r.attributes.executable) {
+            return Err(error());
         }
         if !allowed(physical, bytes) {
             return Err(denied());
@@ -726,19 +727,29 @@ impl State {
                                pa: &Expr,
                                bytes: u64|
          -> Expr {
-            let pa_out_of_width = not(field(pa, pa_overflow_mask, 0));
-            let pa_forbidden = region_matches(config, pa, bytes, |r| r.forbidden);
-            let pa_exec_region = region_matches(config, pa, bytes, |r| r.attributes.executable);
+            let pa_first_out_of_width = not(field(pa, pa_overflow_mask, 0));
+            let pa_last = plus(pa, bytes - 1);
+            let pa_no_wrap = not(lt(pa_last.clone(), pa.clone()));
+            let pa_last_in_width = and(pa_no_wrap, field(&pa_last, pa_overflow_mask, 0));
+            let first_forbidden = region_matches(config, pa, 2, |r| r.forbidden);
+            let second_forbidden = if bytes > 2 {
+                let pa2 = plus(pa, 2);
+                and(not(lt(pa2.clone(), pa.clone())), region_matches(config, &pa2, 2, |r| r.forbidden))
+            } else {
+                Exp::Bool(false)
+            };
+            let pa_forbidden = or(first_forbidden, second_forbidden);
+            let first_exec_region = region_matches(config, pa, 2, |r| r.attributes.executable);
             let pa_pmp_2 = if has_pmp { allows(ranges, pa, 2, 4, machine.clone(), false) } else { Exp::Bool(true) };
             let pa_pmp_full =
                 if has_pmp { allows(ranges, pa, bytes, 4, machine.clone(), false) } else { Exp::Bool(true) };
-            let pa_fault = or(pa_out_of_width.clone(), and(not(pa_forbidden), or(not(pa_exec_region), not(pa_pmp_2))));
+            let pa_fault = and(not(pa_forbidden), or(pa_first_out_of_width, or(not(first_exec_region), not(pa_pmp_2))));
             let pa_exec = define_into(
                 solver,
                 assertions,
                 Ty::Bool,
                 and(
-                    not(pa_out_of_width),
+                    pa_last_in_width,
                     and(installation_range(config, pa, bytes, |r| r.is_ram() && r.attributes.executable), pa_pmp_full),
                 ),
             );
