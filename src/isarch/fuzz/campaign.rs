@@ -2,7 +2,7 @@
 #[cfg(test)]
 use super::mutator::solve_attempt;
 use super::{
-    balance::{AutoBalancer, DutCpuParallelismGuard, DynamicConcurrencyGate, GatePermit},
+    balance::{CoreLease, DutCpuParallelismGuard, Phase, SharedCorePool},
     classifier::Solvers,
     corpus::{self, ClassIdentity, Directory},
     data_diversity::DataObservation,
@@ -898,7 +898,7 @@ impl StopProgress {
 
 type MutationKey = (usize, usize, usize, MutationOperator);
 
-const LAZY_RETRY_MAX_IN_FLIGHT: usize = 2;
+const LAZY_RETRY_BASE_IN_FLIGHT: usize = 2;
 
 #[cfg(test)]
 fn test_lazy_deferred_modes() -> &'static Mutex<BTreeMap<String, u8>> {
@@ -1884,26 +1884,26 @@ struct ProducerStop {
     reason: Mutex<Option<&'static str>>,
     sender: Mutex<Option<Sender<()>>>,
     cancelled: Receiver<()>,
-    producer_gate: Option<Arc<DynamicConcurrencyGate>>,
+    core_pool: Option<Arc<SharedCorePool>>,
 }
 
 impl Default for ProducerStop {
     fn default() -> Self {
-        Self::with_gate(None)
+        Self::with_pool(None)
     }
 }
 
 impl ProducerStop {
-    fn with_gate(producer_gate: Option<Arc<DynamicConcurrencyGate>>) -> Self {
+    fn with_pool(core_pool: Option<Arc<SharedCorePool>>) -> Self {
         let (sender, cancelled) = crossbeam::channel::bounded(0);
-        Self { reason: Mutex::new(None), sender: Mutex::new(Some(sender)), cancelled, producer_gate }
+        Self { reason: Mutex::new(None), sender: Mutex::new(Some(sender)), cancelled, core_pool }
     }
 
     fn stop(&self, changed: &Condvar, reason: &'static str) {
         self.reason.lock().unwrap().get_or_insert(reason);
         drop(self.sender.lock().unwrap().take());
-        if let Some(gate) = &self.producer_gate {
-            gate.close();
+        if let Some(pool) = &self.core_pool {
+            pool.close();
         }
         changed.notify_all();
     }
@@ -2320,7 +2320,7 @@ fn consume(
     hardware: &mut Option<DifftestExecutor>,
     prepared: Receiver<Submission>,
     workers: usize,
-    auto_balancer: Option<&AutoBalancer>,
+    core_pool: Option<&SharedCorePool>,
     min_cpu_percent: Option<f64>,
     mut next_id: usize,
 ) -> (f64, Option<Box<dyn std::any::Any + Send>>, Option<String>) {
@@ -2332,12 +2332,15 @@ fn consume(
     let mut fatal_error: Option<String> = None;
     let mut cpu_guard = min_cpu_percent.map(DutCpuParallelismGuard::new);
     loop {
-        if let Some(balancer) = auto_balancer {
-            while balancer.worker_wakeup_rx().try_recv().is_ok() {}
-            balancer.poll_control_file(false);
+        if let Some(pool) = core_pool {
+            while pool.worker_wakeup_rx().try_recv().is_ok() {}
+            pool.poll_control_file(false);
         }
         if schedule.producer_stop.requested() {
             drop(prepared.take());
+            if let Some(pool) = core_pool {
+                pool.set_ready_prepared(0);
+            }
         }
         let mut progressed = false;
         if let Some(hardware) = hardware.as_mut() {
@@ -2354,9 +2357,8 @@ fn consume(
                         assert_eq!(result.submit_index, index);
                         let completed = result.observation.status == super::platform::observation::RunStatus::Completed;
                         if completed {
-                            if let Some(balancer) = auto_balancer {
-                                let ready_queue = prepared.as_ref().map_or(0, Receiver::len);
-                                balancer.record_execute(result.execution_time, result.dut_cpu_cores(), ready_queue);
+                            if let Some(pool) = core_pool {
+                                pool.record_execute(result.execution_time, result.dut_cpu_cores());
                             }
                             if let Some(guard) = cpu_guard.as_mut() {
                                 let wall_secs =
@@ -2380,15 +2382,24 @@ fn consume(
                 progressed = true;
             }
         }
-        let current_workers = auto_balancer.map_or(workers, AutoBalancer::target_workers);
+        let (needed_build, needed_sim, max_in_flight) = match core_pool {
+            Some(pool) => {
+                let (_, build, sim) = pool.initial_pool_sizes();
+                (build, sim, (build + sim).max(sim * 2).max(2))
+            }
+            None => (workers.clamp(1, 8), workers, workers),
+        };
         if let Some(hardware) = hardware.as_mut() {
-            hardware.ensure_worker_pool(current_workers);
+            hardware.ensure_worker_pool(needed_build, needed_sim);
         }
         if let Some(queue) =
-            prepared.as_ref().filter(|_| hardware.as_ref().is_none_or(|hw| hw.pending() < current_workers))
+            prepared.as_ref().filter(|_| hardware.as_ref().is_none_or(|hw| hw.pending() < max_in_flight))
         {
             match queue.try_recv() {
                 Ok(mut submission) => {
+                    if let Some(pool) = core_pool {
+                        pool.set_ready_prepared(queue.len());
+                    }
                     if !schedule.producer_stop.requested() && !difftest::cancelled_requested() {
                         let index = next_id;
                         submission.input.assign_sample_id(index as u64);
@@ -2435,6 +2446,9 @@ fn consume(
                 }
                 Err(TryRecvError::Disconnected) => {
                     drop(prepared.take());
+                    if let Some(pool) = core_pool {
+                        pool.set_ready_prepared(0);
+                    }
                 }
                 Err(TryRecvError::Empty) => (),
             }
@@ -2451,10 +2465,10 @@ fn consume(
         }
         if let Some(queue) = prepared.as_ref() {
             select.recv(&schedule.producer_stop.cancelled);
-            if hardware.as_ref().is_none_or(|hw| hw.pending() < current_workers) {
+            if hardware.as_ref().is_none_or(|hw| hw.pending() < max_in_flight) {
                 select.recv(queue);
-            } else if let Some(balancer) = auto_balancer {
-                select.recv(balancer.worker_wakeup_rx());
+            } else if let Some(pool) = core_pool {
+                select.recv(pool.worker_wakeup_rx());
             }
         }
         let stall_seconds =
@@ -2480,15 +2494,15 @@ fn consume(
             (None, Some(t)) => Some(Duration::from_secs(t as u64).saturating_sub(schedule.campaign_started.elapsed())),
             (None, None) => None,
         };
-        let timeout = if auto_balancer.is_some() && prepared.is_some() {
+        let timeout = if core_pool.is_some() && prepared.is_some() {
             Some(timeout.map_or(Duration::from_secs(1), |t| t.min(Duration::from_secs(1))))
         } else {
             timeout
         };
         if let Some(remaining) = timeout {
             if select.ready_timeout(remaining).is_err() {
-                if let Some(balancer) = auto_balancer {
-                    balancer.poll_control_file(false);
+                if let Some(pool) = core_pool {
+                    pool.poll_control_file(false);
                 }
                 let state = schedule.state.lock().unwrap();
                 schedule.stop_if_ready(&state, options, classes);
@@ -2763,7 +2777,7 @@ pub(super) fn finish_empty<B: BV>(
         options,
         &json!({
             "campaign_seconds":0.0,"producers":0,"prepared_capacity":0,"stages":stages.snapshot(),
-            "auto_balance":options.fuzz_core_budget.map(|budget| AutoBalancer::new_auto(budget, min_cpu_percent, options.fuzz_producers, options.fuzz_init_workers, None).summary_json()),
+            "auto_balance":options.fuzz_core_budget.map(|budget| SharedCorePool::new_auto(budget, min_cpu_percent, None).summary_json()),
             "generate_seconds":0.0,"fast_seconds":0.0,"hardware_seconds":0.0,"certify_seconds":0.0,
             "solver_attempts":0,"duplicate_candidates":0,"exhausted_requests":0,"certified":0,"corpus_added":0,
             "deferred_smt":0,"deferred_smt_reasons":{},
@@ -3067,33 +3081,43 @@ pub(super) fn run_with_chain_classes<B: BV>(
     let fixed_workers = options.difftest.as_ref().map_or(threads, Selection::workers);
     let min_cpu_percent = options.difftest.as_ref().and_then(|sel| sel.platform.config().dut.min_cpu_percent);
     let control_file = options.fuzz_control_file.clone().unwrap_or_else(|| options.output.join("runtime-control.toml"));
-    let auto_balancer = if let Some(core_budget) = options.fuzz_core_budget {
-        Some(AutoBalancer::new_auto(
-            core_budget,
+    let is_local_difftest = options.difftest.as_ref().is_some_and(|sel| sel.platform.is_local_host());
+    let core_pool = if let Some(core_budget) = options.fuzz_core_budget {
+        Some(SharedCorePool::new_auto(core_budget, min_cpu_percent, Some(control_file)))
+    } else if options.fuzz_control_file.is_some() {
+        Some(SharedCorePool::new_manual(
+            fixed_producers.max(1),
+            fixed_workers.max(1),
             min_cpu_percent,
-            options.fuzz_producers,
-            options.fuzz_init_workers,
             Some(control_file),
         ))
-    } else if options.fuzz_control_file.is_some() {
-        Some(AutoBalancer::new_manual(fixed_producers.max(1), fixed_workers.max(1), min_cpu_percent, control_file))
+    } else if is_local_difftest {
+        if options.fuzz_producers.is_none() && options.fuzz_init_workers.is_none() {
+            Some(SharedCorePool::new_auto(threads.max(2), min_cpu_percent, Some(control_file)))
+        } else {
+            Some(SharedCorePool::new_manual(
+                fixed_producers.max(1),
+                fixed_workers.max(1),
+                min_cpu_percent,
+                Some(control_file),
+            ))
+        }
     } else {
         None
     };
-    let (producer_threads, workers) = if let Some(balancer) = &auto_balancer {
-        balancer.initial_pool_sizes()
+    let (producer_threads, workers) = if let Some(pool) = &core_pool {
+        let (solve_threads, _build_threads, sim_slots) = pool.initial_pool_sizes();
+        (solve_threads, sim_slots)
     } else {
         (fixed_producers, fixed_workers)
     };
     let model_cancellation = options.difftest.is_none().then(difftest::CampaignCancellation::new);
-    let mut hardware = options.difftest.clone().map(|settings| {
-        let gate = auto_balancer.as_ref().map(|balancer| (workers, balancer.worker_gate()));
-        settings.start(&options.output, selection.clone(), gate)
-    });
+    let mut hardware =
+        options.difftest.clone().map(|settings| settings.start(&options.output, selection.clone(), core_pool.clone()));
     let _soft_stop_guard = program_control::SoftStopGuard::new();
     let program_checks = program_control::active() || options.time_limit_seconds.is_some();
-    let capacity = if auto_balancer.is_some() {
-        prepared_capacity(workers, producer_threads).max(16)
+    let capacity = if let Some(pool) = &core_pool {
+        prepared_capacity(workers, producer_threads).max(pool.high_water()).max(16)
     } else {
         prepared_capacity(workers, producer_threads)
     };
@@ -3109,8 +3133,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
     // Start the campaign timer right before the producer/consumer fuzzing loop so every arm
     // receives its full `--fuzz-time-limit` budget regardless of ShadowCatalog/corpus startup.
     let started = Instant::now();
-    if let Some(balancer) = &auto_balancer {
-        balancer.reset_core_hours_clock(started);
+    if let Some(pool) = &core_pool {
+        pool.reset_core_hours_clock(started);
     }
     writer.reset_campaign_started(started);
     state.progress.last_progress = started;
@@ -3123,7 +3147,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
         let static_active_cores =
             if is_difftest { options.fuzz_core_budget.unwrap_or(producer_threads + workers) } else { producer_threads }
                 .max(1) as f64;
-        let balancer_for_sampler = auto_balancer.clone();
+        let pool_for_sampler = core_pool.clone();
         let live_reader = Arc::clone(live);
         let sampler = super::dag_coverage::DagCovTimeseriesSampler::start_with_origin(
             dag_cov_out,
@@ -3132,9 +3156,9 @@ pub(super) fn run_with_chain_classes<B: BV>(
             false,
             move || {
                 let (report, samples) = live_reader.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let core_hours = balancer_for_sampler.as_ref().map_or_else(
+                let core_hours = pool_for_sampler.as_ref().map_or_else(
                     || started.elapsed().as_secs_f64() * static_active_cores / 3600.0,
-                    |b| if is_difftest { b.elapsed_core_hours() } else { b.elapsed_producer_core_hours() },
+                    |p| if is_difftest { p.elapsed_core_hours() } else { p.elapsed_producer_core_hours() },
                 );
                 super::dag_coverage::DagCovLiveSnapshot { report, samples, core_hours }
             },
@@ -3146,7 +3170,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
     let schedule = Arc::new(CampaignSchedule {
         state: Mutex::new(state),
         changed: Condvar::new(),
-        producer_stop: ProducerStop::with_gate(auto_balancer.as_ref().map(|b| b.producer_gate())),
+        producer_stop: ProducerStop::with_pool(core_pool.clone()),
         deadline_reached: std::sync::atomic::AtomicBool::new(false),
         campaign_started: started,
     });
@@ -3183,7 +3207,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
         let eligibility = &eligibility;
         let refresh_round = &refresh_round;
         let writer = &mut writer;
-        let auto_balancer = auto_balancer.as_deref();
+        let core_pool = core_pool.as_ref();
         let hw_stop = hardware.as_ref().map(DifftestExecutor::stop_flag);
         let hardware = &mut hardware;
         #[cfg(test)]
@@ -3224,7 +3248,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                 hardware,
                 prepared_rx,
                 workers,
-                auto_balancer,
+                core_pool.map(Arc::as_ref),
                 min_cpu_percent,
                 next_id,
             );
@@ -3232,51 +3256,13 @@ pub(super) fn run_with_chain_classes<B: BV>(
             result
         });
         let histories = &histories;
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum ProduceExit {
-            Done,
-            Yielded,
-        }
-        struct ProduceWorkTimer<'a> {
-            started: Instant,
-            auto_balancer: Option<&'a AutoBalancer>,
-            finished: bool,
-        }
-        impl Drop for ProduceWorkTimer<'_> {
-            fn drop(&mut self) {
-                if !self.finished {
-                    if let Some(balancer) = self.auto_balancer {
-                        balancer.record_produce_waste(self.started.elapsed());
-                    }
-                }
-            }
-        }
-        impl ProduceWorkTimer<'_> {
-            fn finish(mut self) -> Duration {
-                self.finished = true;
-                self.started.elapsed()
-            }
-        }
         let paths_by_key = &paths_by_key;
         let produce = move |prepared_tx: Sender<Submission>| {
             let guard = CampaignStopGuard::new(schedule, "producer-panic");
             let _checks = program_control::CheckScope::enter(program_checks);
             let mut preparation = Preparation::default();
-            let producer_gate = auto_balancer.map(AutoBalancer::producer_gate);
-            loop {
-                if schedule.producer_stop.requested() || difftest::cancelled_requested() {
-                    break;
-                }
-                let mut permit = match producer_gate.as_ref() {
-                    Some(gate) => match gate.acquire() {
-                        Some(permit) => Some(permit),
-                        None => break,
-                    },
-                    None => None,
-                };
-                // 休眠等待门控时不持有 Z3 上下文，配合 --z3-memory-budget 避免内存空占。
-                let mut managed = ManagedContext::new(Config::for_model());
-                let exit = managed.run_scopes(|ctx, budget| {
+            let mut managed = ManagedContext::new(Config::for_model());
+            managed.run_scopes(|ctx, budget| {
                     // 放入作用域内，确保 ScopeAction::Recycle 时与 managed 一起释放所有 Z3/Bitwuzla 上下文。
                     let mut context = ManagedContext::new(Config::for_model());
                     let classify = |sample: &Sample, certified, solvers: Solvers<'_, '_, B>| {
@@ -3289,16 +3275,20 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         let mode = super::classifier::Classification::for_mutant(certified);
                         super::classifier::classify_with(sample, mode, view, solvers, shared, target, replay_isa)
                     };
-                    let submit_prepared = |submission: Submission, work_timer: ProduceWorkTimer<'_>| -> bool {
-                        let elapsed = work_timer.finish();
-                        if !send_prepared(&prepared_tx, submission, schedule) {
-                            return false;
-                        }
-                        if let Some(balancer) = auto_balancer {
-                            balancer.record_produce(elapsed, None, prepared_tx.len());
-                        }
-                        true
-                    };
+                    let submit_prepared =
+                        |submission: Submission, solve_lease: Option<CoreLease>, solve_started: Instant| -> bool {
+                            let elapsed = solve_started.elapsed();
+                            // 阻塞写入 prepared_tx 之前立刻释放 Solve 核租约。
+                            drop(solve_lease);
+                            if !send_prepared(&prepared_tx, submission, schedule) {
+                                return false;
+                            }
+                            if let Some(pool) = core_pool {
+                                pool.set_ready_prepared(prepared_tx.len());
+                                pool.record_produce(elapsed);
+                            }
+                            true
+                        };
                     let smt_timeout = Duration::from_secs(options.mut_smt_timeout_secs.unwrap_or(3));
                     let mut lazy_solvers = SolverCache::new(4);
                     let mut certification = SolverCache::for_scan();
@@ -3308,9 +3298,6 @@ pub(super) fn run_with_chain_classes<B: BV>(
                     mutators.set_structured_bitvec(options.ablation.structured_mut);
                     let mut completed_job = false;
                     'produce: loop {
-                        if permit.as_mut().is_some_and(GatePermit::release_if_excess) {
-                            return ScopeAction::Done(ProduceExit::Yielded);
-                        }
                         // 在领取下一项任务前统一结算，覆盖重复候选、耗尽和提前 continue 的分支。
                         if completed_job && budget.record_job() {
                             return ScopeAction::Recycle;
@@ -3340,7 +3327,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     });
                                 // 单生产者的模型跳转按提交顺序消费反馈，避免同一种子随线程时序改变调度。
                                 let awaiting_feedback = path_jump_active
-                                    && auto_balancer.map_or(producer_threads, AutoBalancer::target_producers) == 1
+                                    && core_pool.map_or(producer_threads, |p| p.final_producers()) == 1
                                     && options.difftest.is_none()
                                     && state.pending != 0;
                                 if awaiting_final_round
@@ -3370,6 +3357,10 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     state.weighted.as_ref().map_or(baseline_order.len(), |w| w.order_slice().len())
                                 };
                                 let mut selected: Option<(Scheduled, Option<usize>, Option<MutationKey>)> = None;
+                                let dynamic_lazy_retry_cap = core_pool
+                                    .map_or(producer_threads, |p| p.budget_cores())
+                                    .saturating_div(2)
+                                    .clamp(LAZY_RETRY_BASE_IN_FLIGHT, 16);
                                 if !use_control && options.control_percent < 100 {
                                     let prefer_lazy = state.classes.is_empty()
                                         || (!state.lazy_seed_queue.is_empty() && attempt % 2 == 0);
@@ -3386,10 +3377,15 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                             ));
                                         }
                                     }
+                                    let lazy_retry_cap = if state.classes.is_empty() {
+                                        dynamic_lazy_retry_cap
+                                    } else {
+                                        LAZY_RETRY_BASE_IN_FLIGHT
+                                    };
                                     if selected.is_none()
                                         && state.lazy_seed_queue.is_empty()
                                         && !state.lazy_retry_queue.is_empty()
-                                        && state.lazy_retry_in_flight < LAZY_RETRY_MAX_IN_FLIGHT
+                                        && state.lazy_retry_in_flight < lazy_retry_cap
                                         && (state.classes.is_empty() || attempt % 4 == 0)
                                     {
                                         if let Some(path_index) = state.pop_lazy_retry() {
@@ -3925,7 +3921,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 None,
                                             ));
                                         } else if state.lazy_seed_queue.is_empty()
-                                            && state.lazy_retry_in_flight < LAZY_RETRY_MAX_IN_FLIGHT
+                                            && state.lazy_retry_in_flight < dynamic_lazy_retry_cap
                                         {
                                             if let Some(path_index) = state.pop_lazy_retry() {
                                                 selected = Some((
@@ -4039,7 +4035,14 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 state = schedule.changed.wait(state).unwrap();
                             }
                         };
-                        let work_timer = ProduceWorkTimer { started: Instant::now(), auto_balancer, finished: false };
+                        let solve_lease = match core_pool {
+                            Some(pool) => match pool.acquire(Phase::Solve) {
+                                Some(lease) => Some(lease),
+                                None => break 'produce,
+                            },
+                            None => None,
+                        };
+                        let solve_started = Instant::now();
                         if let Scheduled::Shadow {
                             mut job,
                             slots,
@@ -4512,7 +4515,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 #[cfg(feature = "fuzz-mab")]
                                 mab_arm,
                             };
-                            if !submit_prepared(Submission { input, cluster_id, reservation }, work_timer) {
+                            if !submit_prepared(Submission { input, cluster_id, reservation }, solve_lease, solve_started) {
                                 break;
                             }
                             continue;
@@ -4583,7 +4586,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     #[cfg(feature = "fuzz-mab")]
                                     mab_arm: None,
                                 };
-                                if !submit_prepared(Submission { input, cluster_id, reservation }, work_timer) {
+                                if !submit_prepared(Submission { input, cluster_id, reservation }, solve_lease, solve_started) {
                                     break;
                                 }
                                 continue;
@@ -4666,7 +4669,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     #[cfg(feature = "fuzz-mab")]
                                     mab_arm: attributed_arm,
                                 };
-                                if !submit_prepared(Submission { input, cluster_id, reservation }, work_timer) {
+                                if !submit_prepared(Submission { input, cluster_id, reservation }, solve_lease, solve_started) {
                                     break;
                                 }
                                 continue;
@@ -4758,7 +4761,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     #[cfg(feature = "fuzz-mab")]
                                     mab_arm: attributed_arm,
                                 };
-                                if !submit_prepared(Submission { input, cluster_id, reservation }, work_timer) {
+                                if !submit_prepared(Submission { input, cluster_id, reservation }, solve_lease, solve_started) {
                                     break;
                                 }
                                 continue;
@@ -5447,18 +5450,12 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             #[cfg(feature = "fuzz-mab")]
                             mab_arm: chosen_mab_arm,
                         };
-                        if !submit_prepared(Submission { input, cluster_id, reservation }, work_timer) {
+                        if !submit_prepared(Submission { input, cluster_id, reservation }, solve_lease, solve_started) {
                             break;
                         }
                     }
-                    ScopeAction::Done(ProduceExit::Done)
+                    ScopeAction::Done(())
                 });
-                drop(managed);
-                drop(permit);
-                if exit != Some(ProduceExit::Yielded) {
-                    break;
-                }
-            }
             guard.disarm();
             preparation
         };
@@ -5467,7 +5464,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
             let prepared_tx = prepared_tx.clone();
             producers.push(scope.spawn(move || produce(prepared_tx)));
         }
-        if let Some(balancer) = auto_balancer {
+        if let Some(pool) = core_pool {
             let mut keep_tx = Some(prepared_tx);
             loop {
                 if schedule.producer_stop.requested() {
@@ -5475,7 +5472,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                 }
                 crossbeam::channel::select! {
                     recv(schedule.producer_stop.cancelled) -> _ => break,
-                    recv(balancer.producer_spawn_rx()) -> needed => {
+                    recv(pool.producer_spawn_rx()) -> needed => {
                         let Ok(needed) = needed else { break };
                         if let Some(tx) = keep_tx.as_ref() {
                             while producers.len() < needed && !schedule.producer_stop.requested() {
@@ -5585,8 +5582,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
         "solve_seconds": lazy_solve_seconds,
         "mean_solve_ms": lazy_mean_ms,
     });
-    let auto_balance_summary = auto_balancer.as_ref().map(|balancer| balancer.summary_json());
-    let reported_producers = auto_balancer.as_ref().map_or(producer_threads, |balancer| balancer.target_producers());
+    let auto_balance_summary = core_pool.as_ref().map(|pool| pool.summary_json());
+    let reported_producers = core_pool.as_ref().map_or(producer_threads, |pool| pool.final_producers());
     let mut timing = json!({
         "campaign_seconds":started.elapsed().as_secs_f64(),"producers":reported_producers,"prepared_capacity":capacity,
         "stages":stages,"lazy_prestate":lazy_prestate_summary,"auto_balance":auto_balance_summary,

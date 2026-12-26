@@ -10,7 +10,7 @@ pub use rules::MismatchPredicate;
 use rules::MismatchRules;
 pub use runners::{PlatformRunner, RegisteredRunner};
 
-use self::runners::{build_elf, BuildTools, ExecutionRequest, ExecutionResult};
+use self::runners::{build_elf, BuildTools, BuiltArtifact, ExecutionRequest, ExecutionResult};
 use super::{difftest::cancelled_requested, io, testcase::Generated, FeedbackSelection};
 use crate::isarch::isa::{
     riscv::{Riscv32Isa, Riscv64Isa},
@@ -21,12 +21,22 @@ use observation::RunStatus;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::Duration,
 };
+
+pub struct BuiltTestcase {
+    pub index: usize,
+    pub sample: Sample,
+    pub generated: Generated,
+    pub artifact: BuiltArtifact,
+    pub directory: PathBuf,
+    pub build_elapsed: Duration,
+}
 
 type IsaFactory = fn(&PlatformConfig, &CliOverrides) -> Result<Arc<dyn Isa>, String>;
 
@@ -191,8 +201,180 @@ impl Platform {
         &self.manifest
     }
 
+    pub(super) fn is_local_host(&self) -> bool {
+        let host = &self.manifest["overrides"]["host"];
+        host.is_null() || host.as_str().is_some_and(|s| s.eq_ignore_ascii_case("local"))
+    }
+
     pub(super) fn supported_feedback(&self) -> Vec<&'static str> {
         self.runner.supported_feedback()
+    }
+
+    fn make_failure(
+        &self,
+        index: usize,
+        sample_id: u64,
+        bucket: &str,
+        phase: &str,
+        reason: String,
+        status: RunStatus,
+        expected: Option<&crate::isarch::isa::ExpectedOutcome>,
+    ) -> ExecutionResult {
+        let mut observation = DifftestObservation::from_sides(
+            sample_id,
+            bucket.into(),
+            expected,
+            SideObservation::unobserved(&self.dut_name, phase, &reason),
+            SideObservation::unobserved(&self.ref_name, phase, &reason),
+            status,
+        );
+        observation.evidence.extend([
+            ("phase".into(), json!(phase)),
+            ("reason".into(), json!(reason)),
+            ("elf_sha256".into(), Value::Null),
+        ]);
+        ExecutionResult::new(index, observation)
+    }
+
+    /// Build 阶段：生成汇编、链接 ELF 并校验；不可回放/取消/构建失败直接早退返回 `Err(ExecutionResult)`，不占 Simulate 槽。
+    pub fn build_testcase(
+        &self,
+        output: &Path,
+        index: usize,
+        sample: Sample,
+        stop: &AtomicBool,
+    ) -> Result<BuiltTestcase, ExecutionResult> {
+        let started = std::time::Instant::now();
+        std::fs::create_dir_all(output).unwrap();
+        let directory = output.join(format!("input-{index:06}"));
+        std::fs::create_dir(&directory).expect("差分输入目录必须全新，禁止覆盖既有证据");
+        let directory = directory.canonicalize().unwrap();
+        let cancelled = || stop.load(Ordering::SeqCst) || cancelled_requested();
+        let fail = |bucket: &str, phase: &str, reason: String, status, expected| {
+            let mut result = self.make_failure(index, sample.sample_id, bucket, phase, reason, status, expected);
+            result.execution_time = started.elapsed();
+            io::write_json(&directory.join("result.json"), &result.observation);
+            Err(result)
+        };
+        if cancelled() {
+            return fail("cancelled", "worker", "批次已取消".into(), RunStatus::Cancelled, None);
+        }
+        if sample.shadow.as_ref().is_some_and(|s| {
+            s.is_chained()
+                && (!cfg!(feature = "fuzz-shadow")
+                    || !s.chain_is_certified()
+                    || !s.prelude.is_empty()
+                    || super::campaign::is_hardware_only_sample(&sample))
+        }) {
+            let reason = "链式序列缺少当前模型认证或有效安装状态".to_owned();
+            return fail("unreplayable", "generate", reason.clone(), RunStatus::Unreplayable(reason), None);
+        }
+        let case = match self.isa.generate_case(&sample) {
+            Ok(case) => case,
+            Err(error) => {
+                let bucket = if matches!(error, CaseGenerationError::OutsideCommonRam(_)) {
+                    "outside-common-ram"
+                } else {
+                    "unreplayable"
+                };
+                let reason = error.to_string();
+                let expected = self.isa.expected_outcome(&sample).ok();
+                return fail(bucket, "generate", reason.clone(), RunStatus::Unreplayable(reason), expected.as_ref());
+            }
+        };
+        let prepared = match self.runner.emit_case(&case) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let reason = error.to_string();
+                return fail(
+                    "unreplayable",
+                    "emit",
+                    reason.clone(),
+                    RunStatus::Unreplayable(reason),
+                    Some(&case.expected),
+                );
+            }
+        };
+        let generated = Generated { case, prepared };
+        let artifact = match build_elf(&generated.prepared, &self.tools, &directory, Some(stop)) {
+            Ok(artifact) => artifact,
+            Err(reason) if cancelled() => {
+                return fail(
+                    "cancelled",
+                    "build",
+                    format!("ELF 构建已取消：{reason}"),
+                    RunStatus::Cancelled,
+                    Some(&generated.expected),
+                );
+            }
+            Err(reason) => {
+                return fail(
+                    "worker-error",
+                    "worker",
+                    reason.clone(),
+                    RunStatus::InfraError(reason),
+                    Some(&generated.expected),
+                );
+            }
+        };
+        if cancelled() {
+            return fail(
+                "cancelled",
+                "build",
+                "ELF 构建已取消".into(),
+                RunStatus::Cancelled,
+                Some(&generated.expected),
+            );
+        }
+        if let Err(reason) = self.runner.verify_elf(&artifact, &generated.case) {
+            return fail(
+                "worker-error",
+                "worker",
+                reason.clone(),
+                RunStatus::InfraError(reason),
+                Some(&generated.expected),
+            );
+        }
+        Ok(BuiltTestcase { index, sample, generated, artifact, directory, build_elapsed: started.elapsed() })
+    }
+
+    /// Simulate 阶段：在已校验的 `BuiltTestcase` 上运行 DUT + Ref 仿真并预解析覆盖率。
+    pub fn simulate_testcase(
+        &self,
+        built: BuiltTestcase,
+        stop: &AtomicBool,
+        feedback: &FeedbackSelection,
+    ) -> ExecutionResult {
+        let started = std::time::Instant::now();
+        let cancelled = stop.load(Ordering::SeqCst) || cancelled_requested();
+        let mut result = if cancelled {
+            self.make_failure(
+                built.index,
+                built.sample.sample_id,
+                "cancelled",
+                "worker",
+                "批次已取消".into(),
+                RunStatus::Cancelled,
+                Some(&built.generated.expected),
+            )
+        } else {
+            let mut result = self.runner.execute(
+                &built.sample,
+                &built.generated.case,
+                &built.artifact,
+                &built.directory,
+                ExecutionRequest { submit_index: built.index, stop, feedback },
+            );
+            if result.entry_mode.is_none() {
+                result.entry_mode = self.runner.entry_mode_label(&built.generated.case).map(str::to_owned);
+            }
+            self.rules.apply(&built.generated.case, &mut result.observation);
+            result
+        };
+        io::write_json(&built.directory.join("result.json"), &result.observation);
+        result.prefetch_coverage();
+        result.execution_time = built.build_elapsed + started.elapsed();
+        result
     }
 
     pub fn run_case(
@@ -203,105 +385,10 @@ impl Platform {
         stop: &AtomicBool,
         feedback: &FeedbackSelection,
     ) -> ExecutionResult {
-        std::fs::create_dir_all(output).unwrap();
-        let directory = output.join(format!("input-{index:06}"));
-        std::fs::create_dir(&directory).expect("差分输入目录必须全新，禁止覆盖既有证据");
-        let directory = directory.canonicalize().unwrap();
-        let failure = |bucket: &str, phase: &str, reason: String, status, expected| {
-            let mut observation = DifftestObservation::from_sides(
-                sample.sample_id,
-                bucket.into(),
-                expected,
-                SideObservation::unobserved(&self.dut_name, phase, &reason),
-                SideObservation::unobserved(&self.ref_name, phase, &reason),
-                status,
-            );
-            observation.evidence.extend([
-                ("phase".into(), json!(phase)),
-                ("reason".into(), json!(reason)),
-                ("elf_sha256".into(), Value::Null),
-            ]);
-            ExecutionResult::new(index, observation)
-        };
-        let cancelled = || stop.load(Ordering::SeqCst) || cancelled_requested();
-        let result = if cancelled() {
-            failure("cancelled", "worker", "批次已取消".into(), RunStatus::Cancelled, None)
-        } else if sample.shadow.as_ref().is_some_and(|s| {
-            s.is_chained()
-                && (!cfg!(feature = "fuzz-shadow")
-                    || !s.chain_is_certified()
-                    || !s.prelude.is_empty()
-                    || super::campaign::is_hardware_only_sample(sample))
-        }) {
-            let reason = "链式序列缺少当前模型认证或有效安装状态".to_owned();
-            failure("unreplayable", "generate", reason.clone(), RunStatus::Unreplayable(reason), None)
-        } else {
-            match self.isa.generate_case(sample) {
-                Err(error) => {
-                    let bucket = if matches!(error, CaseGenerationError::OutsideCommonRam(_)) {
-                        "outside-common-ram"
-                    } else {
-                        "unreplayable"
-                    };
-                    let reason = error.to_string();
-                    let expected = self.isa.expected_outcome(sample).ok();
-                    failure(bucket, "generate", reason.clone(), RunStatus::Unreplayable(reason), expected.as_ref())
-                }
-                Ok(case) => match self.runner.emit_case(&case) {
-                    Err(error) => {
-                        let reason = error.to_string();
-                        failure(
-                            "unreplayable",
-                            "emit",
-                            reason.clone(),
-                            RunStatus::Unreplayable(reason),
-                            Some(&case.expected),
-                        )
-                    }
-                    Ok(prepared) => {
-                        let generated = Generated { case, prepared };
-                        let run = || -> Result<ExecutionResult, String> {
-                            let artifact = build_elf(&generated.prepared, &self.tools, &directory, Some(stop))?;
-                            if cancelled() {
-                                return Err("cancelled".into());
-                            }
-                            self.runner.verify_elf(&artifact, &generated.case)?;
-                            let mut result = self.runner.execute(
-                                sample,
-                                &generated.case,
-                                &artifact,
-                                &directory,
-                                ExecutionRequest { submit_index: index, stop, feedback },
-                            );
-                            if result.entry_mode.is_none() {
-                                result.entry_mode = self.runner.entry_mode_label(&generated.case).map(str::to_owned);
-                            }
-                            self.rules.apply(&generated.case, &mut result.observation);
-                            Ok(result)
-                        };
-                        match run() {
-                            Ok(result) => result,
-                            Err(reason) if reason == "cancelled" => failure(
-                                "cancelled",
-                                "build",
-                                "ELF 构建已取消".into(),
-                                RunStatus::Cancelled,
-                                Some(&generated.expected),
-                            ),
-                            Err(reason) => failure(
-                                "worker-error",
-                                "worker",
-                                reason.clone(),
-                                RunStatus::InfraError(reason),
-                                Some(&generated.expected),
-                            ),
-                        }
-                    }
-                },
-            }
-        };
-        io::write_json(&directory.join("result.json"), &result.observation);
-        result
+        match self.build_testcase(output, index, sample.clone(), stop) {
+            Ok(built) => self.simulate_testcase(built, stop, feedback),
+            Err(early) => early,
+        }
     }
 }
 

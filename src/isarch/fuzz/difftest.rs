@@ -1,10 +1,10 @@
-//! 有界差分执行池；默认直接执行 Rust 构建与判定，取消时清理进程树。
+//! 有界差分执行池：拆分为 `Build`（1 核生成汇编 + 链接校验 ELF）→ `Simulate`（`sim_mcpu` 仿真 + 覆盖率预解析）两级流水。
 use super::{
-    balance::DynamicConcurrencyGate,
+    balance::{Phase, SharedCorePool},
     feedback::FeedbackSelection,
     platform::{
         runners::feedback::{read_dat, read_dat_keep},
-        DifftestObservation, Platform,
+        BuiltTestcase, DifftestObservation, Platform,
     },
 };
 use crossbeam::channel::{RecvTimeoutError, Select};
@@ -20,12 +20,13 @@ use std::{
         Arc,
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 pub(super) static SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Clone, Debug)]
 pub struct Selection {
     pub(super) platform: Arc<Platform>,
@@ -63,16 +64,33 @@ impl Selection {
         self,
         output: &Path,
         feedback: FeedbackSelection,
-        gate: Option<(usize, Arc<DynamicConcurrencyGate>)>,
+        core_pool: Option<Arc<SharedCorePool>>,
     ) -> DifftestExecutor {
         let output = output.join("difftest");
-        let (pool_workers, worker_gate) = match gate {
-            Some((pool_size, gate)) => (pool_size, Some(gate)),
-            None => (self.workers, None),
+        let (build_workers, sim_workers, built_cap) = match &core_pool {
+            Some(pool) => {
+                let (_, build, sim) = pool.initial_pool_sizes();
+                (build.max(1), sim.max(1), (2 * pool.max_sim_slots()).clamp(8, 64))
+            }
+            None => {
+                let sim = self.workers.max(1);
+                let build = sim.clamp(1, 8);
+                (build, sim, (2 * sim).clamp(8, 64))
+            }
         };
-        DifftestExecutor::spawn_with_gate(pool_workers, worker_gate, move |index, sample, stop| {
-            self.platform.run_case(&output, index, sample, stop, &feedback)
-        })
+        let platform_for_build = Arc::clone(&self.platform);
+        let platform_for_sim = self.platform;
+        let build_fn: BuildFn = Arc::new(move |index, sample, stop| {
+            platform_for_build
+                .build_testcase(&output, index, sample, stop)
+                .map(|built| BuiltItem::Platform(Box::new(built)))
+        });
+        let sim_fn: SimFn = Arc::new(move |item, stop| match item {
+            BuiltItem::Platform(built) => platform_for_sim.simulate_testcase(*built, stop, &feedback),
+            #[cfg(test)]
+            BuiltItem::Direct(_, _) => unreachable!("生产平台路径只接收 BuiltItem::Platform"),
+        });
+        DifftestExecutor::spawn_two_stage(build_workers, sim_workers, built_cap, core_pool, build_fn, sim_fn)
     }
 
     pub(super) fn rule_ids(&self) -> Vec<String> {
@@ -191,19 +209,40 @@ impl ExecutionResult {
     }
 }
 
+enum BuiltItem {
+    Platform(Box<BuiltTestcase>),
+    #[cfg(test)]
+    Direct(usize, Sample),
+}
+
+impl BuiltItem {
+    fn index(&self) -> usize {
+        match self {
+            Self::Platform(built) => built.index,
+            #[cfg(test)]
+            Self::Direct(index, _) => *index,
+        }
+    }
+}
+
 pub(super) type WorkerCompletion = (usize, std::thread::Result<ExecutionResult>);
-type WorkerRunFn = Arc<dyn Fn(usize, &Sample, &AtomicBool) -> ExecutionResult + Send + Sync + 'static>;
+type BuildFn = Arc<dyn Fn(usize, Sample, &AtomicBool) -> Result<BuiltItem, ExecutionResult> + Send + Sync + 'static>;
+type SimFn = Arc<dyn Fn(BuiltItem, &AtomicBool) -> ExecutionResult + Send + Sync + 'static>;
 
 pub struct DifftestExecutor {
     input: Option<crossbeam::channel::Sender<(usize, Sample)>>,
     input_rx: Option<crossbeam::channel::Receiver<(usize, Sample)>>,
+    built_tx: Option<crossbeam::channel::Sender<BuiltItem>>,
+    built_rx: Option<crossbeam::channel::Receiver<BuiltItem>>,
     output_tx: Option<crossbeam::channel::Sender<WorkerCompletion>>,
     output: crossbeam::channel::Receiver<WorkerCompletion>,
     pending: usize,
     stop: Arc<AtomicBool>,
-    worker_gate: Option<Arc<DynamicConcurrencyGate>>,
-    run: Option<WorkerRunFn>,
-    workers: Vec<JoinHandle<()>>,
+    core_pool: Option<Arc<SharedCorePool>>,
+    build_fn: Option<BuildFn>,
+    sim_fn: Option<SimFn>,
+    build_workers: Vec<JoinHandle<()>>,
+    sim_workers: Vec<JoinHandle<()>>,
     cancellation: CampaignCancellation,
     subreaper: i32,
 }
@@ -217,110 +256,233 @@ impl DifftestExecutor {
         Arc::clone(&self.stop)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn spawn(
         workers: usize,
         run: impl Fn(usize, &Sample, &AtomicBool) -> ExecutionResult + Send + Sync + 'static,
     ) -> Self {
-        Self::spawn_with_gate(workers, None, run)
+        let build_fn: BuildFn = Arc::new(|index, sample, _| Ok(BuiltItem::Direct(index, sample)));
+        let sim_fn: SimFn = Arc::new(move |item, stop| match item {
+            BuiltItem::Direct(index, sample) => {
+                let started = Instant::now();
+                let mut res = run(index, &sample, stop);
+                res.prefetch_coverage();
+                res.execution_time = started.elapsed();
+                res
+            }
+            BuiltItem::Platform(_) => unreachable!(),
+        });
+        Self::spawn_two_stage(workers, workers, (2 * workers).clamp(8, 64), None, build_fn, sim_fn)
     }
 
-    fn spawn_worker_thread(
+    fn spawn_build_thread(
         input_rx: crossbeam::channel::Receiver<(usize, Sample)>,
+        built_tx: crossbeam::channel::Sender<BuiltItem>,
         output_tx: crossbeam::channel::Sender<WorkerCompletion>,
         stop: Arc<AtomicBool>,
-        gate: Option<Arc<DynamicConcurrencyGate>>,
-        run: WorkerRunFn,
+        core_pool: Option<Arc<SharedCorePool>>,
+        build_fn: BuildFn,
     ) -> JoinHandle<()> {
         std::thread::spawn(move || {
             for (index, sample) in input_rx {
-                let permit = gate.as_ref().and_then(DynamicConcurrencyGate::acquire);
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let started = std::time::Instant::now();
-                    let mut result = run(index, &sample, &stop);
-                    result.prefetch_coverage();
-                    result.execution_time = started.elapsed();
-                    result
-                }));
-                drop(permit);
-                if result.is_err() {
-                    stop.store(true, Ordering::SeqCst);
-                    program_control::cancel_internal();
-                }
-                if output_tx.send((index, result)).is_err() {
+                if stop.load(Ordering::SeqCst) {
                     break;
+                }
+                let lease = match core_pool.as_ref() {
+                    Some(pool) => match pool.acquire(Phase::Build) {
+                        Some(lease) => Some(lease),
+                        None => break,
+                    },
+                    None => None,
+                };
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_fn(index, sample, &stop)));
+                // 必须在阻塞投递 built_tx 之前立刻归还 Build 核租约。
+                drop(lease);
+                match outcome {
+                    Ok(Ok(built)) => {
+                        if built_tx.send(built).is_err() {
+                            break;
+                        }
+                        if let Some(pool) = &core_pool {
+                            pool.set_ready_built(built_tx.len());
+                        }
+                    }
+                    Ok(Err(early_result)) => {
+                        // unreplayable / cancelled / build 失败在 Build 阶段直接早退，绝不占 Simulate 槽。
+                        if output_tx.send((index, Ok(early_result))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(payload) => {
+                        stop.store(true, Ordering::SeqCst);
+                        program_control::cancel_internal();
+                        if output_tx.send((index, Err(payload))).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         })
     }
 
-    /// 热重载扩容时按需补充执行线程，共享既有通道与门控。
-    pub(super) fn ensure_worker_pool(&mut self, needed: usize) {
-        if needed <= self.workers.len() || self.stop.load(Ordering::SeqCst) {
+    fn spawn_sim_thread(
+        built_rx: crossbeam::channel::Receiver<BuiltItem>,
+        output_tx: crossbeam::channel::Sender<WorkerCompletion>,
+        stop: Arc<AtomicBool>,
+        core_pool: Option<Arc<SharedCorePool>>,
+        sim_fn: SimFn,
+    ) -> JoinHandle<()> {
+        std::thread::spawn(move || loop {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let wait_started = Instant::now();
+            let Ok(built) = built_rx.recv() else {
+                break;
+            };
+            if let Some(pool) = &core_pool {
+                pool.set_ready_built(built_rx.len());
+                let starved = wait_started.elapsed();
+                if starved >= Duration::from_millis(5) {
+                    pool.record_sim_starved(starved);
+                }
+            }
+            let index = built.index();
+            let lease = match core_pool.as_ref() {
+                Some(pool) => match pool.acquire(Phase::Simulate) {
+                    Some(lease) => Some(lease),
+                    None => break,
+                },
+                None => None,
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let started = Instant::now();
+                let mut result = sim_fn(built, &stop);
+                result.prefetch_coverage();
+                if result.execution_time.is_zero() {
+                    result.execution_time = started.elapsed();
+                }
+                result
+            }));
+            drop(lease);
+            if result.is_err() {
+                stop.store(true, Ordering::SeqCst);
+                program_control::cancel_internal();
+            }
+            if output_tx.send((index, result)).is_err() {
+                break;
+            }
+        })
+    }
+
+    /// 热重载扩容时按需补充 Build 与 Simulate 执行线程，共享既有通道与核令牌池。
+    pub(super) fn ensure_worker_pool(&mut self, needed_build: usize, needed_sim: usize) {
+        if self.stop.load(Ordering::SeqCst) {
             return;
         }
-        let (Some(run), Some(input_rx), Some(output_tx)) =
-            (self.run.as_ref().cloned(), self.input_rx.as_ref(), self.output_tx.as_ref())
-        else {
-            return;
-        };
-        let extra = needed - self.workers.len();
-        for _ in 0..extra {
-            self.workers.push(Self::spawn_worker_thread(
-                input_rx.clone(),
-                output_tx.clone(),
-                Arc::clone(&self.stop),
-                self.worker_gate.clone(),
-                Arc::clone(&run),
-            ));
+        if needed_build > self.build_workers.len() {
+            if let (Some(build_fn), Some(input_rx), Some(built_tx), Some(output_tx)) = (
+                self.build_fn.as_ref().cloned(),
+                self.input_rx.as_ref(),
+                self.built_tx.as_ref(),
+                self.output_tx.as_ref(),
+            ) {
+                let extra = needed_build - self.build_workers.len();
+                for _ in 0..extra {
+                    self.build_workers.push(Self::spawn_build_thread(
+                        input_rx.clone(),
+                        built_tx.clone(),
+                        output_tx.clone(),
+                        Arc::clone(&self.stop),
+                        self.core_pool.clone(),
+                        Arc::clone(&build_fn),
+                    ));
+                }
+            }
+        }
+        if needed_sim > self.sim_workers.len() {
+            if let (Some(sim_fn), Some(built_rx), Some(output_tx)) =
+                (self.sim_fn.as_ref().cloned(), self.built_rx.as_ref(), self.output_tx.as_ref())
+            {
+                let extra = needed_sim - self.sim_workers.len();
+                for _ in 0..extra {
+                    self.sim_workers.push(Self::spawn_sim_thread(
+                        built_rx.clone(),
+                        output_tx.clone(),
+                        Arc::clone(&self.stop),
+                        self.core_pool.clone(),
+                        Arc::clone(&sim_fn),
+                    ));
+                }
+            }
         }
     }
 
-    fn spawn_with_gate(
-        workers: usize,
-        worker_gate: Option<Arc<DynamicConcurrencyGate>>,
-        run: impl Fn(usize, &Sample, &AtomicBool) -> ExecutionResult + Send + Sync + 'static,
+    fn spawn_two_stage(
+        build_workers_count: usize,
+        sim_workers_count: usize,
+        built_cap: usize,
+        core_pool: Option<Arc<SharedCorePool>>,
+        build_fn: BuildFn,
+        sim_fn: SimFn,
     ) -> Self {
-        assert!(workers > 0);
-        let run: WorkerRunFn = Arc::new(run);
+        assert!(build_workers_count > 0 && sim_workers_count > 0 && built_cap > 0);
         let cancellation = CampaignCancellation::new();
         let mut subreaper = 0;
         unsafe {
             assert_eq!(libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &mut subreaper), 0);
             assert_eq!(libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1), 0);
         }
-        // consume() 通过 pending < current_workers 严格控制并发在途量，无界输入通道便于热扩容不阻塞。
         let (input_tx, input_rx) = crossbeam::channel::unbounded::<(usize, Sample)>();
+        let (built_tx, built_rx) = crossbeam::channel::bounded::<BuiltItem>(built_cap);
         let (output_tx, output) = crossbeam::channel::unbounded();
         let stop = Arc::new(AtomicBool::new(false));
-        let workers = (0..workers)
+        let build_workers = (0..build_workers_count)
             .map(|_| {
-                Self::spawn_worker_thread(
+                Self::spawn_build_thread(
                     input_rx.clone(),
+                    built_tx.clone(),
                     output_tx.clone(),
                     Arc::clone(&stop),
-                    worker_gate.clone(),
-                    Arc::clone(&run),
+                    core_pool.clone(),
+                    Arc::clone(&build_fn),
+                )
+            })
+            .collect();
+        let sim_workers = (0..sim_workers_count)
+            .map(|_| {
+                Self::spawn_sim_thread(
+                    built_rx.clone(),
+                    output_tx.clone(),
+                    Arc::clone(&stop),
+                    core_pool.clone(),
+                    Arc::clone(&sim_fn),
                 )
             })
             .collect();
         Self {
             input: Some(input_tx),
             input_rx: Some(input_rx),
+            built_tx: Some(built_tx),
+            built_rx: Some(built_rx),
             output_tx: Some(output_tx),
             output,
             pending: 0,
             stop,
-            worker_gate,
-            run: Some(run),
-            workers,
+            core_pool,
+            build_fn: Some(build_fn),
+            sim_fn: Some(sim_fn),
+            build_workers,
+            sim_workers,
             cancellation,
             subreaper,
         }
     }
 
     fn assert_workers_alive(&self) {
-        if !self.workers.is_empty() && self.workers.iter().all(JoinHandle::is_finished) {
+        let build_dead = !self.build_workers.is_empty() && self.build_workers.iter().all(JoinHandle::is_finished);
+        let sim_dead = !self.sim_workers.is_empty() && self.sim_workers.iter().all(JoinHandle::is_finished);
+        if build_dead || sim_dead {
             panic!("硬件 worker 异常退出");
         }
     }
@@ -337,8 +499,8 @@ impl DifftestExecutor {
 
     pub(super) fn cancel(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(gate) = &self.worker_gate {
-            gate.close();
+        if let Some(pool) = &self.core_pool {
+            pool.close();
         }
     }
 
@@ -380,15 +542,26 @@ impl DifftestExecutor {
         }
     }
 }
+
 impl Drop for DifftestExecutor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(gate) = &self.worker_gate {
-            gate.close();
+        if let Some(pool) = &self.core_pool {
+            pool.close();
         }
+        // 先关闭输入并释放执行器自身保留的通道端，避免阻塞发送者。
         drop(self.input.take());
-        for worker in self.workers.drain(..) {
-            worker.join().expect("硬件 worker 异常退出");
+        drop(self.input_rx.take());
+        drop(self.built_tx.take());
+        drop(self.built_rx.take());
+        drop(self.output_tx.take());
+        // 先等 Build 线程退出（此时若 built 满且 sim 在跑，sim 仍可消费或因 pool.close 退出）；
+        // 若 pool 已关闭导致 sim 先退出，built_rx 归零后 build 立刻收到 SendError 退出，绝不死锁。
+        for worker in self.sim_workers.drain(..) {
+            worker.join().expect("硬件 Simulate worker 异常退出");
+        }
+        for worker in self.build_workers.drain(..) {
+            worker.join().expect("硬件 Build worker 异常退出");
         }
         unsafe {
             assert_eq!(libc::prctl(libc::PR_SET_CHILD_SUBREAPER, self.subreaper), 0);
