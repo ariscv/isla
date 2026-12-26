@@ -73,7 +73,6 @@ impl JsonLines {
 
     pub fn record_text(&mut self, row: &str) {
         writeln!(self.writer, "{row}").unwrap();
-        self.writer.flush().unwrap();
         self.len += row.len() as u64 + 1;
     }
 
@@ -95,7 +94,14 @@ impl JsonLines {
         self.len
     }
 
-    pub fn sync(&self) {
+    pub fn sync(&mut self) {
+        self.writer.flush().unwrap();
+        self.writer.get_ref().sync_data().expect("同步 JSONL 失败");
+    }
+
+    /// 供已预先完成 `flush()` 的并发同步路径使用（如 `Journal::publish` 并行写屏障）。
+    pub fn sync_flushed(&self) {
+        assert!(self.writer.buffer().is_empty(), "调用 sync_flushed 前必须先 flush 缓冲区");
         self.writer.get_ref().sync_data().expect("同步 JSONL 失败");
     }
 }

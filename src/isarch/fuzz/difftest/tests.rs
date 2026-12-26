@@ -57,13 +57,17 @@ impl DifftestExecutor {
         Self {
             input: Some(input),
             input_rx: None,
+            built_tx: None,
+            built_rx: None,
             output_tx: None,
             output,
             pending: 0,
             stop: Arc::new(AtomicBool::new(false)),
-            worker_gate: None,
-            run: None,
-            workers: vec![worker],
+            core_pool: None,
+            build_fn: None,
+            sim_fn: None,
+            build_workers: Vec::new(),
+            sim_workers: vec![worker],
             cancellation: CampaignCancellation::new(),
             subreaper,
         }
@@ -266,15 +270,67 @@ fn recv_timeout_panics_when_all_workers_exited_even_with_kept_channel_handles() 
     let mut exec = DifftestExecutor {
         input: Some(input_tx),
         input_rx: Some(input_rx),
+        built_tx: None,
+        built_rx: None,
         output_tx: Some(output_tx),
         output,
         pending: 1,
         stop: Arc::new(AtomicBool::new(false)),
-        worker_gate: None,
-        run: None,
-        workers: vec![worker],
+        core_pool: None,
+        build_fn: None,
+        sim_fn: None,
+        build_workers: Vec::new(),
+        sim_workers: vec![worker],
         cancellation: CampaignCancellation::new(),
         subreaper,
     };
     let _ = exec.recv_timeout(std::time::Duration::from_millis(50));
+}
+
+#[test]
+fn build_stage_early_exits_unreplayable_without_consuming_simulate_slot() {
+    use std::sync::atomic::AtomicUsize;
+    let _lock = super::SIGNAL_TEST_LOCK.lock().unwrap();
+    let pool = SharedCorePool::new_auto(8, Some(350.0), None, None, None);
+    let sim_calls = Arc::new(AtomicUsize::new(0));
+    let sim_calls_inner = Arc::clone(&sim_calls);
+    let build_fn: BuildFn = Arc::new(|index, sample, _| {
+        if index % 2 == 0 {
+            let mut obs = mock_comparison(index, sample.sample_id, "agree");
+            obs.agree = false;
+            obs.status = RunStatus::Unreplayable("不可回放".into());
+            Err(ExecutionResult::new(index, obs))
+        } else {
+            Ok(BuiltItem::Direct(index, sample))
+        }
+    });
+    let sim_fn: SimFn = Arc::new(move |item, _| {
+        sim_calls_inner.fetch_add(1, Ordering::SeqCst);
+        match item {
+            BuiltItem::Direct(index, sample) => {
+                ExecutionResult::new(index, mock_comparison(index, sample.sample_id, "agree"))
+            }
+            BuiltItem::Platform(_) => unreachable!(),
+        }
+    });
+    let mut exec = DifftestExecutor::spawn_two_stage(2, 2, 8, Some(Arc::clone(&pool)), build_fn, sim_fn);
+    let sample = super::super::tests::example_sample();
+    for i in 0..6 {
+        assert!(exec.submit_one(i, sample.clone()));
+    }
+    let mut unreplayable = 0usize;
+    let mut completed = 0usize;
+    for _ in 0..6 {
+        let (_, res) = exec.recv_timeout(Duration::from_secs(5)).unwrap();
+        let res = res.unwrap();
+        match res.observation.status {
+            RunStatus::Unreplayable(_) => unreplayable += 1,
+            RunStatus::Completed => completed += 1,
+            other => panic!("意外状态：{other:?}"),
+        }
+    }
+    assert_eq!(unreplayable, 3);
+    assert_eq!(completed, 3);
+    assert_eq!(sim_calls.load(Ordering::SeqCst), 3);
+    drop(exec);
 }

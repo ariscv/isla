@@ -515,6 +515,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         fuzz_producers: None,
         fuzz_init_workers: None,
         fuzz_core_budget: None,
+        fuzz_core_budget_disabled: false,
         fuzz_control_file: None,
         class_limit: None,
         target_scope: super::super::TargetScope::default(),
@@ -725,6 +726,7 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         fuzz_producers: Some(1),
         fuzz_init_workers: None,
         fuzz_core_budget: None,
+        fuzz_core_budget_disabled: false,
         fuzz_control_file: None,
         class_limit: None,
         target_scope: super::super::TargetScope::default(),
@@ -1519,6 +1521,7 @@ pub(super) fn test_options(output: &Path) -> Options {
         fuzz_producers: None,
         fuzz_init_workers: None,
         fuzz_core_budget: None,
+        fuzz_core_budget_disabled: false,
         fuzz_control_file: None,
         class_limit: None,
         target_scope: super::super::TargetScope::default(),
@@ -1864,6 +1867,7 @@ sys.exit(7)
         fuzz_producers,
         fuzz_init_workers: None,
         fuzz_core_budget: None,
+        fuzz_core_budget_disabled: false,
         fuzz_control_file: None,
         class_limit: None,
         target_scope: super::super::TargetScope::default(),
@@ -2474,6 +2478,7 @@ fn compact_journal_imports_legacy_rows_and_replays_all_feedback_modes() {
         rows.push_str(&row);
         rows.push('\n');
     }
+    legacy.flush();
     let old_bytes = legacy.len();
     drop(legacy);
     let mutants = source.join("mutants.jsonl");
@@ -4628,6 +4633,7 @@ fn campaign_lazy_prestate_zero_startup_smt_concurrent_producers_admit_corpus_and
         fuzz_producers: Some(4),
         fuzz_init_workers: None,
         fuzz_core_budget: None,
+        fuzz_core_budget_disabled: false,
         fuzz_control_file: None,
         class_limit: None,
         target_scope: super::super::TargetScope::default(),
@@ -4832,6 +4838,7 @@ fn campaign_lazy_prestate_with_control_percent_terminates_without_deadlock() {
         fuzz_producers: Some(2),
         fuzz_init_workers: None,
         fuzz_core_budget: None,
+        fuzz_core_budget_disabled: false,
         fuzz_control_file: None,
         class_limit: None,
         target_scope: super::super::TargetScope::default(),
@@ -4989,6 +4996,7 @@ fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
         fuzz_producers: Some(1),
         fuzz_init_workers: None,
         fuzz_core_budget: None,
+        fuzz_core_budget_disabled: false,
         fuzz_control_file: None,
         class_limit: None,
         target_scope: super::super::TargetScope::default(),
@@ -5338,6 +5346,7 @@ fn campaign_lazy_prestate_retries_unreplayable_with_fresh_seed_and_stops_when_al
         fuzz_producers: Some(1),
         fuzz_init_workers: None,
         fuzz_core_budget: None,
+        fuzz_core_budget_disabled: false,
         fuzz_control_file: None,
         class_limit: None,
         target_scope: super::super::TargetScope::default(),
@@ -5553,6 +5562,7 @@ fn campaign_lazy_prestate_retries_deferred_once_and_stops_without_loop() {
         fuzz_producers: Some(1),
         fuzz_init_workers: None,
         fuzz_core_budget: None,
+        fuzz_core_budget_disabled: false,
         fuzz_control_file: None,
         class_limit: None,
         target_scope: super::super::TargetScope::default(),
@@ -5737,6 +5747,7 @@ fn campaign_lazy_prestate_retry_passes_scaled_timeout_to_certify_candidate() {
             fuzz_producers: Some(1),
             fuzz_init_workers: None,
             fuzz_core_budget: None,
+            fuzz_core_budget_disabled: false,
             fuzz_control_file: None,
             class_limit: None,
             target_scope: super::super::TargetScope::default(),
@@ -5846,6 +5857,7 @@ fn fuzz_core_budget_cli_validation_and_initial_values() {
 
     let default_opts = Options::parse(&opts.parse(base).unwrap()).unwrap();
     assert_eq!(default_opts.fuzz_core_budget, None);
+    assert_eq!(default_opts.fuzz_core_budget_disabled, false);
     assert_eq!(default_opts.fuzz_producers, None);
     assert_eq!(default_opts.fuzz_init_workers, None);
     assert_eq!(default_opts.fuzz_control_file, None);
@@ -5855,6 +5867,7 @@ fn fuzz_core_budget_cli_validation_and_initial_values() {
     ok_args.extend(["--fuzz-core-budget", "12", "--fuzz-control-file", "/tmp/custom-fuzz-control.toml"]);
     let parsed = Options::parse(&opts.parse(ok_args).unwrap()).unwrap();
     assert_eq!(parsed.fuzz_core_budget, Some(12));
+    assert_eq!(parsed.fuzz_core_budget_disabled, false);
     assert_eq!(parsed.fuzz_control_file, Some(std::path::PathBuf::from("/tmp/custom-fuzz-control.toml")));
 
     // 0、1 或非数字报错
@@ -5870,6 +5883,7 @@ fn fuzz_core_budget_cli_validation_and_initial_values() {
     disabled.extend(["--fuzz-core-budget", "-1", "--fuzz-producers", "4", "--difftest-workers", "6"]);
     let parsed_disabled = Options::parse(&opts.parse(disabled).unwrap()).unwrap();
     assert_eq!(parsed_disabled.fuzz_core_budget, None);
+    assert_eq!(parsed_disabled.fuzz_core_budget_disabled, true);
     assert_eq!(parsed_disabled.fuzz_producers, Some(4));
     assert_eq!(parsed_disabled.fuzz_init_workers, Some(6));
 

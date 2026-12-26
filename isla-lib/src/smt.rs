@@ -344,7 +344,7 @@ mod dedup;
 mod deferred_assertions;
 mod managed;
 pub use managed::{ManagedContext, ScopeAction, ScopeBudget};
-pub(crate) mod memory_reclaim;
+pub mod memory_reclaim;
 pub(crate) use deferred_assertions::DeferredArmAssertions;
 #[cfg(test)]
 pub(crate) use deferred_assertions::{reset_test_mandatory_query_count, test_mandatory_query_count};

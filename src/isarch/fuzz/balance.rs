@@ -1,35 +1,45 @@
-//! fuzz 非退让双层动态核数调度器（外圈主动封顶与宿主机负载观测 × 内圈供需比例平衡）、动态并发门控与运行时参数热重载。
+//! 统一通用 Fuzz 资源调度器（三阶段 `SharedCorePool` + millicore RAII `CoreLease`）、宿主机负载观测与运行时参数热重载。
 //!
-//! - 外圈（Non-Starving Cap & Host Observation）：`effective_budget` 始终保持为用户主动上限 `user_budget`
-//!   （空闲时不超上限把余量留给其他进程，重度抢占时不主动退让避免 Linux CFS 下的自饿死死循环）；
-//!   同时周期采样宿主机 CPU 忙/闲增量与本任务实际抢占核数，记录 `actual_self_cores`、`host_available_cores`
-//!   与 `other_busy_cores` 供实时日志与汇总 JSON 追溯。
-//! - 内圈（Internal Supply-Demand Ratio）：在 `effective_budget` 内，根据生产侧与执行侧的单样本耗时 EMA、
-//!   名义单槽核数（每槽至少按 `1.0` 核计，只向上识别多核仿真器，不因被抢占缩水而超开并发槽）与队列背压
-//!   动态调节两侧并发度，满足 `P * c_p_nom + W * c_w_nom <= effective_budget`。
-//! - 休眠线程通过 `DynamicConcurrencyGate` 在任务边界释放上下文并等待，避免线程反复创建销毁与 Z3 内存空占。
-//! - 支持低开销 `mtime` 轮询控制文件（TOML），热更新 `core_budget` 或切换手动 `producers`/`workers` 覆盖。
+//! - 三个模型无关阶段共享同一个总核预算 `budget_mcpu = budget_cores * 1000`：
+//!   - `Phase::Solve`（1000 mCPU）：仅在实际 SMT 求解 / 变异 / 认证 / 阴影链期间持有，进入等待或队列阻塞前立即释放；
+//!   - `Phase::Build`（1000 mCPU）：仅在 testcase 生成 + `as`/`ld` + ELF 校验期间持有；
+//!   - `Phase::Simulate`（`sim_mcpu`，动态追踪实测 `dut_cpu_cores()` EMA，下限 `max(1000, ceil(min_cpu_percent / 100) * 1000)`）：
+//!     仅在实际运行 DUT + Ref 仿真期间持有。
+//! - 严格 Drain-First 优先级（`Simulate > Build > Solve`）+ 反饥饿保底 + 高水位背压 + 单槽保底 + 原子交接防超配。
+//! - 手动覆盖（`producers` / `workers`）与自动预算（`core_budget`）及 `ctrl.toml` 热重载均在同一 `SharedCorePool` 上执行。
 
 use crossbeam::channel::{Receiver, Sender};
 use isla_lib::log;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+pub(super) const MCPU_PER_CORE: usize = 1000;
+const MAX_CORES_PER_SLOT: f64 = 64.0;
+const MAX_SIM_MCPU: usize = 64 * MCPU_PER_CORE;
 const EMA_ALPHA: f64 = 0.2;
 const HOST_AVAIL_EMA_ALPHA: f64 = 0.3;
 const MIN_OBS_SECS: f64 = 1e-4;
-const REBALANCE_INTERVAL_OBS: u64 = 4;
 const CONTROL_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const HOST_POLL_INTERVAL: Duration = Duration::from_secs(2);
-const MIN_PRODUCE_CORES: f64 = 0.5;
-const MIN_EXECUTE_CORES: f64 = 0.25;
-const MAX_CORES_PER_SLOT: f64 = 64.0;
 pub(super) const MIN_CPU_GUARD_WALL_SECS: f64 = 3.0;
 pub(super) const MIN_CPU_GUARD_CONSECUTIVE_LIMIT: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Phase {
+    Solve,
+    Build,
+    Simulate,
+}
+
+#[derive(Debug)]
+pub(super) enum AcquireOutcome {
+    Acquired(CoreLease),
+    TimedOut,
+    Closed,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProcStatCpuSample {
@@ -123,6 +133,23 @@ fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+fn update_ema(slot: &mut Option<f64>, obs_secs: f64) {
+    let obs = obs_secs.max(MIN_OBS_SECS);
+    *slot = Some(match *slot {
+        None => obs,
+        Some(prev) => EMA_ALPHA * obs + (1.0 - EMA_ALPHA) * prev,
+    });
+}
+
+fn sim_mcpu_floor_for(min_cpu_percent: Option<f64>) -> usize {
+    match min_cpu_percent {
+        Some(pct) if pct.is_finite() && pct > 0.0 => {
+            ((pct / 100.0).ceil().clamp(1.0, MAX_CORES_PER_SLOT) as usize) * MCPU_PER_CORE
+        }
+        _ => MCPU_PER_CORE,
+    }
+}
+
 /// 运行期 DUT 并行度守卫：仅在启动初期检查前 3 次有效长仿真（`wall >= 3.0s`）。
 /// 任意 1 次达标即认定仿真器为多核并行版，后续整场不再报错停机；若前 3 次全部偏低则立即报错终止。
 #[derive(Clone, Debug)]
@@ -158,146 +185,6 @@ impl DutCpuParallelismGuard {
             ));
         }
         Ok(())
-    }
-}
-
-struct GateState {
-    limit: usize,
-    active: usize,
-    closed: bool,
-    #[cfg(test)]
-    waiters: usize,
-}
-
-/// 动态可调上限的并发许可门控；支持无锁抖动缩容与关闭/取消立即广播唤醒。
-pub(super) struct DynamicConcurrencyGate {
-    state: Mutex<GateState>,
-    changed: Condvar,
-    #[cfg(test)]
-    waiter_changed: Condvar,
-}
-
-pub(super) struct GatePermit {
-    gate: Arc<DynamicConcurrencyGate>,
-    released: bool,
-}
-
-impl DynamicConcurrencyGate {
-    pub(super) fn new(initial_limit: usize) -> Arc<Self> {
-        assert!(initial_limit >= 1, "并发门控初始上限必须大于等于 1");
-        Arc::new(Self {
-            state: Mutex::new(GateState {
-                limit: initial_limit,
-                active: 0,
-                closed: false,
-                #[cfg(test)]
-                waiters: 0,
-            }),
-            changed: Condvar::new(),
-            #[cfg(test)]
-            waiter_changed: Condvar::new(),
-        })
-    }
-
-    /// 阻塞获取一个活跃许可；门控关闭时立即返回 `None`。
-    pub(super) fn acquire(self: &Arc<Self>) -> Option<GatePermit> {
-        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
-        while !state.closed && state.active >= state.limit {
-            #[cfg(test)]
-            {
-                state.waiters += 1;
-                self.waiter_changed.notify_all();
-            }
-            state = self.changed.wait(state).unwrap_or_else(|poison| poison.into_inner());
-            #[cfg(test)]
-            {
-                state.waiters -= 1;
-            }
-        }
-        if state.closed {
-            return None;
-        }
-        state.active += 1;
-        Some(GatePermit { gate: Arc::clone(self), released: false })
-    }
-
-    /// 动态调整并发上限；扩容时唤醒等待线程。
-    pub(super) fn set_limit(&self, new_limit: usize) {
-        assert!(new_limit >= 1, "并发门控上限必须大于等于 1");
-        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
-        if state.limit != new_limit {
-            let grew = new_limit > state.limit;
-            state.limit = new_limit;
-            if grew {
-                self.changed.notify_all();
-            }
-        }
-    }
-
-    /// 关闭门控并唤醒全部等待线程，确保停机/取消绝不死锁。
-    pub(super) fn close(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
-        if !state.closed {
-            state.closed = true;
-            self.changed.notify_all();
-        }
-    }
-
-    pub(super) fn active(&self) -> usize {
-        self.state.lock().unwrap_or_else(|poison| poison.into_inner()).active
-    }
-
-    #[cfg(test)]
-    pub(super) fn limit(&self) -> usize {
-        self.state.lock().unwrap_or_else(|poison| poison.into_inner()).limit
-    }
-
-    #[cfg(test)]
-    fn wait_for_waiters(&self, expected: usize, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
-        while state.waiters < expected {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return false;
-            }
-            let (next, result) = self.waiter_changed.wait_timeout(state, remaining).unwrap_or_else(|p| p.into_inner());
-            state = next;
-            if result.timed_out() && state.waiters < expected {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-impl GatePermit {
-    /// 若当前活跃数已超过缩容后的上限（或门控已关闭），原子释放本许可并返回 `true`。
-    /// 保证缩容时恰好只有超额的线程让出上下文并休眠，其余线程保留热上下文。
-    pub(super) fn release_if_excess(&mut self) -> bool {
-        if self.released {
-            return true;
-        }
-        let mut state = self.gate.state.lock().unwrap_or_else(|poison| poison.into_inner());
-        if state.closed || state.active > state.limit {
-            state.active = state.active.checked_sub(1).expect("并发门控活跃计数下溢");
-            self.released = true;
-            self.gate.changed.notify_all();
-            true
-        } else {
-            false
-        }
-    }
-}
-
-impl Drop for GatePermit {
-    fn drop(&mut self) {
-        if !self.released {
-            let mut state = self.gate.state.lock().unwrap_or_else(|poison| poison.into_inner());
-            state.active = state.active.checked_sub(1).expect("并发门控活跃计数下溢");
-            self.released = true;
-            self.gate.changed.notify_all();
-        }
     }
 }
 
@@ -358,425 +245,6 @@ fn parse_control_toml(content: &str) -> Result<ControlDirective, String> {
                 return Err("workers 必须大于 0".into());
             }
             Ok(ControlDirective::Manual { producers, workers })
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct AutoBalanceSummary {
-    pub(super) mode: ControlMode,
-    pub(super) core_budget: usize,
-    pub(super) user_budget: usize,
-    pub(super) effective_budget: usize,
-    pub(super) actual_self_cores: Option<f64>,
-    pub(super) host_available_cores: Option<f64>,
-    pub(super) other_busy_cores: Option<f64>,
-    pub(super) final_producers: usize,
-    pub(super) final_workers: usize,
-    pub(super) rebalances: u64,
-    pub(super) hot_reloads: u64,
-    pub(super) ema_produce_ms: Option<f64>,
-    pub(super) ema_execute_ms: Option<f64>,
-    pub(super) ema_produce_cores: f64,
-    pub(super) ema_execute_cores: f64,
-    pub(super) min_cpu_percent: Option<f64>,
-}
-
-impl AutoBalanceSummary {
-    pub(super) fn to_json(&self) -> Value {
-        let mut obj = json!({
-            "mode": self.mode.as_str(),
-            "core_budget": self.core_budget,
-            "user_budget": self.user_budget,
-            "effective_budget": self.effective_budget,
-            "actual_self_cores": self.actual_self_cores,
-            "host_available_cores": self.host_available_cores,
-            "other_busy_cores": self.other_busy_cores,
-            "final_producers": self.final_producers,
-            "final_workers": self.final_workers,
-            "rebalances": self.rebalances,
-            "hot_reloads": self.hot_reloads,
-            "ema_produce_ms": self.ema_produce_ms,
-            "ema_execute_ms": self.ema_execute_ms,
-            "ema_produce_cores": self.ema_produce_cores,
-            "ema_execute_cores": self.ema_execute_cores,
-        });
-        if let Some(min_cpu_percent) = self.min_cpu_percent {
-            obj["min_cpu_percent"] = json!(min_cpu_percent);
-        }
-        obj
-    }
-}
-
-/// 纯控制逻辑：外圈主动封顶与宿主机负载观测 + 内圈 EMA 耗时与名义核数供需匹配 + 队列背压微调 + 手动覆盖切换。
-#[derive(Debug)]
-pub(super) struct BalancerCore {
-    mode: ControlMode,
-    user_budget: usize,
-    effective_budget: usize,
-    last_actual_self_cores: Option<f64>,
-    ema_host_available_cores: Option<f64>,
-    last_other_busy_cores: Option<f64>,
-    target_producers: usize,
-    target_workers: usize,
-    ema_produce_secs: Option<f64>,
-    ema_execute_secs: Option<f64>,
-    pending_produce_secs: f64,
-    ema_produce_cores: f64,
-    ema_execute_cores: f64,
-    min_cpu_percent: Option<f64>,
-    obs_since_rebalance: u64,
-    rebalances: u64,
-    hot_reloads: u64,
-    /// 按预算分段累计的核秒数（热更新核数时自动结算前一段）。
-    budget_core_seconds: f64,
-    producer_core_seconds: f64,
-    budget_last_ts: Instant,
-}
-
-fn update_ema(slot: &mut Option<f64>, obs_secs: f64) {
-    let obs = obs_secs.max(MIN_OBS_SECS);
-    *slot = Some(match *slot {
-        None => obs,
-        Some(prev) => EMA_ALPHA * obs + (1.0 - EMA_ALPHA) * prev,
-    });
-}
-
-fn update_cores_ema(slot: &mut f64, obs_cores: f64, min_cores: f64) {
-    if !obs_cores.is_finite() || obs_cores <= 0.0 {
-        return;
-    }
-    let clamped = obs_cores.clamp(min_cores, MAX_CORES_PER_SLOT);
-    *slot = (EMA_ALPHA * clamped + (1.0 - EMA_ALPHA) * *slot).clamp(min_cores, MAX_CORES_PER_SLOT);
-}
-
-fn initial_execute_cores(min_cpu_percent: Option<f64>) -> f64 {
-    match min_cpu_percent {
-        Some(pct) if pct.is_finite() && pct > 0.0 => (pct / 100.0).ceil().clamp(1.0, MAX_CORES_PER_SLOT),
-        _ => 1.0,
-    }
-}
-
-fn max_producers_for_budget(budget: usize, c_p: f64, c_w: f64) -> usize {
-    let b = budget as f64;
-    if b < c_p + c_w {
-        1
-    } else {
-        ((b - c_w) / c_p).floor().max(1.0) as usize
-    }
-}
-
-fn workers_for_producers(budget: usize, producers: usize, c_p: f64, c_w: f64) -> usize {
-    let b = budget as f64;
-    let rem = b - (producers as f64) * c_p;
-    if rem < c_w {
-        1
-    } else {
-        (rem / c_w).floor().max(1.0) as usize
-    }
-}
-
-fn split_for_rates(budget: usize, tp: f64, te: f64, c_p: f64, c_w: f64) -> (usize, usize) {
-    let max_p = max_producers_for_budget(budget, c_p, c_w);
-    let denom = c_p * tp + c_w * te;
-    let p = (((budget as f64) * tp) / denom).round().clamp(1.0, max_p as f64) as usize;
-    let w = workers_for_producers(budget, p, c_p, c_w);
-    (p, w)
-}
-
-impl BalancerCore {
-    #[cfg(test)]
-    pub(super) fn new(core_budget: usize) -> Self {
-        Self::new_auto(core_budget, None, None, None)
-    }
-
-    pub(super) fn new_auto(
-        core_budget: usize,
-        min_cpu_percent: Option<f64>,
-        initial_producers: Option<usize>,
-        initial_workers: Option<usize>,
-    ) -> Self {
-        assert!(core_budget >= 2, "自平衡总核数预算必须大于等于 2");
-        let ema_produce_cores = 1.0;
-        let ema_execute_cores = initial_execute_cores(min_cpu_percent);
-        let (target_producers, target_workers) = match (initial_producers, initial_workers) {
-            (Some(p), Some(w)) => (p.max(1), w.max(1)),
-            (Some(p), None) => {
-                let p = p.max(1);
-                (p, workers_for_producers(core_budget, p, ema_produce_cores, ema_execute_cores))
-            }
-            (None, Some(w)) => {
-                let w = w.max(1);
-                let rem = (core_budget as f64) - (w as f64) * ema_execute_cores;
-                let p = if rem < ema_produce_cores { 1 } else { (rem / ema_produce_cores).floor().max(1.0) as usize };
-                (p, w)
-            }
-            (None, None) => split_for_rates(core_budget, 1.0, 1.0, ema_produce_cores, ema_execute_cores),
-        };
-        Self {
-            mode: ControlMode::AutoBalance,
-            user_budget: core_budget,
-            effective_budget: core_budget,
-            last_actual_self_cores: None,
-            ema_host_available_cores: None,
-            last_other_busy_cores: None,
-            target_producers,
-            target_workers,
-            ema_produce_secs: None,
-            ema_execute_secs: None,
-            pending_produce_secs: 0.0,
-            ema_produce_cores,
-            ema_execute_cores,
-            min_cpu_percent,
-            obs_since_rebalance: 0,
-            rebalances: 0,
-            hot_reloads: 0,
-            budget_core_seconds: 0.0,
-            producer_core_seconds: 0.0,
-            budget_last_ts: Instant::now(),
-        }
-    }
-
-    pub(super) fn new_manual(producers: usize, workers: usize, min_cpu_percent: Option<f64>) -> Self {
-        assert!(producers >= 1 && workers >= 1, "手动模式 producers 和 workers 必须大于等于 1");
-        let budget = producers + workers;
-        Self {
-            mode: ControlMode::Manual,
-            user_budget: budget,
-            effective_budget: budget,
-            last_actual_self_cores: None,
-            ema_host_available_cores: None,
-            last_other_busy_cores: None,
-            target_producers: producers,
-            target_workers: workers,
-            ema_produce_secs: None,
-            ema_execute_secs: None,
-            pending_produce_secs: 0.0,
-            ema_produce_cores: 1.0,
-            ema_execute_cores: initial_execute_cores(min_cpu_percent),
-            min_cpu_percent,
-            obs_since_rebalance: 0,
-            rebalances: 0,
-            hot_reloads: 0,
-            budget_core_seconds: 0.0,
-            producer_core_seconds: 0.0,
-            budget_last_ts: Instant::now(),
-        }
-    }
-
-    fn settle_budget_core_seconds(&mut self, now: Instant) {
-        let dt = now.saturating_duration_since(self.budget_last_ts).as_secs_f64();
-        self.budget_core_seconds += dt * (self.user_budget.max(1) as f64);
-        self.producer_core_seconds += dt * (self.target_producers.max(1) as f64);
-        self.budget_last_ts = now;
-    }
-
-    pub(super) fn target_producers(&self) -> usize {
-        self.target_producers
-    }
-
-    pub(super) fn target_workers(&self) -> usize {
-        self.target_workers
-    }
-
-    #[cfg(test)]
-    pub(super) fn effective_budget(&self) -> usize {
-        self.effective_budget
-    }
-
-    /// 生产侧名义核开销：每槽至少按 `1.0` 核计，防止宿主机抢占导致实测核数缩水时超开并发槽。
-    fn nominal_produce_cores(&self) -> f64 {
-        self.ema_produce_cores.max(1.0)
-    }
-
-    /// 执行侧名义核开销：至少按 `max(1.0, ceil(min_cpu_percent / 100))` 核计，
-    /// 只向上识别多核仿真器（如 4 核 `emu`），绝不因被抢占导致 `cpu_percent < 100%` 而超开并发槽。
-    fn nominal_execute_cores(&self) -> f64 {
-        self.ema_execute_cores.max(initial_execute_cores(self.min_cpu_percent))
-    }
-
-    /// 外圈宿主机负载观测：记录全机剩余核数 EMA、其他进程占核数与本任务实际抢到的核数供可观测追溯。
-    /// 非退让策略下 `effective_budget` 始终保持为 `user_budget`，绝不因其他进程抢占而收缩自饿死。
-    pub(super) fn record_host_sample(&mut self, total_cpus: usize, total_busy_cores: f64, self_busy_cores: f64) {
-        if total_cpus == 0 || !total_busy_cores.is_finite() || !self_busy_cores.is_finite() {
-            return;
-        }
-        let total_cpus_f = total_cpus as f64;
-        let total_busy = total_busy_cores.clamp(0.0, total_cpus_f);
-        let self_busy = self_busy_cores.clamp(0.0, total_busy);
-        let other_busy = (total_busy - self_busy).max(0.0);
-        self.last_actual_self_cores = Some(self_busy);
-        self.last_other_busy_cores = Some(other_busy);
-
-        let raw_host_avail = (total_cpus_f - other_busy).max(0.0);
-        let ema_avail = match self.ema_host_available_cores {
-            None => raw_host_avail,
-            Some(prev) => HOST_AVAIL_EMA_ALPHA * raw_host_avail + (1.0 - HOST_AVAIL_EMA_ALPHA) * prev,
-        };
-        self.ema_host_available_cores = Some(ema_avail);
-    }
-
-    pub(super) fn record_produce_waste(&mut self, elapsed_secs: f64) {
-        if elapsed_secs.is_finite() && elapsed_secs > 0.0 {
-            self.pending_produce_secs += elapsed_secs;
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn record_produce(
-        &mut self,
-        elapsed_secs: f64,
-        ready_queue: usize,
-        idle_workers: usize,
-    ) -> Option<(usize, usize)> {
-        self.record_produce_with_cores(elapsed_secs, None, ready_queue, idle_workers)
-    }
-
-    pub(super) fn record_produce_with_cores(
-        &mut self,
-        elapsed_secs: f64,
-        obs_cores: Option<f64>,
-        ready_queue: usize,
-        idle_workers: usize,
-    ) -> Option<(usize, usize)> {
-        let effective_secs = elapsed_secs.max(0.0) + self.pending_produce_secs;
-        self.pending_produce_secs = 0.0;
-        update_ema(&mut self.ema_produce_secs, effective_secs);
-        if let Some(cores) = obs_cores {
-            update_cores_ema(&mut self.ema_produce_cores, cores, MIN_PRODUCE_CORES);
-        }
-        self.obs_since_rebalance += 1;
-        self.maybe_rebalance(ready_queue, idle_workers)
-    }
-
-    #[cfg(test)]
-    pub(super) fn record_execute(
-        &mut self,
-        elapsed_secs: f64,
-        ready_queue: usize,
-        idle_workers: usize,
-    ) -> Option<(usize, usize)> {
-        self.record_execute_with_cores(elapsed_secs, None, ready_queue, idle_workers)
-    }
-
-    pub(super) fn record_execute_with_cores(
-        &mut self,
-        elapsed_secs: f64,
-        obs_cores: Option<f64>,
-        ready_queue: usize,
-        idle_workers: usize,
-    ) -> Option<(usize, usize)> {
-        update_ema(&mut self.ema_execute_secs, elapsed_secs);
-        if let Some(cores) = obs_cores {
-            update_cores_ema(&mut self.ema_execute_cores, cores, MIN_EXECUTE_CORES);
-        }
-        self.obs_since_rebalance += 1;
-        self.maybe_rebalance(ready_queue, idle_workers)
-    }
-
-    fn apply_directive(&mut self, directive: ControlDirective) -> (usize, usize) {
-        self.settle_budget_core_seconds(Instant::now());
-        match directive {
-            ControlDirective::AutoBalance { core_budget } => {
-                self.mode = ControlMode::AutoBalance;
-                self.user_budget = core_budget;
-                self.effective_budget = core_budget;
-                let c_p = self.nominal_produce_cores();
-                let c_w = self.nominal_execute_cores();
-                let (next_p, next_w) = match (self.ema_produce_secs, self.ema_execute_secs) {
-                    (Some(tp), Some(te)) => split_for_rates(self.effective_budget, tp, te, c_p, c_w),
-                    _ => split_for_rates(self.effective_budget, 1.0, 1.0, c_p, c_w),
-                };
-                self.settle_budget_core_seconds(Instant::now());
-                self.target_producers = next_p;
-                self.target_workers = next_w;
-                self.obs_since_rebalance = 0;
-            }
-            ControlDirective::Manual { producers, workers } => {
-                self.mode = ControlMode::Manual;
-                if let Some(p) = producers {
-                    self.target_producers = p;
-                }
-                if let Some(w) = workers {
-                    self.target_workers = w;
-                }
-                let manual_budget = self.target_producers + self.target_workers;
-                self.user_budget = manual_budget;
-                self.effective_budget = manual_budget;
-            }
-        }
-        self.hot_reloads += 1;
-        (self.target_producers, self.target_workers)
-    }
-
-    fn maybe_rebalance(&mut self, ready_queue: usize, idle_workers: usize) -> Option<(usize, usize)> {
-        if self.mode != ControlMode::AutoBalance {
-            return None;
-        }
-        if self.obs_since_rebalance < REBALANCE_INTERVAL_OBS {
-            return None;
-        }
-        let (Some(tp), Some(te)) = (self.ema_produce_secs, self.ema_execute_secs) else {
-            return None;
-        };
-        self.obs_since_rebalance = 0;
-
-        let budget = self.effective_budget;
-        let c_p = self.nominal_produce_cores();
-        let c_w = self.nominal_execute_cores();
-        let max_p = max_producers_for_budget(budget, c_p, c_w);
-        let effective_tp = tp.max(self.pending_produce_secs);
-        let base_p = (((budget as f64) * effective_tp) / (c_p * effective_tp + c_w * te)).round() as isize;
-        let high_water = self.target_workers.max(2);
-        let tilt: isize = if ready_queue == 0 && idle_workers > 0 {
-            let reclaim_workers = (idle_workers / 2).max(1) as f64;
-            ((reclaim_workers * c_w) / c_p).round().max(1.0) as isize
-        } else if ready_queue >= high_water {
-            -1
-        } else {
-            0
-        };
-        let desired_p = (base_p + tilt).clamp(1, max_p as isize) as usize;
-
-        let max_step = (budget / 8).clamp(1, 4);
-        let stepped_p = if desired_p > self.target_producers {
-            self.target_producers + (desired_p - self.target_producers).min(max_step)
-        } else if desired_p < self.target_producers {
-            self.target_producers - (self.target_producers - desired_p).min(max_step)
-        } else {
-            self.target_producers
-        };
-        let next_p = stepped_p.clamp(1, max_p);
-        let next_w = workers_for_producers(budget, next_p, c_p, c_w);
-
-        if next_p == self.target_producers && next_w == self.target_workers {
-            return None;
-        }
-        self.settle_budget_core_seconds(Instant::now());
-        self.target_producers = next_p;
-        self.target_workers = next_w;
-        self.rebalances += 1;
-        Some((self.target_producers, self.target_workers))
-    }
-
-    pub(super) fn summary(&self) -> AutoBalanceSummary {
-        AutoBalanceSummary {
-            mode: self.mode,
-            core_budget: self.user_budget,
-            user_budget: self.user_budget,
-            effective_budget: self.effective_budget,
-            actual_self_cores: self.last_actual_self_cores.map(round3),
-            host_available_cores: self.ema_host_available_cores.map(round3),
-            other_busy_cores: self.last_other_busy_cores.map(round3),
-            final_producers: self.target_producers,
-            final_workers: self.target_workers,
-            rebalances: self.rebalances,
-            hot_reloads: self.hot_reloads,
-            ema_produce_ms: self.ema_produce_secs.map(|s| round3(s * 1000.0)),
-            ema_execute_ms: self.ema_execute_secs.map(|s| round3(s * 1000.0)),
-            ema_produce_cores: round3(self.ema_produce_cores),
-            ema_execute_cores: round3(self.ema_execute_cores),
-            min_cpu_percent: self.min_cpu_percent,
         }
     }
 }
@@ -873,60 +341,326 @@ impl HostLoadSampler {
     }
 }
 
-struct AutoBalanceLogSnapshot {
-    user_budget: usize,
-    effective_budget: usize,
-    actual_self_cores: Option<f64>,
-    host_available_cores: Option<f64>,
-    other_busy_cores: Option<f64>,
-    producers: usize,
-    workers: usize,
-    ema_produce_ms: Option<f64>,
-    ema_execute_ms: Option<f64>,
-    ema_produce_cores: f64,
-    ema_execute_cores: f64,
-    ready_queue: Option<usize>,
+struct PoolState {
+    mode: ControlMode,
+    budget_mcpu: usize,
+    user_budget_cores: usize,
+    solve_cap: Option<usize>,
+    sim_cap: Option<usize>,
+    sim_mcpu_ema: f64,
+    sim_mcpu_floor: usize,
+    min_cpu_percent: Option<f64>,
+    active_solve: usize,
+    active_build: usize,
+    active_sim: usize,
+    allocated_mcpu: usize,
+    waiting_solve: usize,
+    waiting_build: usize,
+    waiting_sim: usize,
+    ready_prepared: usize,
+    ready_built: usize,
+    initial_producers: Option<usize>,
+    initial_workers: Option<usize>,
+    solve_closed: bool,
+    all_closed: bool,
+    ema_produce_secs: Option<f64>,
+    ema_execute_secs: Option<f64>,
+    last_actual_self_cores: Option<f64>,
+    ema_host_available_cores: Option<f64>,
+    last_other_busy_cores: Option<f64>,
+    wait_backpressure_nanos: u64,
+    wait_sched_nanos: u64,
+    sim_starved_nanos: u64,
+    hot_reloads: u64,
+    budget_core_seconds: f64,
+    producer_core_seconds: f64,
+    budget_last_ts: Instant,
 }
 
-fn log_autobalance(snap: AutoBalanceLogSnapshot) {
-    let produce_ms = snap.ema_produce_ms.map_or_else(|| "na".to_string(), |v| format!("{v:.3}"));
-    let execute_ms = snap.ema_execute_ms.map_or_else(|| "na".to_string(), |v| format!("{v:.3}"));
-    let actual_self = snap.actual_self_cores.map_or_else(|| "na".to_string(), |v| format!("{v:.2}"));
-    let host_avail = snap.host_available_cores.map_or_else(|| "na".to_string(), |v| format!("{v:.2}"));
-    let other_busy = snap.other_busy_cores.map_or_else(|| "na".to_string(), |v| format!("{v:.2}"));
-    let ready_queue = snap.ready_queue.map_or_else(|| "na".to_string(), |q| q.to_string());
-    log!(
-        log::SYM_EXEC,
-        &format!(
-            "[FUZZ_AUTOBALANCE] user_budget={} effective_budget={} actual_self_cores={actual_self} \
-             host_available_cores={host_avail} other_busy_cores={other_busy} \
-             producers={} workers={} ema_produce_ms={produce_ms} ema_execute_ms={execute_ms} \
-             ema_produce_cores={:.2} ema_execute_cores={:.2} ready_queue={ready_queue}",
-            snap.user_budget,
-            snap.effective_budget,
-            snap.producers,
-            snap.workers,
-            snap.ema_produce_cores,
-            snap.ema_execute_cores,
-        )
-    );
+impl PoolState {
+    fn sim_mcpu(&self) -> usize {
+        (self.sim_mcpu_ema.round() as usize).clamp(self.sim_mcpu_floor, MAX_SIM_MCPU)
+    }
+
+    fn max_sim_slots(&self) -> usize {
+        if let Some(cap) = self.sim_cap {
+            cap.max(1)
+        } else {
+            (self.budget_mcpu / self.sim_mcpu()).max(1)
+        }
+    }
+
+    fn low_water(&self) -> usize {
+        self.max_sim_slots().max(1)
+    }
+
+    fn high_water(&self) -> usize {
+        (2 * self.max_sim_slots()).clamp(8, 64)
+    }
+
+    fn solve_reserve_mcpu(&self) -> usize {
+        (self.budget_mcpu / 4).min(self.max_sim_slots() * MCPU_PER_CORE).max(MCPU_PER_CORE).min(self.budget_mcpu)
+    }
+
+    fn final_producers(&self) -> usize {
+        self.solve_cap.or(self.initial_producers).unwrap_or_else(|| (self.budget_mcpu / MCPU_PER_CORE).max(1)).max(1)
+    }
+
+    fn final_workers(&self) -> usize {
+        self.sim_cap.or(self.initial_workers).unwrap_or_else(|| self.max_sim_slots()).max(1)
+    }
+
+    fn is_closed(&self, phase: Phase) -> bool {
+        self.all_closed || (phase == Phase::Solve && self.solve_closed)
+    }
+
+    fn pool_sizes(&self) -> (usize, usize, usize) {
+        let budget_cores = (self.budget_mcpu / MCPU_PER_CORE).max(1);
+        let sim_slots = self.max_sim_slots();
+        let solve_threads = self.solve_cap.or(self.initial_producers).unwrap_or(budget_cores).max(1);
+        let sim_threads = self.sim_cap.or(self.initial_workers).unwrap_or(sim_slots).max(1);
+        let build_threads = match self.mode {
+            ControlMode::AutoBalance => sim_threads.clamp(2, 8).min(budget_cores.max(1)),
+            ControlMode::Manual => sim_threads.clamp(1, 8),
+        };
+        (solve_threads, build_threads, sim_threads)
+    }
+
+    fn settle_budget_core_seconds(&mut self, now: Instant) {
+        let dt = now.saturating_duration_since(self.budget_last_ts).as_secs_f64();
+        self.budget_core_seconds += dt * (self.user_budget_cores.max(1) as f64);
+        self.producer_core_seconds += dt * (self.final_producers().max(1) as f64);
+        self.budget_last_ts = now;
+    }
+
+    fn can_grant(&self, phase: Phase) -> Option<usize> {
+        match phase {
+            Phase::Simulate => {
+                if self.sim_cap.is_some_and(|cap| self.active_sim >= cap) {
+                    return None;
+                }
+                let need = self.sim_mcpu();
+                // 单槽保底：即使 sim_mcpu > budget_mcpu，只要当前无活跃仿真且池已清空，允许 1 个仿真槽运行防止死锁。
+                if need > self.budget_mcpu {
+                    if self.active_sim == 0 && self.allocated_mcpu == 0 {
+                        return Some(need);
+                    }
+                    return None;
+                }
+                if self.allocated_mcpu + need > self.budget_mcpu {
+                    return None;
+                }
+                // 反饥饿保底：已有至少 1 个仿真槽在跑、队列低于低水位且有 Solve 在等待时，为 Solve 留出保底核。
+                if self.active_sim >= 1
+                    && self.waiting_solve > 0
+                    && self.ready_prepared + self.ready_built < self.low_water()
+                {
+                    let solve_mcpu = self.active_solve * MCPU_PER_CORE;
+                    let reserve = self.solve_reserve_mcpu();
+                    if solve_mcpu < reserve {
+                        let gap = reserve - solve_mcpu;
+                        if self.allocated_mcpu + need + gap > self.budget_mcpu {
+                            return None;
+                        }
+                    }
+                }
+                Some(need)
+            }
+            Phase::Build => {
+                let need = MCPU_PER_CORE;
+                if self.allocated_mcpu + need > self.budget_mcpu {
+                    return None;
+                }
+                // Simulate 严格高于 Build：若有待满足的 Simulate 在等核，Build 不得抢占其所需配额。
+                if self.waiting_sim > 0 && self.sim_cap.is_none_or(|cap| self.active_sim < cap) {
+                    if self.budget_mcpu.saturating_sub(self.allocated_mcpu + need) < self.sim_mcpu() {
+                        return None;
+                    }
+                }
+                Some(need)
+            }
+            Phase::Solve => {
+                if self.solve_cap.is_some_and(|cap| self.active_solve >= cap) {
+                    return None;
+                }
+                // 高水位背压：prepared 队列满时暂停 Solve，将全部核让给 Build 与 Simulate。
+                if self.ready_prepared >= self.high_water() {
+                    return None;
+                }
+                let need = MCPU_PER_CORE;
+                if self.allocated_mcpu + need > self.budget_mcpu {
+                    return None;
+                }
+                let in_reserve = self.ready_prepared + self.ready_built < self.low_water()
+                    && (self.active_solve * MCPU_PER_CORE) < self.solve_reserve_mcpu();
+                if self.waiting_sim > 0 && self.sim_cap.is_none_or(|cap| self.active_sim < cap) {
+                    // 至少保证首个保底仿真槽绝对优先。
+                    if self.active_sim == 0 {
+                        return None;
+                    }
+                    if !in_reserve && self.budget_mcpu.saturating_sub(self.allocated_mcpu + need) < self.sim_mcpu() {
+                        return None;
+                    }
+                }
+                if !in_reserve && self.waiting_build > 0 {
+                    if self.budget_mcpu.saturating_sub(self.allocated_mcpu + need) < MCPU_PER_CORE {
+                        return None;
+                    }
+                }
+                Some(need)
+            }
+        }
+    }
+
+    fn inc_active(&mut self, phase: Phase, mcpu: usize) {
+        self.allocated_mcpu += mcpu;
+        match phase {
+            Phase::Solve => self.active_solve += 1,
+            Phase::Build => self.active_build += 1,
+            Phase::Simulate => self.active_sim += 1,
+        }
+    }
+
+    fn dec_active(&mut self, phase: Phase, mcpu: usize) {
+        self.allocated_mcpu = self.allocated_mcpu.checked_sub(mcpu).expect("SharedCorePool allocated_mcpu 下溢");
+        match phase {
+            Phase::Solve => self.active_solve = self.active_solve.checked_sub(1).expect("active_solve 下溢"),
+            Phase::Build => self.active_build = self.active_build.checked_sub(1).expect("active_build 下溢"),
+            Phase::Simulate => self.active_sim = self.active_sim.checked_sub(1).expect("active_sim 下溢"),
+        }
+    }
+
+    fn inc_waiting(&mut self, phase: Phase) {
+        match phase {
+            Phase::Solve => self.waiting_solve += 1,
+            Phase::Build => self.waiting_build += 1,
+            Phase::Simulate => self.waiting_sim += 1,
+        }
+    }
+
+    fn dec_waiting(&mut self, phase: Phase) {
+        match phase {
+            Phase::Solve => self.waiting_solve = self.waiting_solve.checked_sub(1).expect("waiting_solve 下溢"),
+            Phase::Build => self.waiting_build = self.waiting_build.checked_sub(1).expect("waiting_build 下溢"),
+            Phase::Simulate => self.waiting_sim = self.waiting_sim.checked_sub(1).expect("waiting_sim 下溢"),
+        }
+    }
+
+    fn apply_directive(&mut self, directive: ControlDirective) {
+        self.settle_budget_core_seconds(Instant::now());
+        match directive {
+            ControlDirective::AutoBalance { core_budget } => {
+                self.mode = ControlMode::AutoBalance;
+                self.user_budget_cores = core_budget;
+                self.budget_mcpu = core_budget * MCPU_PER_CORE;
+                self.solve_cap = None;
+                self.sim_cap = None;
+                self.initial_producers = None;
+                self.initial_workers = None;
+            }
+            ControlDirective::Manual { producers, workers } => {
+                let next_p = producers.unwrap_or_else(|| self.final_producers()).max(1);
+                let next_w = workers.unwrap_or_else(|| self.final_workers()).max(1);
+                self.mode = ControlMode::Manual;
+                self.solve_cap = Some(next_p);
+                self.sim_cap = Some(next_w);
+                self.user_budget_cores = next_p + next_w;
+                self.budget_mcpu = next_p * MCPU_PER_CORE + next_w * self.sim_mcpu();
+            }
+        }
+        self.hot_reloads += 1;
+    }
+
+    fn record_host_sample(&mut self, total_cpus: usize, total_busy_cores: f64, self_busy_cores: f64) {
+        if total_cpus == 0 || !total_busy_cores.is_finite() || !self_busy_cores.is_finite() {
+            return;
+        }
+        let total_cpus_f = total_cpus as f64;
+        let total_busy = total_busy_cores.clamp(0.0, total_cpus_f);
+        let self_busy = self_busy_cores.clamp(0.0, total_busy);
+        let other_busy = (total_busy - self_busy).max(0.0);
+        self.last_actual_self_cores = Some(self_busy);
+        self.last_other_busy_cores = Some(other_busy);
+        let raw_host_avail = (total_cpus_f - other_busy).max(0.0);
+        let ema_avail = match self.ema_host_available_cores {
+            None => raw_host_avail,
+            Some(prev) => HOST_AVAIL_EMA_ALPHA * raw_host_avail + (1.0 - HOST_AVAIL_EMA_ALPHA) * prev,
+        };
+        self.ema_host_available_cores = Some(ema_avail);
+    }
+
+    fn summary_json(&self) -> Value {
+        let mut obj = json!({
+            "mode": self.mode.as_str(),
+            "core_budget": self.user_budget_cores,
+            "user_budget": self.user_budget_cores,
+            "effective_budget": self.user_budget_cores,
+            "budget_mcpu": self.budget_mcpu,
+            "allocated_mcpu": self.allocated_mcpu,
+            "sim_mcpu_ema": round3(self.sim_mcpu_ema),
+            "active_solve": self.active_solve,
+            "active_build": self.active_build,
+            "active_sim": self.active_sim,
+            "actual_self_cores": self.last_actual_self_cores.map(round3),
+            "host_available_cores": self.ema_host_available_cores.map(round3),
+            "other_busy_cores": self.last_other_busy_cores.map(round3),
+            "final_producers": self.final_producers(),
+            "final_workers": self.final_workers(),
+            "hot_reloads": self.hot_reloads,
+            "ema_produce_ms": self.ema_produce_secs.map(|s| round3(s * 1000.0)),
+            "ema_execute_ms": self.ema_execute_secs.map(|s| round3(s * 1000.0)),
+            "wait_backpressure_ms": round3(self.wait_backpressure_nanos as f64 / 1_000_000.0),
+            "wait_sched_ms": round3(self.wait_sched_nanos as f64 / 1_000_000.0),
+            "sim_starved_ms": round3(self.sim_starved_nanos as f64 / 1_000_000.0),
+        });
+        if let Some(min_cpu_percent) = self.min_cpu_percent {
+            obj["min_cpu_percent"] = json!(min_cpu_percent);
+        }
+        obj
+    }
 }
 
-/// 线程安全的双层动态核数协调器，持有两侧并发门控、消费线程扩容唤醒、宿主机负载采样与热重载监听。
-pub(super) struct AutoBalancer {
-    core: Mutex<BalancerCore>,
-    pending_produce_nanos: AtomicU64,
+/// 统一核令牌池：在单一锁下按 `Simulate > Build > Solve` 优先级分配 millicore 配额，并集成热重载与宿主机观测。
+pub(super) struct SharedCorePool {
+    state: Mutex<PoolState>,
+    changed: Condvar,
     watcher: Mutex<Option<ControlWatcher>>,
     host_sampler: Mutex<HostLoadSampler>,
-    producer_gate: Arc<DynamicConcurrencyGate>,
-    worker_gate: Arc<DynamicConcurrencyGate>,
     worker_wakeup_tx: Sender<()>,
     worker_wakeup_rx: Receiver<()>,
     producer_spawn_tx: Sender<usize>,
     producer_spawn_rx: Receiver<usize>,
 }
 
-impl AutoBalancer {
+/// RAII 核租约：`Drop` 时原子归还 `mcpu` 并唤醒等待者，保证永不泄漏或瞬时超配。
+pub(super) struct CoreLease {
+    pool: Arc<SharedCorePool>,
+    phase: Phase,
+    mcpu: usize,
+}
+
+impl std::fmt::Debug for CoreLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoreLease").field("phase", &self.phase).field("mcpu", &self.mcpu).finish()
+    }
+}
+
+impl CoreLease {
+    #[cfg(test)]
+    pub(super) fn mcpu(&self) -> usize {
+        self.mcpu
+    }
+}
+
+impl Drop for CoreLease {
+    fn drop(&mut self) {
+        let mut state = self.pool.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        state.dec_active(self.phase, self.mcpu);
+        self.pool.changed.notify_all();
+    }
+}
+
+impl SharedCorePool {
     pub(super) fn new_auto(
         core_budget: usize,
         min_cpu_percent: Option<f64>,
@@ -934,39 +668,106 @@ impl AutoBalancer {
         initial_workers: Option<usize>,
         control_file: Option<PathBuf>,
     ) -> Arc<Self> {
-        Self::from_core(
-            BalancerCore::new_auto(core_budget, min_cpu_percent, initial_producers, initial_workers),
+        assert!(core_budget >= 1, "核心预算必须大于等于 1");
+        let sim_floor = sim_mcpu_floor_for(min_cpu_percent);
+        Self::from_state(
+            PoolState {
+                mode: ControlMode::AutoBalance,
+                budget_mcpu: core_budget * MCPU_PER_CORE,
+                user_budget_cores: core_budget,
+                solve_cap: None,
+                sim_cap: None,
+                sim_mcpu_ema: sim_floor as f64,
+                sim_mcpu_floor: sim_floor,
+                min_cpu_percent,
+                active_solve: 0,
+                active_build: 0,
+                active_sim: 0,
+                allocated_mcpu: 0,
+                waiting_solve: 0,
+                waiting_build: 0,
+                waiting_sim: 0,
+                ready_prepared: 0,
+                ready_built: 0,
+                initial_producers,
+                initial_workers,
+                solve_closed: false,
+                all_closed: false,
+                ema_produce_secs: None,
+                ema_execute_secs: None,
+                last_actual_self_cores: None,
+                ema_host_available_cores: None,
+                last_other_busy_cores: None,
+                wait_backpressure_nanos: 0,
+                wait_sched_nanos: 0,
+                sim_starved_nanos: 0,
+                hot_reloads: 0,
+                budget_core_seconds: 0.0,
+                producer_core_seconds: 0.0,
+                budget_last_ts: Instant::now(),
+            },
             control_file,
         )
-    }
-
-    #[cfg(test)]
-    pub(super) fn new(core_budget: usize, control_file: Option<PathBuf>) -> Arc<Self> {
-        Self::new_auto(core_budget, None, None, None, control_file)
     }
 
     pub(super) fn new_manual(
         producers: usize,
         workers: usize,
         min_cpu_percent: Option<f64>,
-        control_file: PathBuf,
+        control_file: Option<PathBuf>,
     ) -> Arc<Self> {
-        Self::from_core(BalancerCore::new_manual(producers, workers, min_cpu_percent), Some(control_file))
+        assert!(producers >= 1 && workers >= 1, "手动模式 producers 和 workers 必须大于等于 1");
+        let sim_floor = sim_mcpu_floor_for(min_cpu_percent);
+        let budget_mcpu = producers * MCPU_PER_CORE + workers * sim_floor;
+        Self::from_state(
+            PoolState {
+                mode: ControlMode::Manual,
+                budget_mcpu,
+                user_budget_cores: producers + workers,
+                solve_cap: Some(producers),
+                sim_cap: Some(workers),
+                sim_mcpu_ema: sim_floor as f64,
+                sim_mcpu_floor: sim_floor,
+                min_cpu_percent,
+                active_solve: 0,
+                active_build: 0,
+                active_sim: 0,
+                allocated_mcpu: 0,
+                waiting_solve: 0,
+                waiting_build: 0,
+                waiting_sim: 0,
+                ready_prepared: 0,
+                ready_built: 0,
+                initial_producers: Some(producers),
+                initial_workers: Some(workers),
+                solve_closed: false,
+                all_closed: false,
+                ema_produce_secs: None,
+                ema_execute_secs: None,
+                last_actual_self_cores: None,
+                ema_host_available_cores: None,
+                last_other_busy_cores: None,
+                wait_backpressure_nanos: 0,
+                wait_sched_nanos: 0,
+                sim_starved_nanos: 0,
+                hot_reloads: 0,
+                budget_core_seconds: 0.0,
+                producer_core_seconds: 0.0,
+                budget_last_ts: Instant::now(),
+            },
+            control_file,
+        )
     }
 
-    fn from_core(core: BalancerCore, control_file: Option<PathBuf>) -> Arc<Self> {
-        let producer_gate = DynamicConcurrencyGate::new(core.target_producers());
-        let worker_gate = DynamicConcurrencyGate::new(core.target_workers());
+    fn from_state(state: PoolState, control_file: Option<PathBuf>) -> Arc<Self> {
         let (worker_wakeup_tx, worker_wakeup_rx) = crossbeam::channel::bounded(1);
         let (producer_spawn_tx, producer_spawn_rx) = crossbeam::channel::unbounded();
         let watcher = control_file.map(|path| ControlWatcher { path, last_checked: None, last_stamp: None });
         Arc::new(Self {
-            core: Mutex::new(core),
-            pending_produce_nanos: AtomicU64::new(0),
+            state: Mutex::new(state),
+            changed: Condvar::new(),
             watcher: Mutex::new(watcher),
             host_sampler: Mutex::new(HostLoadSampler::new()),
-            producer_gate,
-            worker_gate,
             worker_wakeup_tx,
             worker_wakeup_rx,
             producer_spawn_tx,
@@ -974,45 +775,211 @@ impl AutoBalancer {
         })
     }
 
-    /// 重置分段核时累计起点（在 campaign 主循环启动时对齐 `started`）。
-    pub(super) fn reset_core_hours_clock(&self, started: Instant) {
-        let mut core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
-        core.budget_core_seconds = 0.0;
-        core.producer_core_seconds = 0.0;
-        core.budget_last_ts = started;
-    }
-
-    /// 返回自起点以来按热更新预算分段累计的 `core_hours`。
-    pub(super) fn elapsed_core_hours(&self) -> f64 {
-        let mut core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
-        core.settle_budget_core_seconds(Instant::now());
-        core.budget_core_seconds / 3600.0
-    }
-
-    /// 返回自起点以来按生产者目标并发度分段累计的 `core_hours`（纯模型模式不计未创建的差分线程池）。
-    pub(super) fn elapsed_producer_core_hours(&self) -> f64 {
-        let mut core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
-        core.settle_budget_core_seconds(Instant::now());
-        core.producer_core_seconds / 3600.0
-    }
-
-    /// 初始每侧常驻线程池上限；自动平衡模式至少覆盖 `user_budget - 1` 与初始目标值，手动模式取当前目标值。
-    pub(super) fn initial_pool_sizes(&self) -> (usize, usize) {
-        let core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
-        match core.mode {
-            ControlMode::AutoBalance => {
-                ((core.user_budget - 1).max(core.target_producers), (core.user_budget - 1).max(core.target_workers))
+    /// 阻塞获取指定阶段的核租约；对应阶段关闭时立即返回 `None`。
+    pub(super) fn acquire(self: &Arc<Self>, phase: Phase) -> Option<CoreLease> {
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        if state.is_closed(phase) {
+            return None;
+        }
+        if let Some(mcpu) = state.can_grant(phase) {
+            state.inc_active(phase, mcpu);
+            return Some(CoreLease { pool: Arc::clone(self), phase, mcpu });
+        }
+        let wait_started = Instant::now();
+        let backpressured = phase == Phase::Solve && state.ready_prepared >= state.high_water();
+        state.inc_waiting(phase);
+        while !state.is_closed(phase) {
+            if let Some(mcpu) = state.can_grant(phase) {
+                state.dec_waiting(phase);
+                state.inc_active(phase, mcpu);
+                if phase == Phase::Solve {
+                    let nanos = wait_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    if backpressured {
+                        state.wait_backpressure_nanos = state.wait_backpressure_nanos.saturating_add(nanos);
+                    } else {
+                        state.wait_sched_nanos = state.wait_sched_nanos.saturating_add(nanos);
+                    }
+                }
+                return Some(CoreLease { pool: Arc::clone(self), phase, mcpu });
             }
-            ControlMode::Manual => (core.target_producers, core.target_workers),
+            state = self.changed.wait(state).unwrap_or_else(|poison| poison.into_inner());
+        }
+        state.dec_waiting(phase);
+        None
+    }
+
+    /// 带超时的核租约获取，供空闲线程在等待超时后释放冷上下文。
+    pub(super) fn acquire_timeout(self: &Arc<Self>, phase: Phase, timeout: Duration) -> AcquireOutcome {
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        if state.is_closed(phase) {
+            return AcquireOutcome::Closed;
+        }
+        if let Some(mcpu) = state.can_grant(phase) {
+            state.inc_active(phase, mcpu);
+            return AcquireOutcome::Acquired(CoreLease { pool: Arc::clone(self), phase, mcpu });
+        }
+        let wait_started = Instant::now();
+        let deadline = wait_started + timeout;
+        let backpressured = phase == Phase::Solve && state.ready_prepared >= state.high_water();
+        state.inc_waiting(phase);
+        while !state.is_closed(phase) {
+            if let Some(mcpu) = state.can_grant(phase) {
+                state.dec_waiting(phase);
+                state.inc_active(phase, mcpu);
+                if phase == Phase::Solve {
+                    let nanos = wait_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    if backpressured {
+                        state.wait_backpressure_nanos = state.wait_backpressure_nanos.saturating_add(nanos);
+                    } else {
+                        state.wait_sched_nanos = state.wait_sched_nanos.saturating_add(nanos);
+                    }
+                }
+                return AcquireOutcome::Acquired(CoreLease { pool: Arc::clone(self), phase, mcpu });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                state.dec_waiting(phase);
+                if phase == Phase::Solve {
+                    let nanos = wait_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    if backpressured {
+                        state.wait_backpressure_nanos = state.wait_backpressure_nanos.saturating_add(nanos);
+                    } else {
+                        state.wait_sched_nanos = state.wait_sched_nanos.saturating_add(nanos);
+                    }
+                }
+                return AcquireOutcome::TimedOut;
+            }
+            let (next, wait_res) =
+                self.changed.wait_timeout(state, remaining).unwrap_or_else(|poison| poison.into_inner());
+            state = next;
+            if wait_res.timed_out() && !state.is_closed(phase) && state.can_grant(phase).is_none() {
+                state.dec_waiting(phase);
+                if phase == Phase::Solve {
+                    let nanos = wait_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    if backpressured {
+                        state.wait_backpressure_nanos = state.wait_backpressure_nanos.saturating_add(nanos);
+                    } else {
+                        state.wait_sched_nanos = state.wait_sched_nanos.saturating_add(nanos);
+                    }
+                }
+                return AcquireOutcome::TimedOut;
+            }
+        }
+        state.dec_waiting(phase);
+        AcquireOutcome::Closed
+    }
+
+    /// 正常停止生产时仅关闭 `Phase::Solve` 入口并唤醒等待的生产者；`Build`/`Simulate` 继续在核预算内排空。
+    pub(super) fn close_solve(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        if !state.solve_closed {
+            state.solve_closed = true;
+            self.changed.notify_all();
         }
     }
 
-    pub(super) fn producer_gate(&self) -> Arc<DynamicConcurrencyGate> {
-        Arc::clone(&self.producer_gate)
+    /// 硬取消/超时/panic 时关闭全池并唤醒全部等待线程，保证停机绝不死锁。
+    pub(super) fn cancel_all(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        if !state.all_closed || !state.solve_closed {
+            state.solve_closed = true;
+            state.all_closed = true;
+            self.changed.notify_all();
+        }
     }
 
-    pub(super) fn worker_gate(&self) -> Arc<DynamicConcurrencyGate> {
-        Arc::clone(&self.worker_gate)
+    /// 在池锁内采样 `prepared` 队列长度，避免锁外旧快照覆盖新空队列导致永久背压死锁。
+    pub(super) fn refresh_ready_prepared(&self, sample_len: impl FnOnce() -> usize) {
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        let len = sample_len();
+        let decreased = len < state.ready_prepared;
+        state.ready_prepared = len;
+        if decreased || len < state.high_water() {
+            self.changed.notify_all();
+        }
+    }
+
+    /// 在池锁内采样 `built` 队列长度，保持反饥饿水位统计与真实队列单调一致。
+    pub(super) fn refresh_ready_built(&self, sample_len: impl FnOnce() -> usize) {
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        let len = sample_len();
+        let decreased = len < state.ready_built;
+        state.ready_built = len;
+        if decreased {
+            self.changed.notify_all();
+        }
+    }
+
+    pub(super) fn record_sim_starved(&self, elapsed: Duration) {
+        let nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        if nanos > 0 {
+            let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+            state.sim_starved_nanos = state.sim_starved_nanos.saturating_add(nanos);
+        }
+    }
+
+    pub(super) fn record_produce(&self, elapsed: Duration) {
+        self.poll_control_file(false);
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        update_ema(&mut state.ema_produce_secs, elapsed.as_secs_f64());
+    }
+
+    pub(super) fn record_execute(&self, elapsed: Duration, dut_cpu_cores: Option<f64>) {
+        self.poll_control_file(false);
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        update_ema(&mut state.ema_execute_secs, elapsed.as_secs_f64());
+        if let Some(cores) = dut_cpu_cores.filter(|v| v.is_finite() && *v > 0.0) {
+            let obs_mcpu = (cores * MCPU_PER_CORE as f64).clamp(state.sim_mcpu_floor as f64, MAX_SIM_MCPU as f64);
+            let next_ema = (EMA_ALPHA * obs_mcpu + (1.0 - EMA_ALPHA) * state.sim_mcpu_ema)
+                .clamp(state.sim_mcpu_floor as f64, MAX_SIM_MCPU as f64);
+            state.sim_mcpu_ema = next_ema;
+            if state.mode == ControlMode::Manual {
+                let p = state.solve_cap.unwrap_or(1);
+                let w = state.sim_cap.unwrap_or(1);
+                state.budget_mcpu = p * MCPU_PER_CORE + w * state.sim_mcpu();
+            }
+            self.changed.notify_all();
+        }
+    }
+
+    pub(super) fn reset_core_hours_clock(&self, started: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        state.budget_core_seconds = 0.0;
+        state.producer_core_seconds = 0.0;
+        state.budget_last_ts = started;
+    }
+
+    pub(super) fn elapsed_core_hours(&self) -> f64 {
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        state.settle_budget_core_seconds(Instant::now());
+        state.budget_core_seconds / 3600.0
+    }
+
+    pub(super) fn elapsed_producer_core_hours(&self) -> f64 {
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        state.settle_budget_core_seconds(Instant::now());
+        state.producer_core_seconds / 3600.0
+    }
+
+    /// 返回 `(solve_threads, build_threads, sim_threads)`。
+    pub(super) fn initial_pool_sizes(&self) -> (usize, usize, usize) {
+        self.state.lock().unwrap_or_else(|poison| poison.into_inner()).pool_sizes()
+    }
+
+    pub(super) fn budget_cores(&self) -> usize {
+        self.state.lock().unwrap_or_else(|poison| poison.into_inner()).user_budget_cores
+    }
+
+    pub(super) fn max_sim_slots(&self) -> usize {
+        self.state.lock().unwrap_or_else(|poison| poison.into_inner()).max_sim_slots()
+    }
+
+    pub(super) fn high_water(&self) -> usize {
+        self.state.lock().unwrap_or_else(|poison| poison.into_inner()).high_water()
+    }
+
+    pub(super) fn final_producers(&self) -> usize {
+        self.state.lock().unwrap_or_else(|poison| poison.into_inner()).final_producers()
     }
 
     pub(super) fn worker_wakeup_rx(&self) -> &Receiver<()> {
@@ -1023,31 +990,6 @@ impl AutoBalancer {
         &self.producer_spawn_rx
     }
 
-    pub(super) fn target_producers(&self) -> usize {
-        self.core.lock().unwrap_or_else(|poison| poison.into_inner()).target_producers()
-    }
-
-    pub(super) fn target_workers(&self) -> usize {
-        self.core.lock().unwrap_or_else(|poison| poison.into_inner()).target_workers()
-    }
-
-    pub(super) fn record_produce_waste(&self, elapsed: Duration) {
-        let nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
-        if nanos > 0 {
-            self.pending_produce_nanos.fetch_add(nanos, Ordering::Relaxed);
-        }
-    }
-
-    pub(super) fn record_produce(&self, elapsed: Duration, obs_cores: Option<f64>, ready_queue: usize) {
-        self.poll_control_file(false);
-        self.record_observation(true, elapsed.as_secs_f64(), obs_cores, ready_queue);
-    }
-
-    pub(super) fn record_execute(&self, elapsed: Duration, obs_cores: Option<f64>, ready_queue: usize) {
-        self.poll_control_file(false);
-        self.record_observation(false, elapsed.as_secs_f64(), obs_cores, ready_queue);
-    }
-
     fn poll_host_load(&self) {
         let sample = {
             let mut sampler = self.host_sampler.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -1056,66 +998,49 @@ impl AutoBalancer {
         let Some((total_cpus, total_busy_cores, self_proc_cores)) = sample else {
             return;
         };
-        // 先读取活跃执行数再持 core 锁，保持严格单向锁序（core -> gate）。
-        let active_workers = self.worker_gate.active();
-        let mut core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
-        let self_estimated_cores = self_proc_cores + (active_workers as f64) * core.ema_execute_cores;
-        core.record_host_sample(total_cpus, total_busy_cores, self_estimated_cores);
-    }
-
-    #[cfg(test)]
-    pub(super) fn record_host_sample(&self, total_cpus: usize, total_busy_cores: f64, self_busy_cores: f64) {
-        let mut core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
-        core.record_host_sample(total_cpus, total_busy_cores, self_busy_cores);
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        let sim_cores = (state.active_sim as f64) * (state.sim_mcpu_ema / MCPU_PER_CORE as f64);
+        let self_estimated_cores = self_proc_cores + sim_cores;
+        state.record_host_sample(total_cpus, total_busy_cores, self_estimated_cores);
     }
 
     /// 检查控制文件 `mtime` 并在变化时热重载；`force = false` 时顺带按 `HOST_POLL_INTERVAL` 周期采样宿主机负载。
+    /// 读取、解析与指令应用均在 `watcher` 锁内串行化（严格单向锁序 `watcher -> state`），避免旧版本覆盖新版本。
     pub(super) fn poll_control_file(&self, force: bool) -> bool {
         if !force {
             self.poll_host_load();
         }
-        let read_result: Option<(PathBuf, Result<String, std::io::Error>)> = {
-            let mut guard = self.watcher.lock().unwrap_or_else(|poison| poison.into_inner());
-            let Some(watcher) = guard.as_mut() else {
-                return false;
-            };
-            let now = Instant::now();
-            if !force && watcher.last_checked.is_some_and(|t| now.duration_since(t) < CONTROL_POLL_INTERVAL) {
-                return false;
-            }
-            watcher.last_checked = Some(now);
-            let meta = match std::fs::metadata(&watcher.path) {
-                Ok(meta) => meta,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
-                Err(err) => {
-                    let msg =
-                        format!("[FUZZ_HOT_RELOAD] 读取控制文件元信息失败 path={}: {err}", watcher.path.display());
-                    log!(log::SYM_EXEC, &msg);
-                    eprintln!("{msg}");
-                    return false;
-                }
-            };
-            let Some(stamp) = FileStamp::from_metadata(&meta) else {
-                return false;
-            };
-            if watcher.last_stamp == Some(stamp) {
-                return false;
-            }
-            let path = watcher.path.clone();
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    watcher.last_stamp = Some(stamp);
-                    Some((path, Ok(text)))
-                }
-                Err(err) => Some((path, Err(err))),
-            }
-        };
-
-        let Some((path, content)) = read_result else {
+        let mut guard = self.watcher.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(watcher) = guard.as_mut() else {
             return false;
         };
-        let content = match content {
-            Ok(text) => text,
+        let now = Instant::now();
+        if !force && watcher.last_checked.is_some_and(|t| now.duration_since(t) < CONTROL_POLL_INTERVAL) {
+            return false;
+        }
+        watcher.last_checked = Some(now);
+        let meta = match std::fs::metadata(&watcher.path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(err) => {
+                let msg = format!("[FUZZ_HOT_RELOAD] 读取控制文件元信息失败 path={}: {err}", watcher.path.display());
+                log!(log::SYM_EXEC, &msg);
+                eprintln!("{msg}");
+                return false;
+            }
+        };
+        let Some(stamp) = FileStamp::from_metadata(&meta) else {
+            return false;
+        };
+        if watcher.last_stamp == Some(stamp) {
+            return false;
+        }
+        let path = watcher.path.clone();
+        let content = match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                watcher.last_stamp = Some(stamp);
+                text
+            }
             Err(err) => {
                 let msg = format!("[FUZZ_HOT_RELOAD] 读取控制文件失败 path={}: {err}（保持原配置）", path.display());
                 log!(log::SYM_EXEC, &msg);
@@ -1134,28 +1059,29 @@ impl AutoBalancer {
         };
 
         let applied = {
-            let mut core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
-            let prev_workers = core.target_workers();
-            let (new_p, new_w) = core.apply_directive(directive);
-            self.producer_gate.set_limit(new_p);
-            self.worker_gate.set_limit(new_w);
-            let needed_producer_pool = match core.mode {
-                ControlMode::AutoBalance => core.user_budget - 1,
-                ControlMode::Manual => new_p,
-            };
-            let _ = self.producer_spawn_tx.send(needed_producer_pool);
-            if new_w > prev_workers {
-                let _ = self.worker_wakeup_tx.try_send(());
-            }
-            (core.mode, core.user_budget, core.effective_budget, new_p, new_w, core.hot_reloads)
+            let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+            state.apply_directive(directive);
+            let (solve_threads, _build_threads, sim_slots) = state.pool_sizes();
+            self.changed.notify_all();
+            let _ = self.producer_spawn_tx.send(solve_threads);
+            let _ = self.worker_wakeup_tx.try_send(());
+            (
+                state.mode,
+                state.user_budget_cores,
+                state.budget_mcpu,
+                state.final_producers(),
+                sim_slots,
+                state.hot_reloads,
+            )
         };
-        let (mode, user_budget, effective_budget, producers, workers, hot_reloads) = applied;
+        drop(guard);
+        let (mode, user_budget, budget_mcpu, producers, workers, hot_reloads) = applied;
         let msg = format!(
-            "[FUZZ_HOT_RELOAD] path={} mode={} core_budget={} effective_budget={} producers={} workers={} hot_reloads={}",
+            "[FUZZ_HOT_RELOAD] path={} mode={} core_budget={} budget_mcpu={} producers={} workers={} hot_reloads={}",
             path.display(),
             mode.as_str(),
             user_budget,
-            effective_budget,
+            budget_mcpu,
             producers,
             workers,
             hot_reloads
@@ -1165,51 +1091,36 @@ impl AutoBalancer {
         true
     }
 
-    fn record_observation(&self, is_produce: bool, elapsed_secs: f64, obs_cores: Option<f64>, ready_queue: usize) {
-        // 先读取活跃执行数再持 core 锁，保持严格单向锁序（core -> gate）。
-        let active_workers = self.worker_gate.active();
-        let log_snapshot = {
-            let mut core = self.core.lock().unwrap_or_else(|poison| poison.into_inner());
-            let wasted_nanos = self.pending_produce_nanos.swap(0, Ordering::AcqRel);
-            if wasted_nanos > 0 {
-                core.record_produce_waste(Duration::from_nanos(wasted_nanos).as_secs_f64());
-            }
-            let prev_workers = core.target_workers();
-            let idle_workers = prev_workers.saturating_sub(active_workers);
-            let changed = if is_produce {
-                core.record_produce_with_cores(elapsed_secs, obs_cores, ready_queue, idle_workers)
-            } else {
-                core.record_execute_with_cores(elapsed_secs, obs_cores, ready_queue, idle_workers)
-            };
-            changed.map(|(new_p, new_w)| {
-                self.producer_gate.set_limit(new_p);
-                self.worker_gate.set_limit(new_w);
-                if new_w > prev_workers {
-                    let _ = self.worker_wakeup_tx.try_send(());
-                }
-                AutoBalanceLogSnapshot {
-                    user_budget: core.user_budget,
-                    effective_budget: core.effective_budget,
-                    actual_self_cores: core.last_actual_self_cores,
-                    host_available_cores: core.ema_host_available_cores,
-                    other_busy_cores: core.last_other_busy_cores,
-                    producers: new_p,
-                    workers: new_w,
-                    ema_produce_ms: core.ema_produce_secs.map(|s| s * 1000.0),
-                    ema_execute_ms: core.ema_execute_secs.map(|s| s * 1000.0),
-                    ema_produce_cores: core.ema_produce_cores,
-                    ema_execute_cores: core.ema_execute_cores,
-                    ready_queue: Some(ready_queue),
-                }
-            })
-        };
-        if let Some(snap) = log_snapshot {
-            log_autobalance(snap);
-        }
+    pub(super) fn summary_json(&self) -> Value {
+        self.state.lock().unwrap_or_else(|poison| poison.into_inner()).summary_json()
     }
 
-    pub(super) fn summary_json(&self) -> Value {
-        self.core.lock().unwrap_or_else(|poison| poison.into_inner()).summary().to_json()
+    #[cfg(test)]
+    fn snapshot_counts(&self) -> (usize, usize, usize, usize) {
+        let state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        (state.active_solve, state.active_build, state.active_sim, state.allocated_mcpu)
+    }
+
+    #[cfg(test)]
+    fn wait_for_waiters(&self, phase: Phase, expected: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let current = {
+                let state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+                match phase {
+                    Phase::Solve => state.waiting_solve,
+                    Phase::Build => state.waiting_build,
+                    Phase::Simulate => state.waiting_sim,
+                }
+            };
+            if current >= expected {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }
 
@@ -1219,278 +1130,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn slow_produce_fast_execute_converges_to_producer_heavy_split() {
-        let mut core = BalancerCore::new(60);
-        assert_eq!((core.target_producers(), core.target_workers()), (30, 30));
-        for _ in 0..40 {
-            core.record_produce(10.0, 1, 0);
-            core.record_execute(2.0, 1, 0);
-            assert!(core.target_producers() >= 1 && core.target_producers() <= 59);
-            assert_eq!(core.target_producers() + core.target_workers(), 60);
-        }
-        assert_eq!(core.target_producers(), 50);
-        assert_eq!(core.target_workers(), 10);
-        let summary = core.summary();
-        assert_eq!(summary.core_budget, 60);
-        assert_eq!(summary.final_producers, 50);
-        assert_eq!(summary.final_workers, 10);
-        assert_eq!(summary.rebalances, 5);
-        assert_eq!(summary.hot_reloads, 0);
-    }
-
-    #[test]
-    fn fast_produce_slow_execute_converges_to_worker_heavy_split() {
-        let mut core = BalancerCore::new(50);
-        assert_eq!((core.target_producers(), core.target_workers()), (25, 25));
-        for _ in 0..40 {
-            core.record_produce(1.0, 1, 0);
-            core.record_execute(49.0, 1, 0);
-            assert!(core.target_producers() >= 1 && core.target_producers() <= 49);
-            assert_eq!(core.target_producers() + core.target_workers(), 50);
-        }
-        assert_eq!(core.target_producers(), 1);
-        assert_eq!(core.target_workers(), 49);
-        assert_eq!(core.summary().rebalances, 6);
-    }
-
-    #[test]
-    fn mid_run_latency_flip_reconverges_smoothly_within_invariants() {
-        let mut core = BalancerCore::new(60);
-        for _ in 0..40 {
-            core.record_produce(10.0, 1, 0);
-            core.record_execute(2.0, 1, 0);
-        }
-        assert_eq!((core.target_producers(), core.target_workers()), (50, 10));
-
-        let mut max_single_step = 0usize;
-        let mut prev_p = core.target_producers();
-        for _ in 0..120 {
-            core.record_produce(2.0, 1, 0);
-            let p = core.target_producers();
-            max_single_step = max_single_step.max(p.abs_diff(prev_p));
-            assert!(p >= 1 && p <= 59);
-            assert_eq!(p + core.target_workers(), 60);
-            prev_p = p;
-
-            core.record_execute(10.0, 1, 0);
-            let p = core.target_producers();
-            max_single_step = max_single_step.max(p.abs_diff(prev_p));
-            assert!(p >= 1 && p <= 59);
-            assert_eq!(p + core.target_workers(), 60);
-            prev_p = p;
-        }
-        assert_eq!(max_single_step, 4);
-        assert_eq!((core.target_producers(), core.target_workers()), (10, 50));
-    }
-
-    #[test]
-    fn queue_backpressure_tilts_gently_and_respects_bounds() {
-        let mut core = BalancerCore::new(10);
-        for _ in 0..8 {
-            core.record_produce(1.0, 0, 2);
-            core.record_execute(1.0, 0, 2);
-        }
-        assert_eq!((core.target_producers(), core.target_workers()), (6, 4));
-
-        for _ in 0..16 {
-            core.record_produce(1.0, 8, 0);
-            core.record_execute(1.0, 8, 0);
-        }
-        assert_eq!((core.target_producers(), core.target_workers()), (4, 6));
-    }
-
-    #[test]
-    fn dynamic_concurrency_gate_scales_up_down_and_unblocks_on_close() {
-        let gate = DynamicConcurrencyGate::new(2);
-        let p1 = gate.acquire().expect("第 1 个许可应立即获取");
-        let p2 = gate.acquire().expect("第 2 个许可应立即获取");
-        assert_eq!(gate.active(), 2);
-        assert_eq!(gate.limit(), 2);
-
-        gate.set_limit(1);
-        let mut p1 = p1;
-        let mut p2 = p2;
-        assert!(p1.release_if_excess());
-        assert!(!p2.release_if_excess());
-        assert_eq!(gate.active(), 1);
-
-        let acquired = Arc::new(AtomicUsize::new(0));
-        let (done_tx, done_rx) = crossbeam::channel::bounded(2);
-        let (exit_tx, exit_rx) = crossbeam::channel::bounded(2);
-        let mut handles = Vec::new();
-        for _ in 0..2 {
-            let gate = Arc::clone(&gate);
-            let acquired = Arc::clone(&acquired);
-            let done_tx = done_tx.clone();
-            let exit_tx = exit_tx.clone();
-            handles.push(std::thread::spawn(move || {
-                let permit = gate.acquire();
-                if let Some(_permit) = permit {
-                    acquired.fetch_add(1, Ordering::SeqCst);
-                    let _ = done_tx.send(true);
-                    while gate.acquire().is_some() {}
-                } else {
-                    let _ = done_tx.send(false);
-                }
-                let _ = exit_tx.send(());
-            }));
-        }
-        // 确定性同步：等待两个后台线程都实际进入 condvar.wait，消除 sleep 竞态。
-        assert!(gate.wait_for_waiters(2, Duration::from_secs(2)), "两个后台线程必须进入阻塞等待");
-        gate.set_limit(2);
-        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), true);
-        assert_eq!(acquired.load(Ordering::SeqCst), 1);
-        // 另一个线程已拿到许可后再次 acquire 阻塞，此时两个线程都在等待门控。
-        assert!(gate.wait_for_waiters(2, Duration::from_secs(2)), "扩容后等待队列应重新稳定为 2");
-
-        // 关键：在保持 p2 存活（绝不提前 drop）的情况下调用 close()，确保唤醒完全由 close() 自身广播触发。
-        gate.close();
-        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), false);
-        for _ in 0..2 {
-            exit_rx.recv_timeout(Duration::from_secs(2)).expect("close() 必须独立唤醒全部等待线程，不得依赖 drop(p2)");
-        }
-        for handle in handles {
-            handle.join().expect("门控等待线程不应 panic");
-        }
-        assert_eq!(gate.active(), 1, "p2 仍存活时 active 必须保持为 1");
-        drop(p2);
-        assert_eq!(gate.active(), 0);
-    }
-
-    #[test]
-    fn hot_reload_scales_budget_toggles_manual_and_ignores_invalid_toml() {
-        let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
-        let control_path = std::env::temp_dir().join(format!("isla-fuzz-hot-reload-{nonce}.toml"));
-        let balancer = AutoBalancer::new(20, Some(control_path.clone()));
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (10, 10));
-        // 文件不存在时不报错、无重载。
-        assert!(!balancer.poll_control_file(true));
-        assert_eq!(balancer.summary_json()["hot_reloads"], 0);
-
-        // 1) 降核 core_budget: 20 -> 8
-        std::fs::write(&control_path, "core_budget = 8\n").unwrap();
-        assert!(balancer.poll_control_file(true));
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (4, 4));
-        assert_eq!(balancer.producer_gate().limit(), 4);
-        assert_eq!(balancer.worker_gate().limit(), 4);
-        assert_eq!(balancer.producer_spawn_rx().try_recv().unwrap(), 7);
-        assert_eq!(balancer.summary_json()["hot_reloads"], 1);
-        assert_eq!(balancer.summary_json()["mode"], "auto");
-
-        // 2) 升核 core_budget: 8 -> 32（超过初始 20）
-        std::thread::sleep(Duration::from_millis(10));
-        std::fs::write(&control_path, "core_budget = 32\n").unwrap();
-        assert!(balancer.poll_control_file(true));
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (16, 16));
-        assert_eq!(balancer.producer_gate().limit(), 16);
-        assert_eq!(balancer.worker_gate().limit(), 16);
-        assert_eq!(balancer.producer_spawn_rx().try_recv().unwrap(), 31);
-        assert_eq!(balancer.summary_json()["hot_reloads"], 2);
-
-        // 3) 手动覆盖 producers / workers；手动模式下观测不自动改写配比
-        std::thread::sleep(Duration::from_millis(10));
-        std::fs::write(&control_path, "producers = 6\nworkers = 18\n").unwrap();
-        assert!(balancer.poll_control_file(true));
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (6, 18));
-        assert_eq!(balancer.producer_gate().limit(), 6);
-        assert_eq!(balancer.worker_gate().limit(), 18);
-        assert_eq!(balancer.producer_spawn_rx().try_recv().unwrap(), 6);
-        assert_eq!(balancer.summary_json()["mode"], "manual");
-        assert_eq!(balancer.summary_json()["hot_reloads"], 3);
-        for _ in 0..8 {
-            balancer.record_produce(Duration::from_secs(10), None, 1);
-            balancer.record_execute(Duration::from_secs(1), None, 1);
-        }
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (6, 18));
-
-        // 4) 非法 TOML / 非法值：保持上次有效配置且不增加 hot_reloads
-        for bad in [
-            "core_budget = 0\n",
-            "core_budget = 1\n",
-            "core_budget = 12\nproducers = 4\n",
-            "producers = 0\n",
-            "workers = 0\n",
-            "core_budget = -1\nproducers = 0\n",
-            "unknown_key = 5\n",
-            "core_budget = [invalid\n",
-            "\n",
-        ] {
-            std::thread::sleep(Duration::from_millis(10));
-            std::fs::write(&control_path, bad).unwrap();
-            assert!(!balancer.poll_control_file(true));
-            assert_eq!((balancer.target_producers(), balancer.target_workers()), (6, 18));
-            assert_eq!(balancer.summary_json()["hot_reloads"], 3);
-            assert_eq!(balancer.summary_json()["mode"], "manual");
-        }
-
-        // 5) 写回 core_budget 恢复自平衡（使用已有 EMA 10s vs 1s -> 60 * 10/11 ≈ 55）
-        std::thread::sleep(Duration::from_millis(10));
-        std::fs::write(&control_path, "core_budget = 60\n").unwrap();
-        assert!(balancer.poll_control_file(true));
-        assert_eq!(balancer.summary_json()["mode"], "auto");
-        assert_eq!(balancer.summary_json()["hot_reloads"], 4);
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (55, 5));
-        assert_eq!(balancer.producer_spawn_rx().try_recv().unwrap(), 59);
-
-        // 6) core_budget = -1（不写 producers/workers）：关闭自平衡并保留当前核数 (55, 5)
-        std::thread::sleep(Duration::from_millis(10));
-        std::fs::write(&control_path, "core_budget = -1\n").unwrap();
-        assert!(balancer.poll_control_file(true));
-        assert_eq!(balancer.summary_json()["mode"], "manual");
-        assert_eq!(balancer.summary_json()["hot_reloads"], 5);
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (55, 5));
-
-        // 7) core_budget = -1 同时写 producers/workers：保持手动模式并生效新核数
-        std::thread::sleep(Duration::from_millis(10));
-        std::fs::write(&control_path, "core_budget = -1\nproducers = 3\nworkers = 9\n").unwrap();
-        assert!(balancer.poll_control_file(true));
-        assert_eq!(balancer.summary_json()["mode"], "manual");
-        assert_eq!(balancer.summary_json()["hot_reloads"], 6);
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (3, 9));
-        assert_eq!(balancer.producer_gate().limit(), 3);
-        assert_eq!(balancer.worker_gate().limit(), 9);
-
-        let _ = std::fs::remove_file(&control_path);
-    }
-
-    #[test]
-    fn control_file_io_error_retries_and_atomic_rename_reloads() {
-        let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("isla-fuzz-hot-reload-io-{nonce}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let control_path = dir.join("control.toml");
-        let balancer = AutoBalancer::new(10, Some(control_path.clone()));
-
-        // 1) 同名目录触发 read_to_string I/O 错误：不得更新 last_stamp，确保下次轮询重试。
-        std::fs::create_dir(&control_path).unwrap();
-        assert!(!balancer.poll_control_file(true));
-        assert!(balancer.watcher.lock().unwrap().as_ref().unwrap().last_stamp.is_none());
-        std::fs::remove_dir(&control_path).unwrap();
-
-        // 2) 非法 TOML：读取成功，保留更新 last_stamp 以避免刷屏。
-        std::fs::write(&control_path, "core_budget = [bad\n").unwrap();
-        assert!(!balancer.poll_control_file(true));
-        assert!(balancer.watcher.lock().unwrap().as_ref().unwrap().last_stamp.is_some());
-
-        // 3) 写入合法配置后再用等长文件原子 mv（rename）替换，即使 mtime/len 相同也能通过 ino/ctime 检出。
-        std::fs::write(&control_path, "core_budget = 12\n").unwrap();
-        assert!(balancer.poll_control_file(true));
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (6, 6));
-        assert_eq!(balancer.summary_json()["hot_reloads"], 1);
-
-        let staged = dir.join("control.tmp");
-        std::fs::write(&staged, "core_budget = 16\n").unwrap();
-        std::fs::rename(&staged, &control_path).unwrap();
-        assert!(balancer.poll_control_file(true));
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (8, 8));
-        assert_eq!(balancer.summary_json()["hot_reloads"], 2);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn dut_cpu_parallelism_guard_checks_first_three_long_runs_only() {
-        // 场景 1：短样本与缺失值忽略；前 3 次长仿真全部低于 350% 时在第 3 次精确报错。
         let mut failing = DutCpuParallelismGuard::new(350.0);
         for _ in 0..5 {
             assert_eq!(failing.observe(2.99, Some(80.0)), Ok(()));
@@ -1505,7 +1145,6 @@ mod tests {
              请确认使用多核并行编译的仿真器（如 4 核并行 emu）"
         );
 
-        // 场景 2：前 3 次长仿真中有任意 1 次达标后，永久放行，后续即使连续偏低也不误杀。
         let mut passing = DutCpuParallelismGuard::new(350.0);
         assert_eq!(passing.observe(5.0, Some(100.0)), Ok(()));
         assert_eq!(passing.observe(4.2, Some(120.0)), Ok(()));
@@ -1513,149 +1152,6 @@ mod tests {
         for _ in 0..10 {
             assert_eq!(passing.observe(8.0, Some(50.0)), Ok(()));
         }
-    }
-
-    #[test]
-    fn multicore_emu_budget_never_oversubscribes_and_converges_for_both_bottlenecks() {
-        // 4 核 emu（min_cpu_percent = 350 -> 初始 c_w = 4.0, c_p = 1.0, B = 64）
-        let mut slow_produce = BalancerCore::new_auto(64, Some(350.0), None, None);
-        assert_eq!((slow_produce.target_producers(), slow_produce.target_workers()), (13, 12));
-        assert!(slow_produce.target_producers() as f64 * 1.0 + slow_produce.target_workers() as f64 * 4.0 <= 64.0);
-        for _ in 0..60 {
-            slow_produce.record_produce_with_cores(10.0, Some(1.0), 1, 0);
-            slow_produce.record_execute_with_cores(2.0, Some(4.0), 1, 0);
-            let p = slow_produce.target_producers();
-            let w = slow_produce.target_workers();
-            assert!(p >= 1 && w >= 1);
-            assert!((p as f64) * 1.0 + (w as f64) * 4.0 <= 64.0, "超发预算：P={p}, W={w}");
-        }
-        // B * Tp / (1*Tp + 4*Te) = 640 / 18 = 35.56 -> P* = 36, W* = floor((64 - 36) / 4) = 7
-        assert_eq!((slow_produce.target_producers(), slow_produce.target_workers()), (36, 7));
-        let summary = slow_produce.summary();
-        assert_eq!(summary.ema_produce_cores, 1.0);
-        assert_eq!(summary.ema_execute_cores, 4.0);
-        assert_eq!(summary.min_cpu_percent, Some(350.0));
-        assert_eq!(summary.to_json()["ema_execute_cores"], 4.0);
-        assert_eq!(summary.to_json()["min_cpu_percent"], 350.0);
-
-        // 慢执行场景（Tp = 1.0, Te = 20.0, c_p = 1.0, c_w = 4.0, B = 64）
-        let mut slow_execute = BalancerCore::new_auto(64, Some(350.0), None, None);
-        for _ in 0..60 {
-            slow_execute.record_produce_with_cores(1.0, Some(1.0), 1, 0);
-            slow_execute.record_execute_with_cores(20.0, Some(4.0), 1, 0);
-            let p = slow_execute.target_producers();
-            let w = slow_execute.target_workers();
-            assert!(p >= 1 && w >= 1);
-            assert!((p as f64) * 1.0 + (w as f64) * 4.0 <= 64.0, "超发预算：P={p}, W={w}");
-        }
-        // B * Tp / (1*Tp + 4*Te) = 64 / 81 = 0.79 -> P* = 1, W* = floor((64 - 1) / 4) = 15
-        assert_eq!((slow_execute.target_producers(), slow_execute.target_workers()), (1, 15));
-
-        // 极小预算 B < c_p + c_w 时保底 1/1 不饿死
-        let small = BalancerCore::new_auto(2, Some(350.0), None, None);
-        assert_eq!((small.target_producers(), small.target_workers()), (1, 1));
-    }
-
-    #[test]
-    fn auto_balancer_supports_initial_producers_workers_and_bidirectional_mode_switch() {
-        // 1) 自平衡模式支持指定起跑初值，并在观测后接管收敛
-        let mut core = BalancerCore::new_auto(64, Some(350.0), Some(8), Some(6));
-        assert_eq!((core.target_producers(), core.target_workers()), (8, 6));
-        for _ in 0..60 {
-            core.record_produce_with_cores(10.0, Some(1.0), 1, 0);
-            core.record_execute_with_cores(2.0, Some(4.0), 1, 0);
-        }
-        assert_eq!((core.target_producers(), core.target_workers()), (36, 7));
-
-        // 只指定 initial_producers 或只指定 initial_workers 时，另一侧按预算自动补全
-        let only_p = BalancerCore::new_auto(64, Some(350.0), Some(20), None);
-        assert_eq!((only_p.target_producers(), only_p.target_workers()), (20, 11));
-        let only_w = BalancerCore::new_auto(64, Some(350.0), None, Some(10));
-        assert_eq!((only_w.target_producers(), only_w.target_workers()), (24, 10));
-
-        // 2) 手动模式起步 -> 控制文件切到自平衡 -> 再用 core_budget = -1 切回手动
-        let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
-        let control_path = std::env::temp_dir().join(format!("isla-fuzz-bidir-switch-{nonce}.toml"));
-        let balancer = AutoBalancer::new_manual(4, 4, Some(350.0), control_path.clone());
-        assert_eq!(balancer.summary_json()["mode"], "manual");
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (4, 4));
-
-        std::fs::write(&control_path, "core_budget = 64\n").unwrap();
-        assert!(balancer.poll_control_file(true));
-        assert_eq!(balancer.summary_json()["mode"], "auto");
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (13, 12));
-
-        std::thread::sleep(Duration::from_millis(10));
-        std::fs::write(&control_path, "core_budget = -1\nproducers = 2\nworkers = 2\n").unwrap();
-        assert!(balancer.poll_control_file(true));
-        assert_eq!(balancer.summary_json()["mode"], "manual");
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (2, 2));
-        assert_eq!(balancer.summary_json()["hot_reloads"], 2);
-
-        let _ = std::fs::remove_file(&control_path);
-    }
-
-    #[test]
-    fn produce_waste_accounts_for_effective_latency_and_converges_producer_heavy() {
-        // 模拟单次成功仅 10s，但每次交付前夹杂 8 次各 15s 的 deferred/拒签浪费（有效生产成本 130s），
-        // 执行耗时 30s，64 核稳态目标应精确收敛到 round(64 * 130 / (130 + 30)) = 52 生产 / 12 执行。
-        let mut core = BalancerCore::new(64);
-        assert_eq!((core.target_producers(), core.target_workers()), (32, 32));
-        for _ in 0..40 {
-            for _ in 0..8 {
-                core.record_produce_waste(15.0);
-            }
-            core.record_produce(10.0, 1, 0);
-            core.record_execute(30.0, 1, 0);
-            assert_eq!(core.target_producers() + core.target_workers(), 64);
-        }
-        assert_eq!((core.target_producers(), core.target_workers()), (52, 12));
-        assert_eq!(core.summary().ema_produce_ms, Some(130_000.0));
-        assert_eq!(core.summary().ema_execute_ms, Some(30_000.0));
-
-        // 并发安全入口 AutoBalancer::record_produce_waste 同样无损折算进 ema_produce_ms。
-        let balancer = AutoBalancer::new(64, None);
-        for _ in 0..40 {
-            for _ in 0..8 {
-                balancer.record_produce_waste(Duration::from_secs(15));
-            }
-            balancer.record_produce(Duration::from_secs(10), None, 1);
-            balancer.record_execute(Duration::from_secs(30), None, 1);
-        }
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (52, 12));
-        assert_eq!(balancer.summary_json()["ema_produce_ms"], 130_000.0);
-    }
-
-    #[test]
-    fn idle_workers_reclaim_scales_with_idle_cores_and_preserves_bounds() {
-        // 1) 单核 emu（c_p=1, c_w=1, B=64）：tp=te=10s 时 base_p=32，20 个闲置 worker 产生 tilt=+10，
-        //    按 max_step=4 平滑爬坡 3 次重平衡精确收敛到 (42, 22)，而非卡死在 (33, 31)。
-        let mut single_core = BalancerCore::new(64);
-        assert_eq!((single_core.target_producers(), single_core.target_workers()), (32, 32));
-        for _ in 0..2 {
-            single_core.record_produce(10.0, 0, 20);
-            single_core.record_execute(10.0, 0, 20);
-        }
-        assert_eq!((single_core.target_producers(), single_core.target_workers()), (36, 28));
-        for _ in 0..4 {
-            single_core.record_produce(10.0, 0, 20);
-            single_core.record_execute(10.0, 0, 20);
-        }
-        assert_eq!((single_core.target_producers(), single_core.target_workers()), (42, 22));
-
-        // 2) 4 核 emu（c_p=1, c_w=4, B=64）：tp=te=10s 时 base_p=13，6 个闲置 worker 回收 3*4=12 核，
-        //    desired_p=25，3 次重平衡精确收敛到 (25, 9) 且不超预算（25 + 9*4 = 61 <= 64）。
-        let mut multi_core = BalancerCore::new_auto(64, Some(350.0), None, None);
-        assert_eq!((multi_core.target_producers(), multi_core.target_workers()), (13, 12));
-        for _ in 0..6 {
-            multi_core.record_produce_with_cores(10.0, Some(1.0), 0, 6);
-            multi_core.record_execute_with_cores(10.0, Some(4.0), 0, 6);
-            let p = multi_core.target_producers();
-            let w = multi_core.target_workers();
-            assert!(p >= 1 && w >= 1);
-            assert!((p as f64) * 1.0 + (w as f64) * 4.0 <= 64.0, "超发预算：P={p}, W={w}");
-        }
-        assert_eq!((multi_core.target_producers(), multi_core.target_workers()), (25, 9));
     }
 
     #[test]
@@ -1683,7 +1179,6 @@ cpu3 300 25 150 525 100 13 12 0 3 5
         assert_eq!(compute_host_busy_cores(s2, s2), None);
         assert_eq!(parse_proc_stat("cpu  100 0 50 200\n"), None);
 
-        // /proc/self/stat 进程名含空格与嵌套括号，且应只取 utime + stime（忽略 cutime/cstime）。
         let self1 = "12345 (isarch (fuzz) worker) S 1 12345 12345 0 -1 4194304 100 0 0 0 250 150 999 888 20 0 8";
         let self2 = "12345 (isarch (fuzz) worker) S 1 12345 12345 0 -1 4194304 100 0 0 0 550 250 999 888 20 0 8";
         let t1 = parse_proc_self_stat_cpu_ticks(self1).expect("合法 /proc/self/stat 应解析成功");
@@ -1696,221 +1191,220 @@ cpu3 300 25 150 525 100 13 12 0 3 5
     }
 
     #[test]
-    fn host_idle_respects_user_budget_cap() {
-        let mut core = BalancerCore::new_auto(64, Some(350.0), None, None);
-        assert_eq!(core.effective_budget(), 64);
-        assert_eq!((core.target_producers(), core.target_workers()), (13, 12));
+    fn four_core_sim_uses_exact_millicore_remainder_without_floor_waste() {
+        // 预算 10 核（10000 mCPU），4 核仿真（min_cpu_percent = 350% -> floor = 4000 mCPU）。
+        // 2 个仿真槽占 8000 mCPU 后，剩余 2000 mCPU 应精确分配给 1 Build + 1 Solve，零余数核浪费。
+        let pool = SharedCorePool::new_auto(10, Some(350.0), None, None, None);
+        let sim1 = pool.acquire(Phase::Simulate).unwrap();
+        let sim2 = pool.acquire(Phase::Simulate).unwrap();
+        assert_eq!(sim1.mcpu(), 4000);
+        assert_eq!(sim2.mcpu(), 4000);
+        assert_eq!(pool.snapshot_counts(), (0, 0, 2, 8000));
 
-        // 128 核机器、其他进程仅占 10 核（total=50, self=40），用户主动上限 64 核：
-        // effective_budget 严格停在 64 核，绝不突破主动上限，同时准确记录宿主机与自身占核。
-        for _ in 0..20 {
-            core.record_host_sample(128, 50.0, 40.0);
-            assert_eq!(core.effective_budget(), 64);
-        }
-        let summary = core.summary();
-        assert_eq!(summary.core_budget, 64);
-        assert_eq!(summary.user_budget, 64);
-        assert_eq!(summary.effective_budget, 64);
-        assert_eq!(summary.actual_self_cores, Some(40.0));
-        assert_eq!(summary.host_available_cores, Some(118.0));
-        assert_eq!(summary.other_busy_cores, Some(10.0));
-        assert_eq!((summary.final_producers, summary.final_workers), (13, 12));
-        let json = summary.to_json();
-        assert_eq!(json["user_budget"], 64);
-        assert_eq!(json["effective_budget"], 64);
-        assert_eq!(json["actual_self_cores"], 40.0);
-        assert_eq!(json["host_available_cores"], 118.0);
-        assert_eq!(json["other_busy_cores"], 10.0);
+        let build1 = pool.acquire(Phase::Build).unwrap();
+        let solve1 = pool.acquire(Phase::Solve).unwrap();
+        assert_eq!(build1.mcpu(), 1000);
+        assert_eq!(solve1.mcpu(), 1000);
+        assert_eq!(pool.snapshot_counts(), (1, 1, 2, 10_000));
+
+        // 预算已满（10000/10000），再申请必须超时不超配。
+        assert!(matches!(pool.acquire_timeout(Phase::Solve, Duration::from_millis(15)), AcquireOutcome::TimedOut));
+        assert!(matches!(pool.acquire_timeout(Phase::Simulate, Duration::from_millis(15)), AcquireOutcome::TimedOut));
+
+        drop(solve1);
+        drop(build1);
+        drop(sim2);
+        drop(sim1);
+        assert_eq!(pool.snapshot_counts(), (0, 0, 0, 0));
     }
 
     #[test]
-    fn host_heavy_contention_never_starves_and_rebalances_by_observed_rates() {
-        let mut core = BalancerCore::new_auto(64, None, None, None);
-        assert_eq!(core.effective_budget(), 64);
-        assert_eq!((core.target_producers(), core.target_workers()), (32, 32));
-
-        // 宿主机重度抢占（128 核、其他进程占 112 核、本任务抢到 16 核），用户上限 64 核：
-        // 外圈绝不退让自饿死，effective_budget 始终保持 64 去公平竞争 CFS 份额，
-        // 同时准确记录 other_busy_cores、actual_self_cores 与 host_available_cores。
-        for _ in 0..30 {
-            core.record_host_sample(128, 128.0, 16.0);
-            assert_eq!(core.effective_budget(), 64);
-        }
-
-        // 在抢占环境下，两端实测耗时同步受 CFS 份额缩放（例如 Tp=20s, Te=4s），
-        // 内圈在 64 核满额预算内按实测 Tp/Te 均衡分配：round(64 * 20 / 24) = 53 -> (53, 11)。
-        for _ in 0..60 {
-            core.record_produce_with_cores(20.0, Some(0.5), 1, 0);
-            core.record_execute_with_cores(4.0, Some(0.5), 1, 0);
-            assert_eq!(core.effective_budget(), 64);
-            assert_eq!(core.target_producers() + core.target_workers(), 64);
-        }
-        assert_eq!((core.target_producers(), core.target_workers()), (53, 11));
-        let summary = core.summary();
-        assert_eq!(summary.user_budget, 64);
-        assert_eq!(summary.effective_budget, 64);
-        assert_eq!(summary.actual_self_cores, Some(16.0));
-        assert_eq!(summary.other_busy_cores, Some(112.0));
-        assert_eq!(summary.host_available_cores, Some(16.0));
-        assert_eq!(summary.ema_produce_cores, 0.5);
-        assert_eq!(summary.ema_execute_cores, 0.5);
-        let json = summary.to_json();
-        assert_eq!(json["user_budget"], 64);
-        assert_eq!(json["effective_budget"], 64);
-        assert_eq!(json["actual_self_cores"], 16.0);
-        assert_eq!(json["other_busy_cores"], 112.0);
-        assert_eq!(json["host_available_cores"], 16.0);
-        assert_eq!(json["ema_execute_cores"], 0.5);
+    fn empty_queue_lends_100_percent_cores_to_solve() {
+        // 预算 6 核，4 核仿真配置下，当无 Build/Simulate 活跃与等待时，全部 6 核都可立即借给 Solve。
+        let pool = SharedCorePool::new_auto(6, Some(350.0), None, None, None);
+        assert_eq!(pool.initial_pool_sizes(), (6, 2, 1));
+        let leases: Vec<_> = (0..6).map(|_| pool.acquire(Phase::Solve).unwrap()).collect();
+        assert_eq!(pool.snapshot_counts(), (6, 0, 0, 6000));
+        assert!(matches!(pool.acquire_timeout(Phase::Solve, Duration::from_millis(15)), AcquireOutcome::TimedOut));
+        drop(leases);
+        assert_eq!(pool.snapshot_counts(), (0, 0, 0, 0));
     }
 
     #[test]
-    fn nominal_core_cost_prevents_oversubscription_under_contention_and_detects_multicore_emu() {
-        // 1) 单核 emu 在宿主机抢占下实测 obs_cores = 0.5：
-        //    真实 ema_execute_cores 降至 0.5 供可观测追溯，但名义核约束仍按 >= 1.0 计，
-        //    全程严格满足 P + W <= 64（绝不超开成 128 个线程！）。
-        let mut single_under_contention = BalancerCore::new_auto(64, None, None, None);
-        for _ in 0..60 {
-            single_under_contention.record_produce_with_cores(10.0, Some(0.5), 1, 0);
-            single_under_contention.record_execute_with_cores(2.0, Some(0.5), 1, 0);
-            let p = single_under_contention.target_producers();
-            let w = single_under_contention.target_workers();
-            assert!(p >= 1 && w >= 1);
-            assert!(p + w <= 64, "抢占缩水不应导致超开线程：P={p}, W={w}");
-        }
-        assert_eq!((single_under_contention.target_producers(), single_under_contention.target_workers()), (53, 11));
-        let single_summary = single_under_contention.summary();
-        assert_eq!(single_summary.ema_produce_cores, 0.5);
-        assert_eq!(single_summary.ema_execute_cores, 0.5);
+    fn high_water_backpressure_pauses_solve_and_gives_all_cores_to_build_and_sim() {
+        let pool = SharedCorePool::new_auto(8, Some(350.0), None, None, None);
+        let hw = pool.high_water();
+        assert_eq!(hw, 8);
+        pool.refresh_ready_prepared(|| hw);
 
-        // 2) 未配置 min_cpu_percent 时，4 核 emu 实测 obs_cores = 4.0：
-        //    名义核数向上识别为 4.0，收敛后严格满足 P * 1 + W * 4 <= 64，精确落到 (36, 7)。
-        let mut detected_multicore = BalancerCore::new_auto(64, None, None, None);
-        for _ in 0..60 {
-            detected_multicore.record_produce_with_cores(10.0, Some(1.0), 1, 0);
-            detected_multicore.record_execute_with_cores(2.0, Some(4.0), 1, 0);
-        }
-        assert_eq!((detected_multicore.target_producers(), detected_multicore.target_workers()), (36, 7));
-        assert!(detected_multicore.target_producers() + detected_multicore.target_workers() * 4 <= 64);
-        assert_eq!(detected_multicore.summary().ema_execute_cores, 4.0);
+        // prepared 达到高水位时，Solve 被背压阻塞。
+        assert!(matches!(pool.acquire_timeout(Phase::Solve, Duration::from_millis(15)), AcquireOutcome::TimedOut));
+        // Build 与 Simulate 不受背压阻塞，可占满 8 核（2 * 4000 mCPU）。
+        let sim1 = pool.acquire(Phase::Simulate).unwrap();
+        let sim2 = pool.acquire(Phase::Simulate).unwrap();
+        assert_eq!(pool.snapshot_counts(), (0, 0, 2, 8000));
+        drop(sim2);
+        let build1 = pool.acquire(Phase::Build).unwrap();
+        assert_eq!(pool.snapshot_counts(), (0, 1, 1, 5000));
 
-        // 3) 配置 min_cpu_percent = 350% 的 4 核 emu 被抢占到实测 obs_cores = 2.0：
-        //    真实 ema_execute_cores 降至 2.0，但名义核数受配置下界 4.0 保护，全程满足 P * 1 + W * 4 <= 64。
-        let mut guarded_multicore = BalancerCore::new_auto(64, Some(350.0), None, None);
-        for _ in 0..60 {
-            guarded_multicore.record_produce_with_cores(10.0, Some(1.0), 1, 0);
-            guarded_multicore.record_execute_with_cores(2.0, Some(2.0), 1, 0);
-            let p = guarded_multicore.target_producers();
-            let w = guarded_multicore.target_workers();
-            assert!(p >= 1 && w >= 1);
-            assert!(p + w * 4 <= 64, "多核 emu 被抢占时不得超发槽位：P={p}, W={w}");
-        }
-        assert_eq!((guarded_multicore.target_producers(), guarded_multicore.target_workers()), (36, 7));
-        assert_eq!(guarded_multicore.summary().ema_execute_cores, 2.0);
+        // 队列消费下降后，Solve 立即解除背压。
+        pool.refresh_ready_prepared(|| hw - 1);
+        let solve1 = pool.acquire(Phase::Solve).unwrap();
+        assert_eq!(pool.snapshot_counts(), (1, 1, 1, 6000));
+        drop(solve1);
+        drop(build1);
+        drop(sim1);
     }
 
     #[test]
-    fn hot_reload_keeps_effective_budget_at_user_cap_under_contention() {
-        let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
-        let control_path = std::env::temp_dir().join(format!("isla-fuzz-two-layer-reload-{nonce}.toml"));
-        let balancer = AutoBalancer::new(64, Some(control_path.clone()));
+    fn single_slot_floor_prevents_deadlock_when_sim_exceeds_budget() {
+        // 预算 2 核（2000 mCPU），4 核仿真（4000 mCPU）：仍允许至多 1 个仿真槽运行且绝不并发第 2 个。
+        let pool = SharedCorePool::new_auto(2, Some(350.0), None, None, None);
+        let sim1 = pool.acquire(Phase::Simulate).unwrap();
+        assert_eq!(sim1.mcpu(), 4000);
+        assert_eq!(pool.snapshot_counts(), (0, 0, 1, 4000));
+        assert!(matches!(pool.acquire_timeout(Phase::Simulate, Duration::from_millis(15)), AcquireOutcome::TimedOut));
+        assert!(matches!(pool.acquire_timeout(Phase::Solve, Duration::from_millis(15)), AcquireOutcome::TimedOut));
+        drop(sim1);
+        assert_eq!(pool.snapshot_counts(), (0, 0, 0, 0));
+    }
 
-        // 1) 未受抢占（other_busy = 10 -> host_avail = 118）：热重载 core_budget = 48 取 user_budget = 48。
-        balancer.record_host_sample(128, 50.0, 40.0);
-        std::fs::write(&control_path, "core_budget = 48\n").unwrap();
-        assert!(balancer.poll_control_file(true));
-        assert_eq!(balancer.summary_json()["user_budget"], 48);
-        assert_eq!(balancer.summary_json()["effective_budget"], 48);
-        assert_eq!(balancer.summary_json()["actual_self_cores"], 40.0);
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (24, 24));
-        assert_eq!(balancer.producer_spawn_rx().try_recv().unwrap(), 47);
-
-        // 2) 重度抢占（other_busy = 112 -> host_avail 收敛到 16）：effective_budget 绝不退让收缩，仍为 48。
-        for _ in 0..40 {
-            balancer.record_host_sample(128, 128.0, 16.0);
+    #[test]
+    fn atomic_handover_never_oversubscribes_under_concurrency() {
+        let pool = SharedCorePool::new_auto(8, Some(350.0), None, None, None);
+        let oversubscribed = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let pool = Arc::clone(&pool);
+            let oversubscribed = Arc::clone(&oversubscribed);
+            let completed = Arc::clone(&completed);
+            handles.push(std::thread::spawn(move || {
+                let phase = match i % 3 {
+                    0 => Phase::Simulate,
+                    1 => Phase::Build,
+                    _ => Phase::Solve,
+                };
+                for _ in 0..20 {
+                    let lease = pool.acquire(phase).unwrap();
+                    let (_, _, _, alloc) = pool.snapshot_counts();
+                    if alloc > 8000 {
+                        oversubscribed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    completed.fetch_add(1, Ordering::SeqCst);
+                    std::thread::yield_now();
+                    drop(lease);
+                }
+            }));
         }
-        assert_eq!(balancer.summary_json()["effective_budget"], 48);
-        assert_eq!(balancer.summary_json()["other_busy_cores"], 112.0);
-        assert_eq!(balancer.summary_json()["actual_self_cores"], 16.0);
-        assert_eq!(balancer.summary_json()["host_available_cores"], 16.0);
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (24, 24));
-
-        // 重度抢占时热重载 core_budget = 80：effective_budget 立即升至 80，不受 host_avail 压低。
-        std::thread::sleep(Duration::from_millis(10));
-        std::fs::write(&control_path, "core_budget = 80\n").unwrap();
-        assert!(balancer.poll_control_file(true));
-        assert_eq!(balancer.summary_json()["user_budget"], 80);
-        assert_eq!(balancer.summary_json()["effective_budget"], 80);
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (40, 40));
-        assert_eq!(balancer.producer_spawn_rx().try_recv().unwrap(), 79);
-
-        // 重度抢占时热重载 core_budget = 20：effective_budget 立即降到 20。
-        std::thread::sleep(Duration::from_millis(10));
-        std::fs::write(&control_path, "core_budget = 20\n").unwrap();
-        assert!(balancer.poll_control_file(true));
-        assert_eq!(balancer.summary_json()["user_budget"], 20);
-        assert_eq!(balancer.summary_json()["effective_budget"], 20);
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (10, 10));
-        assert_eq!(balancer.producer_spawn_rx().try_recv().unwrap(), 19);
-
-        // 3) 切到 Manual 模式（12, 28）：严格保持 (12, 28) 并继续记录宿主机观测。
-        std::thread::sleep(Duration::from_millis(10));
-        std::fs::write(&control_path, "producers = 12\nworkers = 28\n").unwrap();
-        assert!(balancer.poll_control_file(true));
-        assert_eq!(balancer.summary_json()["mode"], "manual");
-        assert_eq!(balancer.summary_json()["effective_budget"], 40);
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (12, 28));
-        assert_eq!(balancer.producer_spawn_rx().try_recv().unwrap(), 12);
-
-        for _ in 0..30 {
-            balancer.record_host_sample(128, 124.0, 4.0);
+        for h in handles {
+            h.join().unwrap();
         }
-        assert_eq!(balancer.summary_json()["effective_budget"], 40);
-        assert_eq!(balancer.summary_json()["actual_self_cores"], 4.0);
-        assert_eq!(balancer.summary_json()["other_busy_cores"], 120.0);
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (12, 28));
+        assert_eq!(pool.snapshot_counts(), (0, 0, 0, 0));
+        assert_eq!(completed.load(Ordering::SeqCst), 160);
+        assert_eq!(oversubscribed.load(Ordering::SeqCst), 0);
+    }
 
-        // 4) 切回 AutoBalance（core_budget = 64）：effective_budget 严格为 64，均分为 (32, 32)。
-        std::thread::sleep(Duration::from_millis(10));
-        std::fs::write(&control_path, "core_budget = 64\n").unwrap();
-        assert!(balancer.poll_control_file(true));
-        assert_eq!(balancer.summary_json()["mode"], "auto");
-        assert_eq!(balancer.summary_json()["user_budget"], 64);
-        assert_eq!(balancer.summary_json()["effective_budget"], 64);
-        assert_eq!((balancer.target_producers(), balancer.target_workers()), (32, 32));
-        assert_eq!(balancer.producer_spawn_rx().try_recv().unwrap(), 63);
+    #[test]
+    fn hot_reload_switches_budget_manual_and_ignores_invalid_toml() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let control_path = std::env::temp_dir().join(format!("isla-core-pool-ctrl-{nonce}.toml"));
+        let pool = SharedCorePool::new_auto(8, None, None, None, Some(control_path.clone()));
+        assert_eq!(pool.budget_cores(), 8);
+
+        // 1. 热扩容 core_budget = 16
+        std::fs::write(&control_path, "core_budget = 16\n").unwrap();
+        assert_eq!(pool.poll_control_file(true), true);
+        assert_eq!(pool.budget_cores(), 16);
+        assert_eq!(pool.summary_json()["mode"], "auto");
+        assert_eq!(pool.summary_json()["hot_reloads"], 1);
+        assert_eq!(pool.producer_spawn_rx().try_recv(), Ok(16));
+
+        // 2. 切手动 producers = 3, workers = 5
+        std::fs::write(&control_path, "producers = 3\nworkers = 5\n").unwrap();
+        assert_eq!(pool.poll_control_file(true), true);
+        assert_eq!(pool.budget_cores(), 8);
+        assert_eq!(pool.summary_json()["mode"], "manual");
+        assert_eq!(pool.summary_json()["final_producers"], 3);
+        assert_eq!(pool.summary_json()["final_workers"], 5);
+        assert_eq!(pool.summary_json()["hot_reloads"], 2);
+
+        // 3. 非法配置被忽略，保持原状态
+        std::fs::write(&control_path, "core_budget = 1\n").unwrap();
+        assert_eq!(pool.poll_control_file(true), false);
+        assert_eq!(pool.summary_json()["mode"], "manual");
+        assert_eq!(pool.summary_json()["hot_reloads"], 2);
 
         let _ = std::fs::remove_file(&control_path);
     }
 
     #[test]
-    fn exact_allocation_and_produce_waste_contrast() {
-        let mut no_waste = BalancerCore::new(10);
-        let mut with_waste = BalancerCore::new(10);
-        assert_eq!((no_waste.target_producers(), no_waste.target_workers()), (5, 5));
-        assert_eq!((with_waste.target_producers(), with_waste.target_workers()), (5, 5));
-
-        let mut trace_no_waste = Vec::new();
-        let mut trace_with_waste = Vec::new();
-        for _ in 0..12 {
-            no_waste.record_produce_with_cores(0.10, Some(1.0), 4, 20);
-            no_waste.record_execute_with_cores(0.40, Some(1.0), 4, 20);
-            trace_no_waste.push((no_waste.target_producers(), no_waste.target_workers()));
-
-            with_waste.record_produce_waste(0.90);
-            with_waste.record_produce_with_cores(0.10, Some(1.0), 4, 20);
-            with_waste.record_execute_with_cores(0.40, Some(1.0), 4, 20);
-            trace_with_waste.push((with_waste.target_producers(), with_waste.target_workers()));
+    fn close_unblocks_all_waiting_phases_without_deadlock() {
+        let pool = SharedCorePool::new_auto(4, Some(350.0), None, None, None);
+        let holder = pool.acquire(Phase::Simulate).unwrap();
+        let mut waiters = Vec::new();
+        for phase in [Phase::Simulate, Phase::Build, Phase::Solve] {
+            let p = Arc::clone(&pool);
+            waiters.push(std::thread::spawn(move || p.acquire(phase).is_none()));
         }
+        assert!(pool.wait_for_waiters(Phase::Simulate, 1, Duration::from_secs(2)));
+        assert!(pool.wait_for_waiters(Phase::Build, 1, Duration::from_secs(2)));
+        assert!(pool.wait_for_waiters(Phase::Solve, 1, Duration::from_secs(2)));
 
-        // 无浪费时 produce(0.10s) << execute(0.40s)，受步长与冷却约束稳步向 worker 侧收敛至 (2, 8)。
-        assert_eq!(
-            trace_no_waste,
-            vec![(5, 5), (4, 6), (4, 6), (3, 7), (3, 7), (2, 8), (2, 8), (2, 8), (2, 8), (2, 8), (2, 8), (2, 8),]
-        );
-        // 含 0.90s 生产浪费时有效生产耗时显著高于无浪费对照组，稳步向 producer 侧收敛至 (6, 4)（对比无浪费 (2, 8)）。
-        assert_eq!(
-            trace_with_waste,
-            vec![(5, 5), (6, 4), (6, 4), (6, 4), (6, 4), (6, 4), (6, 4), (6, 4), (6, 4), (6, 4), (6, 4), (6, 4),]
-        );
+        pool.cancel_all();
+        for handle in waiters {
+            assert_eq!(handle.join().unwrap(), true);
+        }
+        drop(holder);
+        assert_eq!(pool.snapshot_counts(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn refresh_ready_prepared_serializes_length_sampling_under_pool_lock() {
+        let pool = SharedCorePool::new_auto(8, Some(350.0), None, None, None);
+        let hw = pool.high_water();
+        assert_eq!(hw, 8);
+        let (tx, rx) = crossbeam::channel::bounded::<usize>(hw);
+        for i in 0..hw {
+            tx.send(i).unwrap();
+        }
+        pool.refresh_ready_prepared(|| tx.len());
+        assert!(matches!(pool.acquire_timeout(Phase::Solve, Duration::from_millis(15)), AcquireOutcome::TimedOut));
+        // 排空队列并在池锁内重采样，绝不被过期快照覆盖导致永久背压。
+        while rx.try_recv().is_ok() {}
+        pool.refresh_ready_prepared(|| rx.len());
+        let lease = pool.acquire(Phase::Solve).unwrap();
+        assert_eq!(lease.mcpu(), 1000);
+        drop(lease);
+        assert_eq!(pool.snapshot_counts(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn close_solve_keeps_build_and_sim_within_budget_while_unblocking_solve() {
+        // 预算 8 核（4 核仿真）：正常停止生产只关闭 Solve，排空期间 Build/Simulate 仍严格受 8 核预算约束。
+        let pool = SharedCorePool::new_auto(8, Some(350.0), Some(10), Some(3), None);
+        assert_eq!(pool.initial_pool_sizes(), (10, 3, 3));
+        let sim1 = pool.acquire(Phase::Simulate).unwrap();
+        let sim2 = pool.acquire(Phase::Simulate).unwrap();
+        assert_eq!(pool.snapshot_counts(), (0, 0, 2, 8000));
+
+        let p = Arc::clone(&pool);
+        let solve_waiter = std::thread::spawn(move || p.acquire(Phase::Solve).is_none());
+        assert!(pool.wait_for_waiters(Phase::Solve, 1, Duration::from_secs(2)));
+
+        pool.close_solve();
+        assert_eq!(solve_waiter.join().unwrap(), true);
+        // 此时预算已满（8000/8000），排空中的 Simulate/Build 依然被阻塞，绝不绕过核预算！
+        assert!(matches!(pool.acquire_timeout(Phase::Simulate, Duration::from_millis(15)), AcquireOutcome::TimedOut));
+        assert!(matches!(pool.acquire_timeout(Phase::Build, Duration::from_millis(15)), AcquireOutcome::TimedOut));
+
+        drop(sim2);
+        // 归还 4000 mCPU 后，排空中的 Build/Simulate 正常获取租约，Solve 仍保持关闭。
+        let build = pool.acquire(Phase::Build).unwrap();
+        assert_eq!(pool.snapshot_counts(), (0, 1, 1, 5000));
+        assert!(pool.acquire(Phase::Solve).is_none());
+        drop(build);
+        drop(sim1);
+        assert_eq!(pool.snapshot_counts(), (0, 0, 0, 0));
     }
 }

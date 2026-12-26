@@ -22,7 +22,7 @@ use isla_lib::{
     primop_util::smt_value,
     smt::{
         smtlib::{Def, Exp, Ty},
-        Checkpoint, Event, ManagedContext, Model, SmtResult, Solver, Sym,
+        Checkpoint, Context, Event, ManagedContext, Model, SmtResult, Solver, Sym,
     },
     source_loc::SourceLoc,
     zencode,
@@ -1583,13 +1583,13 @@ pub fn analyze_paths<B: BV>(
         }
     }
 
-    let decode_name = |name: Name| zencode::decode(shared.symtab.to_str(name));
-    for (sig, resident) in signatures.iter_mut().zip(paths) {
+    let inherit_one = |sig: &mut ClauseIoSignature, resident: &ResidentPath<B>| {
         if !sig.dsts.is_empty() && !sig.srcs.is_empty() {
-            continue;
+            return;
         }
         let key = (sig.clause_id.clone(), sig.ctor_name.clone());
-        let Some(inst) = resident.path.pre.get("$instruction") else { continue };
+        let Some(inst) = resident.path.pre.get("$instruction") else { return };
+        let decode_name = |name: Name| zencode::decode(shared.symtab.to_str(name));
         let mut types = HashMap::new();
         let mut func_types = HashMap::new();
         if let Some(trace) = resident.checkpoint.trace() {
@@ -1658,6 +1658,38 @@ pub fn analyze_paths<B: BV>(
         // 角色继承完成后统一从 imm_leaves 排除已证明的寄存器叶子，避免继承的寄存器叶子残留为立即数候选。
         let proven_reg_syms: HashSet<Sym> = sig.srcs.iter().chain(sig.dsts.iter()).map(|r| r.sym).collect();
         sig.imm_leaves.retain(|(sym, _)| !proven_reg_syms.contains(sym));
+    };
+
+    if workers <= 1 || signatures.len() <= 1 {
+        for (sig, resident) in signatures.iter_mut().zip(paths) {
+            inherit_one(sig, resident);
+        }
+    } else {
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<ClauseIoSignature>>> =
+            signatures.into_iter().map(|s| Mutex::new(Some(s))).collect();
+        std::thread::scope(|scope| {
+            let next_ref = &next_idx;
+            let slots_ref = &slots;
+            let inherit_ref = &inherit_one;
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(move || loop {
+                        let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= paths.len() {
+                            break;
+                        }
+                        let mut sig = slots_ref[idx].lock().unwrap().take().unwrap();
+                        inherit_ref(&mut sig, &paths[idx]);
+                        *slots_ref[idx].lock().unwrap() = Some(sig);
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().expect("并行同构子句继承线程异常");
+            }
+        });
+        signatures = slots.into_iter().map(|m| m.into_inner().unwrap().expect("所有路径签名必须存在")).collect();
     }
 
     signatures
@@ -1982,7 +2014,7 @@ impl<B: BV> ShadowCatalog<B> {
         isa: &dyn Isa,
         rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
-        context: &mut ManagedContext,
+        context: &Context,
         smt_timeout: Duration,
     ) -> NodeOutcome<(Vec<u8>, Option<String>)> {
         let sig = &self.signatures[sig_index];
@@ -2101,9 +2133,8 @@ impl<B: BV> ShadowCatalog<B> {
         let resident = &paths[sig.path_index];
         let point = self.encoding_checkpoints[sig.path_index].as_ref().unwrap_or(&resident.checkpoint);
         let bindings_vec: Vec<(Sym, u32, u64)> = bound_by_sym.into_values().collect();
-        match context.with_solver(point, |solver| {
-            materialize_on_solver(&resident.path, solver, &bindings_vec, imm_hint, isa, smt_timeout)
-        }) {
+        let mut solver = Solver::from_checkpoint(context, point.clone());
+        match materialize_on_solver(&resident.path, &mut solver, &bindings_vec, imm_hint, isa, smt_timeout) {
             MaterializeOutcome::Sat(bytes) => {
                 self.encoding_cache.lock().unwrap().insert(cache_key, Some(bytes.clone()));
                 NodeOutcome::Ready((bytes, chosen_dst))
@@ -2132,26 +2163,28 @@ impl<B: BV> ShadowCatalog<B> {
         isa: &dyn Isa,
         rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
-        context: &mut ManagedContext,
+        context: &mut isla_lib::smt::ManagedContext,
     ) -> NodeOutcome<(Vec<u8>, Option<String>)> {
         let min_srcs = desired_srcs.iter().filter(|s| s.is_some()).count();
         let require_dst = desired_dst.is_some();
-        self.pick_and_materialize_with_shape(
-            sample,
-            io,
-            window,
-            desired_srcs,
-            desired_dst,
-            avoid_dsts,
-            min_srcs,
-            require_dst,
-            prefer_mem_or_control,
-            isa,
-            rng,
-            paths,
-            context,
-            Duration::from_secs(5),
-        )
+        context.with_context(|ctx| {
+            self.pick_and_materialize_with_shape(
+                sample,
+                io,
+                window,
+                desired_srcs,
+                desired_dst,
+                avoid_dsts,
+                min_srcs,
+                require_dst,
+                prefer_mem_or_control,
+                isa,
+                rng,
+                paths,
+                ctx,
+                Duration::from_secs(5),
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2169,7 +2202,7 @@ impl<B: BV> ShadowCatalog<B> {
         isa: &dyn Isa,
         rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
-        context: &mut ManagedContext,
+        context: &Context,
         smt_timeout: Duration,
     ) -> NodeOutcome<(Vec<u8>, Option<String>)> {
         let mut saw_unknown = false;
@@ -2298,7 +2331,7 @@ impl<B: BV> ShadowCatalog<B> {
         isa: &dyn Isa,
         rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
-        context: &mut ManagedContext,
+        context: &Context,
         smt_timeout: Duration,
     ) -> NodeOutcome<bool> {
         let Some(sig) = self.signature_for(&candidate.clause_id, candidate.path_signature) else {
@@ -2366,16 +2399,17 @@ impl<B: BV> ShadowCatalog<B> {
         }
         let resident = &paths[sig.path_index];
         let point = self.encoding_checkpoints[sig.path_index].as_ref().unwrap_or(&resident.checkpoint);
-        let new_enc = context.with_isolated_solver(point, |solver| {
+        let new_enc = {
+            let mut solver = Solver::from_checkpoint(context, point.clone());
             assert_eq!(solver.transaction_depth(), 0, "早陷入目的寄存器重求解必须在顶层事务外发起");
             let tx = solver.start_transaction();
             for e in exprs {
                 solver.assert(e);
             }
-            let new_enc = check_sat_and_extract_encoding(&resident.path, solver, isa, smt_timeout, "早陷入重求解");
+            let new_enc = check_sat_and_extract_encoding(&resident.path, &mut solver, isa, smt_timeout, "早陷入重求解");
             solver.rollback_transaction(tx);
             new_enc
-        });
+        };
         let enc_bytes = match new_enc {
             MaterializeOutcome::Sat(bytes) => bytes,
             MaterializeOutcome::Unsat => return NodeOutcome::Ready(false),
@@ -2406,7 +2440,7 @@ impl<B: BV> ShadowCatalog<B> {
         isa: &dyn Isa,
         rng: &mut R,
         paths: &[ResidentPath<B>],
-        context: &mut ManagedContext,
+        context: &Context,
         smt_timeout: Duration,
     ) -> ShadowSynthesizeOutcome {
         self.synthesize_impl(parent, slots, novelty_credit, config, isa, rng, paths, context, smt_timeout, false)
@@ -2425,7 +2459,7 @@ impl<B: BV> ShadowCatalog<B> {
         isa: &dyn Isa,
         rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
-        context: &mut ManagedContext,
+        context: &Context,
         smt_timeout: Duration,
     ) -> ShadowSynthesizeOutcome {
         self.synthesize_impl(parent, slots, novelty_credit, config, isa, rng, paths, context, smt_timeout, true)
@@ -2441,7 +2475,7 @@ impl<B: BV> ShadowCatalog<B> {
         isa: &dyn Isa,
         rng: &mut R,
         paths: &[ResidentPath<B>],
-        context: &mut ManagedContext,
+        context: &Context,
         smt_timeout: Duration,
         random_operands: bool,
     ) -> ShadowSynthesizeOutcome {
@@ -2662,22 +2696,24 @@ impl<B: BV> ShadowCatalog<B> {
         isa: &dyn Isa,
         rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
-        context: &mut ManagedContext,
+        context: &mut isla_lib::smt::ManagedContext,
     ) -> Option<ShadowSpec> {
-        match self.synthesize_or_grow(
-            parent,
-            slots,
-            0,
-            ShadowGrowthConfig::default(),
-            isa,
-            rng,
-            paths,
-            context,
-            Duration::from_secs(5),
-        ) {
-            ShadowSynthesizeOutcome::Synthesized(_, spec, _, _) => Some(spec),
-            _ => None,
-        }
+        context.with_context(|ctx| {
+            match self.synthesize_or_grow(
+                parent,
+                slots,
+                0,
+                ShadowGrowthConfig::default(),
+                isa,
+                rng,
+                paths,
+                ctx,
+                Duration::from_secs(5),
+            ) {
+                ShadowSynthesizeOutcome::Synthesized(_, spec, _, _) => Some(spec),
+                _ => None,
+            }
+        })
     }
 }
 

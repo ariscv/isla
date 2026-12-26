@@ -1631,14 +1631,56 @@ pub fn solve_state_main<'ir, B: BV>(
         let mut total_summary = super::solve_summary::SolveSummary::default();
         let current_memory_layout = super::path_cache::build_manifest_memory_layout(target, initial_memory.as_ref());
         cache.memory_layout = current_memory_layout.clone();
-        for dir in &resolved_cache_dirs {
-            let mut loaded = super::path_cache::load_with_manifest_clause(
-                dir,
-                &samples.path_cache,
-                shared_state,
-                current_memory_layout.as_ref(),
-                &cache.stages,
-            );
+        let load_workers = num_threads.max(1).min(resolved_cache_dirs.len().max(1));
+        let loaded_caches: Vec<_> = if load_workers <= 1 || resolved_cache_dirs.len() <= 1 {
+            resolved_cache_dirs
+                .iter()
+                .map(|dir| {
+                    super::path_cache::load_with_manifest_clause(
+                        dir,
+                        &samples.path_cache,
+                        shared_state,
+                        current_memory_layout.as_ref(),
+                        &cache.stages,
+                    )
+                })
+                .collect()
+        } else {
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<_>>> =
+                (0..resolved_cache_dirs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            let dirs_ref = &resolved_cache_dirs;
+            let path_cache_ref = &samples.path_cache;
+            let layout_ref = current_memory_layout.as_ref();
+            let stages_ref = &cache.stages;
+            std::thread::scope(|scope| {
+                let next_ref = &next_idx;
+                let slots_ref = &slots;
+                let handles: Vec<_> = (0..load_workers)
+                    .map(|_| {
+                        scope.spawn(move || loop {
+                            let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= dirs_ref.len() {
+                                break;
+                            }
+                            let loaded = super::path_cache::load_with_manifest_clause(
+                                &dirs_ref[idx],
+                                path_cache_ref,
+                                shared_state,
+                                layout_ref,
+                                stages_ref,
+                            );
+                            *slots_ref[idx].lock().unwrap() = Some(loaded);
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    handle.join().expect("并行加载多子句路径缓存线程异常");
+                }
+            });
+            slots.into_iter().map(|slot| slot.into_inner().unwrap().expect("多子句缓存槽位缺失")).collect()
+        };
+        for mut loaded in loaded_caches {
             assert!(
                 seen_clauses.insert(loaded.manifest.clause.clone()),
                 "多子句缓存重复加载子句 {}",
@@ -4059,6 +4101,7 @@ mod tests {
                 fuzz_producers: None,
                 fuzz_init_workers: None,
                 fuzz_core_budget: None,
+                fuzz_core_budget_disabled: false,
                 fuzz_control_file: None,
                 class_limit: None,
                 target_scope: crate::isarch::fuzz::TargetScope::default(),

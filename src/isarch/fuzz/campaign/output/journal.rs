@@ -195,7 +195,7 @@ impl Journal {
             corpus = io::temporary_path(&corpus);
             record.stream_ends.insert(CORPUS.to_owned(), corpus.metadata().unwrap().len());
         }
-        self.streams[DICTIONARY].sync();
+        self.streams.get_mut(DICTIONARY).unwrap().sync();
         // 包括跨目录导入的历史或原地升级的旧日志，此时初始语料可能尚未改名。
         let mut digest = Sha256::new();
         let mut buffer = vec![0; 64 * 1024];
@@ -241,8 +241,7 @@ impl Journal {
         }
     }
 
-    #[cfg(test)]
-    fn flush_streams(&mut self) {
+    pub(super) fn flush_streams(&mut self) {
         for name in &self.dirty {
             self.streams.get_mut(name).unwrap().flush();
         }
@@ -270,7 +269,7 @@ impl Journal {
         std::thread::scope(|scope| {
             for name in &self.dirty {
                 let stream = &self.streams[name];
-                scope.spawn(move || stream.sync());
+                scope.spawn(move || stream.sync_flushed());
             }
         });
         write(&mut self.file, &self.pending);
@@ -352,7 +351,7 @@ fn recover_legacy(source: &Path) {
     }
     for (name, (_, original_len, expected, writer)) in streams {
         assert!(original_len <= expected, "{name} 存在未记录的完整行");
-        if let Some(writer) = writer {
+        if let Some(mut writer) = writer {
             writer.sync();
         }
     }

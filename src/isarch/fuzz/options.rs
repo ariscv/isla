@@ -231,6 +231,7 @@ pub struct Options {
     pub fuzz_producers: Option<usize>,
     pub fuzz_init_workers: Option<usize>,
     pub fuzz_core_budget: Option<usize>,
+    pub fuzz_core_budget_disabled: bool,
     pub fuzz_control_file: Option<PathBuf>,
     pub class_limit: Option<usize>,
     pub target_scope: TargetScope,
@@ -356,18 +357,18 @@ impl Options {
                 Ok(count)
             })
             .transpose()?;
-        let fuzz_core_budget = match option("fuzz-core-budget") {
-            None => None,
+        let (fuzz_core_budget, fuzz_core_budget_disabled) = match option("fuzz-core-budget") {
+            None => (None, false),
             Some(value) => {
                 let cores = value.parse::<i64>().map_err(|_| {
                     "--fuzz-core-budget 必须是大于等于 2 的整数，或为负数（如 -1）表示关闭自平衡".to_owned()
                 })?;
                 if cores < 0 {
-                    None
+                    (None, true)
                 } else if cores < 2 {
                     return Err("--fuzz-core-budget 必须大于等于 2，或为负数（如 -1）表示关闭自平衡".into());
                 } else {
-                    Some(cores as usize)
+                    (Some(cores as usize), false)
                 }
             }
         };
@@ -404,6 +405,7 @@ impl Options {
             fuzz_producers,
             fuzz_init_workers,
             fuzz_core_budget,
+            fuzz_core_budget_disabled,
             fuzz_control_file,
             class_limit: match matches.opt_str("fuzz-class-limit") {
                 None => None,
