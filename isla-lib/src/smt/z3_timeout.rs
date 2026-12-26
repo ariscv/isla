@@ -627,6 +627,12 @@ pub(super) fn expire_soft_deadline_for_test() {
     SOFT_QUERY_DEADLINE.set(Some(deadline));
 }
 
+/// 返回当前线程生效的软/探针求解截止时间（若处于 `with_interruptible_timeout` /
+/// `with_interruptible_query*` 作用域内）。
+pub fn current_interruptible_deadline() -> Option<Instant> {
+    effective_local_deadline().map(|deadline| deadline.until)
+}
+
 pub(super) fn effective_local_deadline() -> Option<QueryDeadline> {
     match (PROBE_DEADLINE.get(), SOFT_QUERY_DEADLINE.get()) {
         (Some(a), Some(b)) => Some(if a.until <= b.until { a } else { b }),

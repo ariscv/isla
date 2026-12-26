@@ -207,6 +207,13 @@ impl FeedbackScheduler {
         self.position.saturating_sub(self.last_served[class]) >= self.overdue_threshold(class)
     }
 
+    /// 判断某类是否正处于紧凑探底保底窗口（未完成 `MIN_PROBE_COUNT` 次有效探底、
+    /// 未超 `MAX_PROBE_DISPATCHES` 且已触发 `overdue`）。
+    #[inline]
+    fn in_compact_probe_overdue(&self, class: usize) -> bool {
+        self.counts[class] < MIN_PROBE_COUNT && self.dispatches[class] < MAX_PROBE_DISPATCHES && self.is_overdue(class)
+    }
+
     #[cfg(test)]
     #[inline]
     fn count(&self, class: usize) -> usize {
@@ -453,7 +460,8 @@ pub struct CorpusEntry {
     stale_near_streak: usize,
     seed_direct_sent: bool,
     shadow_failures: usize,
-    chain_failures: usize,
+    forward_chain_failures: usize,
+    prepend_chain_failures: usize,
     chain_available: bool,
     forward_chain_available: bool,
     chain_credit: usize,
@@ -629,7 +637,14 @@ impl CorpusEntry {
         self.smt_parent_eligible
             && !matches!(self.slots, ShadowSlots::Unreplayable)
             && self.forward_chain_available
-            && self.chain_failures < SHADOW_EXHAUST_LIMIT
+            && self.forward_chain_failures < SHADOW_EXHAUST_LIMIT
+    }
+
+    fn prepend_chain_eligible(&self) -> bool {
+        self.smt_parent_eligible
+            && !matches!(self.slots, ShadowSlots::Unreplayable)
+            && self.chain_available
+            && self.prepend_chain_failures < SHADOW_EXHAUST_LIMIT
     }
 
     fn shadow_choices(&self) -> (bool, bool) {
@@ -638,7 +653,7 @@ impl CorpusEntry {
         }
         (
             matches!(self.slots, ShadowSlots::FlushSlots(_)) && self.shadow_failures < SHADOW_EXHAUST_LIMIT,
-            self.chain_available && self.chain_failures < SHADOW_EXHAUST_LIMIT,
+            self.prepend_chain_eligible() || self.forward_chain_eligible(),
         )
     }
 
@@ -657,10 +672,11 @@ impl CorpusEntry {
         Self::choose_shadow_with(self.slots, self.shadow_choices(), rng)
     }
 
-    fn failures(&mut self, attempt: ShadowAttempt) -> &mut usize {
+    fn failures(&mut self, attempt: ShadowAttempt, prepend: bool) -> &mut usize {
         match attempt {
             ShadowAttempt::Dead(_) => &mut self.shadow_failures,
-            ShadowAttempt::Chained => &mut self.chain_failures,
+            ShadowAttempt::Chained if prepend => &mut self.prepend_chain_failures,
+            ShadowAttempt::Chained => &mut self.forward_chain_failures,
         }
     }
 
@@ -682,7 +698,8 @@ impl CorpusEntry {
             stale_near_streak: 0,
             seed_direct_sent: false,
             shadow_failures: 0,
-            chain_failures: 0,
+            forward_chain_failures: 0,
+            prepend_chain_failures: 0,
             chain_available: false,
             forward_chain_available: false,
             chain_credit: 0,
@@ -1491,8 +1508,12 @@ impl Schedule {
             return (false, false);
         }
         let dead = matches!(entry.slots, ShadowSlots::FlushSlots(_)) && entry.shadow_failures < SHADOW_EXHAUST_LIMIT;
-        let chain_ready = if self.prepend_enabled { entry.chain_available } else { entry.forward_chain_available };
-        (dead, chain_ready && entry.chain_failures < SHADOW_EXHAUST_LIMIT)
+        let chained = if self.prepend_enabled {
+            entry.prepend_chain_eligible() || entry.forward_chain_eligible()
+        } else {
+            entry.forward_chain_eligible()
+        };
+        (dead, chained)
     }
 
     fn shadow_eligible(&self, parent: usize, entry: usize, shadow_enabled: bool) -> bool {
@@ -1564,6 +1585,34 @@ impl Schedule {
             .filter(|&entry| self.entries[parent][entry].forward_chain_eligible())
             .collect();
         self.rank_parent_candidates(parent, candidates, feedback_none, false)
+    }
+
+    /// 沿现有类调度顺序（`weighted.order_slice()`，无加权时按 `fallback_order` 或 `0..classes.len()`）
+    /// 跨类寻找第一个具备 `forward_chain_eligible()` 资格且未达上限的类及其最优前向链条目。
+    fn select_cross_class_forward_chain(
+        &self,
+        exclude_parent: usize,
+        fallback_order: &[usize],
+        feedback_none: bool,
+    ) -> Option<(usize, usize)> {
+        if let Some(weighted) = &self.weighted {
+            weighted
+                .order_slice()
+                .iter()
+                .copied()
+                .filter(|&c| c != exclude_parent)
+                .find_map(|c| self.select_forward_chain_entry(c, feedback_none).map(|entry| (c, entry)))
+        } else if !fallback_order.is_empty() {
+            fallback_order
+                .iter()
+                .copied()
+                .filter(|&c| c != exclude_parent)
+                .find_map(|c| self.select_forward_chain_entry(c, feedback_none).map(|entry| (c, entry)))
+        } else {
+            (0..self.classes.len())
+                .filter(|&c| c != exclude_parent)
+                .find_map(|c| self.select_forward_chain_entry(c, feedback_none).map(|entry| (c, entry)))
+        }
     }
 
     /// 记录一次链式合成尝试（倒接或前向）的完成结果，用于自适应调整链方向配比。
@@ -1700,17 +1749,20 @@ impl Schedule {
         rng: &mut rand_chacha::ChaCha8Rng,
         feedback_none: bool,
         use_vec_credit: bool,
+        fallback_order: &[usize],
         #[cfg(feature = "fuzz-mab")] mab_arm: Option<super::mab::MutationArm>,
     ) -> Option<(Scheduled, Option<usize>, Option<MutationKey>)> {
         let choices = self.entry_shadow_choices(&self.entries[parent][entry]);
         let slots = CorpusEntry::choose_shadow_with(self.entries[parent][entry].slots, choices, rng);
-        let (chosen_entry, slots, prepend) = match slots {
-            ShadowAttempt::Dead(slots) => (entry, ShadowAttempt::Dead(slots), false),
+        let (chosen_parent, chosen_entry, slots, prepend) = match slots {
+            ShadowAttempt::Dead(slots) => (parent, entry, ShadowAttempt::Dead(slots), false),
             ShadowAttempt::Chained => {
+                #[cfg(feature = "fuzz-shadow")]
+                let can_prepend = self.prepend_enabled && self.entries[parent][entry].prepend_chain_eligible();
                 #[cfg(feature = "fuzz-shadow")]
                 let want_prepend = super::shadow::choose_chain_is_prepend(
                     rng.next_u64(),
-                    self.prepend_enabled,
+                    can_prepend,
                     super::shadow::adaptive_prefix_chain_percent(
                         self.prefix_chain_percent,
                         self.prepend_attempts,
@@ -1721,21 +1773,32 @@ impl Schedule {
                 );
                 #[cfg(not(feature = "fuzz-shadow"))]
                 let want_prepend = false;
+                let in_compact_probe_overdue =
+                    self.weighted.as_ref().is_some_and(|w| w.in_compact_probe_overdue(parent));
                 if want_prepend {
-                    (entry, ShadowAttempt::Chained, true)
+                    (parent, entry, ShadowAttempt::Chained, true)
                 } else if let Some(chain_entry) = self.select_forward_chain_entry(parent, feedback_none) {
-                    (chain_entry, ShadowAttempt::Chained, false)
+                    (parent, chain_entry, ShadowAttempt::Chained, false)
                 } else if let (ShadowSlots::FlushSlots(slots), (true, _)) = (self.entries[parent][entry].slots, choices)
                 {
-                    (entry, ShadowAttempt::Dead(slots), false)
+                    (parent, entry, ShadowAttempt::Dead(slots), false)
+                } else if !in_compact_probe_overdue {
+                    if let Some((fwd_parent, fwd_entry)) =
+                        self.select_cross_class_forward_chain(parent, fallback_order, feedback_none)
+                    {
+                        (fwd_parent, fwd_entry, ShadowAttempt::Chained, false)
+                    } else {
+                        // 未命中倒接配额且全池均无可前向延伸父本时，不强行兜底切回倒接，把配额留给其他调度分支。
+                        return None;
+                    }
                 } else {
-                    // 未命中倒接配额且当前类无可前向延伸父本时，不强行兜底切回倒接，把配额留给可前向延伸类。
+                    // 队首类正处于紧凑探底保底窗口时不跨类劫持，留给当前类原地完成探底。
                     return None;
                 }
             }
         };
         Some(self.build_shadow_scheduled(
-            parent,
+            chosen_parent,
             chosen_entry,
             slots,
             prepend,
@@ -3372,6 +3435,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                     &mut rng,
                                                     feedback_none,
                                                     false,
+                                                    &baseline_order,
                                                     #[cfg(feature = "fuzz-mab")]
                                                     None,
                                                 ) {
@@ -3757,6 +3821,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                         &mut rng,
                                                         feedback_none,
                                                         true,
+                                                        &baseline_order,
                                                         #[cfg(feature = "fuzz-mab")]
                                                         mab_chosen,
                                                     ) {
@@ -4375,8 +4440,9 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         state.record_chain_direction_outcome(prepend, false);
                                     }
                                     let (p_idx, e_idx) = parent_entry;
-                                    *state.entries[p_idx][e_idx].failures(slots) += 1;
-                                    if *state.entries[p_idx][e_idx].failures(slots) >= SHADOW_EXHAUST_LIMIT {
+                                    let failures = state.entries[p_idx][e_idx].failures(slots, prepend);
+                                    *failures += 1;
+                                    if *failures >= SHADOW_EXHAUST_LIMIT {
                                         state.rounds.active[p_idx] = state.class_active(p_idx, eligibility);
                                         state.rounds.advance();
                                     }
@@ -4390,7 +4456,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 if matches!(slots, ShadowAttempt::Chained) {
                                     state.record_chain_direction_outcome(prepend, true);
                                 }
-                                *state.entries[parent_entry.0][parent_entry.1].failures(slots) = 0;
+                                *state.entries[parent_entry.0][parent_entry.1].failures(slots, prepend) = 0;
                             }
                             let ChainSubmission {
                                 identity: actual_identity,

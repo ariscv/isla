@@ -19,7 +19,7 @@ pub(super) struct LazySolver<'ctx, B: BV> {
     replay: ReplayPlan,
     idle: Option<Exp<Sym>>,
     retire_cond: Option<Exp<Sym>>,
-    sparse_mem_prefs: Vec<Exp<Sym>>,
+    sparse_mem_prefs: Option<Vec<Exp<Sym>>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -55,13 +55,23 @@ pub(super) fn lazy_prestate<'ctx, B: BV>(
                     },
                     None => None,
                 };
-                let sparse_mem_prefs = samples::sparse_memory_preferences(&[path], &replay, &mut solver)?;
+                let sparse_mem_prefs = (!is_retry)
+                    .then(|| samples::sparse_memory_preferences(&[path], &replay, &mut solver))
+                    .transpose()?;
                 Ok(LazySolver { solver, replay, idle, retire_cond, sparse_mem_prefs })
             },
             |LazySolver { solver, replay, idle, retire_cond, sparse_mem_prefs }| {
                 solver.reseed_randomized_witness(seed);
-                // 首次预算已超时的重试直接跳过软偏好，把整段重试预算留给退休臂与裸求解。
-                let active_sparse_prefs: &[Exp<Sym>] = if is_retry { &[] } else { sparse_mem_prefs };
+                // 首次预算已超时的重试直接跳过软偏好，把整段重试预算留给退休臂与裸求解；
+                // 若缓存项在重试时创建且后续由非重试路径命中，则按需惰性构造一次。
+                let active_sparse_prefs: &[Exp<Sym>] = if is_retry {
+                    &[]
+                } else {
+                    if sparse_mem_prefs.is_none() {
+                        *sparse_mem_prefs = Some(samples::sparse_memory_preferences(&[path], replay, solver)?);
+                    }
+                    sparse_mem_prefs.as_deref().unwrap()
+                };
                 // 命中的闲置偏好会提交到外层事务。求解模型与回放输入都必须在回滚前读取。
                 let tx = solver.start_transaction();
                 let mut retire_tx = None;

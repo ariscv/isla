@@ -1024,6 +1024,72 @@ fn adaptive_prefix_chain_percent尊重显式开关与冷启动并按实测成功
 }
 
 #[test]
+fn chain_lsu_窗口三模式地址引导与退休优先和访存优先排序() {
+    use super::chain::{chain_candidate_sort_key, chain_step_prefer_retire, MemAddrHintMode};
+    use isla_lib::smt::{
+        smtlib::{bits64, Exp},
+        Config, Context, SmtResult, Solver,
+    };
+    use isla_lib::source_loc::SourceLoc;
+
+    // 1. 3 种写后地址偏移模式等权轮换与次组配对。
+    assert_eq!(MemAddrHintMode::pick(0), MemAddrHintMode::Exact);
+    assert_eq!(MemAddrHintMode::pick(1), MemAddrHintMode::Same32BNonExact);
+    assert_eq!(MemAddrHintMode::pick(2), MemAddrHintMode::Same64BNonExact);
+    assert_eq!(MemAddrHintMode::pick(3), MemAddrHintMode::Exact);
+    assert_eq!(MemAddrHintMode::Exact.secondary(), MemAddrHintMode::Same64BNonExact);
+    assert_eq!(MemAddrHintMode::Same32BNonExact.secondary(), MemAddrHintMode::Exact);
+    assert_eq!(MemAddrHintMode::Same64BNonExact.secondary(), MemAddrHintMode::Exact);
+
+    // 用 Z3 验证 3 种模式约束在 A=0x8000_1000 上的精确集合语义：
+    // - Exact：仅接纳 0x8000_1000，拒绝 +8/+32；
+    // - Same32BNonExact：拒绝 0x8000_1000 与 +32，接纳 +8（同 32B 非同址）；
+    // - Same64BNonExact：拒绝 0x8000_1000 与 +64，接纳 +8 与 +32（同 64B 非同址）。
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let target_addr = 0x8000_1000u64;
+    let check_mode_addr = |mode: MemAddrHintMode, addr: u64| -> bool {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let sym = solver.declare_bitvector(64, info);
+        let c = mode.constraint(&Exp::Var(sym), target_addr);
+        solver.assert(c);
+        solver.assert_eq(Exp::Var(sym), bits64(addr, 64));
+        solver.check_sat(info) == SmtResult::Sat
+    };
+    assert!(check_mode_addr(MemAddrHintMode::Exact, target_addr));
+    assert!(!check_mode_addr(MemAddrHintMode::Exact, target_addr + 8));
+    assert!(!check_mode_addr(MemAddrHintMode::Same32BNonExact, target_addr));
+    assert!(check_mode_addr(MemAddrHintMode::Same32BNonExact, target_addr + 8));
+    assert!(!check_mode_addr(MemAddrHintMode::Same32BNonExact, target_addr + 32));
+    assert!(!check_mode_addr(MemAddrHintMode::Same64BNonExact, target_addr));
+    assert!(check_mode_addr(MemAddrHintMode::Same64BNonExact, target_addr + 8));
+    assert!(check_mode_addr(MemAddrHintMode::Same64BNonExact, target_addr + 32));
+    assert!(!check_mode_addr(MemAddrHintMode::Same64BNonExact, target_addr + 64));
+
+    // 2. prefer_mem_hazard=true 时，即使 SameClusterBurst 下 STORE(cluster=0) 与 LOAD(cluster=2) 异簇，
+    //    退休 LOAD 仍严格排在退休 STORE 与异常 LOAD 之前。
+    let k_retire_load = chain_candidate_sort_key(true, true, true, true, false, 2, 1, 0);
+    let k_retire_store = chain_candidate_sort_key(true, true, true, false, true, 0, 0, 0);
+    let k_exc_load = chain_candidate_sort_key(false, true, true, true, false, 0, 0, 0);
+    let k_retire_alu = chain_candidate_sort_key(true, true, true, false, false, 0, 0, 0);
+    assert!(k_retire_load < k_retire_store);
+    assert!(k_retire_store < k_retire_alu);
+    assert!(k_retire_alu < k_exc_load);
+
+    // 3. 非末步 100% 优先 can_retire；末步 75% 优先（rng%4 != 0）、25% 不区分（rng%4 == 0），
+    //    在 25% 末步不区分窗口内异常 LOAD 与退休 LOAD 同处最高 mem_priority=0 梯队。
+    for r in 0..8u64 {
+        assert!(chain_step_prefer_retire(false, r));
+    }
+    let final_flags: Vec<bool> = (0..8u64).map(|r| chain_step_prefer_retire(true, r)).collect();
+    assert_eq!(final_flags, vec![false, true, true, true, false, true, true, true]);
+    let k_final_exc_load = chain_candidate_sort_key(false, false, true, true, false, 0, 0, 0);
+    let k_final_retire_store = chain_candidate_sort_key(true, false, true, false, true, 0, 0, 0);
+    assert!(k_final_exc_load < k_final_retire_store);
+}
+
+#[test]
 fn hint_group_budget前置加权分配剩余预算() {
     assert_eq!(super::chain::hint_group_budget(Duration::from_secs(60), 3), Duration::from_secs(30));
     assert_eq!(super::chain::hint_group_budget(Duration::from_secs(30), 2), Duration::from_secs(15));
@@ -2289,6 +2355,8 @@ fn 前向链式中途触发_trap_自然收口() {
         let mut solver = Solver::<B64>::new(&ctx);
         let x1 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
         let x5 = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        // 仅在步 1 初态 x5 == 0 时可满足；步 1 写 x5 = 0x110 后步 2 自然落到 trap_path 以验证中途 trap 收口。
+        solver.assert(Exp::Eq(Box::new(Exp::Var(x5)), Box::new(Exp::Bits64(B64::new(0, 64)))));
         let res = solver.define_const(
             Exp::Bvadd(Box::new(Exp::Var(x1)), Box::new(Exp::Bits64(B64::new(0x10, 64)))),
             SourceLoc::unknown(),
