@@ -1201,10 +1201,11 @@ pub(super) fn generate_case(
     let validate_static_access = |access: ScalarAccess,
                                   atomic: Option<u8>,
                                   eff_priv: Privilege,
-                                  paged: bool|
+                                  paged: bool,
+                                  step_retired: bool|
      -> Result<(), CaseGenerationError> {
         let misaligned = access.va % access.width != 0;
-        if retired {
+        if step_retired {
             for (va, width) in access.page_segments(paged) {
                 let pa = if paged {
                     let leaf = pages.iter().rev().find(|entry| {
@@ -1289,6 +1290,7 @@ pub(super) fn generate_case(
     let mut step_state = ChainPrivState::new(privilege, status, has_u, xlen);
     let chain_len = 1 + chained_suffix.len();
     for (idx, insn) in all_chain_insns().enumerate() {
+        let step_retired = retired || idx + 1 < chain_len;
         step_state.check_step(insn)?;
         let eff_priv = effective_data_privilege(step_state.privilege, step_state.status);
         let step_paged = satp >> 60 != 0 && eff_priv != Privilege::Machine;
@@ -1298,7 +1300,13 @@ pub(super) fn generate_case(
         };
         if let Some((base, offset, width, store)) = decode_scalar_access(insn, xlen) {
             if idx == 0 {
-                validate_static_access(scalar_access.expect("主指令已解析标量访存"), atomic, eff_priv, step_paged)?;
+                validate_static_access(
+                    scalar_access.expect("主指令已解析标量访存"),
+                    atomic,
+                    eff_priv,
+                    step_paged,
+                    step_retired,
+                )?;
             } else if base == 0 || (clobbered_gprs & (1u32 << base)) == 0 {
                 let value = if base == 0 {
                     0
@@ -1307,8 +1315,8 @@ pub(super) fn generate_case(
                 };
                 let access =
                     ScalarAccess { va: value.wrapping_add_signed(offset) & (u64::MAX >> (64 - xlen)), width, store };
-                validate_static_access(access, atomic, eff_priv, step_paged)?;
-            } else if retired {
+                validate_static_access(access, atomic, eff_priv, step_paged, step_retired)?;
+            } else if step_retired {
                 let runs = data_runs();
                 if runs.is_empty() {
                     return Err("成功访存缺少内存足迹：链式后缀访存无物理内存足迹".into());
@@ -1741,12 +1749,8 @@ fn paged_access_fault_leaf_pte_to_mmio_and_rom_slot_rejection() {
     let root_pa = 0x8020_0000u64;
     let satp = (8u64 << 60) | (root_pa >> 12);
     let leaf_pte = 0x0000_0000_0000_00c7u64; // PPN=0, V=1,R=1,W=1,A=1,D=1
-    for (insn, va, fault_ctor, expected_cause, chained) in [
-        (0x0000_b103u32, 0x0200_0000u64, "E_Load_Access_Fault", 5u64, false),
-        (0x0020_b023u32, 0x0001_0000u64, "E_SAMO_Access_Fault", 7u64, false),
-        (0x0000_b103u32, 0x0200_0000u64, "E_Load_Access_Fault", 5u64, true),
-    ] {
-        let mut sample: Sample = serde_json::from_value(json!({
+    let make_paged_fault_sample = |insn: u32, va: u64, fault_ctor: &str| -> Sample {
+        serde_json::from_value(json!({
             "schema_version": 1,
             "sample_id": 11,
             "mode": "test",
@@ -1785,21 +1789,52 @@ fn paged_access_fault_leaf_pte_to_mmio_and_rom_slot_rejection() {
             },
             "ret_val": ""
         }))
-        .unwrap();
-        if chained {
-            sample.shadow = Some(isla_lib::executor::samples::ShadowSpec {
-                topology: "chained_sequence".into(),
-                chained_suffix: vec![0x0000_0013u32.to_le_bytes().to_vec()], // nop
-                main_certified: true,
-                chain_certified: true,
-                actual_certified: true,
-                installed: true,
-                ..Default::default()
-            });
-        }
+        .unwrap()
+    };
+
+    for (insn, va, fault_ctor, expected_cause) in [
+        (0x0000_b103u32, 0x0200_0000u64, "E_Load_Access_Fault", 5u64),
+        (0x0020_b023u32, 0x0001_0000u64, "E_SAMO_Access_Fault", 7u64),
+    ] {
+        let sample = make_paged_fault_sample(insn, va, fault_ctor);
         let case = generate_case(&sample, &platform, false).unwrap();
         assert_eq!(case.expected.trap_cause(), Some(expected_cause));
         assert_eq!(case.riscv().pte_addresses, vec![root_pa]);
         assert_eq!(case.riscv().pte_levels, vec![2]);
+    }
+
+    #[cfg(feature = "fuzz-shadow")]
+    {
+        // 链式末步陷入：前序 nop 退休，末步 ld 指向 MMIO 触发 cause=5，正常放行。
+        let mut chain_last_trap = make_paged_fault_sample(0x0000_0013u32, 0x0200_0000u64, "E_Load_Access_Fault");
+        chain_last_trap.shadow = Some(isla_lib::executor::samples::ShadowSpec {
+            topology: "chained_sequence".into(),
+            chained_suffix: vec![0x0000_b103u32.to_le_bytes().to_vec()], // ld x2, 0(x1)
+            main_certified: true,
+            chain_certified: true,
+            actual_certified: true,
+            installed: true,
+            ..Default::default()
+        });
+        let case = generate_case(&chain_last_trap, &platform, false).unwrap();
+        assert_eq!(case.expected.trap_cause(), Some(5));
+        assert_eq!(case.riscv().pte_addresses, vec![root_pa]);
+        assert_eq!(case.riscv().pte_levels, vec![2]);
+
+        // 链式前序已退休访存指向 MMIO、末步陷入：前序步仍必须执行静态访存校验并被 OutsideCommonRam 拦截。
+        let mut chain_prefix_mmio = make_paged_fault_sample(0x0000_b103u32, 0x0200_0000u64, "E_Load_Access_Fault");
+        chain_prefix_mmio.shadow = Some(isla_lib::executor::samples::ShadowSpec {
+            topology: "chained_sequence".into(),
+            chained_suffix: vec![0x0000_0013u32.to_le_bytes().to_vec()], // nop
+            main_certified: true,
+            chain_certified: true,
+            actual_certified: true,
+            installed: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            generate_case(&chain_prefix_mmio, &platform, false).err(),
+            Some(CaseGenerationError::OutsideCommonRam(0x0200_0000))
+        );
     }
 }

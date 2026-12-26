@@ -549,8 +549,14 @@ pub(in crate::isarch::fuzz) fn prepare(
     let exit_privilege = if mprv_proxy { Privilege::Machine } else { post_privilege };
     let writes_register =
         |name: &str| case.expected.checks().is_some_and(|checks| checks.written_registers.contains(name));
-    if writes_register("satp") && exit_privilege != Privilege::Machine {
-        return Err(unobservable("satp"));
+    if writes_register("satp") {
+        if exit_privilege != Privilege::Machine {
+            return Err(unobservable("satp"));
+        }
+        let post_satp = csr_value(sys.post_values.get("satp").ok_or_else(|| unobservable("satp"))?)? & mask;
+        if !replay::satp_installable(&sys.replay, post_satp) {
+            return Err(unobservable("satp"));
+        }
     }
 
     let (writes, landing, untaken_shadow) = prepare_memory(case, mode)?;
@@ -2565,24 +2571,74 @@ fn satp_write_allows_machine_and_traps_but_rejects_non_machine_retire() {
     let mstatus_base = 0x0000_000a_0000_0000u64;
     let new_satp = (8u64 << 60) | (0x1234u64 << 44) | 0x80200u64;
 
-    // 1. M 态退休写 satp：正常放行并在 check_result 中校验 satp 后态。
+    // 1. M 态退休写 satp：正常放行并在 check_result 中精确校验 satp 后态。
     let m_case = platform.isa().generate_case(&make_satp_sample("Machine", mstatus_base, true, new_satp)).unwrap();
     let m_harness = prepare(&m_case, EntryMode::Mprv, None, true).unwrap();
-    assert!(m_harness.checks.contains("csrr t1, 0x180"));
-    assert!(m_harness.checks.contains(&format!("li t2, {new_satp:#x}")));
+    assert_eq!(
+        m_harness.checks.split_once("    j observe_memory\n").unwrap().0,
+        format!("check_result:\n    csrr t1, 0x180\n    li t2, {new_satp:#x}\n    bne t1, t2, fail_csr\n")
+    );
 
-    // 2. U 态写 satp 触发 Illegal_Instruction：正常放行观测。
+    // 2. M 态写不可实现的 satp（如 Sv39-only 平台写 Sv48，或 0-bit ASID / 20-bit PPN 平台越界）：被 WARL 拦截。
+    let bad_sv48 = (9u64 << 60) | 0x80200u64;
+    let m_bad_sv48 = platform.isa().generate_case(&make_satp_sample("Machine", mstatus_base, true, bad_sv48)).unwrap();
+    assert_eq!(
+        prepare(&m_bad_sv48, EntryMode::Mprv, None, true).err(),
+        Some(CaseGenerationError::UnobservableState("satp".into()))
+    );
+    let vexii_cfg_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_vexiiriscv_testbench.toml");
+    let vexii_cfg = PlatformConfig::load(&vexii_cfg_path, Some(Path::new("/platforms"))).unwrap().unwrap();
+    let vexii_platform = Platform::from_config(vexii_cfg, &Default::default()).unwrap();
+    for bad_satp in [(8u64 << 60) | (1u64 << 44) | 0x80200u64, (8u64 << 60) | (1u64 << 20)] {
+        let mut vexii_sample = make_satp_sample("Machine", mstatus_base, true, bad_satp);
+        vexii_sample.pre_registers.remove("misa");
+        vexii_sample.pre_registers.insert("pmpcfg_n".into(), json!({"vector": []}));
+        vexii_sample.pre_registers.insert("pmpaddr_n".into(), json!({"vector": []}));
+        let bad_case = vexii_platform.isa().generate_case(&vexii_sample).unwrap();
+        assert_eq!(
+            prepare(&bad_case, EntryMode::Mprv, None, true).err(),
+            Some(CaseGenerationError::UnobservableState("satp".into()))
+        );
+    }
+
+    // 3. U 态写 satp 触发 Illegal_Instruction：正常放行观测，精确核对陷入原因 2 与来源特权级 MPP=0。
     let u_trap_case = platform.isa().generate_case(&make_satp_sample("User", mstatus_base, false, new_satp)).unwrap();
-    assert!(prepare(&u_trap_case, EntryMode::Mret, None, true).is_ok());
+    let u_harness = prepare(&u_trap_case, EntryMode::Mret, None, true).unwrap();
+    assert_eq!(
+        u_harness.checks.split_once("    j observe_memory\n").unwrap().0,
+        "check_result:\n    li t1, 64\n    beq a0, t1, fail_cause\n    csrr t1, 0x180\n    li t2, 0x0\n    bne t1, t2, fail_csr\n"
+    );
+    let u_trap_block =
+        u_harness.capture.split_once("payload_trap:\n").unwrap().1.split_once("payload_trap_witness_jump:").unwrap().0;
+    assert_eq!(
+        u_trap_block,
+        "    bltz s0, payload_interrupt\n    li t1, 64\n    bgeu s0, t1, fail_unknown\n    addi a0, s0, 128\n    li a2, 0\n    ld t1, 256(t0)\n    srli t1, t1, 11\n    andi t1, t1, 3\n    li t2, 0\n    bne t1, t2, fail_privilege\n    li t1, 2\n    xor a2, s0, t1\n    mv a1, a0\n"
+    );
 
-    // 3. S 态 mstatus.TVM=1 写 satp 触发 Illegal_Instruction：正常放行观测。
+    // 4. S 态 mstatus.TVM=1 写 satp 触发 Illegal_Instruction：正常放行观测，精确核对陷入原因 2 与来源特权级 MPP=1。
     let s_tvm_case = platform
         .isa()
         .generate_case(&make_satp_sample("Supervisor", mstatus_base | (1 << 20), false, new_satp))
         .unwrap();
-    assert!(prepare(&s_tvm_case, EntryMode::Mret, None, true).is_ok());
+    let s_tvm_harness = prepare(&s_tvm_case, EntryMode::Mret, None, true).unwrap();
+    assert_eq!(
+        s_tvm_harness.checks.split_once("    j observe_memory\n").unwrap().0,
+        "check_result:\n    li t1, 64\n    beq a0, t1, fail_cause\n    csrr t1, 0x180\n    li t2, 0x0\n    bne t1, t2, fail_csr\n"
+    );
+    let s_trap_block = s_tvm_harness
+        .capture
+        .split_once("payload_trap:\n")
+        .unwrap()
+        .1
+        .split_once("payload_trap_witness_jump:")
+        .unwrap()
+        .0;
+    assert_eq!(
+        s_trap_block,
+        "    bltz s0, payload_interrupt\n    li t1, 64\n    bgeu s0, t1, fail_unknown\n    addi a0, s0, 128\n    li a2, 0\n    ld t1, 256(t0)\n    srli t1, t1, 11\n    andi t1, t1, 3\n    li t2, 1\n    bne t1, t2, fail_privilege\n    li t1, 2\n    xor a2, s0, t1\n    mv a1, a0\n"
+    );
 
-    // 4. S 态退休提交写 satp：因退出仍需 S 态取指，继续拦截为 UnobservableState("satp")。
+    // 5. S 态退休提交写 satp：因退出仍需 S 态取指，继续拦截为 UnobservableState("satp")。
     let s_retire_case =
         platform.isa().generate_case(&make_satp_sample("Supervisor", mstatus_base, true, new_satp)).unwrap();
     assert_eq!(
