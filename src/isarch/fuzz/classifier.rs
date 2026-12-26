@@ -486,13 +486,20 @@ impl<'ctx, B: BV> Solvers<'_, 'ctx, B> {
     #[cfg(feature = "fuzz-shadow")]
     pub(super) fn with_checkpoint_solver<R>(
         &mut self,
-        checkpoint: &isla_lib::smt::Checkpoint<B>,
-        run: impl FnOnce(&mut Solver<B>) -> R,
-    ) -> R {
-        match self {
-            Solvers::Scan(context) => context.with_solver(checkpoint, run),
-            Solvers::Cached(ctx, _) => run(&mut Solver::from_checkpoint(ctx, checkpoint.clone())),
-        }
+        path: &ResidentPath<B>,
+        run: impl FnOnce(&mut Solver<B>) -> Result<R, ExecError>,
+        can_reuse: impl FnOnce(&R) -> bool,
+    ) -> Result<R, ExecError> {
+        self.with_path_solver(
+            path,
+            |solver| {
+                let tx = solver.start_transaction();
+                let outcome = run(solver);
+                solver.rollback_transaction(tx);
+                outcome
+            },
+            can_reuse,
+        )
     }
 }
 

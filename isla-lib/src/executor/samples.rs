@@ -651,9 +651,16 @@ impl<B: BV> SamplePath<B> {
             .collect::<Vec<_>>();
         let next_tags =
             successor.into_iter().flat_map(|s| &s.pre_tags).map(|(&a, &v)| (a, u64::from(v))).collect::<Vec<_>>();
+        let data_accesses = |step: &Self, solver: &mut Solver<B>| step.defined_accesses(solver);
+        let tag_accesses = |step: &Self, _solver: &mut Solver<B>| step.tag_accesses();
         for (accesses, initial, next, width) in [
-            (Self::accesses as fn(&Self) -> _, known_data, next_data, 8),
-            (Self::tag_accesses, known_tags, next_tags, 1),
+            (
+                data_accesses as fn(&Self, &mut Solver<B>) -> Result<Vec<MemoryAccess>, ExecError>,
+                known_data,
+                next_data,
+                8,
+            ),
+            (tag_accesses, known_tags, next_tags, 1),
         ] {
             let mut history = initial
                 .into_iter()
@@ -685,7 +692,7 @@ impl<B: BV> SamplePath<B> {
                 Ok(previous)
             };
             for step in steps {
-                for (a, v, c, read) in accesses(step)? {
+                for (a, v, c, read) in accesses(step, solver)? {
                     if super::program_control::stopping() {
                         return Err(ExecError::ProgramStopped);
                     }

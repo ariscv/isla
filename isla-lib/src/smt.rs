@@ -4943,6 +4943,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         Ok(solver)
     }
 
+    /// 可中断地按单次批量基础层缩窄恢复检查点。外层软时限到期或整场停止时提前中止。
+    pub fn try_from_checkpoint_for_scan(ctx: &'ctx Context, point: Checkpoint<B>) -> Result<Self, ExecError> {
+        z3_timeout::check_build_budget().map_err(ExecError::Smt)?;
+        let solver = Self::new(ctx).restore_checkpoint(point, ReplayMode::Checkpoint, true).map_err(ExecError::Smt)?;
+        z3_timeout::check_build_budget().map_err(ExecError::Smt)?;
+        Ok(solver)
+    }
+
     /// 从检查点恢复并启用随机相位求解器，使同一条 SAT 路径在不同种子下可抽样出不同的具体模型。
     pub fn from_randomized_witness_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>, seed: u64) -> Self {
         Self::new_for_randomized_witness(ctx, seed).restore_checkpoint(point, ReplayMode::History, false).unwrap()

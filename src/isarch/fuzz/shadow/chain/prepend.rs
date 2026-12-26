@@ -95,7 +95,8 @@ fn concrete<B: BV>(
         solver,
     )?;
     let idle = crate::isarch::samples::idle_preference(p, target, shared, solver);
-    if !solver.check_sat_for_witness(idle)? {
+    let sparse_mem_prefs = crate::isarch::samples::sparse_memory_preferences(&[p], &replay, solver)?;
+    if !crate::isarch::samples::check_sat_with_sparse_preference(solver, &idle, &sparse_mem_prefs, None)? {
         return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch));
     }
     let mode = if path.records.is_empty() { "fork" } else { "merge" };
@@ -305,7 +306,11 @@ impl<B: BV> ShadowCatalog<B> {
                     solver.rollback_transaction(tx);
                     result
                 } else {
-                    solvers.with_checkpoint_solver(&path.checkpoint, |solver| concrete(candidate, solver))
+                    solvers.with_checkpoint_solver(
+                        path,
+                        |solver| concrete(candidate, solver),
+                        |outcome| !matches!(outcome, CertifyOutcome::Unknown(_)),
+                    )
                 };
                 let (result, classes) = match generated {
                     Ok(CertifyOutcome::Rejected(_)) => continue,
