@@ -1189,7 +1189,7 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
         let mut proxy = Exp::Bool(XLEN == 64 && mode == EntryMode::Mprv);
         let mut scalar_access = Exp::Bool(false);
         let total_insns = instructions.len();
-        if reject_fixed {
+        if reject_fixed || context.prefix.is_some_and(|p| p.checks.written_registers.contains("satp")) {
             solver.assert(Exp::Bool(false));
         }
         let mut tainted_mstatus = Exp::Bool(false);

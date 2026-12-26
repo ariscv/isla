@@ -259,7 +259,10 @@ fn 支持的模式与地址空间标识符按平台限宽() {
 
 #[test]
 fn bind_replay放行m态写satp并施加平台warl约束() {
-    use crate::isarch::{samples::bind_export, target::RV64};
+    use crate::isarch::{
+        samples::bind_export,
+        target::{Target, RV64},
+    };
     use isla_lib::smt::EnumMember;
 
     let (mut shared, base_path) = user_path();
@@ -308,6 +311,68 @@ fn bind_replay放行m态写satp并施加平台warl约束() {
     // 4. S 态 / U 态陷入（未写 satp）：SAT。
     assert_eq!(run(1, false, false, 0), true);
     assert_eq!(run(0, false, false, 0), true);
+
+    // 5. 固定前缀含已提交写 satp 时，bind_replay 必须拒绝追加后缀指令（UNSAT）。
+    let run_with_prefix_satp_write = |prefix_writes_satp: bool| -> bool {
+        let context = Context::new(Config::for_model());
+        let mut solver = Solver::<B64>::new(&context);
+        let mut target = RV64::default();
+        target.isa = Riscv64Isa::with_replay(cfg.clone());
+
+        let mut prefix: isla_lib::executor::samples::Sample = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "sample_id": 1,
+            "mode": "test",
+            "path_signature": 0,
+            "class_id": null,
+            "truncated": false,
+            "pre_registers": {
+                "$encoding": {"bits": format!("{:032b}", if prefix_writes_satp { 0x1800_9073u32 } else { 0x0000_0013u32 })},
+                "PC": {"bits": format!("{PC:064b}")},
+                "nextPC": {"bits": format!("{:064b}", PC + 4)},
+                "cur_privilege": {"enum": "Machine"},
+                "mstatus": {"struct": {"bits": {"bits": format!("{:064b}", 0xa00000000u64)}}},
+                "satp": {"bits": "0".repeat(64)}
+            },
+            "post_registers": {
+                "nextPC": {"bits": format!("{:064b}", PC + 4)},
+                "cur_privilege": {"enum": "Machine"}
+            },
+            "checks": {"written_registers": if prefix_writes_satp { vec!["satp"] } else { vec![] }},
+            "isa_state": {},
+            "pre_memory": [],
+            "post_memory": [],
+            "result": {"ctor": "Retire_Success", "value": {"unit": true}},
+            "ret_val": ""
+        }))
+        .unwrap();
+        if prefix_writes_satp {
+            prefix
+                .post_registers
+                .insert("satp".into(), serde_json::json!({"bits": format!("{:064b}", (8u64 << 60) | 0x80200)}));
+        }
+
+        let mut suffix_path = base_path.clone();
+        let machine = enum_val(2);
+        suffix_path.pre.insert("PC".into(), Val::Bits(B64::new(PC + 4, 64)));
+        suffix_path.pre.insert("nextPC".into(), Val::Bits(B64::new(PC + 8, 64)));
+        suffix_path.pre.insert("cur_privilege".into(), machine.clone());
+        suffix_path.pre.insert("satp".into(), Val::Bits(B64::new(0, 64)));
+        suffix_path.post.insert("nextPC".into(), Val::Bits(B64::new(PC + 8, 64)));
+        suffix_path.post.insert("cur_privilege".into(), machine);
+
+        target
+            .bind_replay(
+                &[&suffix_path],
+                crate::isarch::samples::ReplayContext { prefix: Some(&prefix), suffix: None },
+                &shared,
+                &mut solver,
+            )
+            .unwrap();
+        solver.check_sat_for_witness(None).unwrap()
+    };
+    assert_eq!(run_with_prefix_satp_write(false), true);
+    assert_eq!(run_with_prefix_satp_write(true), false);
 }
 
 #[test]
