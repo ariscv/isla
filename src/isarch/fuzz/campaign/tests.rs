@@ -7318,6 +7318,64 @@ fn check_sat_with_sparse_preference_不吞掉取消信号() {
 }
 
 #[test]
+fn feedback_scheduler_未产出探底退还计数且受总派发上限约束不死循环() {
+    let assert_matches_full_sort = |scheduler: &FeedbackScheduler| {
+        let mut expected: Vec<usize> = (0..scheduler.counts.len()).collect();
+        expected.sort_by(|&a, &b| scheduler.cmp_classes(a, b));
+        assert_eq!(scheduler.order(), expected);
+    };
+
+    // 2 个高分热类 + 1 个低分冷类（idx=2），并动态扩充 100 个类使常规窗口 2*103 = 206 >> 64。
+    let mut scheduler = FeedbackScheduler::new(vec![32.0, 32.0, 0.25]);
+    for _ in 0..100 {
+        scheduler.grow(4.0);
+    }
+    assert_eq!(scheduler.initial_overdue_window(), 64);
+    assert_eq!(scheduler.overdue_threshold(2), 64);
+
+    // 连续模拟 idx=2 每次被选中均因 deferred_smt/shadow_unknown 退还探底计数：
+    // 前 3 次失败后 counts[2] 保持 0 且 dispatches[2] < MAX_PROBE_DISPATCHES(4)，仍保留紧凑窗口 64；
+    // 第 4 次（达到 MAX_PROBE_DISPATCHES=4）即使退还，也必须立即退回常规窗口 2*len=206，绝不死循环霸占队首。
+    let mut cold_dispatches = 0usize;
+    for _ in 0..320 {
+        let next = scheduler.order()[0];
+        scheduler.scheduled(next);
+        if next == 2 {
+            cold_dispatches += 1;
+            scheduler.refund_unproductive_probe(2);
+            assert_matches_full_sort(&scheduler);
+            assert_eq!(scheduler.count(2), 0);
+            assert_eq!(scheduler.dispatch_count(2), cold_dispatches);
+            if cold_dispatches < MAX_PROBE_DISPATCHES {
+                assert_eq!(scheduler.overdue_threshold(2), 64);
+            } else {
+                assert_eq!(scheduler.overdue_threshold(2), 2 * scheduler.len());
+            }
+        }
+    }
+    assert_eq!(cold_dispatches, MAX_PROBE_DISPATCHES);
+    assert_eq!(scheduler.overdue_threshold(2), 2 * scheduler.len());
+}
+
+#[test]
+fn pick_shadow_for_path_jump_探底期奇偶交替并在完成后恢复概率() {
+    // 1. 仅一侧可用或 shadow_pct == 0 时严格按可用性决定，且不消费 RNG。
+    assert!(!pick_shadow_for_path_jump(false, true, 35, Some(1), || panic!("不可用时不应消费 RNG")));
+    assert!(!pick_shadow_for_path_jump(true, true, 0, Some(1), || panic!("shadow_pct=0 不应消费 RNG")));
+    assert!(pick_shadow_for_path_jump(true, false, 35, Some(0), || panic!("无 path_move 不应消费 RNG")));
+
+    // 2. 探底期内（dispatch 0 和 1）双算子均可用时，不消费 RNG，严格奇偶交替：0 -> path_jump，1 -> shadow。
+    assert!(!pick_shadow_for_path_jump(true, true, 35, Some(0), || panic!("探底期不应消费 RNG")));
+    assert!(pick_shadow_for_path_jump(true, true, 35, Some(1), || panic!("探底期不应消费 RNG")));
+
+    // 3. 探底完成后（dispatch >= MIN_PROBE_COUNT=2）恢复按 shadow_pct 判定。
+    assert!(pick_shadow_for_path_jump(true, true, 35, Some(2), || 34));
+    assert!(!pick_shadow_for_path_jump(true, true, 35, Some(2), || 35));
+    assert!(pick_shadow_for_path_jump(true, true, 35, None, || 10));
+    assert!(!pick_shadow_for_path_jump(true, true, 35, None, || 80));
+}
+
+#[test]
 fn classify_until_stop_and_solve_jump_target_defer_nonfatal_smt_errors() {
     use isla_lib::error::{Z3QueryFailure, Z3Timeout};
     let loc = SourceLoc::unknown();
