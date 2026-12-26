@@ -3933,6 +3933,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     );
                                     const PREPEND_PATH_BUDGET: usize = 4;
                                     let concrete_timeout = Schedule::prepend_concrete_timeout(smt_timeout);
+                                    let prepend_wall_origin = Instant::now();
                                     let uninstallable = &mut preparation.shadow_uninstallable;
                                     let loop_res = super::shadow::execute_prepend_attempts(
                                         &ranked_prepend,
@@ -3943,6 +3944,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         &mut preparation.chain_metrics,
                                         |clause| shadow_catalog.clause_cost_tier(clause),
                                         super::shadow::thread_cpu_time,
+                                        || prepend_wall_origin.elapsed(),
                                         |clause, cert_cache| {
                                             isla_lib::smt::with_interruptible_timeout(concrete_timeout, || {
                                                 shadow_catalog.prepend(

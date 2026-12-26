@@ -865,6 +865,7 @@ fn prepend_loop_遇unknown后降级跳过剩余慢子句并接受快子句且不
         &mut metrics,
         |clause| if clause.starts_with("SLOW_") { 2 } else { 0 },
         || Some(cpu_now.get()),
+        || cpu_now.get(),
         |clause, _| {
             visited.push(clause.to_owned());
             match clause {
@@ -918,6 +919,7 @@ fn prepend_loop_os调度抖动未耗尽cpu时不误降级且禁用降级不跳�
         &mut metrics,
         |clause| if clause.starts_with("SLOW_") { 2 } else { 0 },
         || Some(cpu_now.get()),
+        || cpu_now.get(),
         |clause, _| {
             visited.push(clause.to_owned());
             cpu_now.set(cpu_now.get() + Duration::from_millis(100));
@@ -950,6 +952,7 @@ fn prepend_loop_os调度抖动未耗尽cpu时不误降级且禁用降级不跳�
         &mut metrics2,
         |_| 2,
         || Some(Duration::from_secs(100)),
+        || Duration::ZERO,
         |clause, _| {
             visited2.push(clause.to_owned());
             match clause {
@@ -1051,6 +1054,7 @@ fn prepend_loop_无快子句时仍按cpu降级且单次占满concrete_timeout立
         &mut metrics,
         |clause| if clause.starts_with("SLOW_") { 2 } else { 1 },
         || Some(cpu_now.get()),
+        || cpu_now.get(),
         |clause, _| {
             visited.push(clause.to_owned());
             cpu_now.set(cpu_now.get() + Duration::from_secs(6));
@@ -1069,11 +1073,13 @@ fn prepend_loop_无快子句时仍按cpu降级且单次占满concrete_timeout立
     assert_eq!(visited, vec!["SLOW_0", "MED_0"]);
     assert_eq!(metrics.prepend_concrete_attempts, 2);
 
-    // 2. 具体态倒接单次返回 Unknown 且 step_cpu >= concrete_timeout（15s）时，立即止损返回，不再烧后续重候选。
+    // 2. 具体态倒接单次返回 Unknown 且墙钟耗时 step_wall >= concrete_timeout（15s）时，
+    //    即使线程 CPU step_cpu（10s）严格小于 concrete_timeout，也必须立即止损返回，不再烧后续重候选。
     let ranked2 = ["SLOW_0", "MED_0", "FAST_0"];
     let mut metrics2 = ChainMetrics::default();
     let mut visited2 = Vec::new();
     let cpu_now2 = Cell::new(Duration::ZERO);
+    let wall_now2 = Cell::new(Duration::ZERO);
     let res2 = super::execute_prepend_attempts(
         &ranked2,
         4,
@@ -1091,9 +1097,11 @@ fn prepend_loop_无快子句时仍按cpu降级且单次占满concrete_timeout立
             }
         },
         || Some(cpu_now2.get()),
+        || wall_now2.get(),
         |clause, _| {
             visited2.push(clause.to_owned());
-            cpu_now2.set(cpu_now2.get() + Duration::from_secs(15));
+            cpu_now2.set(cpu_now2.get() + Duration::from_secs(10));
+            wall_now2.set(wall_now2.get() + Duration::from_secs(15));
             BackwardChainOutcome::<&str>::Unknown(UnknownReason::SoftTimeout)
         },
         |_, _| unreachable!(),

@@ -366,7 +366,7 @@ pub(in crate::isarch::fuzz) struct PrependLoopResult<T> {
 
 /// 在排好序的前缀倒接候选队列上执行最多 `max_attempts` 次实际求解尝试：
 /// - 每次先试具体态，在 `ProvenUnsat` 或 `BudgetExhausted` 时回退到符号联合倒接；
-/// - 若某候选具体态倒接直接返回 `Unknown` 且本步线程 CPU 已占满 `concrete_timeout`，立即止损返回；
+/// - 若某候选具体态倒接直接返回 `Unknown` 且本步墙钟耗时已占满 `concrete_timeout`，立即止损返回；
 /// - 跨候选累计当前线程真实 CPU 时间，仅在 `Unknown` 且累计 CPU 达到独立预算（或显式 `BudgetExhausted`
 ///   且未禁用降级）时置 `fast_only = true`；
 /// - 降级后跳过 `clause_cost_tier > 1` 的慢子句且不消耗求解配额，确保能扫描到队列中的 Fast/Medium 子句；
@@ -381,6 +381,7 @@ pub(in crate::isarch::fuzz) fn execute_prepend_attempts<'a, C, P, T>(
     metrics: &mut ChainMetrics,
     mut cost_tier: impl FnMut(&str) -> u8,
     mut measure_cpu: impl FnMut() -> Option<Duration>,
+    mut measure_wall: impl FnMut() -> Duration,
     mut try_concrete: impl FnMut(&str, &mut C) -> BackwardChainOutcome<P>,
     mut try_symbolic: impl FnMut(&str, &mut C) -> BackwardChainOutcome<P>,
     mut try_accept: impl FnMut(P) -> Option<T>,
@@ -399,15 +400,17 @@ pub(in crate::isarch::fuzz) fn execute_prepend_attempts<'a, C, P, T>(
         }
         attempts += 1;
         metrics.attempts += 1;
+        let wall_start = measure_wall();
         let cpu_start = measure_cpu();
         let (outcome, used_symbolic) =
             try_prepend_with_fallback(ctx, metrics, |c| try_concrete(clause, c), |c| try_symbolic(clause, c));
+        let step_wall = measure_wall().saturating_sub(wall_start);
         let step_cpu = cpu_start.zip(measure_cpu()).map_or(Duration::ZERO, |(start, end)| end.saturating_sub(start));
         accumulated_cpu = accumulated_cpu.saturating_add(step_cpu);
         if !used_symbolic
             && matches!(outcome, BackwardChainOutcome::Unknown(_))
             && !concrete_timeout.is_zero()
-            && step_cpu >= concrete_timeout
+            && step_wall >= concrete_timeout
         {
             saw_unknown = true;
             break;
