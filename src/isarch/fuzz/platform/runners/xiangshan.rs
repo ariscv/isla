@@ -92,6 +92,7 @@ impl XiangShanRunner {
             Some(value) => value.as_bool().ok_or("香山 [platform.runner_config].fork_server 必须为布尔值")?,
         };
         let fork_server = config_fork_server || crate::isarch::fuzz::difftest::env_flag_enabled("ISLA_EMU_FORK_SERVER");
+        let observer = std::fs::canonicalize(&observer).unwrap_or(observer);
         let settings = HostSettings { observer, max_cycles, timeout, fork_server };
         Ok(Self {
             host: overrides.host.clone().unwrap_or(EmuHost::Local),
@@ -936,7 +937,12 @@ mod host {
     ) -> Result<Probe, String> {
         let started = Instant::now();
         let observer = directory.join("observer.so");
-        std::fs::copy(&config.observer, &observer).map_err(|e| e.to_string())?;
+        let observer_src = if config.observer.is_absolute() {
+            config.observer.clone()
+        } else {
+            std::fs::canonicalize(&config.observer).map_err(|e| e.to_string())?
+        };
+        std::os::unix::fs::symlink(&observer_src, &observer).map_err(|e| e.to_string())?;
         match host {
             EmuHost::Local => {
                 let log = std::fs::File::create(directory.join("difftest.log")).map_err(|e| e.to_string())?;

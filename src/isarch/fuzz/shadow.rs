@@ -1583,13 +1583,13 @@ pub fn analyze_paths<B: BV>(
         }
     }
 
-    let decode_name = |name: Name| zencode::decode(shared.symtab.to_str(name));
-    for (sig, resident) in signatures.iter_mut().zip(paths) {
+    let inherit_one = |sig: &mut ClauseIoSignature, resident: &ResidentPath<B>| {
         if !sig.dsts.is_empty() && !sig.srcs.is_empty() {
-            continue;
+            return;
         }
         let key = (sig.clause_id.clone(), sig.ctor_name.clone());
-        let Some(inst) = resident.path.pre.get("$instruction") else { continue };
+        let Some(inst) = resident.path.pre.get("$instruction") else { return };
+        let decode_name = |name: Name| zencode::decode(shared.symtab.to_str(name));
         let mut types = HashMap::new();
         let mut func_types = HashMap::new();
         if let Some(trace) = resident.checkpoint.trace() {
@@ -1658,6 +1658,38 @@ pub fn analyze_paths<B: BV>(
         // 角色继承完成后统一从 imm_leaves 排除已证明的寄存器叶子，避免继承的寄存器叶子残留为立即数候选。
         let proven_reg_syms: HashSet<Sym> = sig.srcs.iter().chain(sig.dsts.iter()).map(|r| r.sym).collect();
         sig.imm_leaves.retain(|(sym, _)| !proven_reg_syms.contains(sym));
+    };
+
+    if workers <= 1 || signatures.len() <= 1 {
+        for (sig, resident) in signatures.iter_mut().zip(paths) {
+            inherit_one(sig, resident);
+        }
+    } else {
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<ClauseIoSignature>>> =
+            signatures.into_iter().map(|s| Mutex::new(Some(s))).collect();
+        std::thread::scope(|scope| {
+            let next_ref = &next_idx;
+            let slots_ref = &slots;
+            let inherit_ref = &inherit_one;
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(move || loop {
+                        let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= paths.len() {
+                            break;
+                        }
+                        let mut sig = slots_ref[idx].lock().unwrap().take().unwrap();
+                        inherit_ref(&mut sig, &paths[idx]);
+                        *slots_ref[idx].lock().unwrap() = Some(sig);
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().expect("并行同构子句继承线程异常");
+            }
+        });
+        signatures = slots.into_iter().map(|m| m.into_inner().unwrap().expect("所有路径签名必须存在")).collect();
     }
 
     signatures

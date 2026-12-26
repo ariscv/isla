@@ -177,13 +177,17 @@ int main(int argc,char **argv){
         let run = command.output().unwrap();
         assert!(run.status.success(), "{key}={value}");
         let stderr = String::from_utf8(run.stderr).unwrap();
-        let mut expected = Vec::new();
+        let lines: Vec<_> = stderr.lines().collect();
+        let expected_native = format!("ECFG3_NATIVE child_status={child_status}");
+        let expected_ref = "ECFG3_REF pc=0x58 mcause=0 mtval=0x0 mepc=0x0 x2=0x0 outcome=64 mstatus=0x1800";
+        assert_eq!(lines.last().copied(), Some(expected_native.as_str()), "{key}={value}: {lines:?}");
+        assert!(lines.contains(&expected_ref), "{key}={value}: {lines:?}");
         if let Some(diagnostic) = diagnostic {
-            expected.push(diagnostic.to_owned());
+            assert!(lines.contains(&diagnostic), "{key}={value}: {lines:?}");
+            assert_eq!(lines.len(), 3, "{key}={value}: {lines:?}");
+        } else {
+            assert_eq!(lines.len(), 2, "{key}={value}: {lines:?}");
         }
-        expected.push(format!("ECFG3_NATIVE child_status={child_status}"));
-        expected.push("ECFG3_REF pc=0x58 mcause=0 mtval=0x0 mepc=0x0 x2=0x0 outcome=64 mstatus=0x1800".to_owned());
-        assert_eq!(stderr.lines().collect::<Vec<_>>(), expected, "{key}={value}");
     }
 }
 

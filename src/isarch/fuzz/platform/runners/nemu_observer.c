@@ -18,6 +18,23 @@ enum {
  REG_MTVAL = 69, REG_MCAUSE = 73, REG_SATP = 75, REG_PC = 82, REG_COUNT = 175
 };
 static int observed;
+static pid_t g_nemu_child = -1;
+static void wait_nemu_child(void) {
+ if (g_nemu_child <= 0) return;
+ pid_t child = g_nemu_child;
+ g_nemu_child = -1;
+ int status = 0;
+ pid_t waited;
+ do {
+  waited = waitpid(child, &status, 0);
+ } while (waited < 0 && errno == EINTR);
+ if (waited != child) abort();
+ fprintf(stderr, "ECFG3_NATIVE child_status=%d\n", status);
+ fflush(stderr);
+}
+__attribute__((destructor)) static void wait_nemu_child_destructor(void) {
+ wait_nemu_child();
+}
 static uint64_t limit_from_env(const char *name) {
  const char *value = getenv(name);
  if (!value) return 0;
@@ -64,25 +81,21 @@ static void native(uint64_t *before) {
   if (!copy || !mem || !exec) _exit(5);
   uint64_t state[REG_COUNT];copy(state,false,false);
   FILE *f=fopen("native-nemu-trace.jsonl","wx");if(!f)_exit(5);
+  setvbuf(f, NULL, _IOFBF, 1 << 20);
   uint64_t *csr=dlsym(original(),"csr_array");if(csr)fprintf(f,"{\"event\":\"csr\",\"mnstatus\":%lu}\n",csr[0x744]);
-  fprintf(f,"{\"event\":\"start\",\"pc\":%lu,\"mode\":%lu,\"mstatus\":%lu,\"satp\":%lu,\"guided_exec\":false}\n",state[REG_PC],state[REG_MODE],state[REG_MSTATUS],state[REG_SATP]);fflush(f);
+  fprintf(f,"{\"event\":\"start\",\"pc\":%lu,\"mode\":%lu,\"mstatus\":%lu,\"satp\":%lu,\"guided_exec\":false}\n",state[REG_PC],state[REG_MODE],state[REG_MSTATUS],state[REG_SATP]);
   uint64_t low=strtoull(getenv("EXIT_LOW"),0,0), high=strtoull(getenv("EXIT_HIGH"),0,0);
   for(uint64_t step=0;;step++){
    copy(state,false,false);
-   fprintf(f,"{\"event\":\"step\",\"step\":%" PRIu64 ",\"pc\":%lu,\"mcause\":%lu,\"mtval\":%lu,\"mepc\":%lu,\"x2\":%lu,\"outcome\":%lu,\"mstatus\":%lu}\n",step,state[REG_PC],state[REG_MCAUSE],state[REG_MTVAL],state[REG_MEPC],state[2],state[REG_OUTCOME],state[REG_MSTATUS]);fflush(f);
+   fprintf(f,"{\"event\":\"step\",\"step\":%" PRIu64 ",\"pc\":%lu,\"mcause\":%lu,\"mtval\":%lu,\"mepc\":%lu,\"x2\":%lu,\"outcome\":%lu,\"mstatus\":%lu}\n",step,state[REG_PC],state[REG_MCAUSE],state[REG_MTVAL],state[REG_MEPC],state[2],state[REG_OUTCOME],state[REG_MSTATUS]);
    if(state[REG_PC]>=low && state[REG_PC]<=high){uint32_t ins;mem(state[REG_PC],&ins,4,false);if(ins==0x0005006b){fclose(f);_exit(0);}}
    if(max_steps && step==max_steps)break;
    exec(1);
   }
   fclose(f);_exit(6);
  }
- int status;
- pid_t waited;
- do {
-  waited=waitpid(child,&status,0);
- } while(waited<0 && errno==EINTR);
- if(waited!=child)abort();
- fprintf(stderr,"ECFG3_NATIVE child_status=%d\n",status);
+ g_nemu_child = child;
+ atexit(wait_nemu_child);
 }
 void difftest_regcpy(void *r,bool direction,bool restore){
  void (*call)(void *,bool,bool)=dlsym(original(),"difftest_regcpy");if(!call)abort();
