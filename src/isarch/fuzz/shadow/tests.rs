@@ -1095,6 +1095,18 @@ fn chain_lsu_窗口三模式地址引导与退休优先和访存优先排序() {
     let k_final_exc_load = chain_candidate_sort_key(false, false, true, true, false, 0, 0, 0);
     let k_final_retire_store = chain_candidate_sort_key(true, false, true, false, true, 0, 0, 0);
     assert!(k_final_exc_load < k_final_retire_store);
+
+    // 4. 虚存下带 PTW ReadMem + WriteMem 的路径（has_mem_read=true, has_mem_write=true）
+    //    在 prefer_mem_hazard=true 且 SameClusterBurst(cluster=0, raw=0, used=0) 下
+    //    必须落入 mem_priority=1，严格落后于纯读 ReadMem 路径（mem_priority=0，即便异簇 cluster=2）。
+    let k_pure_read_load = chain_candidate_sort_key(true, true, true, true, false, 2, 1, 1);
+    let k_ptw_read_write_store = chain_candidate_sort_key(true, true, true, true, true, 0, 0, 0);
+    let k_pure_write_store = chain_candidate_sort_key(true, true, true, false, true, 0, 0, 0);
+    assert_eq!(k_pure_read_load, (0, 0, 2, 1, 1));
+    assert_eq!(k_ptw_read_write_store, (0, 1, 0, 0, 0));
+    assert_eq!(k_pure_write_store, (0, 1, 0, 0, 0));
+    assert!(k_pure_read_load < k_ptw_read_write_store);
+    assert!(k_ptw_read_write_store < k_retire_alu);
 }
 
 #[test]
@@ -1564,6 +1576,74 @@ fn 前向链式累计线程cpu耗尽时降级跳过慢路径而禁用降级不�
         "存在 Fast 子句且启用 CPU 降级后应在触发 fast_only 时跳过剩余慢路径，实际探测次数={}",
         metrics_on.step_timeout_skips
     );
+}
+
+#[test]
+fn 前向链式tier1与tier2混合池启用cpu降级跳向tier1而全tier2不饿死() {
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let (shared, base_paths) = build_chain_raw_paths();
+    let mut paths = Vec::with_capacity(4);
+    for i in 0..4u64 {
+        let mut p = base_paths[1].clone();
+        p.clause_id = format!("zMIX_CAND_{i}");
+        p.signature = 3000 + i;
+        paths.push(p);
+    }
+    let mut catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+
+    // 1. 全 Tier 2 池（全部 has_mem_write=true -> solve_cost_tier == 2）：
+    //    has_fast_chain_candidate 为 false，不会启用 fast_only 导致饿死。
+    for prof in &mut catalog.chain_profiles {
+        prof.has_mem_write = true;
+    }
+    let tiers_all_slow: Vec<u8> = catalog
+        .chain_candidates
+        .iter()
+        .map(|&idx| catalog.signatures[idx].solve_cost_tier(catalog.chain_profiles[idx].has_mem_write))
+        .collect();
+    assert_eq!(tiers_all_slow, vec![2, 2, 2, 2]);
+    assert!(!catalog.has_fast_chain_candidate());
+
+    // 2. Tier 1 + Tier 2 混合池（1 条只读访存 LOAD：has_memory=true, has_mem_write=false -> tier 1；
+    //    其余 3 条为 STORE：tier 2；无 Tier 0）：
+    //    has_fast_chain_candidate 为 true，5s CPU 预算耗尽后置 fast_only=true，
+    //    并精确跳过全部 Tier 2 候选、仅放行 Tier 1 候选。
+    let load_idx = catalog.chain_candidates[3];
+    catalog.chain_profiles[load_idx].has_mem_write = false;
+    catalog.signatures[load_idx].has_memory = true;
+    let tiers_mixed: Vec<u8> = catalog
+        .chain_candidates
+        .iter()
+        .map(|&idx| catalog.signatures[idx].solve_cost_tier(catalog.chain_profiles[idx].has_mem_write))
+        .collect();
+    assert_eq!(tiers_mixed, vec![2, 2, 2, 1]);
+    assert!(catalog.has_fast_chain_candidate());
+
+    let cfg = ShadowGrowthConfig::default();
+    let fallback_cpu = catalog.has_fast_chain_candidate().then(|| cfg.effective_chain_fast_fallback_cpu()).flatten();
+    assert_eq!(fallback_cpu, Some(Duration::from_secs(5)));
+    let now = Instant::now();
+    let mut fast_only = false;
+    let mut deadline = now + Duration::from_secs(5);
+    assert!(super::chain::maybe_downgrade_forward_to_fast(
+        &mut fast_only,
+        Duration::from_secs(5),
+        fallback_cpu,
+        &mut deadline,
+        now,
+        Duration::from_secs(15),
+    ));
+    assert!(fast_only);
+    assert_eq!(deadline, now + Duration::from_secs(15));
+    let allowed_after_downgrade: Vec<usize> = catalog
+        .chain_candidates
+        .iter()
+        .copied()
+        .filter(|&idx| {
+            !(fast_only && catalog.signatures[idx].solve_cost_tier(catalog.chain_profiles[idx].has_mem_write) > 1)
+        })
+        .collect();
+    assert_eq!(allowed_after_downgrade, vec![load_idx]);
 }
 
 #[test]
