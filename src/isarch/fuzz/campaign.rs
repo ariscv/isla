@@ -1536,11 +1536,11 @@ impl Schedule {
         }
     }
 
-    /// 倒接具体态单次求解预算：取 `smt_timeout / 2`（下限 2s，上限 `smt_timeout`），
-    /// 避免重访存子句在过紧子预算下必超时而无法推进。
+    /// 倒接具体态单次求解预算：取 `smt_timeout / 4`（下限 2s，上限 `smt_timeout`），
+    /// 避免单次重倒接长时间空转挤占前向链预算。
     #[cfg(feature = "fuzz-shadow")]
     fn prepend_concrete_timeout(smt_timeout: Duration) -> Duration {
-        (smt_timeout / 2).max(Duration::from_secs(2)).min(smt_timeout)
+        (smt_timeout / 4).max(Duration::from_secs(2)).min(smt_timeout)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3938,6 +3938,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         &ranked_prepend,
                                         4,
                                         shadow_growth.effective_chain_fast_fallback_cpu(),
+                                        concrete_timeout,
                                         &mut certification,
                                         &mut preparation.chain_metrics,
                                         |clause| shadow_catalog.clause_cost_tier(clause),

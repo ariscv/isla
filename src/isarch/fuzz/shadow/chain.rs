@@ -366,6 +366,7 @@ pub(in crate::isarch::fuzz) struct PrependLoopResult<T> {
 
 /// 在排好序的前缀倒接候选队列上执行最多 `max_attempts` 次实际求解尝试：
 /// - 每次先试具体态，在 `ProvenUnsat` 或 `BudgetExhausted` 时回退到符号联合倒接；
+/// - 若某候选具体态倒接直接返回 `Unknown` 且本步线程 CPU 已占满 `concrete_timeout`，立即止损返回；
 /// - 跨候选累计当前线程真实 CPU 时间，仅在 `Unknown` 且累计 CPU 达到独立预算（或显式 `BudgetExhausted`
 ///   且未禁用降级）时置 `fast_only = true`；
 /// - 降级后跳过 `clause_cost_tier > 1` 的慢子句且不消耗求解配额，确保能扫描到队列中的 Fast/Medium 子句；
@@ -375,6 +376,7 @@ pub(in crate::isarch::fuzz) fn execute_prepend_attempts<'a, C, P, T>(
     ranked_clauses: &[&'a str],
     max_attempts: usize,
     fallback_cpu: Option<Duration>,
+    concrete_timeout: Duration,
     ctx: &mut C,
     metrics: &mut ChainMetrics,
     mut cost_tier: impl FnMut(&str) -> u8,
@@ -384,8 +386,6 @@ pub(in crate::isarch::fuzz) fn execute_prepend_attempts<'a, C, P, T>(
     mut try_accept: impl FnMut(P) -> Option<T>,
     is_stopping: impl Fn() -> bool,
 ) -> PrependLoopResult<T> {
-    let has_fast_clause = ranked_clauses.iter().any(|&clause| cost_tier(clause) == 0);
-    let effective_fallback_cpu = has_fast_clause.then_some(fallback_cpu).flatten();
     let mut attempts = 0usize;
     let mut fast_only = false;
     let mut accumulated_cpu = Duration::ZERO;
@@ -404,7 +404,15 @@ pub(in crate::isarch::fuzz) fn execute_prepend_attempts<'a, C, P, T>(
             try_prepend_with_fallback(ctx, metrics, |c| try_concrete(clause, c), |c| try_symbolic(clause, c));
         let step_cpu = cpu_start.zip(measure_cpu()).map_or(Duration::ZERO, |(start, end)| end.saturating_sub(start));
         accumulated_cpu = accumulated_cpu.saturating_add(step_cpu);
-        if should_downgrade_prepend_to_fast(&outcome, accumulated_cpu, effective_fallback_cpu) {
+        if !used_symbolic
+            && matches!(outcome, BackwardChainOutcome::Unknown(_))
+            && !concrete_timeout.is_zero()
+            && step_cpu >= concrete_timeout
+        {
+            saw_unknown = true;
+            break;
+        }
+        if should_downgrade_prepend_to_fast(&outcome, accumulated_cpu, fallback_cpu) {
             saw_unknown = true;
             fast_only = true;
             continue;

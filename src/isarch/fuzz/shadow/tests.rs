@@ -860,6 +860,7 @@ fn prepend_loop_遇unknown后降级跳过剩余慢子句并接受快子句且不
         &ranked,
         4,
         Some(Duration::from_millis(5000)),
+        Duration::from_secs(15),
         &mut dummy_ctx,
         &mut metrics,
         |clause| if clause.starts_with("SLOW_") { 2 } else { 0 },
@@ -912,6 +913,7 @@ fn prepend_loop_os调度抖动未耗尽cpu时不误降级且禁用降级不跳�
         &ranked,
         4,
         Some(Duration::from_millis(5000)),
+        Duration::from_secs(15),
         &mut dummy_ctx,
         &mut metrics,
         |clause| if clause.starts_with("SLOW_") { 2 } else { 0 },
@@ -943,6 +945,7 @@ fn prepend_loop_os调度抖动未耗尽cpu时不误降级且禁用降级不跳�
         &ranked2,
         4,
         None,
+        Duration::from_secs(15),
         &mut dummy_ctx,
         &mut metrics2,
         |_| 2,
@@ -1027,13 +1030,14 @@ fn hint_group_budget前置加权分配剩余预算() {
 }
 
 #[test]
-fn prepend_loop_无快子句时不因cpu预算误降级跳过慢子句() {
+fn prepend_loop_无快子句时仍按cpu降级且单次占满concrete_timeout立即止损() {
     use crate::isarch::fuzz::backward::BackwardChainOutcome;
     use isla_lib::executor::samples::UnknownReason;
     use std::cell::Cell;
 
-    // 候选池仅含 Slow(tier=2) 与 Medium(tier=1)，无任何 Fast(tier=0) 子句。
-    let ranked = ["SLOW_0", "MED_0", "SLOW_1"];
+    // 1. 候选池仅含 Slow(tier=2) 与 Medium(tier=1)，无 Fast(tier=0)：
+    //    SLOW_0 烧 6s（>= 5s 降级阈值但 < 15s 单次止损阈值）触发 fast_only，跳过 SLOW_1 并尝试 MED_0。
+    let ranked = ["SLOW_0", "SLOW_1", "MED_0"];
     let mut metrics = ChainMetrics::default();
     let mut dummy_ctx = ();
     let mut visited = Vec::new();
@@ -1042,27 +1046,66 @@ fn prepend_loop_无快子句时不因cpu预算误降级跳过慢子句() {
         &ranked,
         4,
         Some(Duration::from_millis(5000)),
+        Duration::from_secs(15),
         &mut dummy_ctx,
         &mut metrics,
         |clause| if clause.starts_with("SLOW_") { 2 } else { 1 },
         || Some(cpu_now.get()),
         |clause, _| {
             visited.push(clause.to_owned());
-            cpu_now.set(cpu_now.get() + Duration::from_secs(10));
+            cpu_now.set(cpu_now.get() + Duration::from_secs(6));
             match clause {
-                "SLOW_0" | "MED_0" => BackwardChainOutcome::Unknown(UnknownReason::SoftTimeout),
-                "SLOW_1" => BackwardChainOutcome::Sat("slow_1_ok"),
-                _ => unreachable!(),
+                "SLOW_0" => BackwardChainOutcome::Unknown(UnknownReason::SoftTimeout),
+                "MED_0" => BackwardChainOutcome::Sat("med_0_ok"),
+                other => panic!("降级后不应再尝试慢子句 {other}"),
             }
         },
         |_, _| unreachable!(),
         Some,
         || false,
     );
-    assert_eq!(res.accepted, Some(("slow_1_ok", false, false)));
+    assert_eq!(res.accepted, Some(("med_0_ok", false, true)));
     assert!(!res.saw_unknown);
-    assert_eq!(visited, vec!["SLOW_0", "MED_0", "SLOW_1"]);
-    assert_eq!(metrics.prepend_concrete_attempts, 3);
+    assert_eq!(visited, vec!["SLOW_0", "MED_0"]);
+    assert_eq!(metrics.prepend_concrete_attempts, 2);
+
+    // 2. 具体态倒接单次返回 Unknown 且 step_cpu >= concrete_timeout（15s）时，立即止损返回，不再烧后续重候选。
+    let ranked2 = ["SLOW_0", "MED_0", "FAST_0"];
+    let mut metrics2 = ChainMetrics::default();
+    let mut visited2 = Vec::new();
+    let cpu_now2 = Cell::new(Duration::ZERO);
+    let res2 = super::execute_prepend_attempts(
+        &ranked2,
+        4,
+        Some(Duration::from_millis(5000)),
+        Duration::from_secs(15),
+        &mut dummy_ctx,
+        &mut metrics2,
+        |clause| {
+            if clause.starts_with("SLOW_") {
+                2
+            } else if clause.starts_with("MED_") {
+                1
+            } else {
+                0
+            }
+        },
+        || Some(cpu_now2.get()),
+        |clause, _| {
+            visited2.push(clause.to_owned());
+            cpu_now2.set(cpu_now2.get() + Duration::from_secs(15));
+            BackwardChainOutcome::<&str>::Unknown(UnknownReason::SoftTimeout)
+        },
+        |_, _| unreachable!(),
+        Some,
+        || false,
+    );
+    assert_eq!(res2.accepted, None);
+    assert!(res2.saw_unknown);
+    assert!(!res2.cancelled);
+    assert_eq!(visited2, vec!["SLOW_0"]);
+    assert_eq!(metrics2.attempts, 1);
+    assert_eq!(metrics2.prepend_concrete_attempts, 1);
 }
 
 #[test]
