@@ -1391,6 +1391,11 @@ pub(in crate::isarch::fuzz) fn prepare(
             write_memory(&mut data, word.address, word.expected_value);
         }
         data.push_str("expected_memory_end:\n");
+        let expected_cbo_flush = if cbo_flush {
+            "    fence iorw, iorw\n    .4byte 0x002e200f # cbo.flush 0(t3)\n    fence iorw, iorw\n"
+        } else {
+            ""
+        };
         writeln!(
             checks,
             r"
@@ -1399,7 +1404,7 @@ pub(in crate::isarch::fuzz) fn prepare(
 1:  beq t1, t2, 2f
     {load} t3, 0(t1)
     {load} t4, {slot}(t1)
-    {load} t3, 0(t3)
+{expected_cbo_flush}    {load} t3, 0(t3)
     bne t3, t4, fail_memory
     addi t1, t1, {}
     j 1b
@@ -2246,8 +2251,14 @@ mod tests {
         let without_flush = prepare(&case, EntryMode::Mret, None, true).unwrap();
         assert!(!without_flush.init.contains("0x0023200f"));
         assert!(!without_flush.init.contains("fence iorw, iorw"));
+        assert!(!without_flush.checks.contains("0x002e200f"));
+        assert!(!without_flush.checks.contains("cbo.flush"));
+        assert!(!without_flush.checks.contains("fence iorw, iorw"));
         assert!(without_flush.init.contains(
             "1:  beq t0, t3, 2f\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    j 1b\n2:\n    fence rw, rw\n    fence.i\n"
+        ));
+        assert!(without_flush.checks.contains(
+            "    la t1, expected_memory\n    la t2, expected_memory_end\n1:  beq t1, t2, 2f\n    ld t3, 0(t1)\n    ld t4, 8(t1)\n    ld t3, 0(t3)\n    bne t3, t4, fail_memory\n    addi t1, t1, 16\n    j 1b\n2:\n"
         ));
 
         let mut replay_true = (*case.riscv().replay).clone();
@@ -2256,6 +2267,9 @@ mod tests {
         let with_flush = prepare(&case, EntryMode::Mret, None, true).unwrap();
         assert!(with_flush.init.contains(
             "1:  beq t0, t3, 2f\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    fence iorw, iorw\n    .4byte 0x0023200f # cbo.flush 0(t1)\n    addi t0, t0, 16\n    j 1b\n2:\n    fence iorw, iorw\n    fence.i\n"
+        ));
+        assert!(with_flush.checks.contains(
+            "    la t1, expected_memory\n    la t2, expected_memory_end\n1:  beq t1, t2, 2f\n    ld t3, 0(t1)\n    ld t4, 8(t1)\n    fence iorw, iorw\n    .4byte 0x002e200f # cbo.flush 0(t3)\n    fence iorw, iorw\n    ld t3, 0(t3)\n    bne t3, t4, fail_memory\n    addi t1, t1, 16\n    j 1b\n2:\n"
         ));
     }
 
