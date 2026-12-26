@@ -7126,9 +7126,9 @@ fn schedule_shadow根据链方向实测计数自适应下调倒接配比() {
 #[cfg(feature = "fuzz-shadow")]
 #[test]
 fn prepend_concrete_timeout与纯异常类未命中倒接配额时不强塞倒接() {
-    assert_eq!(Schedule::prepend_concrete_timeout(Duration::from_secs(60)), Duration::from_secs(30));
-    assert_eq!(Schedule::prepend_concrete_timeout(Duration::from_secs(10)), Duration::from_secs(5));
-    assert_eq!(Schedule::prepend_concrete_timeout(Duration::from_secs(3)), Duration::from_secs(2));
+    assert_eq!(Schedule::prepend_concrete_timeout(Duration::from_secs(60)), Duration::from_secs(15));
+    assert_eq!(Schedule::prepend_concrete_timeout(Duration::from_secs(20)), Duration::from_secs(5));
+    assert_eq!(Schedule::prepend_concrete_timeout(Duration::from_secs(4)), Duration::from_secs(2));
     assert_eq!(Schedule::prepend_concrete_timeout(Duration::from_secs(1)), Duration::from_secs(1));
 
     let class = ClassIdentity {
