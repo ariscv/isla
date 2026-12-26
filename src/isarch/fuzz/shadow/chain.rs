@@ -1101,7 +1101,7 @@ pub(in crate::isarch::fuzz) fn chain_candidate_sort_key(
 ) -> (u8, u8, u8, u8, u8) {
     let retire_priority = if prefer_retire { u8::from(!can_retire) } else { 0u8 };
     let mem_priority = if prefer_mem_hazard {
-        if has_mem_read {
+        if has_mem_read && !has_mem_write {
             0u8
         } else if has_mem_write {
             1u8
@@ -1344,10 +1344,10 @@ fn solve_next_step<B: BV>(
                         let mut candidate_attempts: Vec<(Vec<Exp<Sym>>, bool)> = Vec::new();
                         let mut added_mem_hints = false;
                         if let Some((target_addr, primary_mode)) = target_mem_addr {
-                            let has_read = mem_events.iter().any(|(_, _, _, is_write)| !*is_write);
+                            let has_write = mem_events.iter().any(|(_, _, _, is_write)| *is_write);
                             let matched_events: Vec<_> = mem_events
                                 .iter()
-                                .filter(|(_, _, _, is_write)| if has_read { !*is_write } else { *is_write })
+                                .filter(|(_, _, _, is_write)| if has_write { *is_write } else { !*is_write })
                                 .collect();
                             if !matched_events.is_empty() {
                                 for mode in [primary_mode, primary_mode.secondary()] {
@@ -1797,6 +1797,13 @@ impl<B: BV> ShadowCatalog<B> {
         })
     }
 
+    /// 前向链候选池是否存在可承接 `fast_only` 降级的 Fast/Medium（tier <= 1）候选。
+    pub(super) fn has_fast_chain_candidate(&self) -> bool {
+        self.chain_candidates
+            .iter()
+            .any(|&idx| self.signatures[idx].solve_cost_tier(self.chain_profiles[idx].has_mem_write) <= 1)
+    }
+
     /// 从已认证父样本（单指令或已有链）出发，前向追加 1..=(target-len) 条真实指令并维护精确状态推进。
     #[allow(clippy::too_many_arguments)]
     pub(in crate::isarch::fuzz) fn synthesize_chained_sequence(
@@ -1861,10 +1868,7 @@ impl<B: BV> ShadowCatalog<B> {
         let mut saw_unknown = false;
         let mut fast_only = false;
         let mut accumulated_cpu = Duration::ZERO;
-        let has_fast_candidate = self
-            .chain_candidates
-            .iter()
-            .any(|&idx| self.signatures[idx].solve_cost_tier(self.chain_profiles[idx].has_mem_write) == 0);
+        let has_fast_candidate = self.has_fast_chain_candidate();
         let fallback_cpu = has_fast_candidate.then(|| config.effective_chain_fast_fallback_cpu()).flatten();
         let chain_wall = forward_chain_wall_budget(smt_timeout, fallback_cpu);
         let mut chain_deadline = Instant::now() + chain_wall;
@@ -2576,6 +2580,165 @@ mod timeout_mapping_tests {
                 assert_eq!(sample.pre_memory[0].bytes, 1);
             }
             _ => panic!("多访存事件析取必须命中 mem_events[1] 并合成 STL 链"),
+        }
+    }
+
+    #[test]
+    fn solve_next_step_虚存ptw读加数据写路径精准引导write_mem地址() {
+        use crate::isarch::{
+            isa::riscv::Riscv64Isa,
+            resident::{ClauseCoverage, ResidentPath},
+            target::riscv::RV64,
+        };
+        use isla_lib::{
+            bitvector::b64::B64,
+            executor::samples::{MemoryCell, SamplePath, Terminal},
+            ir::{Symtab, Val},
+            smt::{checkpoint, smtlib::Exp, Config, Context, Event, ReadOpts, Solver, WriteOpts},
+            zencode,
+        };
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let mut symtab = Symtab::new();
+        let intern = |symtab: &mut Symtab<'static>, raw: &str| {
+            let encoded: &'static str = Box::leak(zencode::encode(raw).into_boxed_str());
+            symtab.intern(encoded)
+        };
+        let ctor_retire = intern(&mut symtab, "Retire_Success");
+        intern(&mut symtab, "PC");
+        intern(&mut symtab, "nextPC");
+        let shared = SharedState::<B64>::empty(symtab);
+        let isa = Riscv64Isa::new();
+        let target = RV64::<B64>::default();
+        let ctx = Context::new(Config::for_model());
+        let loc = SourceLoc::unknown();
+
+        let target_addr: u64 = 0x8000_2000;
+        let ptw_store_path = {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let pte_addr = solver.declare_bitvector(64, loc);
+            let pte_val = solver.declare_bitvector(8, loc);
+            let data_addr = solver.declare_bitvector(64, loc);
+            let data_val = solver.declare_bitvector(8, loc);
+            let write_ok = solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, loc);
+            solver.assert(Exp::Var(write_ok));
+            // 虚存下页表项 PTE 物理地址与数据物理地址互异。
+            solver.assert(Exp::Neq(Box::new(Exp::Var(pte_addr)), Box::new(Exp::Var(data_addr))));
+            let pre = BTreeMap::from([
+                ("$encoding".into(), Val::Bits(B64::new(0x0062_8023, 32))), // sb x6, 0(x5)
+                ("PC".into(), Val::Bits(B64::new(0x8000_1004, 64))),
+                ("nextPC".into(), Val::Bits(B64::new(0x8000_1008, 64))),
+            ]);
+            let post = pre.clone();
+            ResidentPath {
+                coverage: ClauseCoverage::complete(1),
+                clause_id: "zSTORE_PTW_READ_AND_WRITE".into(),
+                checkpoint: checkpoint(&mut solver),
+                path: SamplePath {
+                    terminal: Terminal::Normal,
+                    pre,
+                    post,
+                    result: Val::Ctor(ctor_retire, Box::new(Val::Unit)),
+                    memory: vec![
+                        Event::ReadMem {
+                            value: Val::Symbolic(pte_val),
+                            read_kind: Val::Unit,
+                            address: Val::Symbolic(pte_addr),
+                            bytes: 1,
+                            tag_value: None,
+                            opts: ReadOpts::default(),
+                            region: "ram",
+                        },
+                        Event::WriteMem {
+                            value: write_ok,
+                            write_kind: Val::Unit,
+                            address: Val::Symbolic(data_addr),
+                            data: Val::Symbolic(data_val),
+                            bytes: 1,
+                            tag_value: None,
+                            opts: WriteOpts::default(),
+                            region: "ram",
+                        },
+                    ],
+                    memory_guards: BTreeMap::new(),
+                    register_write_guards: BTreeMap::new(),
+                },
+                records: Vec::new().into(),
+                signature: 703,
+                pure_definitions: Vec::new(),
+            }
+        };
+
+        let paths = vec![ptw_store_path];
+        let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+        assert!(catalog.chain_profiles[0].has_mem_read);
+        assert!(catalog.chain_profiles[0].has_mem_write);
+        let sig = &catalog.signatures[0];
+        let base_sample = Sample {
+            schema_version: 1,
+            sample_id: 3,
+            clause_id: "zSTORE_BASE".into(),
+            mode: "fork".into(),
+            path_signature: 700,
+            class_id: None,
+            terminal: Terminal::Normal,
+            truncated: false,
+            pre_registers: BTreeMap::from([
+                ("$encoding".into(), json!({"bits": format!("{:032b}", 0x0062_8023u32)})),
+                ("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)})),
+                ("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)})),
+            ]),
+            post_registers: BTreeMap::from([
+                ("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)})),
+                ("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)})),
+            ]),
+            pre_memory: Vec::new(),
+            post_memory: vec![MemoryCell { address: target_addr, value: Some(0x5a), bytes: 1 }],
+            pre_tags: BTreeMap::new(),
+            post_tags: BTreeMap::new(),
+            result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+            ret_val: String::new(),
+            isa_state: BTreeMap::new(),
+            checks: Default::default(),
+            shadow: None,
+        };
+        let mut state = ChainState::from_parent(&base_sample, "PC", "nextPC", &isa).unwrap();
+        state.written_addrs.insert(target_addr);
+        state.recent_written_addrs.push(target_addr);
+        state.current_mem.insert(target_addr, 0x5a);
+
+        let mut managed = ManagedContext::new(Config::for_model());
+        let out = solve_next_step(
+            &paths,
+            0,
+            sig,
+            &catalog.chain_profiles,
+            &target,
+            &state,
+            &base_sample,
+            "PC",
+            "nextPC",
+            true,
+            None,
+            Some((target_addr, MemAddrHintMode::ByteOverlap)),
+            16,
+            &shared,
+            &isa,
+            Solvers::Scan(&mut managed),
+            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
+        );
+        match out {
+            StepSolveOutcome::Solved { sample, stl_hit, sts_hit, .. } => {
+                assert!(sts_hit);
+                assert!(!stl_hit);
+                assert_eq!(sample.checks.written_memory, std::collections::BTreeSet::from([target_addr]));
+                assert_eq!(sample.post_memory.len(), 2);
+                let read_addrs: Vec<u64> =
+                    sample.pre_memory.iter().filter(|cell| cell.value.is_some()).map(|cell| cell.address).collect();
+                assert_eq!(read_addrs.len(), 1);
+                assert_ne!(read_addrs[0], target_addr);
+            }
+            _ => panic!("含 PTW ReadMem + 数据 WriteMem 的路径必须精准引导 WriteMem 命中 target_addr"),
         }
     }
 
