@@ -1,4 +1,5 @@
 use super::*;
+use crate::isarch::fuzz::classifier::Solvers;
 use isla_lib::{
     ir::{SharedState, Symtab},
     smt::{checkpoint, Config, Context},
@@ -1329,7 +1330,7 @@ fn 前向链式按策略区分同簇突发与跨簇混合并记录strategy() {
             &isa,
             &mut rng,
             &paths,
-            &mut ctx,
+            Solvers::Scan(&mut ctx),
             &mut metrics,
             Duration::from_secs(5),
         ) else {
@@ -1508,7 +1509,7 @@ fn 前向链式累计线程cpu耗尽时降级跳过慢路径而禁用降级不�
         &isa,
         &mut ChaCha8Rng::seed_from_u64(1),
         &paths,
-        &mut ctx_off,
+        Solvers::Scan(&mut ctx_off),
         &mut metrics_off,
         Duration::from_secs(5),
     );
@@ -1533,7 +1534,7 @@ fn 前向链式累计线程cpu耗尽时降级跳过慢路径而禁用降级不�
         &isa,
         &mut ChaCha8Rng::seed_from_u64(1),
         &paths,
-        &mut ctx_no_fast,
+        Solvers::Scan(&mut ctx_no_fast),
         &mut metrics_no_fast,
         Duration::from_secs(5),
     );
@@ -1553,7 +1554,7 @@ fn 前向链式累计线程cpu耗尽时降级跳过慢路径而禁用降级不�
         &isa,
         &mut ChaCha8Rng::seed_from_u64(1),
         &paths,
-        &mut ctx_on,
+        Solvers::Scan(&mut ctx_on),
         &mut metrics_on,
         Duration::from_secs(5),
     );
@@ -2025,7 +2026,7 @@ fn 前向链式非零寄存器_raw_推进与增量生长及重认证() {
         &isa,
         &mut rng,
         &two_paths,
-        &mut ctx,
+        Solvers::Scan(&mut ctx),
         &mut metrics,
         Duration::from_secs(5),
     ) {
@@ -2077,7 +2078,7 @@ fn 前向链式非零寄存器_raw_推进与增量生长及重认证() {
             &isa,
             &mut rng,
             &paths,
-            &mut ctx,
+            Solvers::Scan(&mut ctx),
             &mut metrics,
             Duration::from_secs(5),
         ),
@@ -2093,7 +2094,7 @@ fn 前向链式非零寄存器_raw_推进与增量生长及重认证() {
             &isa,
             &mut rng,
             &paths,
-            &mut ctx,
+            Solvers::Scan(&mut ctx),
             &mut metrics,
             Duration::from_secs(5),
         ),
@@ -2111,7 +2112,7 @@ fn 前向链式非零寄存器_raw_推进与增量生长及重认证() {
         &isa,
         &mut rng,
         &grow_paths,
-        &mut ctx,
+        Solvers::Scan(&mut ctx),
         &mut metrics,
         Duration::from_secs(5),
     ) {
@@ -2313,7 +2314,7 @@ fn 前向链式_store_to_load_真实内存前递与认证() {
         &isa,
         &mut rng,
         &paths,
-        &mut mctx,
+        Solvers::Scan(&mut mctx),
         &mut metrics,
         Duration::from_secs(5),
     ) {
@@ -2490,7 +2491,7 @@ fn 前向链式中途触发_trap_自然收口() {
         &isa,
         &mut rng,
         &paths,
-        &mut mctx,
+        Solvers::Scan(&mut mctx),
         &mut metrics,
         Duration::from_secs(5),
     ) {
@@ -2877,7 +2878,7 @@ fn 链式序列拦截跨步读取非确定寄存器并校验确定性覆写与�
             &isa,
             &mut rng,
             &read_paths[1..],
-            &mut mctx,
+            Solvers::Scan(&mut mctx),
             &mut metrics,
             Duration::from_secs(5),
         ),
@@ -2905,7 +2906,7 @@ fn 链式序列拦截跨步读取非确定寄存器并校验确定性覆写与�
         &isa,
         &mut rng,
         &overwrite_paths,
-        &mut mctx,
+        Solvers::Scan(&mut mctx),
         &mut metrics,
         Duration::from_secs(5),
     ) {
@@ -2933,7 +2934,7 @@ fn 链式序列拦截跨步读取非确定寄存器并校验确定性覆写与�
         &isa,
         &mut rng,
         &keep_paths,
-        &mut mctx,
+        Solvers::Scan(&mut mctx),
         &mut metrics,
         Duration::from_secs(5),
     ) {
@@ -3036,7 +3037,7 @@ fn 在线合成仅生成见证并由整链认证拒绝同编码多路径接纳()
         &isa,
         &mut rng,
         &synth_paths,
-        &mut ctx,
+        Solvers::Scan(&mut ctx),
         &mut metrics,
         Duration::from_secs(5),
     ) else {
@@ -3264,7 +3265,7 @@ fn chained_sequence_timeout_and_ineligible_parent_record_exact_metrics() {
         &isa,
         &mut rng,
         &paths,
-        &mut ctx,
+        Solvers::Scan(&mut ctx),
         &mut zero_metrics,
         Duration::ZERO,
     );
@@ -3290,7 +3291,7 @@ fn chained_sequence_timeout_and_ineligible_parent_record_exact_metrics() {
         &isa,
         &mut rng,
         &paths,
-        &mut rlimit_ctx,
+        Solvers::Scan(&mut rlimit_ctx),
         &mut rlimit_metrics,
         Duration::from_secs(5),
     );
@@ -3323,7 +3324,7 @@ fn chained_sequence_timeout_and_ineligible_parent_record_exact_metrics() {
         &isa,
         &mut rng,
         &wide_paths,
-        &mut rlimit_ctx,
+        Solvers::Scan(&mut rlimit_ctx),
         &mut wide_metrics,
         Duration::from_secs(5),
     );
@@ -3347,7 +3348,7 @@ fn chained_sequence_timeout_and_ineligible_parent_record_exact_metrics() {
         &isa,
         &mut rng,
         &wide_paths,
-        &mut ctx,
+        Solvers::Scan(&mut ctx),
         &mut seventh,
         Duration::from_secs(5),
     );
@@ -3368,7 +3369,7 @@ fn chained_sequence_timeout_and_ineligible_parent_record_exact_metrics() {
         &isa,
         &mut rng,
         &paths,
-        &mut ctx,
+        Solvers::Scan(&mut ctx),
         &mut trap_metrics,
         Duration::from_secs(5),
     );
@@ -3545,7 +3546,7 @@ fn 前向链式单步求解对混合退休与异常路径优先产出退休样�
         &isa,
         &mut rng,
         &synth_paths,
-        &mut mctx,
+        Solvers::Scan(&mut mctx),
         &mut metrics,
         Duration::from_secs(5),
     ) {
@@ -3720,7 +3721,7 @@ fn 前向链式单步求解在退休臂不可满足时回落无约束产出异�
         &isa,
         &mut rng,
         &synth_paths,
-        &mut mctx,
+        Solvers::Scan(&mut mctx),
         &mut metrics,
         Duration::from_secs(5),
     ) {

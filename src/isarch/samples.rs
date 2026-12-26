@@ -429,6 +429,11 @@ pub(super) fn sparse_pref_subbudget(remaining: std::time::Duration) -> std::time
     remaining / 4
 }
 
+pub(super) struct SparseSatResult {
+    pub sat: bool,
+    pub pref_interrupted: bool,
+}
+
 /// 优先利用 `try_witness_preferences_core` 在独立子预算（`remaining / 4`）内抑制非必要条件访存分支，
 /// 非常量访存守卫少于 2 项时零开销退化为裸 `check_sat_for_witness(idle)`；
 /// 子预算到期（且未触发全局停止）时安全回退裸求解，严禁吞掉取消信号或内部错误。
@@ -438,6 +443,18 @@ pub(super) fn check_sat_with_sparse_preference<B: BV>(
     sparse_mem_prefs: &[Exp<isla_lib::smt::Sym>],
     arm_deadline: Option<std::time::Instant>,
 ) -> Result<bool, ExecError> {
+    check_sat_with_sparse_preference_checked(solver, idle, sparse_mem_prefs, arm_deadline).map(|res| res.sat)
+}
+
+/// 与 `check_sat_with_sparse_preference` 等价，同时返回软偏好阶段是否发生子预算超时或未决，
+/// 供缓存求解器复用方严格执行防污染驱逐。
+pub(super) fn check_sat_with_sparse_preference_checked<B: BV>(
+    solver: &mut Solver<B>,
+    idle: &Option<Exp<isla_lib::smt::Sym>>,
+    sparse_mem_prefs: &[Exp<isla_lib::smt::Sym>],
+    arm_deadline: Option<std::time::Instant>,
+) -> Result<SparseSatResult, ExecError> {
+    let mut pref_interrupted = false;
     if !sparse_mem_prefs.is_empty() {
         let now = std::time::Instant::now();
         let outcome = match arm_deadline {
@@ -460,12 +477,19 @@ pub(super) fn check_sat_with_sparse_preference<B: BV>(
             }
         };
         match outcome {
-            Some(isla_lib::smt::WitnessPreferenceOutcome::Sat) => return Ok(true),
-            Some(isla_lib::smt::WitnessPreferenceOutcome::BaseUnsat) => return Ok(false),
-            Some(isla_lib::smt::WitnessPreferenceOutcome::Inconclusive) | None => {}
+            Some(isla_lib::smt::WitnessPreferenceOutcome::Sat) => {
+                return Ok(SparseSatResult { sat: true, pref_interrupted: false });
+            }
+            Some(isla_lib::smt::WitnessPreferenceOutcome::BaseUnsat) => {
+                return Ok(SparseSatResult { sat: false, pref_interrupted: false });
+            }
+            Some(isla_lib::smt::WitnessPreferenceOutcome::Inconclusive) | None => {
+                pref_interrupted = true;
+            }
         }
     }
-    solver.check_sat_for_witness(idle.clone())
+    let sat = solver.check_sat_for_witness(idle.clone())?;
+    Ok(SparseSatResult { sat, pref_interrupted })
 }
 
 pub enum CachedExport {
