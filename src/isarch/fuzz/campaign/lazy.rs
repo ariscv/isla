@@ -8,14 +8,11 @@ use crate::isarch::{
 };
 use isla_lib::{
     bitvector::BV,
-    error::ExecError,
-    executor::samples::{Sample, SamplePath},
+    executor::samples::Sample,
     ir::SharedState,
-    smt::{smtlib::Exp, Context, Event, Model, Solver, Sym, WitnessPreferenceOutcome},
+    smt::{smtlib::Exp, Context, Model, Solver, Sym},
 };
 use std::time::{Duration, Instant};
-
-const MAX_SPARSE_CORE_ROUNDS: usize = 32;
 
 pub(super) struct LazySolver<'ctx, B: BV> {
     solver: Solver<'ctx, B>,
@@ -23,86 +20,6 @@ pub(super) struct LazySolver<'ctx, B: BV> {
     idle: Option<Exp<Sym>>,
     retire_cond: Option<Exp<Sym>>,
     sparse_mem_prefs: Vec<Exp<Sym>>,
-}
-
-/// 收集路径中去重后的非常量符号访存活跃守卫（少于 2 项时零开销跳过）；
-/// 命中多条件访存路径时一并纳入回放安装槽的条件守卫，取反并单次 `define_const` 为原子布尔符号。
-fn sparse_memory_preferences<B: BV>(
-    path: &SamplePath<B>,
-    replay: &ReplayPlan,
-    solver: &mut Solver<B>,
-) -> Result<Vec<Exp<Sym>>, ExecError> {
-    let info = isla_lib::source_loc::SourceLoc::unknown();
-    let mut guards = Vec::new();
-    for (index, event) in path.memory.iter().enumerate() {
-        isla_lib::smt::check_interruptible_query()?;
-        let (count, mut active) = match event {
-            Event::ReadMem { bytes, tag_value, .. } => ((*bytes).max(u32::from(tag_value.is_some())), Exp::Bool(true)),
-            Event::WriteMem { bytes, value, opts, tag_value, .. } => (
-                (*bytes).max(u32::from(tag_value.is_some())),
-                if opts.is_exclusive() { Exp::Var(*value) } else { Exp::Bool(true) },
-            ),
-            _ => continue,
-        };
-        if count == 0 {
-            continue;
-        }
-        if let Some(guard) = path.memory_guards.get(&index) {
-            active = Exp::And(Box::new(guard.clone()), Box::new(active));
-        }
-        let active = active.eval();
-        if !matches!(active, Exp::Bool(_)) && !guards.contains(&active) {
-            guards.push(active);
-        }
-    }
-    if guards.len() < 2 {
-        return Ok(Vec::new());
-    }
-    for (active, _, _) in &replay.slots {
-        let active = active.clone().eval();
-        if !matches!(active, Exp::Bool(_)) && !guards.contains(&active) {
-            guards.push(active);
-        }
-    }
-    let mut prefs = Vec::with_capacity(guards.len());
-    let mut equalities = Vec::new();
-    for guard in guards {
-        isla_lib::smt::check_interruptible_query()?;
-        let neg = match Exp::Not(Box::new(guard)).eval() {
-            simple @ (Exp::Var(_) | Exp::Bool(_)) => simple,
-            complex => {
-                let sym = solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, info);
-                equalities.push(Exp::Eq(Box::new(Exp::Var(sym)), Box::new(complex)));
-                Exp::Var(sym)
-            }
-        };
-        if !matches!(neg, Exp::Bool(_)) && !prefs.contains(&neg) {
-            prefs.push(neg);
-        }
-    }
-    if !equalities.is_empty() {
-        solver.assert_batch(equalities)?;
-    }
-    Ok(prefs)
-}
-
-fn check_sat_with_sparse_preference<B: BV>(
-    solver: &mut Solver<B>,
-    idle: &Option<Exp<Sym>>,
-    sparse_mem_prefs: &[Exp<Sym>],
-    arm_deadline: Instant,
-) -> Result<bool, ExecError> {
-    if !sparse_mem_prefs.is_empty() && Instant::now() < arm_deadline {
-        let outcome = isla_lib::smt::with_interruptible_query_until(arm_deadline, || {
-            solver.try_witness_preferences_core(sparse_mem_prefs, idle.as_ref(), MAX_SPARSE_CORE_ROUNDS).map(Some)
-        })?;
-        match outcome {
-            Some(WitnessPreferenceOutcome::Sat) => return Ok(true),
-            Some(WitnessPreferenceOutcome::BaseUnsat) => return Ok(false),
-            Some(WitnessPreferenceOutcome::Inconclusive) | None => {}
-        }
-    }
-    solver.check_sat_for_witness(idle.clone())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -137,7 +54,7 @@ pub(super) fn lazy_prestate<'ctx, B: BV>(
                     },
                     None => None,
                 };
-                let sparse_mem_prefs = sparse_memory_preferences(path, &replay, &mut solver)?;
+                let sparse_mem_prefs = samples::sparse_memory_preferences(&[path], &replay, &mut solver)?;
                 Ok(LazySolver { solver, replay, idle, retire_cond, sparse_mem_prefs })
             },
             |LazySolver { solver, replay, idle, retire_cond, sparse_mem_prefs }| {
@@ -152,16 +69,22 @@ pub(super) fn lazy_prestate<'ctx, B: BV>(
                         let now = Instant::now();
                         let retire_deadline = now + deadline.saturating_duration_since(now) / 2;
                         let retire_sat = isla_lib::smt::with_interruptible_query_until(retire_deadline, || {
-                            check_sat_with_sparse_preference(solver, idle, sparse_mem_prefs, retire_deadline).map(Some)
+                            samples::check_sat_with_sparse_preference(
+                                solver,
+                                idle,
+                                sparse_mem_prefs,
+                                Some(retire_deadline),
+                            )
+                            .map(Some)
                         })?;
                         if matches!(retire_sat, Some(true)) {
                             true
                         } else {
                             solver.rollback_transaction(retire_tx.take().unwrap());
-                            check_sat_with_sparse_preference(solver, idle, sparse_mem_prefs, deadline)?
+                            samples::check_sat_with_sparse_preference(solver, idle, sparse_mem_prefs, Some(deadline))?
                         }
                     } else {
-                        check_sat_with_sparse_preference(solver, idle, sparse_mem_prefs, deadline)?
+                        samples::check_sat_with_sparse_preference(solver, idle, sparse_mem_prefs, Some(deadline))?
                     };
                     if !sat {
                         return Ok(Err(MutationMiss::Exhausted(())));
@@ -208,7 +131,7 @@ mod tests {
         smt::{
             checkpoint,
             smtlib::{bits64, Exp, Ty},
-            Config, Context, Solver,
+            Config, Context, Event, Solver,
         },
         source_loc::SourceLoc,
     };
@@ -803,7 +726,7 @@ mod tests {
         isla_lib::smt::reset_path_smt_stats();
         let arm_deadline = Instant::now() + Duration::from_millis(160);
         let outcome = isla_lib::smt::with_interruptible_query_until(arm_deadline, || {
-            check_sat_with_sparse_preference(&mut solver, &None, &prefs, arm_deadline).map(Some)
+            samples::check_sat_with_sparse_preference(&mut solver, &None, &prefs, Some(arm_deadline)).map(Some)
         })
         .unwrap();
         assert_eq!(outcome, None);

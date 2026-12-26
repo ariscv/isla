@@ -356,6 +356,99 @@ pub(super) fn idle_preference<B: BV>(
     super::target::idle_register_preference(target.symbolic_csrs(), &shared.symtab, solver, |name| path.pre.get(name))
 }
 
+const MAX_SPARSE_CORE_ROUNDS: usize = 32;
+
+/// 收集路径中去重后的非常量符号访存活跃守卫（少于 2 项时零开销跳过）；
+/// 命中多条件访存路径时一并纳入回放安装槽的条件守卫，取反并单次 `declare_const` + `assert_batch` 为原子布尔符号。
+pub(super) fn sparse_memory_preferences<B: BV>(
+    paths: &[&SamplePath<B>],
+    replay: &ReplayPlan,
+    solver: &mut Solver<B>,
+) -> Result<Vec<Exp<isla_lib::smt::Sym>>, ExecError> {
+    let info = SourceLoc::unknown();
+    let mut guards = Vec::new();
+    for path in paths {
+        for (index, event) in path.memory.iter().enumerate() {
+            isla_lib::smt::check_interruptible_query()?;
+            let (count, mut active) = match event {
+                Event::ReadMem { bytes, tag_value, .. } => {
+                    ((*bytes).max(u32::from(tag_value.is_some())), Exp::Bool(true))
+                }
+                Event::WriteMem { bytes, value, opts, tag_value, .. } => (
+                    (*bytes).max(u32::from(tag_value.is_some())),
+                    if opts.is_exclusive() { Exp::Var(*value) } else { Exp::Bool(true) },
+                ),
+                _ => continue,
+            };
+            if count == 0 {
+                continue;
+            }
+            if let Some(guard) = path.memory_guards.get(&index) {
+                active = Exp::And(Box::new(guard.clone()), Box::new(active));
+            }
+            let active = active.eval();
+            if !matches!(active, Exp::Bool(_)) && !guards.contains(&active) {
+                guards.push(active);
+            }
+        }
+    }
+    if guards.len() < 2 {
+        return Ok(Vec::new());
+    }
+    for (active, _, _) in &replay.slots {
+        let active = active.clone().eval();
+        if !matches!(active, Exp::Bool(_)) && !guards.contains(&active) {
+            guards.push(active);
+        }
+    }
+    let mut prefs = Vec::with_capacity(guards.len());
+    let mut equalities = Vec::new();
+    for guard in guards {
+        isla_lib::smt::check_interruptible_query()?;
+        let neg = match Exp::Not(Box::new(guard)).eval() {
+            simple @ (Exp::Var(_) | Exp::Bool(_)) => simple,
+            complex => {
+                let sym = solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, info);
+                equalities.push(Exp::Eq(Box::new(Exp::Var(sym)), Box::new(complex)));
+                Exp::Var(sym)
+            }
+        };
+        if !matches!(neg, Exp::Bool(_)) && !prefs.contains(&neg) {
+            prefs.push(neg);
+        }
+    }
+    if !equalities.is_empty() {
+        solver.assert_batch(equalities)?;
+    }
+    Ok(prefs)
+}
+
+/// 优先利用 `try_witness_preferences_core` 抑制非必要条件访存分支，
+/// 非常量访存守卫少于 2 项时零开销退化为裸 `check_sat_for_witness(idle)`。
+pub(super) fn check_sat_with_sparse_preference<B: BV>(
+    solver: &mut Solver<B>,
+    idle: &Option<Exp<isla_lib::smt::Sym>>,
+    sparse_mem_prefs: &[Exp<isla_lib::smt::Sym>],
+    arm_deadline: Option<std::time::Instant>,
+) -> Result<bool, ExecError> {
+    if !sparse_mem_prefs.is_empty() && arm_deadline.is_none_or(|d| std::time::Instant::now() < d) {
+        let outcome = match arm_deadline {
+            Some(d) => isla_lib::smt::with_interruptible_query_until(d, || {
+                solver.try_witness_preferences_core(sparse_mem_prefs, idle.as_ref(), MAX_SPARSE_CORE_ROUNDS).map(Some)
+            })?,
+            None => {
+                Some(solver.try_witness_preferences_core(sparse_mem_prefs, idle.as_ref(), MAX_SPARSE_CORE_ROUNDS)?)
+            }
+        };
+        match outcome {
+            Some(isla_lib::smt::WitnessPreferenceOutcome::Sat) => return Ok(true),
+            Some(isla_lib::smt::WitnessPreferenceOutcome::BaseUnsat) => return Ok(false),
+            Some(isla_lib::smt::WitnessPreferenceOutcome::Inconclusive) | None => {}
+        }
+    }
+    solver.check_sat_for_witness(idle.clone())
+}
+
 pub enum CachedExport {
     NotEnumerated,
     SlotUnsat,
