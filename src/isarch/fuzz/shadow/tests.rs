@@ -1006,14 +1006,63 @@ fn adaptive_prefix_chain_percent尊重显式开关与冷启动并按实测成功
     assert_eq!(super::adaptive_prefix_chain_percent(70, 0, 0, 0, 0), 70);
     assert_eq!(super::adaptive_prefix_chain_percent(70, 5, 0, 2, 2), 70);
 
-    // 3. 倒接 0/68 + 前向 5/12 时精确钳制到下界 20。
-    assert_eq!(super::adaptive_prefix_chain_percent(70, 68, 0, 12, 5), 20);
+    // 3. 倒接 0/68 + 前向 5/12 时降至 7；更极端 0/200 + 15/20 精确钳制到下界 5。
+    assert_eq!(super::adaptive_prefix_chain_percent(70, 68, 0, 12, 5), 7);
+    assert_eq!(super::adaptive_prefix_chain_percent(70, 200, 0, 20, 15), 5);
 
-    // 4. 倒接 50/100 + 前向 0/20 时精确钳制到上界 80。
-    assert_eq!(super::adaptive_prefix_chain_percent(70, 100, 50, 20, 0), 80);
+    // 4. 倒接 50/100 + 前向 0/20 时精确钳制到上界 95。
+    assert_eq!(super::adaptive_prefix_chain_percent(70, 100, 50, 20, 0), 95);
 
     // 5. 双方成功率相等（20/40 vs 20/40）时精确保持先验 70。
     assert_eq!(super::adaptive_prefix_chain_percent(70, 40, 20, 40, 20), 70);
+}
+
+#[test]
+fn hint_group_budget前置加权分配剩余预算() {
+    assert_eq!(super::chain::hint_group_budget(Duration::from_secs(60), 3), Duration::from_secs(30));
+    assert_eq!(super::chain::hint_group_budget(Duration::from_secs(30), 2), Duration::from_secs(15));
+    assert_eq!(super::chain::hint_group_budget(Duration::from_secs(15), 1), Duration::from_secs(15));
+    assert_eq!(super::chain::hint_group_budget(Duration::from_secs(60), 1), Duration::from_secs(60));
+    assert_eq!(super::chain::hint_group_budget(Duration::from_nanos(1), 3), Duration::from_nanos(1));
+}
+
+#[test]
+fn prepend_loop_无快子句时不因cpu预算误降级跳过慢子句() {
+    use crate::isarch::fuzz::backward::BackwardChainOutcome;
+    use isla_lib::executor::samples::UnknownReason;
+    use std::cell::Cell;
+
+    // 候选池仅含 Slow(tier=2) 与 Medium(tier=1)，无任何 Fast(tier=0) 子句。
+    let ranked = ["SLOW_0", "MED_0", "SLOW_1"];
+    let mut metrics = ChainMetrics::default();
+    let mut dummy_ctx = ();
+    let mut visited = Vec::new();
+    let cpu_now = Cell::new(Duration::ZERO);
+    let res = super::execute_prepend_attempts(
+        &ranked,
+        4,
+        Some(Duration::from_millis(5000)),
+        &mut dummy_ctx,
+        &mut metrics,
+        |clause| if clause.starts_with("SLOW_") { 2 } else { 1 },
+        || Some(cpu_now.get()),
+        |clause, _| {
+            visited.push(clause.to_owned());
+            cpu_now.set(cpu_now.get() + Duration::from_secs(10));
+            match clause {
+                "SLOW_0" | "MED_0" => BackwardChainOutcome::Unknown(UnknownReason::SoftTimeout),
+                "SLOW_1" => BackwardChainOutcome::Sat("slow_1_ok"),
+                _ => unreachable!(),
+            }
+        },
+        |_, _| unreachable!(),
+        Some,
+        || false,
+    );
+    assert_eq!(res.accepted, Some(("slow_1_ok", false, false)));
+    assert!(!res.saw_unknown);
+    assert_eq!(visited, vec!["SLOW_0", "MED_0", "SLOW_1"]);
+    assert_eq!(metrics.prepend_concrete_attempts, 3);
 }
 
 #[test]
@@ -1342,15 +1391,35 @@ fn 前向链式累计线程cpu耗尽时降级跳过慢路径而禁用降级不�
     assert!(matches!(out_off, ShadowSynthesizeOutcome::Unknown));
     assert_eq!(metrics_off.step_timeout_skips, 40);
 
-    // 2. 启用 1ms CPU 降级预算：累计 CPU 达 1ms 后置 fast_only=true，跳过剩余慢路径。
-    let mut ctx_on = mk_rlimit_ctx();
-    let mut metrics_on = ChainMetrics::default();
+    // 2. 全池不含 Fast(tier=0) 子句时，即使启用 1ms CPU 降级预算也不得误屏蔽 Slow 候选，仍全部探测。
+    let mut ctx_no_fast = mk_rlimit_ctx();
+    let mut metrics_no_fast = ChainMetrics::default();
     let cfg_on = ShadowGrowthConfig {
         initial_chain_len: 2,
         max_chain_len: 2,
         chain_fast_fallback_cpu_ms: 1,
         ..Default::default()
     };
+    let out_no_fast = catalog.synthesize_chained_sequence(
+        &parent,
+        0,
+        cfg_on,
+        &target,
+        &shared,
+        &isa,
+        &mut ChaCha8Rng::seed_from_u64(1),
+        &paths,
+        &mut ctx_no_fast,
+        &mut metrics_no_fast,
+        Duration::from_secs(5),
+    );
+    assert!(matches!(out_no_fast, ShadowSynthesizeOutcome::Unknown));
+    assert_eq!(metrics_no_fast.step_timeout_skips, 40);
+
+    // 3. 当候选池存在 Fast(tier=0) 子句时，启用 1ms CPU 降级预算在累计 CPU 达标后置 fast_only=true，跳过剩余慢路径。
+    catalog.chain_profiles[39].has_mem_write = false;
+    let mut ctx_on = mk_rlimit_ctx();
+    let mut metrics_on = ChainMetrics::default();
     let out_on = catalog.synthesize_chained_sequence(
         &parent,
         0,
@@ -1367,7 +1436,7 @@ fn 前向链式累计线程cpu耗尽时降级跳过慢路径而禁用降级不�
     assert!(matches!(out_on, ShadowSynthesizeOutcome::Unknown));
     assert!(
         metrics_on.step_timeout_skips > 0 && metrics_on.step_timeout_skips < 40,
-        "启用 CPU 降级后应在触发 fast_only 时跳过剩余慢路径，实际探测次数={}",
+        "存在 Fast 子句且启用 CPU 降级后应在触发 fast_only 时跳过剩余慢路径，实际探测次数={}",
         metrics_on.step_timeout_skips
     );
 }

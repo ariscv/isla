@@ -1536,50 +1536,25 @@ impl Schedule {
         }
     }
 
+    /// 倒接具体态单次求解预算：取 `smt_timeout / 2`（下限 2s，上限 `smt_timeout`），
+    /// 避免重访存子句在过紧子预算下必超时而无法推进。
+    #[cfg(feature = "fuzz-shadow")]
+    fn prepend_concrete_timeout(smt_timeout: Duration) -> Duration {
+        (smt_timeout / 2).max(Duration::from_secs(2)).min(smt_timeout)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn schedule_shadow(
+    fn build_shadow_scheduled(
         &mut self,
         parent: usize,
-        entry: usize,
+        chosen_entry: usize,
+        slots: ShadowAttempt,
+        prepend: bool,
         attempt: u64,
-        rng: &mut rand_chacha::ChaCha8Rng,
-        feedback_none: bool,
+        rng: &rand_chacha::ChaCha8Rng,
         use_vec_credit: bool,
         #[cfg(feature = "fuzz-mab")] mab_arm: Option<super::mab::MutationArm>,
     ) -> (Scheduled, Option<usize>, Option<MutationKey>) {
-        let choices = self.entry_shadow_choices(&self.entries[parent][entry]);
-        let slots = CorpusEntry::choose_shadow_with(self.entries[parent][entry].slots, choices, rng);
-        let (chosen_entry, slots, prepend) = match slots {
-            ShadowAttempt::Dead(slots) => (entry, ShadowAttempt::Dead(slots), false),
-            ShadowAttempt::Chained => {
-                #[cfg(feature = "fuzz-shadow")]
-                let want_prepend = super::shadow::choose_chain_is_prepend(
-                    rng.next_u64(),
-                    self.prepend_enabled,
-                    super::shadow::adaptive_prefix_chain_percent(
-                        self.prefix_chain_percent,
-                        self.prepend_attempts,
-                        self.prepend_successes,
-                        self.forward_attempts,
-                        self.forward_successes,
-                    ),
-                );
-                #[cfg(not(feature = "fuzz-shadow"))]
-                let want_prepend = false;
-                if want_prepend {
-                    (entry, ShadowAttempt::Chained, true)
-                } else if let Some(chain_entry) = self.select_forward_chain_entry(parent, feedback_none) {
-                    (chain_entry, ShadowAttempt::Chained, false)
-                } else if let (ShadowSlots::FlushSlots(slots), (true, _)) = (self.entries[parent][entry].slots, choices)
-                {
-                    (entry, ShadowAttempt::Dead(slots), false)
-                } else if self.prepend_enabled && self.entries[parent][entry].chain_available {
-                    (entry, ShadowAttempt::Chained, true)
-                } else {
-                    unreachable!("entry_shadow_choices 允许链式算子时必有可用前向或倒接父本")
-                }
-            }
-        };
         let vec_credit = (use_vec_credit && self.feedback.mode.is_vector()).then(|| {
             let w = self.feedback.dim_weights();
             let e_ref = &self.entries[parent][chosen_entry];
@@ -1626,6 +1601,104 @@ impl Schedule {
             Some(parent),
             None,
         )
+    }
+
+    /// `schedule_shadow` 因未命中倒接配额返回 `None` 后，决定是否必须直接 `continue` 跳过当前父本：
+    /// 无可用 SMT 目标时避免落入 `neighbor.expect(...)` panic；MAB 选中 `Shadow` 臂时避免落入 SMT 路径造成错账。
+    fn should_continue_after_shadow_skip(
+        has_smt_target: bool,
+        #[cfg(feature = "fuzz-mab")] mab_chosen: Option<super::mab::MutationArm>,
+    ) -> bool {
+        let mab_shadow_only = {
+            #[cfg(feature = "fuzz-mab")]
+            {
+                mab_chosen == Some(super::mab::MutationArm::Shadow)
+            }
+            #[cfg(not(feature = "fuzz-mab"))]
+            {
+                false
+            }
+        };
+        !has_smt_target || mab_shadow_only
+    }
+
+    /// 整轮扫描无其他可调度目标时，回退调度首个因倒接配额跳过的可倒接任务，避免误判 `candidates-exhausted`。
+    fn schedule_skipped_prepend(
+        &mut self,
+        parent: usize,
+        entry: usize,
+        attempt: u64,
+        rng: &rand_chacha::ChaCha8Rng,
+        use_vec_credit: bool,
+        #[cfg(feature = "fuzz-mab")] mab_arm: Option<super::mab::MutationArm>,
+    ) -> (Scheduled, Option<usize>, Option<MutationKey>) {
+        self.build_shadow_scheduled(
+            parent,
+            entry,
+            ShadowAttempt::Chained,
+            true,
+            attempt,
+            rng,
+            use_vec_credit,
+            #[cfg(feature = "fuzz-mab")]
+            mab_arm,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_shadow(
+        &mut self,
+        parent: usize,
+        entry: usize,
+        attempt: u64,
+        rng: &mut rand_chacha::ChaCha8Rng,
+        feedback_none: bool,
+        use_vec_credit: bool,
+        #[cfg(feature = "fuzz-mab")] mab_arm: Option<super::mab::MutationArm>,
+    ) -> Option<(Scheduled, Option<usize>, Option<MutationKey>)> {
+        let choices = self.entry_shadow_choices(&self.entries[parent][entry]);
+        let slots = CorpusEntry::choose_shadow_with(self.entries[parent][entry].slots, choices, rng);
+        let (chosen_entry, slots, prepend) = match slots {
+            ShadowAttempt::Dead(slots) => (entry, ShadowAttempt::Dead(slots), false),
+            ShadowAttempt::Chained => {
+                #[cfg(feature = "fuzz-shadow")]
+                let want_prepend = super::shadow::choose_chain_is_prepend(
+                    rng.next_u64(),
+                    self.prepend_enabled,
+                    super::shadow::adaptive_prefix_chain_percent(
+                        self.prefix_chain_percent,
+                        self.prepend_attempts,
+                        self.prepend_successes,
+                        self.forward_attempts,
+                        self.forward_successes,
+                    ),
+                );
+                #[cfg(not(feature = "fuzz-shadow"))]
+                let want_prepend = false;
+                if want_prepend {
+                    (entry, ShadowAttempt::Chained, true)
+                } else if let Some(chain_entry) = self.select_forward_chain_entry(parent, feedback_none) {
+                    (chain_entry, ShadowAttempt::Chained, false)
+                } else if let (ShadowSlots::FlushSlots(slots), (true, _)) = (self.entries[parent][entry].slots, choices)
+                {
+                    (entry, ShadowAttempt::Dead(slots), false)
+                } else {
+                    // 未命中倒接配额且当前类无可前向延伸父本时，不强行兜底切回倒接，把配额留给可前向延伸类。
+                    return None;
+                }
+            }
+        };
+        Some(self.build_shadow_scheduled(
+            parent,
+            chosen_entry,
+            slots,
+            prepend,
+            attempt,
+            rng,
+            use_vec_credit,
+            #[cfg(feature = "fuzz-mab")]
+            mab_arm,
+        ))
     }
 
     fn select_parent_entry(
@@ -3195,6 +3268,15 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         }
                                     }
                                     let feedback_none = selection == &FeedbackSelection::None && !external_only;
+                                    #[cfg(feature = "fuzz-mab")]
+                                    let mut skipped_prepend: Option<(
+                                        usize,
+                                        usize,
+                                        bool,
+                                        Option<super::mab::MutationArm>,
+                                    )> = None;
+                                    #[cfg(not(feature = "fuzz-mab"))]
+                                    let mut skipped_prepend: Option<(usize, usize, bool)> = None;
                                     if selected.is_none() && path_jump_active {
                                         let dag_avail = state.unexhausted_paths_count > 0;
                                         for pos in 0..order_len {
@@ -3222,7 +3304,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 && shadow_pct > 0
                                                 && (!has_path_move || (rng.next_u64() % 100) < u64::from(shadow_pct));
                                             if pick_shadow {
-                                                selected = Some(state.schedule_shadow(
+                                                if let Some(sched) = state.schedule_shadow(
                                                     parent,
                                                     entry,
                                                     attempt,
@@ -3231,8 +3313,17 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                     false,
                                                     #[cfg(feature = "fuzz-mab")]
                                                     None,
-                                                ));
-                                                break;
+                                                ) {
+                                                    selected = Some(sched);
+                                                    break;
+                                                }
+                                                #[cfg(feature = "fuzz-mab")]
+                                                skipped_prepend.get_or_insert((parent, entry, false, None));
+                                                #[cfg(not(feature = "fuzz-mab"))]
+                                                skipped_prepend.get_or_insert((parent, entry, false));
+                                                if !has_path_move {
+                                                    continue;
+                                                }
                                             }
                                             // 无普通冲刷槽位的单指令父本在剩余调度中留出 1/2 做类内变异。
                                             // 仅能追加链时也可命中；已有阴影仍由跳转分支在认证后检查继承。
@@ -3598,7 +3689,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                     }
                                                 };
                                                 if pick_shadow {
-                                                    selected = Some(state.schedule_shadow(
+                                                    if let Some(sched) = state.schedule_shadow(
                                                         parent,
                                                         entry,
                                                         attempt,
@@ -3607,8 +3698,21 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                         true,
                                                         #[cfg(feature = "fuzz-mab")]
                                                         mab_chosen,
-                                                    ));
-                                                    break;
+                                                    ) {
+                                                        selected = Some(sched);
+                                                        break;
+                                                    }
+                                                    #[cfg(feature = "fuzz-mab")]
+                                                    skipped_prepend.get_or_insert((parent, entry, true, mab_chosen));
+                                                    #[cfg(not(feature = "fuzz-mab"))]
+                                                    skipped_prepend.get_or_insert((parent, entry, true));
+                                                    if Schedule::should_continue_after_shadow_skip(
+                                                        has_smt_target,
+                                                        #[cfg(feature = "fuzz-mab")]
+                                                        mab_chosen,
+                                                    ) {
+                                                        continue;
+                                                    }
                                                 }
                                                 let within = is_available(&state, entry, parent, operator);
                                                 let neighbor = neighbor_list
@@ -3689,6 +3793,29 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                     None,
                                                 ));
                                             }
+                                        }
+                                    }
+                                    if selected.is_none() {
+                                        #[cfg(feature = "fuzz-mab")]
+                                        if let Some((parent, entry, use_vec_credit, mab_arm)) = skipped_prepend {
+                                            selected = Some(state.schedule_skipped_prepend(
+                                                parent,
+                                                entry,
+                                                attempt,
+                                                &rng,
+                                                use_vec_credit,
+                                                mab_arm,
+                                            ));
+                                        }
+                                        #[cfg(not(feature = "fuzz-mab"))]
+                                        if let Some((parent, entry, use_vec_credit)) = skipped_prepend {
+                                            selected = Some(state.schedule_skipped_prepend(
+                                                parent,
+                                                entry,
+                                                attempt,
+                                                &rng,
+                                                use_vec_credit,
+                                            ));
                                         }
                                     }
                                 }
@@ -3805,8 +3932,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         &mut job.rng,
                                     );
                                     const PREPEND_PATH_BUDGET: usize = 4;
-                                    let concrete_timeout =
-                                        (smt_timeout / 4).max(Duration::from_secs(2)).min(smt_timeout);
+                                    let concrete_timeout = Schedule::prepend_concrete_timeout(smt_timeout);
                                     let uninstallable = &mut preparation.shadow_uninstallable;
                                     let loop_res = super::shadow::execute_prepend_attempts(
                                         &ranked_prepend,

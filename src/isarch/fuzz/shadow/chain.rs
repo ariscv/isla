@@ -280,7 +280,7 @@ pub(in crate::isarch::fuzz) fn choose_chain_is_prepend(
 /// 基于当前 campaign 实测的前向链/倒接成功与尝试计数自适应调整前缀链占比（100% 模型无关）：
 /// - `base_percent == 0` / `>= 100` 严格尊重显式开关；
 /// - 累计尝试不足 8 次（冷启动）时维持 `base_percent` 初始先验；
-/// - 样本充足后按 Laplace 平滑成功率与先验加权计算份额，并钳制在 `[20, 80]` 防止任一方向饿死。
+/// - 样本充足后按 Laplace 平滑成功率与先验加权计算份额，并钳制在 `[5, 95]` 防止任一方向完全饿死。
 pub(in crate::isarch::fuzz) fn adaptive_prefix_chain_percent(
     base_percent: u64,
     prepend_attempts: usize,
@@ -304,7 +304,7 @@ pub(in crate::isarch::fuzz) fn adaptive_prefix_chain_percent(
     let w_pre = prior_pre * p_pre;
     let w_fwd = prior_fwd * p_fwd;
     let pct = (100.0 * w_pre / (w_pre + w_fwd)).round() as u64;
-    pct.clamp(20, 80)
+    pct.clamp(5, 95)
 }
 
 /// 当倒接候选因线程实际 CPU 时间耗尽返回 `Unknown`，或明确返回 `BudgetExhausted` 时，
@@ -384,6 +384,8 @@ pub(in crate::isarch::fuzz) fn execute_prepend_attempts<'a, C, P, T>(
     mut try_accept: impl FnMut(P) -> Option<T>,
     is_stopping: impl Fn() -> bool,
 ) -> PrependLoopResult<T> {
+    let has_fast_clause = ranked_clauses.iter().any(|&clause| cost_tier(clause) == 0);
+    let effective_fallback_cpu = has_fast_clause.then_some(fallback_cpu).flatten();
     let mut attempts = 0usize;
     let mut fast_only = false;
     let mut accumulated_cpu = Duration::ZERO;
@@ -402,7 +404,7 @@ pub(in crate::isarch::fuzz) fn execute_prepend_attempts<'a, C, P, T>(
             try_prepend_with_fallback(ctx, metrics, |c| try_concrete(clause, c), |c| try_symbolic(clause, c));
         let step_cpu = cpu_start.zip(measure_cpu()).map_or(Duration::ZERO, |(start, end)| end.saturating_sub(start));
         accumulated_cpu = accumulated_cpu.saturating_add(step_cpu);
-        if should_downgrade_prepend_to_fast(&outcome, accumulated_cpu, fallback_cpu) {
+        if should_downgrade_prepend_to_fast(&outcome, accumulated_cpu, effective_fallback_cpu) {
             saw_unknown = true;
             fast_only = true;
             continue;
@@ -963,6 +965,20 @@ thread_local! {
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
+/// 前置加权的子组超时预算：最后一组（无引导基础组）用尽剩余时间；
+/// 前置高价值软引导组（如精确 STL/STS 同址）直接分配 `remaining / 2`，避免均分导致首组必超时。
+pub(in crate::isarch::fuzz) fn hint_group_budget(remaining: Duration, remaining_groups: usize) -> Duration {
+    if remaining_groups <= 1 {
+        return remaining;
+    }
+    let half = remaining / 2;
+    if half.is_zero() {
+        remaining
+    } else {
+        half
+    }
+}
+
 enum StepSolveOutcome {
     Solved { sample: Sample, bytes: Vec<u8>, raw_hit: bool, stl_hit: bool, sts_hit: bool },
     Unsat,
@@ -1197,8 +1213,11 @@ fn solve_next_step<B: BV>(
                 }
             }
 
-            // 优先尝试：Store-to-Load / Store-to-Store 精确同址 -> 同 64B 缓存行 -> RAW 寄存器依赖 -> 软退休偏好 -> 无软引导。
+            // 优先尝试（最多 3 组）：
+            // - 有写内存前序时：精确同址 (+RAW+retire) -> 同 64B 缓存行 (+RAW+retire) -> 无引导基础组；
+            // - 无写内存前序时：RAW (+retire) 或 retire -> 无引导基础组。
             let mut candidate_attempts: Vec<(Vec<Exp<Sym>>, bool)> = Vec::new();
+            let mut added_mem_hints = false;
             if let Some(target_addr) = target_mem_addr {
                 let has_read = mem_events.iter().any(|(_, _, _, is_write)| !*is_write);
                 let matched_events: Vec<_> = mem_events
@@ -1250,17 +1269,19 @@ fn solve_next_step<B: BV>(
                         same_line.push(retire.clone());
                     }
                     candidate_attempts.push((same_line, raw_guided));
+                    added_mem_hints = true;
                 }
             }
-            if !raw_exprs.is_empty() {
-                let mut raw_attempt = raw_exprs;
-                if let Some(retire) = &retire_hint {
-                    raw_attempt.push(retire.clone());
+            if !added_mem_hints {
+                if !raw_exprs.is_empty() {
+                    let mut raw_attempt = raw_exprs;
+                    if let Some(retire) = &retire_hint {
+                        raw_attempt.push(retire.clone());
+                    }
+                    candidate_attempts.push((raw_attempt, true));
+                } else if let Some(retire) = retire_hint {
+                    candidate_attempts.push((vec![retire], false));
                 }
-                candidate_attempts.push((raw_attempt, true));
-            }
-            if let Some(retire) = retire_hint {
-                candidate_attempts.push((vec![retire], false));
             }
             candidate_attempts.push((Vec::new(), false));
 
@@ -1273,11 +1294,10 @@ fn solve_next_step<B: BV>(
                 if remaining.is_zero() {
                     return StepSolveOutcome::Timeout;
                 }
-                let remaining_groups = (total_groups - group_idx) as u32;
+                let remaining_groups = total_groups - group_idx;
                 let is_base_group = group_idx + 1 == total_groups;
                 let group_budget = {
-                    let share = remaining / remaining_groups.max(1);
-                    let default_budget = if share.is_zero() { remaining } else { share };
+                    let default_budget = hint_group_budget(remaining, remaining_groups);
                     #[cfg(test)]
                     {
                         TEST_HINT_GROUP_BUDGETS.with_borrow_mut(|q| q.pop_front()).unwrap_or(default_budget)
@@ -1719,7 +1739,12 @@ impl<B: BV> ShadowCatalog<B> {
         let mut saw_unknown = false;
         let mut fast_only = false;
         let mut accumulated_cpu = Duration::ZERO;
-        let chain_wall = forward_chain_wall_budget(smt_timeout, config.effective_chain_fast_fallback_cpu());
+        let has_fast_candidate = self
+            .chain_candidates
+            .iter()
+            .any(|&idx| self.signatures[idx].solve_cost_tier(self.chain_profiles[idx].has_mem_write) == 0);
+        let fallback_cpu = has_fast_candidate.then(|| config.effective_chain_fast_fallback_cpu()).flatten();
+        let chain_wall = forward_chain_wall_budget(smt_timeout, fallback_cpu);
         let mut chain_deadline = Instant::now() + chain_wall;
         let strategy =
             if rng.next_u64() & 1 == 0 { WindowStrategy::SameClusterBurst } else { WindowStrategy::CrossClusterMix };
@@ -1895,7 +1920,7 @@ impl<B: BV> ShadowCatalog<B> {
                         maybe_downgrade_forward_to_fast(
                             &mut fast_only,
                             accumulated_cpu,
-                            config.effective_chain_fast_fallback_cpu(),
+                            fallback_cpu,
                             &mut chain_deadline,
                             now,
                             smt_timeout,
