@@ -1,13 +1,18 @@
-use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
 
 use super::pma::PmaSize;
-use super::{PageTableConfig, PageTableMode, PageTablePreset, ProtectedRange};
-use super::{RiscvPte, RISCV};
+use super::RISCV;
 use isla_lib::bitvector::BV;
 use isla_lib::config::{ISAConfig, MemoryRegionType};
 use isla_lib::memory::{Memory, Region};
+
+fn require_page_aligned(value: u64, context: &str) -> Result<(), String> {
+    if value % 4096 != 0 {
+        Err(format!("{context} must be page-aligned"))
+    } else {
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingRegionKind {
@@ -25,23 +30,21 @@ enum PendingRegion {
 }
 
 pub struct MemoryBuilder<'a, B: BV> {
-    target: &'a dyn RISCV<B>,
     regions: Vec<PendingRegion>,
-    page_table_config: Option<PageTableConfig>,
     clint_enabled: bool,
     clint_base: u64,
     clint_size: u64,
+    _marker: std::marker::PhantomData<&'a B>,
 }
 
 impl<'a, B: BV> MemoryBuilder<'a, B> {
     pub fn new(target: &'a dyn RISCV<B>) -> Self {
         MemoryBuilder {
-            target,
             regions: Vec::new(),
-            page_table_config: None,
             clint_enabled: target.clint_enabled(),
             clint_base: 0x2000000,
             clint_size: 0xc0000,
+            _marker: std::marker::PhantomData,
         }
     }
 
@@ -57,14 +60,8 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
         let mut occupied: Vec<(Range<u64>, PendingRegionKind)> = Vec::new();
         if let Some(regions) = memory_regions {
             for region in regions {
-                super::page_table_config::require_page_aligned(
-                    region.base,
-                    &format!("memory_regions.{}.base", region.name),
-                )?;
-                super::page_table_config::require_page_aligned(
-                    region.size,
-                    &format!("memory_regions.{}.size", region.name),
-                )?;
+                require_page_aligned(region.base, &format!("memory_regions.{}.base", region.name))?;
+                require_page_aligned(region.size, &format!("memory_regions.{}.size", region.name))?;
                 let kind = match region.region_type {
                     MemoryRegionType::Concrete => {
                         builder = builder.add_concrete_region(region.base, region.size);
@@ -93,8 +90,8 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
             }
         }
         let mut register_derived = |label: &str, base: u64, size: u64, kind: PendingRegionKind| -> Result<(), String> {
-            super::page_table_config::require_page_aligned(base, &format!("{label}.base"))?;
-            super::page_table_config::require_page_aligned(size, &format!("{label}.size"))?;
+            require_page_aligned(base, &format!("{label}.base"))?;
+            require_page_aligned(size, &format!("{label}.size"))?;
             let end =
                 base.checked_add(size).ok_or_else(|| format!("{label} [0x{:x}, +0x{:x}) 地址溢出", base, size))?;
             for (existing, existing_kind) in &occupied {
@@ -152,7 +149,6 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
                 )?;
             }
         }
-        builder.page_table_config = target.page_table_config().cloned();
         Ok(builder)
     }
 
@@ -184,63 +180,6 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
     pub fn set_clint_params(mut self, base: u64, size: u64) -> Self {
         self.clint_base = base;
         self.clint_size = size;
-        self
-    }
-
-    pub fn with_identity_mapping(mut self, page_table_base: u64) -> Result<Self, String> {
-        self.page_table_config = Some(PageTableConfig {
-            mode: PageTableMode::SV39,
-            preset: PageTablePreset::Identity,
-            base: page_table_base,
-            page_size: 4096,
-            offset: None,
-            protected_ranges: None,
-        });
-        Ok(self)
-    }
-
-    pub fn with_offset_mapping(mut self, page_table_base: u64, offset: u64) -> Result<Self, String> {
-        self.page_table_config = Some(PageTableConfig {
-            mode: PageTableMode::SV39,
-            preset: PageTablePreset::Offset,
-            base: page_table_base,
-            page_size: 4096,
-            offset: Some(offset as i64),
-            protected_ranges: None,
-        });
-        Ok(self)
-    }
-
-    pub fn with_protected_mapping(
-        mut self,
-        page_table_base: u64,
-        protected_ranges: Vec<ProtectedRange>,
-    ) -> Result<Self, String> {
-        self.page_table_config = Some(PageTableConfig {
-            mode: PageTableMode::SV39,
-            preset: PageTablePreset::ProtectedLinear,
-            base: page_table_base,
-            page_size: 4096,
-            offset: None,
-            protected_ranges: Some(protected_ranges),
-        });
-        Ok(self)
-    }
-
-    pub fn with_symbolic_mapping(mut self, page_table_base: u64) -> Result<Self, String> {
-        self.page_table_config = Some(PageTableConfig {
-            mode: PageTableMode::SV39,
-            preset: PageTablePreset::SymbolicMapping,
-            base: page_table_base,
-            page_size: 4096,
-            offset: None,
-            protected_ranges: None,
-        });
-        Ok(self)
-    }
-
-    pub fn page_table_config(mut self, config: PageTableConfig) -> Self {
-        self.page_table_config = Some(config);
         self
     }
 
@@ -281,15 +220,6 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
             ranges.push(("clint", self.clint_base..clint_end));
         }
 
-        if let Some(ref config) = self.page_table_config {
-            self.validate_page_table_config(config)?;
-            let pt_end = config
-                .base
-                .checked_add(self.page_table_size(config))
-                .ok_or_else(|| "page table address range overflows".to_string())?;
-            ranges.push(("page table", config.base..pt_end));
-        }
-
         let mut sorted: Vec<(&str, Range<u64>)> = ranges;
         sorted.sort_by_key(|(_, r)| r.start);
 
@@ -327,226 +257,7 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
             memory.add_zero_region(self.clint_base..self.clint_base + self.clint_size);
         }
 
-        if let Some(ref config) = self.page_table_config {
-            match config.preset {
-                PageTablePreset::Identity => self.populate_identity_mapping(config, &mut memory)?,
-                PageTablePreset::Offset => self.populate_offset_mapping(config, &mut memory)?,
-                PageTablePreset::ProtectedLinear => self.populate_protected_mapping(config, &mut memory)?,
-                PageTablePreset::SymbolicMapping => self.populate_symbolic_mapping(config, &mut memory)?,
-            }
-        }
-
         Ok(memory)
-    }
-
-    fn populate_identity_mapping(&self, config: &PageTableConfig, memory: &mut Memory<B>) -> Result<(), String> {
-        self.validate_page_table_config(config)?;
-        match config.mode {
-            PageTableMode::SV39 => self
-                .populate_sv39_tables(config, |vpn1| Ok(self.default_leaf_pte(vpn1 << 21)))
-                .map(|region| memory.add_region(region)),
-            PageTableMode::SV48 => self
-                .populate_sv48_tables(config, |vpn1| Ok(self.default_leaf_pte(vpn1 << 21)))
-                .map(|region| memory.add_region(region)),
-        }
-    }
-
-    fn populate_offset_mapping(&self, config: &PageTableConfig, memory: &mut Memory<B>) -> Result<(), String> {
-        self.validate_page_table_config(config)?;
-        let offset = config.offset.ok_or_else(|| "offset mapping requires offset field".to_string())?;
-        if offset % (1 << 21) != 0 {
-            return Err(format!("offset 0x{:x} must be 2MiB aligned for megapage mapping", offset));
-        }
-        match config.mode {
-            PageTableMode::SV39 => self
-                .populate_sv39_tables(config, |vpn1| {
-                    let pa = (vpn1 << 21).wrapping_add(offset as u64);
-                    Ok(self.default_leaf_pte(pa))
-                })
-                .map(|region| memory.add_region(region)),
-            PageTableMode::SV48 => self
-                .populate_sv48_tables(config, |vpn1| {
-                    let pa = (vpn1 << 21).wrapping_add(offset as u64);
-                    Ok(self.default_leaf_pte(pa))
-                })
-                .map(|region| memory.add_region(region)),
-        }
-    }
-
-    fn populate_protected_mapping(&self, config: &PageTableConfig, memory: &mut Memory<B>) -> Result<(), String> {
-        self.validate_page_table_config(config)?;
-        match config.mode {
-            PageTableMode::SV39 => self
-                .populate_sv39_tables(config, |vpn1| {
-                    let va = vpn1 << 21;
-                    let flags = self.flags_for_va(config, va)?;
-                    Ok(RiscvPte::new(self.target.ppn_from_pa(va), flags))
-                })
-                .map(|region| memory.add_region(region)),
-            PageTableMode::SV48 => self
-                .populate_sv48_tables(config, |vpn1| {
-                    let va = vpn1 << 21;
-                    let flags = self.flags_for_va(config, va)?;
-                    Ok(RiscvPte::new(self.target.ppn_from_pa(va), flags))
-                })
-                .map(|region| memory.add_region(region)),
-        }
-    }
-
-    fn populate_symbolic_mapping(&self, config: &PageTableConfig, memory: &mut Memory<B>) -> Result<(), String> {
-        self.validate_page_table_config(config)?;
-        let pt_size = match config.mode {
-            PageTableMode::SV39 => self.sv39_table_size(),
-            PageTableMode::SV48 => self.sv48_table_size(),
-        };
-        memory.add_symbolic_region(config.base..config.base + pt_size);
-        Ok(())
-    }
-
-    /// SV39 two-level page table: L2(root) -> L1(megapage leaves, 2MiB each).
-    /// Only L2 entry[0] is valid (non-leaf pointing to L1 table).
-    /// L1 has 512 leaf PTEs covering virtual addresses 0..1GiB.
-    fn populate_sv39_tables<F>(&self, config: &PageTableConfig, mut pte_for_vpn1: F) -> Result<Region<B>, String>
-    where
-        F: FnMut(u64) -> Result<RiscvPte, String>,
-    {
-        let l1_base = config
-            .base
-            .checked_add(self.target.page_table_size())
-            .ok_or_else(|| "SV39 L1 table address overflows".to_string())?;
-
-        let mut pte_bytes = HashMap::new();
-
-        // L2 (root) table: entry[0] = non-leaf pointer to L1, rest invalid (zero)
-        let l2_pte = RiscvPte::new(self.target.ppn_from_pa(l1_base), self.target.pte_v());
-        for (i, &byte) in l2_pte.to_bytes().iter().enumerate() {
-            pte_bytes.insert(config.base + i as u64, byte);
-        }
-
-        // L1 table: 512 leaf PTEs, each mapping a 2MiB megapage
-        for vpn1 in 0..self.target.ptes_per_level() {
-            let bytes = pte_for_vpn1(vpn1)?.to_bytes();
-            let addr = l1_base + vpn1 * self.target.pte_size();
-            for (i, &byte) in bytes.iter().enumerate() {
-                pte_bytes.insert(addr + i as u64, byte);
-            }
-        }
-
-        Ok(Region::Concrete(config.base..config.base + self.sv39_table_size(), Arc::new(pte_bytes)))
-    }
-
-    /// SV48 three-level page table: L3(root) -> L2 -> L1(megapage leaves, 2MiB each).
-    /// L3 entry[0] -> L2 table, L2 entry[0] -> L1 table.
-    /// L1 has 512 leaf PTEs covering virtual addresses 0..1GiB.
-    fn populate_sv48_tables<F>(&self, config: &PageTableConfig, mut pte_for_vpn1: F) -> Result<Region<B>, String>
-    where
-        F: FnMut(u64) -> Result<RiscvPte, String>,
-    {
-        let l2_base = config
-            .base
-            .checked_add(self.target.page_table_size())
-            .ok_or_else(|| "SV48 L2 table address overflows".to_string())?;
-        let l1_base = l2_base
-            .checked_add(self.target.page_table_size())
-            .ok_or_else(|| "SV48 L1 table address overflows".to_string())?;
-
-        let mut pte_bytes = HashMap::new();
-
-        // L3 (root) table: entry[0] = non-leaf pointer to L2, rest invalid (zero)
-        let l3_pte = RiscvPte::new(self.target.ppn_from_pa(l2_base), self.target.pte_v());
-        for (i, &byte) in l3_pte.to_bytes().iter().enumerate() {
-            pte_bytes.insert(config.base + i as u64, byte);
-        }
-
-        // L2 table: entry[0] = non-leaf pointer to L1, rest invalid (zero)
-        let l2_pte = RiscvPte::new(self.target.ppn_from_pa(l1_base), self.target.pte_v());
-        for (i, &byte) in l2_pte.to_bytes().iter().enumerate() {
-            pte_bytes.insert(l2_base + i as u64, byte);
-        }
-
-        // L1 table: 512 leaf PTEs, each mapping a 2MiB megapage
-        for vpn1 in 0..self.target.ptes_per_level() {
-            let bytes = pte_for_vpn1(vpn1)?.to_bytes();
-            let addr = l1_base + vpn1 * self.target.pte_size();
-            for (i, &byte) in bytes.iter().enumerate() {
-                pte_bytes.insert(addr + i as u64, byte);
-            }
-        }
-
-        Ok(Region::Concrete(config.base..config.base + self.sv48_table_size(), Arc::new(pte_bytes)))
-    }
-
-    fn flags_for_va(&self, config: &PageTableConfig, va: u64) -> Result<u64, String> {
-        if let Some(ref ranges) = config.protected_ranges {
-            for range in ranges {
-                let end = range.base.checked_add(range.size).ok_or_else(|| {
-                    format!("protected range at 0x{:x} with size 0x{:x} overflows", range.base, range.size)
-                })?;
-                let page_end = va + self.l1_megapage_size();
-                if va < end && page_end > range.base {
-                    return self.parse_pte_flags(&range.flags);
-                }
-            }
-        }
-
-        Ok(self.default_leaf_flags())
-    }
-
-    fn parse_pte_flags(&self, flags: &str) -> Result<u64, String> {
-        let mut pte_flags = self.target.pte_v() | self.target.pte_a() | self.target.pte_d();
-        for flag in flags.chars() {
-            match flag {
-                'r' => pte_flags |= self.target.pte_r(),
-                'w' => pte_flags |= self.target.pte_w(),
-                'x' => pte_flags |= self.target.pte_x(),
-                'u' => pte_flags |= self.target.pte_u(),
-                _ => return Err(format!("unknown protected range PTE flag '{}'", flag)),
-            }
-        }
-        if pte_flags & self.target.pte_w() != 0 && pte_flags & self.target.pte_r() == 0 {
-            return Err("PTE flags 'w' requires 'r' (W=1,R=0 is reserved in RISC-V)".to_string());
-        }
-        Ok(pte_flags)
-    }
-
-    fn default_leaf_pte(&self, pa: u64) -> RiscvPte {
-        RiscvPte::new(self.target.ppn_from_pa(pa), self.default_leaf_flags())
-    }
-
-    fn default_leaf_flags(&self) -> u64 {
-        self.target.pte_v()
-            | self.target.pte_r()
-            | self.target.pte_w()
-            | self.target.pte_x()
-            | self.target.pte_u()
-            | self.target.pte_a()
-            | self.target.pte_d()
-    }
-
-    fn validate_page_table_config(&self, config: &PageTableConfig) -> Result<(), String> {
-        if config.base % 4096 != 0 {
-            return Err(format!("page_table_config.base 0x{:x} must be 4KiB aligned", config.base));
-        }
-        Ok(())
-    }
-
-    fn page_table_size(&self, config: &PageTableConfig) -> u64 {
-        match config.mode {
-            PageTableMode::SV39 => self.sv39_table_size(),
-            PageTableMode::SV48 => self.sv48_table_size(),
-        }
-    }
-
-    fn sv39_table_size(&self) -> u64 {
-        2 * self.target.page_table_size()
-    }
-
-    fn sv48_table_size(&self) -> u64 {
-        3 * self.target.page_table_size()
-    }
-
-    fn l1_megapage_size(&self) -> u64 {
-        self.target.ptes_per_level() * self.target.page_size()
     }
 }
 
@@ -738,39 +449,6 @@ mod tests {
     }
 
     #[test]
-    fn identity_mapping_creates_config() {
-        let rv64: RV64<B64> = RV64::default();
-        let builder: MemoryBuilder<B64> =
-            MemoryBuilder::new(&rv64).with_identity_mapping(0x1_0000).unwrap().set_clint_enabled(false);
-        let memory = builder.build().unwrap();
-
-        assert_eq!(memory.regions().len(), 1);
-        assert!(has_concrete_region(&memory, 0x1_0000, 2 * rv64.page_table_size()));
-    }
-
-    #[test]
-    fn offset_mapping_config() {
-        let rv64: RV64<B64> = RV64::default();
-        let builder: MemoryBuilder<B64> =
-            MemoryBuilder::new(&rv64).with_offset_mapping(0x1_0000, 0x1000_0000).unwrap().set_clint_enabled(false);
-        let memory = builder.build().unwrap();
-
-        assert_eq!(memory.regions().len(), 1);
-        assert!(has_concrete_region(&memory, 0x1_0000, 2 * rv64.page_table_size()));
-    }
-
-    #[test]
-    fn symbolic_mapping_config() {
-        let rv64: RV64<B64> = RV64::default();
-        let builder: MemoryBuilder<B64> =
-            MemoryBuilder::new(&rv64).with_symbolic_mapping(0x1_0000).unwrap().set_clint_enabled(false);
-        let memory = builder.build().unwrap();
-
-        assert_eq!(memory.regions().len(), 1);
-        assert!(has_symbolic_region(&memory, 0x1_0000, 2 * rv64.page_table_size()));
-    }
-
-    #[test]
     fn overlapping_regions_rejected() {
         let rv64: RV64<B64> = RV64::default();
         let result = MemoryBuilder::<B64>::new(&rv64)
@@ -797,20 +475,6 @@ mod tests {
     }
 
     #[test]
-    fn protected_mapping_with_ranges() {
-        let protected = vec![ProtectedRange { base: 0x8000_0000, size: 0x1000, flags: "rwx".to_string() }];
-        let rv64: RV64<B64> = RV64::default();
-        let builder: MemoryBuilder<B64> = MemoryBuilder::new(&rv64)
-            .with_protected_mapping(0x1_0000, protected.clone())
-            .unwrap()
-            .set_clint_enabled(false);
-        let memory = builder.build().unwrap();
-
-        assert_eq!(protected.len(), 1);
-        assert!(has_concrete_region(&memory, 0x1_0000, 2 * rv64.page_table_size()));
-    }
-
-    #[test]
     fn clint_disabled() {
         let rv64: RV64<B64> = RV64::default();
         let memory = MemoryBuilder::<B64>::new(&rv64).set_clint_enabled(false).build().unwrap();
@@ -830,7 +494,7 @@ mod tests {
     #[test]
     fn pte_flags_in_page_table() {
         let rv64: RV64<B64> = RV64::default();
-        let pte = RiscvPte::new(
+        let pte = crate::isarch::target::RiscvPte::new(
             rv64.ppn_from_pa(0x8000_0000),
             rv64.pte_v() | rv64.pte_r() | rv64.pte_w() | rv64.pte_x() | rv64.pte_a() | rv64.pte_d() | rv64.pte_u(),
         );
@@ -839,51 +503,6 @@ mod tests {
         assert!(pte.has_read());
         assert!(pte.has_write());
         assert!(pte.has_execute());
-    }
-
-    #[test]
-    fn sv39_table_size_is_two_pages() {
-        let rv64: RV64<B64> = RV64::default();
-        let config = PageTableConfig {
-            mode: PageTableMode::SV39,
-            preset: PageTablePreset::Identity,
-            base: 0x1_0000,
-            page_size: 4096,
-            offset: None,
-            protected_ranges: None,
-        };
-
-        let builder = MemoryBuilder::<B64>::new(&rv64);
-        assert_eq!(builder.page_table_size(&config), 2 * rv64.page_table_size());
-        assert_eq!(2 * rv64.page_table_size(), 8192);
-    }
-
-    #[test]
-    fn sv48_table_size_is_three_pages() {
-        let rv64: RV64<B64> = RV64::default();
-        let config = PageTableConfig {
-            mode: PageTableMode::SV48,
-            preset: PageTablePreset::Identity,
-            base: 0x1_0000,
-            page_size: 4096,
-            offset: None,
-            protected_ranges: None,
-        };
-
-        let builder = MemoryBuilder::<B64>::new(&rv64);
-        assert_eq!(builder.page_table_size(&config), 3 * rv64.page_table_size());
-        assert_eq!(3 * rv64.page_table_size(), 12288);
-    }
-
-    #[test]
-    fn build_identity_mapping_includes_page_table() {
-        let rv64: RV64<B64> = RV64::default();
-        let builder: MemoryBuilder<B64> =
-            MemoryBuilder::new(&rv64).with_identity_mapping(0x1_0000).unwrap().set_clint_enabled(false);
-        let memory = builder.build().unwrap();
-
-        assert!(has_concrete_region(&memory, 0x1_0000, 2 * rv64.page_table_size()));
-        assert_eq!(memory.region_name_at(0x1_0000), "concrete");
     }
 
     fn has_symbolic_code_region(memory: &Memory<B64>, base: u64, size: u64) -> bool {
@@ -1130,7 +749,7 @@ attr = "ram"
         let replay = Riscv64Isa::replay_config(&merged, harness).unwrap();
         let layout = Riscv64Isa::with_replay(replay).memory_layout_constraint().unwrap();
         assert_eq!(layout.allowed_ram_ranges, vec![(0x8000_0000, 0x9000_0000)]);
-        assert_eq!(layout.read_only_ranges, vec![(0x4000_0000, 0x4010_0000)]);
+        assert_eq!(layout.read_only_ranges, Vec::<(u64, u64)>::new());
         assert_eq!(
             layout.excluded_ranges,
             vec![

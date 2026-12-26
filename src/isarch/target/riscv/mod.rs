@@ -7,10 +7,8 @@ pub(in crate::isarch) mod execution;
 mod input_plan;
 mod memory_builder;
 mod memory_model;
-mod page_table_config;
 pub use memory_builder::MemoryBuilder;
 pub use memory_model::{array_model_enabled, install_seq_memory};
-pub use page_table_config::{PageTableConfig, PageTableMode, PageTablePreset, ProtectedRange};
 mod platform;
 pub mod pma;
 mod pmp;
@@ -211,9 +209,6 @@ pub trait RISCV<B: BV>: Target<B> {
     fn pmp_symbolic(&self) -> bool;
     fn clint_enabled(&self) -> bool {
         true
-    }
-    fn page_table_config(&self) -> Option<&PageTableConfig> {
-        None
     }
     fn pma_regions(&self) -> Option<&[pma::PmaRegionConfig]> {
         None
@@ -598,10 +593,6 @@ impl<B: BV> RISCV<B> for RV32<B> {
     fn clint_enabled(&self) -> bool {
         self.platform.clint_enabled.unwrap_or(true)
     }
-
-    fn page_table_config(&self) -> Option<&PageTableConfig> {
-        self.platform.page_table.as_ref()
-    }
     fn pma_regions(&self) -> Option<&[pma::PmaRegionConfig]> {
         self.platform.pma_regions.as_deref()
     }
@@ -836,10 +827,6 @@ impl<B: BV> Target<B> for RV64<B> {
 impl<B: BV> RISCV<B> for RV64<B> {
     fn clint_enabled(&self) -> bool {
         self.platform.clint_enabled.unwrap_or(true)
-    }
-
-    fn page_table_config(&self) -> Option<&PageTableConfig> {
-        self.platform.page_table.as_ref()
     }
     fn pma_regions(&self) -> Option<&[pma::PmaRegionConfig]> {
         self.platform.pma_regions.as_deref()

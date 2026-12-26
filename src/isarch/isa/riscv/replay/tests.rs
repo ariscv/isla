@@ -315,8 +315,9 @@ fn 实际访问仅允许安装到对应权限的内存槽() {
         pmp: vec![],
     };
     for (address, read, active, expected) in [
-        (0x4000_0000, true, true, true),
+        (0x4000_0000, true, true, false),
         (0x4000_0000, false, true, false),
+        (0x8010_0000, true, true, true),
         (0x8010_0000, false, true, true),
         (u64::MAX, true, true, false),
         (u64::MAX, true, false, true),

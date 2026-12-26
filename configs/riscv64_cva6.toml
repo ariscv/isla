@@ -159,6 +159,7 @@ medeleg = 0
 
 [platform.harness.paging]
 standard_paging = true
+asid_bits = 16
 svrsw60t59b = false
 nonleaf_reserved = true
 svnapot = { platform = true, model = true }

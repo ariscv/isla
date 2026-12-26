@@ -286,6 +286,9 @@ fn paging_and_misa_follow_rtl_profile() {
     {
         let replay = Riscv64Isa::replay_config(&cfg.architecture, &cfg.harness).unwrap();
         let paging = replay.paging.unwrap();
+        if napot {
+            assert_eq!(paging.asid_bits, 16);
+        }
         assert_eq!(paging.pte_kind(&RiscvPte { bits: 0x8000000000002003 }, 0, 0), (!napot, false));
         assert_eq!(paging.pte_kind(&RiscvPte { bits: 0x8000000000001003 }, 0, 0), (true, false));
         assert_eq!(paging.pte_kind(&RiscvPte { bits: 0x8000000000002003 }, 1, 0), (true, false));

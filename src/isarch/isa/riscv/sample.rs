@@ -215,10 +215,6 @@ impl Region {
     pub(crate) fn is_ram(&self) -> bool {
         !self.forbidden && self.attributes.readable && self.attributes.writable && self.attributes.cacheable
     }
-
-    pub(crate) fn is_readable_memory(&self) -> bool {
-        !self.forbidden && self.attributes.readable && self.attributes.cacheable
-    }
 }
 
 impl Installation for RiscvReplayConfig {
@@ -231,13 +227,9 @@ impl Installation for RiscvReplayConfig {
     fn initial_write_byte(&self, post_byte: u8) -> u8 {
         post_byte ^ 0xff
     }
-    fn slot_allowed(&self, address: u64, written: bool) -> bool {
+    fn slot_allowed(&self, address: u64, _written: bool) -> bool {
         let base = address & !(self.slot_bytes() - 1);
-        if written {
-            self.ram(base)
-        } else {
-            self.readable_memory_range(base, self.slot_bytes())
-        }
+        self.ram(base)
     }
     fn payload_allowed(&self, pc: u64, payload_len: u64) -> bool {
         pc.checked_add(payload_len)
@@ -263,12 +255,6 @@ impl RiscvReplayConfig {
         let Some(end) = address.checked_add(bytes) else { return false };
         (end <= self.harness.reserved[0] || address >= self.harness.reserved[1])
             && self.region(address, bytes).is_some_and(Region::is_ram)
-    }
-
-    pub(crate) fn readable_memory_range(&self, address: u64, bytes: u64) -> bool {
-        let Some(end) = address.checked_add(bytes) else { return false };
-        (end <= self.harness.reserved[0] || address >= self.harness.reserved[1])
-            && self.region(address, bytes).is_some_and(Region::is_readable_memory)
     }
 }
 
@@ -1218,7 +1204,7 @@ pub(super) fn generate_case(
                                   paged: bool|
      -> Result<(), CaseGenerationError> {
         let misaligned = access.va % access.width != 0;
-        if retired || paged && matches!(expected.trap_cause(), Some(4..=7)) {
+        if retired {
             for (va, width) in access.page_segments(paged) {
                 let pa = if paged {
                     let leaf = pages.iter().rev().find(|entry| {
@@ -1236,28 +1222,13 @@ pub(super) fn generate_case(
                     });
                     match translated {
                         Some(pa) => pa,
-                        None if !retired => continue,
                         None => return Err("成功分页访存缺少有效叶 PTE".into()),
                     }
                 } else {
                     va
                 };
                 let region = platform.region(pa, width);
-                if !retired {
-                    // 权限或页表结构造成的页异常未到达设备。访存异常则禁止回放可达设备。
-                    if platform.region(pa, 1).is_some_and(|region| {
-                        !region.is_ram() && (region.attributes.readable || region.attributes.writable)
-                    }) {
-                        return Err(CaseGenerationError::OutsideCommonRam(pa));
-                    }
-                    continue;
-                }
-                let range_ok = if access.store {
-                    platform.ram_range(pa, width)
-                } else {
-                    platform.readable_memory_range(pa, width)
-                };
-                if !range_ok {
+                if !platform.ram_range(pa, width) {
                     return Err(CaseGenerationError::OutsideCommonRam(pa));
                 }
                 // 固定输入若预期成功，真实 PMP 必须允许数据访问。异常见证保留原来的拒绝结果。
@@ -1273,7 +1244,7 @@ pub(super) fn generate_case(
                         return Err("PMP 阻止应当成功的数据访问".into());
                     }
                 }
-                let attributes = &region.expect("共同 RAM/只读代码区必须具备 PMA 区域").attributes;
+                let attributes = &region.expect("共同 RAM 必须具备 PMA 区域").attributes;
                 if misaligned
                     && (!platform.misaligned_access || attributes.misaligned_fault != pma::PmaMisalignedFault::NoFault)
                 {
@@ -1316,13 +1287,11 @@ pub(super) fn generate_case(
     };
     let mut clobbered_gprs: u32 = 0;
     let mut step_state = ChainPrivState::new(privilege, status, has_u, xlen);
-    let mut any_paged = satp >> 60 != 0 && effective_data_privilege(privilege, status) != Privilege::Machine;
     let chain_len = 1 + chained_suffix.len();
     for (idx, insn) in all_chain_insns().enumerate() {
         step_state.check_step(insn)?;
         let eff_priv = effective_data_privilege(step_state.privilege, step_state.status);
         let step_paged = satp >> 60 != 0 && eff_priv != Privilege::Machine;
-        any_paged |= step_paged;
         let atomic = match insn {
             [a, _, _, d] if a & 127 == 0x2f => Some(d >> 3),
             _ => None,
@@ -1371,22 +1340,6 @@ pub(super) fn generate_case(
         }
         clobbered_gprs |= instruction_written_gpr_mask(insn, xlen);
         step_state.advance(insn, idx + 1 < chain_len)?;
-    }
-    if !chained_suffix.is_empty() && !retired && any_paged && matches!(expected.trap_cause(), Some(4..=7)) {
-        if let Some(paging) = platform.paging.as_ref() {
-            for entry in &pages {
-                let pte = RiscvPte { bits: entry.value };
-                if paging.pte_kind(&pte, entry.level, menvcfg) == (false, false) {
-                    if let Some(pa) = leaf_physical_address(&pte, entry.page_va, entry.level) {
-                        if platform.region(pa, 1).is_some_and(|region| {
-                            !region.is_ram() && (region.attributes.readable || region.attributes.writable)
-                        }) {
-                            return Err(CaseGenerationError::OutsideCommonRam(pa));
-                        }
-                    }
-                }
-            }
-        }
     }
 
     fill_touched_slots(platform.as_ref(), &mut before, &mut post);
@@ -1654,5 +1607,199 @@ fn vector_case_generation_allows_vstart_gt_vl_and_vill_on_sync_trap() {
             generate_case(&base_sample(vtype, vl, vstart, trap), &platform, false).err(),
             Some(CaseGenerationError::UnobservableState("有效向量配置".into()))
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn paged_access_fault_leaf_pte_to_mmio_and_rom_slot_rejection() {
+    use crate::isarch::isa::FuzzIsa;
+    use isla_lib::executor::samples::Sample;
+    use serde_json::json;
+
+    let ram_attrs = pma::PmaAttributes::permissive_for_excluded();
+    let mut mmio_attrs = ram_attrs.clone();
+    mmio_attrs.cacheable = false;
+    mmio_attrs.executable = false;
+    let mut rom_attrs = ram_attrs.clone();
+    rom_attrs.writable = false;
+
+    let platform = Arc::new(RiscvReplayConfig {
+        xlen: 64,
+        regions: vec![
+            Region {
+                base: 0x0001_0000,
+                size: 0x0001_0000,
+                attributes: rom_attrs,
+                backing: Some(pma::PmaBacking::Memory),
+                forbidden: false,
+            },
+            Region {
+                base: 0x0200_0000,
+                size: 0x000c_0000,
+                attributes: mmio_attrs,
+                backing: Some(pma::PmaBacking::Memory),
+                forbidden: false,
+            },
+            Region {
+                base: 0x8000_0000,
+                size: 0x1000_0000,
+                attributes: ram_attrs,
+                backing: Some(pma::PmaBacking::Memory),
+                forbidden: false,
+            },
+        ],
+        harness: Harness {
+            reserved: [0x8000_0000, 0x8001_0000],
+            payload_addr: Some(0x8000_1000),
+            leaf_ppn_bits: Some(44),
+            vlen_bits: None,
+            medeleg_mask: None,
+            mideleg_mask: None,
+            mie_mask: None,
+            cbo_flush_initial_memory: false,
+        },
+        pmp: None,
+        paging: Some(PagingIsa {
+            sv48: false,
+            asid_bits: 16,
+            standard_paging: true,
+            nonleaf_reserved: Some(true),
+            svnapot: Some(PagingExtension { platform: false, model: false }),
+            svpbmt: Some(PagingExtension { platform: false, model: false }),
+            svrsw60t59b: PagingExtension { platform: false, model: false },
+            svadu: false,
+        }),
+        csr_init: Value::Null,
+        writable_misa_mask: 0,
+        m_trap_mstatus_set_mask: 0,
+        mstatus_clear_mask: 0,
+        menvcfg_reset_zero: false,
+        misaligned_access: true,
+        zifencei: true,
+        zmmul: false,
+    });
+
+    // 1. ROM 区域不可作为 _start `sd` 预置符号初值的槽，也不出现在 MemoryLayoutConstraint.read_only_ranges。
+    assert!(!platform.slot_allowed(0x0001_0000, false));
+    assert!(!platform.slot_allowed(0x0001_0000, true));
+    assert!(platform.slot_allowed(0x8010_0000, false));
+    assert!(platform.slot_allowed(0x8010_0000, true));
+    let layout = super::Riscv64Isa::with_replay(platform.as_ref().clone()).memory_layout_constraint().unwrap();
+    assert_eq!(layout.allowed_ram_ranges, vec![(0x8000_0000, 0x9000_0000)]);
+    assert_eq!(layout.read_only_ranges, Vec::<(u64, u64)>::new());
+
+    let mem_word = |address: u64, value: u64| -> Vec<serde_json::Value> {
+        value
+            .to_le_bytes()
+            .into_iter()
+            .enumerate()
+            .map(|(i, byte)| json!({"address": address + i as u64, "bytes": 1, "value": byte}))
+            .collect()
+    };
+
+    // 退休读指向 ROM 的样本因无法用 `sd` 预置符号初值而被 OutsideCommonRam 拒绝。
+    let rom_read_sample: Sample = serde_json::from_value(json!({
+        "schema_version": 1,
+        "sample_id": 10,
+        "mode": "test",
+        "path_signature": 0,
+        "class_id": null,
+        "truncated": false,
+        "pre_registers": {
+            "$encoding": {"bits": format!("{:032b}", 0x0000_b103u32)}, // ld x2, 0(x1)
+            "PC": {"bits": format!("{:064b}", 0x8000_1000u64)},
+            "nextPC": {"bits": format!("{:064b}", 0x8000_1004u64)},
+            "x1": {"bits": format!("{:064b}", 0x0001_0000u64)},
+            "satp": {"bits": "0".repeat(64)},
+            "mstatus": {"struct": {"bits": {"bits": "0".repeat(64)}}},
+            "menvcfg": {"struct": {"bits": {"bits": "0".repeat(64)}}},
+            "cur_privilege": {"enum": "Machine"},
+            "pmpcfg_n": {"vector": []},
+            "pmpaddr_n": {"vector": []}
+        },
+        "post_registers": {
+            "nextPC": {"bits": format!("{:064b}", 0x8000_1004u64)},
+            "cur_privilege": {"enum": "Machine"},
+            "x2": {"bits": "0".repeat(64)}
+        },
+        "checks": {"written_registers": ["x2"]},
+        "isa_state": {"$instruction": "ld x2, 0(x1)"},
+        "pre_memory": mem_word(0x0001_0000u64, 0u64),
+        "post_memory": mem_word(0x0001_0000u64, 0u64),
+        "result": {"ctor": "Retire_Success", "value": {"unit": true}},
+        "ret_val": ""
+    }))
+    .unwrap();
+    assert_eq!(
+        generate_case(&rom_read_sample, &platform, false).err(),
+        Some(CaseGenerationError::OutsideCommonRam(0x0001_0000))
+    );
+
+    // 2. Sv39 分页下 !retired 且 cause=5/7，叶 PTE 指向 MMIO/ROM 不再被 OutsideCommonRam 误杀。
+    // L2(root)=0x8020_0000 映射到 1GiB 巨页 [0x0, 0x4000_0000)（PPN=0, V|R|W|A|D = 0xc7）。
+    let root_pa = 0x8020_0000u64;
+    let satp = (8u64 << 60) | (root_pa >> 12);
+    let leaf_pte = 0x0000_0000_0000_00c7u64; // PPN=0, V=1,R=1,W=1,A=1,D=1
+    for (insn, va, fault_ctor, expected_cause, chained) in [
+        (0x0000_b103u32, 0x0200_0000u64, "E_Load_Access_Fault", 5u64, false),
+        (0x0020_b023u32, 0x0001_0000u64, "E_SAMO_Access_Fault", 7u64, false),
+        (0x0000_b103u32, 0x0200_0000u64, "E_Load_Access_Fault", 5u64, true),
+    ] {
+        let mut sample: Sample = serde_json::from_value(json!({
+            "schema_version": 1,
+            "sample_id": 11,
+            "mode": "test",
+            "path_signature": 0,
+            "class_id": null,
+            "truncated": false,
+            "pre_registers": {
+                "$encoding": {"bits": format!("{insn:032b}")},
+                "PC": {"bits": format!("{:064b}", 0x8000_1000u64)},
+                "nextPC": {"bits": format!("{:064b}", 0x8000_1004u64)},
+                "x1": {"bits": format!("{va:064b}")},
+                "x2": {"bits": "0".repeat(64)},
+                "satp": {"bits": format!("{satp:064b}")},
+                "mstatus": {"struct": {"bits": {"bits": "0".repeat(64)}}},
+                "menvcfg": {"struct": {"bits": {"bits": "0".repeat(64)}}},
+                "cur_privilege": {"enum": "Supervisor"},
+                "pmpcfg_n": {"vector": []},
+                "pmpaddr_n": {"vector": []}
+            },
+            "post_registers": {
+                "nextPC": {"bits": format!("{:064b}", 0x8000_1004u64)},
+                "cur_privilege": {"enum": "Supervisor"}
+            },
+            "checks": {"written_registers": []},
+            "isa_state": {"$instruction": "paged_mmio_fault"},
+            "pre_memory": mem_word(root_pa, leaf_pte),
+            "post_memory": mem_word(root_pa, leaf_pte),
+            "result": {
+                "ctor": "Memory_Exception",
+                "value": {
+                    "struct": {
+                        "tuple#%bv64_%union zExceptionType0": {"bits": format!("{va:064b}")},
+                        "tuple#%bv64_%union zExceptionType1": {"ctor": fault_ctor, "value": {"unit": true}}
+                    }
+                }
+            },
+            "ret_val": ""
+        }))
+        .unwrap();
+        if chained {
+            sample.shadow = Some(isla_lib::executor::samples::ShadowSpec {
+                topology: "chained_sequence".into(),
+                chained_suffix: vec![0x0000_0013u32.to_le_bytes().to_vec()], // nop
+                main_certified: true,
+                chain_certified: true,
+                actual_certified: true,
+                installed: true,
+                ..Default::default()
+            });
+        }
+        let case = generate_case(&sample, &platform, false).unwrap();
+        assert_eq!(case.expected.trap_cause(), Some(expected_cause));
+        assert_eq!(case.riscv().pte_addresses, vec![root_pa]);
+        assert_eq!(case.riscv().pte_levels, vec![2]);
     }
 }

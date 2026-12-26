@@ -179,7 +179,7 @@ fn chain_memory_addr_allowed(
         if (res_start..res_end).contains(&addr) {
             return false;
         }
-        if !cfg.readable_memory_range(addr & !7, 8) {
+        if !cfg.ram_range(addr & !7, 8) {
             return false;
         }
     }
@@ -1261,12 +1261,7 @@ impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
             .filter(|r| !r.forbidden && r.is_ram() && r.attributes.readable && r.attributes.writable && r.size > 0)
             .map(|r| (r.base, r.base.saturating_add(r.size)))
             .collect();
-        let read_only_ranges: Vec<(u64, u64)> = cfg
-            .regions
-            .iter()
-            .filter(|r| r.is_readable_memory() && !r.attributes.writable && r.size > 0)
-            .map(|r| (r.base, r.base.saturating_add(r.size)))
-            .collect();
+        let read_only_ranges: Vec<(u64, u64)> = Vec::new();
         let mut excluded_ranges: Vec<(u64, u64)> = cfg
             .regions
             .iter()
@@ -1277,7 +1272,7 @@ impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
         if res_start < res_end {
             excluded_ranges.push((res_start, res_end));
         }
-        if allowed_ram_ranges.is_empty() && read_only_ranges.is_empty() && excluded_ranges.is_empty() {
+        if allowed_ram_ranges.is_empty() && excluded_ranges.is_empty() {
             return None;
         }
         Some(MemoryLayoutConstraint { allowed_ram_ranges, read_only_ranges, excluded_ranges })

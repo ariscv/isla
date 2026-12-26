@@ -547,15 +547,14 @@ impl State {
         let exit = define_into(solver, &mut assertions, Ty::BitVec(2), ite(proxy.clone(), machine.clone(), post));
         let [start, end] = config.harness.reserved;
         let mut seen = Vec::new();
-        for (a, _, guard, read) in accesses {
+        for (a, _, guard, _) in accesses {
             check_interruptible_query()?;
             let slot = mask(a, !7);
-            if seen.contains(&(slot.clone(), guard.clone(), *read)) {
+            if seen.contains(&(slot.clone(), guard.clone())) {
                 continue;
             }
-            seen.push((slot.clone(), guard.clone(), *read));
-            let allowed =
-                installation_range(config, &slot, 8, |r| if *read { r.is_readable_memory() } else { r.is_ram() });
+            seen.push((slot.clone(), guard.clone()));
+            let allowed = installation_range(config, &slot, 8, sample::Region::is_ram);
             assertions.push(or(not(guard.clone()), allowed));
             if !ranges.is_empty() {
                 assertions.push(or(not(guard.clone()), allows(&ranges, &slot, 8, 1, Exp::Bool(true), true)));
@@ -617,7 +616,7 @@ impl State {
             let paged = and(not(eq(exit.clone(), machine)), not(field(&self.satp, 15 << 60, 0)));
             assertions.push(or(not(and(jump.clone(), paged)), lt(mask(&next, 4095), word(4093))));
             assertions.push(or(not(jump.clone()), and(ram, field(&next, 1, 0))));
-            for (slot, active, _) in &seen {
+            for (slot, active) in &seen {
                 check_interruptible_query()?;
                 assertions.push(not(and(
                     and(jump.clone(), active.clone()),
