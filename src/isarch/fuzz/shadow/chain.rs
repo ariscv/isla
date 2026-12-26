@@ -1017,11 +1017,11 @@ fn classify_step_exec_error(err: ExecError) -> StepSolveOutcome {
     }
 }
 
-/// 写后访存地址引导模式：在精确同址、同 32B 非同址与同 64B 非同址间等权轮换，
-/// 解除纯零偏移死锁，自然覆盖零偏移、部分重叠与同缓存行紧邻 LSU 窗口。
+/// 写后访存地址引导模式：在真实字节重叠（`bvult(bvsub(w, a), n)`）、同 32B 非同址与同 64B 非同址间
+/// 等权轮换，天然覆盖精确同址、前向/反向部分重叠、子字前递、非对齐跨边界与同缓存行紧邻 LSU 窗口。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::isarch::fuzz) enum MemAddrHintMode {
-    Exact,
+    ByteOverlap,
     Same32BNonExact,
     Same64BNonExact,
 }
@@ -1029,7 +1029,7 @@ pub(in crate::isarch::fuzz) enum MemAddrHintMode {
 impl MemAddrHintMode {
     pub(in crate::isarch::fuzz) fn pick(rng_u64: u64) -> Self {
         match rng_u64 % 3 {
-            0 => Self::Exact,
+            0 => Self::ByteOverlap,
             1 => Self::Same32BNonExact,
             _ => Self::Same64BNonExact,
         }
@@ -1037,15 +1037,26 @@ impl MemAddrHintMode {
 
     pub(in crate::isarch::fuzz) fn secondary(self) -> Self {
         match self {
-            Self::Exact => Self::Same64BNonExact,
-            Self::Same32BNonExact | Self::Same64BNonExact => Self::Exact,
+            Self::ByteOverlap => Self::Same64BNonExact,
+            Self::Same32BNonExact | Self::Same64BNonExact => Self::ByteOverlap,
         }
     }
 
-    pub(in crate::isarch::fuzz) fn constraint(self, addr_exp: &Exp<Sym>, target_addr: u64) -> Exp<Sym> {
+    pub(in crate::isarch::fuzz) fn constraint(
+        self,
+        addr_exp: &Exp<Sym>,
+        target_addr: u64,
+        access_bytes: u32,
+    ) -> Exp<Sym> {
         let target_bv = Exp::Bits64(B64::new(target_addr, 64));
         match self {
-            Self::Exact => Exp::Eq(Box::new(addr_exp.clone()), Box::new(target_bv)).eval(),
+            Self::ByteOverlap => {
+                if access_bytes == 0 {
+                    return Exp::Bool(false);
+                }
+                let diff = Exp::Bvsub(Box::new(target_bv), Box::new(addr_exp.clone()));
+                Exp::Bvult(Box::new(diff), Box::new(Exp::Bits64(B64::new(u64::from(access_bytes), 64)))).eval()
+            }
             Self::Same32BNonExact => {
                 let mask = Exp::Bits64(B64::new(!31u64, 64));
                 let same_32b = Exp::Eq(
@@ -1114,6 +1125,7 @@ fn solve_next_step<B: BV>(
     base_sample: &Sample,
     pc_name: &str,
     next_name: &str,
+    prefer_retire: bool,
     desired_raw_reg: Option<&str>,
     target_mem_addr: Option<(u64, MemAddrHintMode)>,
     max_chain_bytes: u64,
@@ -1243,10 +1255,14 @@ fn solve_next_step<B: BV>(
                 Ok(plan) => plan,
                 Err(e) => return classify_step_exec_error(e),
             };
-            let retire_hint = match crate::isarch::samples::retirement(&resident.path.result, shared, isa, solver) {
-                Ok(Exp::Bool(_)) => None,
-                Ok(cond) => Some(cond),
-                Err(e) => return classify_step_exec_error(e),
+            let retire_hint = if prefer_retire {
+                match crate::isarch::samples::retirement(&resident.path.result, shared, isa, solver) {
+                    Ok(Exp::Bool(_)) => None,
+                    Ok(cond) => Some(cond),
+                    Err(e) => return classify_step_exec_error(e),
+                }
+            } else {
+                None
             };
             let sparse_mem_prefs =
                 match crate::isarch::samples::sparse_memory_preferences(&[&resident.path], &replay, solver) {
@@ -1311,7 +1327,7 @@ fn solve_next_step<B: BV>(
             }
 
             // 优先尝试（最多 3 组）：
-            // - 有写内存前序时：首组按 primary_mode（精确同址 / 同 32B 非同址 / 同 64B 非同址等权轮换）(+RAW+retire)
+            // - 有写内存前序时：首组按 primary_mode（真实字节重叠 / 同 32B 非同址 / 同 64B 非同址等权轮换）(+RAW+retire)
             //   -> 次组按 secondary_mode (+RAW+retire) -> 无引导基础组；
             // - 无写内存前序时：RAW (+retire) 或 retire -> 无引导基础组。
             let mut candidate_attempts: Vec<(Vec<Exp<Sym>>, bool)> = Vec::new();
@@ -1324,23 +1340,29 @@ fn solve_next_step<B: BV>(
                     .collect();
                 if !matched_events.is_empty() {
                     for mode in [primary_mode, primary_mode.secondary()] {
-                        let disj = matched_events
+                        let Some(disj) = matched_events
                             .iter()
-                            .map(|(addr_exp, commit, _, _)| {
-                                Exp::And(Box::new(commit.clone()), Box::new(mode.constraint(addr_exp, target_addr)))
-                                    .eval()
+                            .filter(|(_, _, count, _)| mode != MemAddrHintMode::ByteOverlap || *count > 0)
+                            .map(|(addr_exp, commit, count, _)| {
+                                Exp::And(
+                                    Box::new(commit.clone()),
+                                    Box::new(mode.constraint(addr_exp, target_addr, *count)),
+                                )
+                                .eval()
                             })
                             .reduce(|a, b| Exp::Or(Box::new(a), Box::new(b)))
-                            .unwrap()
-                            .eval();
+                            .map(Exp::eval)
+                        else {
+                            continue;
+                        };
                         let mut attempt_hints = raw_exprs.clone();
                         attempt_hints.push(disj);
                         if let Some(retire) = &retire_hint {
                             attempt_hints.push(retire.clone());
                         }
                         candidate_attempts.push((attempt_hints, raw_guided));
+                        added_mem_hints = true;
                     }
-                    added_mem_hints = true;
                 }
             }
             if !added_mem_hints {
@@ -1919,6 +1941,7 @@ impl<B: BV> ShadowCatalog<B> {
                     parent,
                     pc_name,
                     next_name,
+                    prefer_retire,
                     raw_target.as_deref(),
                     target_mem_addr,
                     max_chain_bytes,
@@ -2322,8 +2345,9 @@ mod timeout_mapping_tests {
             &base_sample,
             "PC",
             "nextPC",
+            true,
             None,
-            Some((target_addr, MemAddrHintMode::Exact)),
+            Some((target_addr, MemAddrHintMode::ByteOverlap)),
             16,
             &shared,
             &isa,
@@ -2358,8 +2382,9 @@ mod timeout_mapping_tests {
             &base_sample,
             "PC",
             "nextPC",
+            true,
             None,
-            Some((target_addr, MemAddrHintMode::Exact)),
+            Some((target_addr, MemAddrHintMode::ByteOverlap)),
             16,
             &shared,
             &isa,
@@ -2502,8 +2527,9 @@ mod timeout_mapping_tests {
             &base_sample,
             "PC",
             "nextPC",
+            true,
             None,
-            Some((target_addr, MemAddrHintMode::Exact)),
+            Some((target_addr, MemAddrHintMode::ByteOverlap)),
             16,
             &shared,
             &isa,
@@ -2521,6 +2547,194 @@ mod timeout_mapping_tests {
                 assert_eq!(sample.pre_memory[0].bytes, 1);
             }
             _ => panic!("多访存事件析取必须命中 mem_events[1] 并合成 STL 链"),
+        }
+    }
+
+    #[test]
+    fn solve_next_step_末步不优先退休时不注入retire_hint() {
+        use crate::isarch::{
+            isa::riscv::Riscv64Isa,
+            resident::{ClauseCoverage, ResidentPath},
+            target::riscv::RV64,
+        };
+        use isla_lib::{
+            bitvector::b64::B64,
+            executor::samples::{MemoryCell, SamplePath, Terminal},
+            ir::{Symtab, Val},
+            smt::{
+                checkpoint,
+                smtlib::{Exp, Ty},
+                Config, Context, Event, ReadOpts, Solver,
+            },
+            zencode,
+        };
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let mut symtab = Symtab::new();
+        let intern = |symtab: &mut Symtab<'static>, raw: &str| {
+            let encoded: &'static str = Box::leak(zencode::encode(raw).into_boxed_str());
+            symtab.intern(encoded)
+        };
+        let ctor_retire = intern(&mut symtab, "Retire_Success");
+        let ctor_fail = intern(&mut symtab, "Retire_Fail");
+        intern(&mut symtab, "PC");
+        intern(&mut symtab, "nextPC");
+        let shared = SharedState::<B64>::empty(symtab);
+        let isa = Riscv64Isa::new();
+        let target = RV64::<B64>::default();
+        let ctx = Context::new(Config::for_model());
+        let loc = SourceLoc::unknown();
+
+        let target_addr: u64 = 0x8000_2000;
+        let same_line_addr: u64 = 0x8000_2008;
+        let mixed_path = {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let g_retire = solver.declare_const(Ty::Bool, loc);
+            let addr = solver.declare_bitvector(64, loc);
+            let val = solver.declare_bitvector(8, loc);
+            // 退休分支落在同 64B 非重叠地址 0x8000_2008，异常分支落在精确重叠地址 0x8000_2000。
+            solver.assert(Exp::Eq(
+                Box::new(Exp::Var(addr)),
+                Box::new(Exp::Ite(
+                    Box::new(Exp::Var(g_retire)),
+                    Box::new(Exp::Bits64(B64::new(same_line_addr, 64))),
+                    Box::new(Exp::Bits64(B64::new(target_addr, 64))),
+                )),
+            ));
+            let pre = BTreeMap::from([
+                ("$encoding".into(), Val::Bits(B64::new(0x0002_8303, 32))), // lb x6, 0(x5)
+                ("PC".into(), Val::Bits(B64::new(0x8000_1004, 64))),
+                ("nextPC".into(), Val::Bits(B64::new(0x8000_1008, 64))),
+            ]);
+            let post = pre.clone();
+            ResidentPath {
+                coverage: ClauseCoverage::complete(1),
+                clause_id: "zLOAD_MIXED_RETIRE_TRAP".into(),
+                checkpoint: checkpoint(&mut solver),
+                path: SamplePath {
+                    terminal: Terminal::Normal,
+                    pre,
+                    post,
+                    result: Val::Guarded(
+                        g_retire,
+                        Box::new((
+                            Val::Ctor(ctor_retire, Box::new(Val::Unit)),
+                            Val::Ctor(ctor_fail, Box::new(Val::Unit)),
+                        )),
+                    ),
+                    memory: vec![Event::ReadMem {
+                        value: Val::Symbolic(val),
+                        read_kind: Val::Unit,
+                        address: Val::Symbolic(addr),
+                        bytes: 1,
+                        tag_value: None,
+                        opts: ReadOpts::default(),
+                        region: "ram",
+                    }],
+                    memory_guards: BTreeMap::new(),
+                    register_write_guards: BTreeMap::new(),
+                },
+                records: Vec::new().into(),
+                signature: 703,
+                pure_definitions: Vec::new(),
+            }
+        };
+
+        let paths = vec![mixed_path];
+        let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+        let sig = &catalog.signatures[0];
+        let base_sample = Sample {
+            schema_version: 1,
+            sample_id: 3,
+            clause_id: "zSTORE_BASE".into(),
+            mode: "fork".into(),
+            path_signature: 700,
+            class_id: None,
+            terminal: Terminal::Normal,
+            truncated: false,
+            pre_registers: BTreeMap::from([
+                ("$encoding".into(), json!({"bits": format!("{:032b}", 0x0062_8023u32)})),
+                ("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)})),
+                ("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)})),
+            ]),
+            post_registers: BTreeMap::from([
+                ("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)})),
+                ("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)})),
+            ]),
+            pre_memory: Vec::new(),
+            post_memory: vec![MemoryCell { address: target_addr, value: Some(0x3c), bytes: 1 }],
+            pre_tags: BTreeMap::new(),
+            post_tags: BTreeMap::new(),
+            result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+            ret_val: String::new(),
+            isa_state: BTreeMap::new(),
+            checks: Default::default(),
+            shadow: None,
+        };
+        let mut state = ChainState::from_parent(&base_sample, "PC", "nextPC", &isa).unwrap();
+        state.written_addrs.insert(target_addr);
+        state.recent_written_addrs.push(target_addr);
+        state.current_mem.insert(target_addr, 0x3c);
+
+        let mut managed = ManagedContext::new(Config::for_model());
+        // 1. prefer_retire=true：注入 retire_hint，首组 ByteOverlap 与 g_retire 冲突回滚，
+        //    次组 Same64BNonExact 命中退休分支（0x8000_2008, Retire_Success）。
+        let out_retire = solve_next_step(
+            &paths,
+            0,
+            sig,
+            &catalog.chain_profiles,
+            &target,
+            &state,
+            &base_sample,
+            "PC",
+            "nextPC",
+            true,
+            None,
+            Some((target_addr, MemAddrHintMode::ByteOverlap)),
+            16,
+            &shared,
+            &isa,
+            &mut managed,
+            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
+        );
+        match out_retire {
+            StepSolveOutcome::Solved { sample, stl_hit, .. } => {
+                assert!(!stl_hit);
+                assert_eq!(sample.pre_memory[0].address, same_line_addr);
+                assert_eq!(sample.result, json!({"ctor": "Retire_Success", "value": {"unit": true}}));
+            }
+            _ => panic!("prefer_retire=true 必须由次组命中退休分支"),
+        }
+
+        // 2. prefer_retire=false：不注入 retire_hint，首组 ByteOverlap 直接命中异常分支（0x8000_2000, Retire_Fail）。
+        let out_trap = solve_next_step(
+            &paths,
+            0,
+            sig,
+            &catalog.chain_profiles,
+            &target,
+            &state,
+            &base_sample,
+            "PC",
+            "nextPC",
+            false,
+            None,
+            Some((target_addr, MemAddrHintMode::ByteOverlap)),
+            16,
+            &shared,
+            &isa,
+            &mut managed,
+            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
+        );
+        match out_trap {
+            StepSolveOutcome::Solved { sample, stl_hit, .. } => {
+                assert!(stl_hit);
+                assert_eq!(sample.pre_memory[0].address, target_addr);
+                assert_eq!(sample.result, json!({"ctor": "Retire_Fail", "value": {"unit": true}}));
+            }
+            _ => panic!("prefer_retire=false 时不得注入 retire_hint，必须自然产出异常见证"),
         }
     }
 }
