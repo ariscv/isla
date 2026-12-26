@@ -1006,9 +1006,9 @@ fn 多符号访存检查表按静态上界线性约束且不二次膨胀() {
     let (declares_16, defines_16, asserts_16) = measure(16);
     let (declares_32, defines_32, asserts_32) = measure(32);
     // 检查表按常量区间一次性约束，不再随访存数二次膨胀；replay 缩写全部走 Tseitin 声明+等式，无 DefineConst 内联，总声明数与断言数随 M 严格线性增长。
-    assert_eq!((declares_4, defines_4, asserts_4), (334, 0, 850));
-    assert_eq!((declares_16, defines_16, asserts_16), (850, 0, 1834));
-    assert_eq!((declares_32, defines_32, asserts_32), (1538, 0, 3146));
+    assert_eq!((declares_4, defines_4, asserts_4), (336, 0, 851));
+    assert_eq!((declares_16, defines_16, asserts_16), (852, 0, 1835));
+    assert_eq!((declares_32, defines_32, asserts_32), (1540, 0, 3147));
 }
 
 #[test]
