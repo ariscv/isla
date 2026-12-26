@@ -1,12 +1,19 @@
 //! 每个生产者在一个托管上下文内独占这些槽。不同用途的基础断言不能混用。
-use super::mutator::PathKey;
+use super::{mutator::PathKey, thread_cpu_time};
 use isla_lib::error::ExecError;
 use std::time::{Duration, Instant};
 
 struct Entry<T> {
     key: (String, u64),
     restore_time: Duration,
+    hits: u32,
     value: T,
+}
+
+impl<T> Entry<T> {
+    fn retention_score(&self) -> u128 {
+        self.restore_time.as_nanos().saturating_mul(u128::from(self.hits) + 1)
+    }
 }
 
 pub(super) struct SolverCache<T> {
@@ -22,9 +29,10 @@ impl<T> SolverCache<T> {
     }
 
     /// 竞争认证按固定顺序扫描，普通 LRU 在路径数大于容量时每轮都会全部失效。
-    /// 保留恢复耗时最长的路径，计时不含查询，避免把单次求解慢误当作重建慢。
+    /// 保留综合权重 `restore_time * (1 + hits)` 最高的 8 条路径（恢复耗时按线程 CPU 时间计量，
+    /// 满槽未命中插入前全表 `hits >>= 1` 老化），避免慢路径永久钉死缓存饿死高频前向候选。
     pub(super) fn for_scan() -> Self {
-        Self { scan: true, ..Self::new(4) }
+        Self { scan: true, ..Self::new(8) }
     }
 
     #[cfg(test)]
@@ -41,12 +49,19 @@ impl<T> SolverCache<T> {
     ) -> Result<R, ExecError> {
         // 先取出，只有正常完成才放回。构造失败、中断、未决和异常展开都不会留下半成品。
         let mut entry = if let Some(i) = self.entries.iter().position(|e| (e.key.0.as_str(), e.key.1) == key) {
-            self.entries.remove(i)
+            let mut entry = self.entries.remove(i);
+            entry.hits = entry.hits.saturating_add(1);
+            entry
         } else {
-            let start = self.scan.then(Instant::now);
+            let start_cpu = self.scan.then(thread_cpu_time).flatten();
+            let start_wall = (self.scan && start_cpu.is_none()).then(Instant::now);
             let value = build()?;
-            let restore_time = start.map_or(Duration::ZERO, |start| start.elapsed());
-            Entry { key: (key.0.to_owned(), key.1), restore_time, value }
+            let restore_time = match (start_cpu, start_wall) {
+                (Some(start), _) => thread_cpu_time().map_or(Duration::ZERO, |end| end.saturating_sub(start)),
+                (None, Some(start)) => start.elapsed(),
+                (None, None) => Duration::ZERO,
+            };
+            Entry { key: (key.0.to_owned(), key.1), restore_time, hits: 0, value }
         };
         let result = visit(&mut entry.value)?;
         if can_reuse(&result) {
@@ -58,8 +73,11 @@ impl<T> SolverCache<T> {
     fn insert(&mut self, entry: Entry<T>) {
         if self.entries.len() == self.capacity {
             if self.scan {
-                let (index, shortest) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.restore_time).unwrap();
-                if entry.restore_time <= shortest.restore_time {
+                for existing in &mut self.entries {
+                    existing.hits >>= 1;
+                }
+                let (index, lowest) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.retention_score()).unwrap();
+                if entry.retention_score() <= lowest.retention_score() {
                     return;
                 }
                 self.entries.swap_remove(index);
@@ -158,12 +176,13 @@ mod tests {
     }
 
     #[test]
-    fn 全池扫描保留恢复最慢的四条路径() {
+    fn 全池扫描八槽容量与频次老化淘汰顺序精确验证() {
         let mut cache = SolverCache::for_scan();
-        assert_eq!(cache.capacity, 4);
+        assert_eq!(cache.capacity, 8);
         let entry = |signature, cost| Entry {
             key: ("类".into(), signature),
             restore_time: Duration::from_millis(cost),
+            hits: 0,
             value: (),
         };
         let keys = |cache: &SolverCache<()>| {
@@ -171,13 +190,40 @@ mod tests {
             keys.sort_unstable();
             keys
         };
-        for (signature, cost) in [(1, 80), (2, 60), (3, 10), (4, 40)] {
+        // 填满 8 槽：签名 1..=8 耗时分别为 80, 70, 60, 50, 40, 30, 20, 10 ms。
+        for (signature, cost) in [(1, 80), (2, 70), (3, 60), (4, 50), (5, 40), (6, 30), (7, 20), (8, 10)] {
             cache.insert(entry(signature, cost));
         }
-        cache.insert(entry(5, 5));
-        assert_eq!(keys(&cache), [1, 2, 3, 4]);
-        cache.insert(entry(6, 15));
-        assert_eq!(keys(&cache), [1, 2, 4, 6]);
+        assert_eq!(keys(&cache), [1, 2, 3, 4, 5, 6, 7, 8]);
+
+        // 低于最低权重（10ms）的新项被拒收；高于 10ms 的 15ms 新项淘汰签名 8。
+        cache.insert(entry(9, 5));
+        assert_eq!(keys(&cache), [1, 2, 3, 4, 5, 6, 7, 8]);
+        cache.insert(entry(10, 15));
+        assert_eq!(keys(&cache), [1, 2, 3, 4, 5, 6, 7, 10]);
+
+        // 签名 7（20ms）高频命中 4 次（hits=4）。
+        for _ in 0..4 {
+            cache.with(("类", 7), || unreachable!("已驻留不应重建"), |_| Ok(()), |_| true).unwrap();
+        }
+        assert_eq!(cache.entries.iter().find(|e| e.key.1 == 7).unwrap().hits, 4);
+
+        // 满槽插入 25ms 新项 11：全表 hits >>= 1 后签名 7 变为 hits=2（权重 20*3=60ms），
+        // 最低项为签名 10（15*1=15ms），故淘汰 10、保留高频 7。
+        cache.insert(entry(11, 25));
+        assert_eq!(keys(&cache), [1, 2, 3, 4, 5, 6, 7, 11]);
+        assert_eq!(cache.entries.iter().find(|e| e.key.1 == 7).unwrap().hits, 2);
+
+        // 继续插入 35ms 新项 12：hits >>= 1 后签名 7 变为 hits=1（权重 20*2=40ms），
+        // 最低项为签名 11（25ms），淘汰 11、保留 7。
+        cache.insert(entry(12, 35));
+        assert_eq!(keys(&cache), [1, 2, 3, 4, 5, 6, 7, 12]);
+        assert_eq!(cache.entries.iter().find(|e| e.key.1 == 7).unwrap().hits, 1);
+
+        // 再插入 45ms 新项 13：hits >>= 1 后签名 7 老化至 hits=0（权重 20*1=20ms），
+        // 成为全场最低项而被精确淘汰。
+        cache.insert(entry(13, 45));
+        assert_eq!(keys(&cache), [1, 2, 3, 4, 5, 6, 12, 13]);
     }
 
     #[test]

@@ -1034,46 +1034,56 @@ fn chain_lsu_窗口三模式地址引导与退休优先和访存优先排序() {
     use isla_lib::source_loc::SourceLoc;
 
     // 1. 3 种写后地址偏移模式等权轮换与次组配对。
-    assert_eq!(MemAddrHintMode::pick(0), MemAddrHintMode::ByteOverlap);
-    assert_eq!(MemAddrHintMode::pick(1), MemAddrHintMode::Same32BNonExact);
-    assert_eq!(MemAddrHintMode::pick(2), MemAddrHintMode::Same64BNonExact);
-    assert_eq!(MemAddrHintMode::pick(3), MemAddrHintMode::ByteOverlap);
-    assert_eq!(MemAddrHintMode::ByteOverlap.secondary(), MemAddrHintMode::Same64BNonExact);
-    assert_eq!(MemAddrHintMode::Same32BNonExact.secondary(), MemAddrHintMode::ByteOverlap);
-    assert_eq!(MemAddrHintMode::Same64BNonExact.secondary(), MemAddrHintMode::ByteOverlap);
+    assert_eq!(MemAddrHintMode::pick(0), MemAddrHintMode::SpanOverlap);
+    assert_eq!(MemAddrHintMode::pick(1), MemAddrHintMode::Same32BDisjoint);
+    assert_eq!(MemAddrHintMode::pick(2), MemAddrHintMode::Same64BDisjoint);
+    assert_eq!(MemAddrHintMode::pick(3), MemAddrHintMode::SpanOverlap);
+    assert_eq!(MemAddrHintMode::SpanOverlap.secondary(), MemAddrHintMode::Same64BDisjoint);
+    assert_eq!(MemAddrHintMode::Same32BDisjoint.secondary(), MemAddrHintMode::SpanOverlap);
+    assert_eq!(MemAddrHintMode::Same64BDisjoint.secondary(), MemAddrHintMode::SpanOverlap);
 
-    // 用 Z3 验证 3 种模式约束的精确集合语义：
-    // - ByteOverlap：w=0x1004, n=8 时，0x1000（部分重叠）、0x1004（精确）、0x0ffd（反向部分重叠）均 SAT，
-    //   0x1005、0x0ffc 与 n=0 均 UNSAT；
-    // - Same32BNonExact：在 A=0x8000_1000 上拒绝 0x8000_1000 与 +32，接纳 +8（同 32B 非同址）；
-    // - Same64BNonExact：在 A=0x8000_1000 上拒绝 0x8000_1000 与 +64，接纳 +8 与 +32（同 64B 非同址）。
+    // 用 Z3 验证 3 种模式约束的精确集合语义（8B 连续写 [0x1008..0x1010) + 4B 读）：
+    // - SpanOverlap：a=0x1008 / 0x100c / 0x1006 / 0x1005 / 0x100f 满足重叠，0x1000 / 0x1004 / 0x1010 / 0x1014 拒绝；
+    // - Same32BDisjoint：同 32B 且与 [0x1008..0x1010) 零字节重叠，a=0x1000 / 0x1004 / 0x1010 / 0x1014 满足，
+    //   a=0x1008 / 0x100c / 0x1006 / 0x100f 及跨 32B 的 0x1020 均拒绝；
+    // - Same64BDisjoint：同 64B 且零字节重叠，a=0x1000 / 0x1004 / 0x1010 / 0x1014 / 0x1020 / 0x103c 满足，
+    //   重叠地址与跨 64B 的 0x1040 均拒绝；
+    // - access_bytes=0 / span_len=0 均 UNSAT，span_len + n - 1 溢出时 SpanOverlap SAT / Disjoint UNSAT。
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let info = SourceLoc::unknown();
-    let check_mode_addr = |mode: MemAddrHintMode, target: u64, access_bytes: u32, addr: u64| -> bool {
+    let check_mode_addr = |mode: MemAddrHintMode, span_lo: u64, span_len: u64, access_bytes: u32, addr: u64| -> bool {
         let mut solver = Solver::<B64>::new(&ctx);
         let sym = solver.declare_bitvector(64, info);
-        let c = mode.constraint(&Exp::Var(sym), target, access_bytes);
+        let c = mode.constraint(&Exp::Var(sym), span_lo, span_len, access_bytes);
         solver.assert(c);
         solver.assert_eq(Exp::Var(sym), bits64(addr, 64));
         solver.check_sat(info) == SmtResult::Sat
     };
-    let overlap_w = 0x1004u64;
-    assert!(check_mode_addr(MemAddrHintMode::ByteOverlap, overlap_w, 8, 0x1000));
-    assert!(check_mode_addr(MemAddrHintMode::ByteOverlap, overlap_w, 8, 0x1004));
-    assert!(check_mode_addr(MemAddrHintMode::ByteOverlap, overlap_w, 8, 0x0ffd));
-    assert!(!check_mode_addr(MemAddrHintMode::ByteOverlap, overlap_w, 8, 0x1005));
-    assert!(!check_mode_addr(MemAddrHintMode::ByteOverlap, overlap_w, 8, 0x0ffc));
-    assert!(!check_mode_addr(MemAddrHintMode::ByteOverlap, overlap_w, 0, 0x1004));
+    let span_lo = 0x1008u64;
+    let span_len = 8u64;
+    let read_bytes = 4u32;
 
-    let target_addr = 0x8000_1000u64;
-    assert!(!check_mode_addr(MemAddrHintMode::Same32BNonExact, target_addr, 8, target_addr));
-    assert!(check_mode_addr(MemAddrHintMode::Same32BNonExact, target_addr, 8, target_addr + 8));
-    assert!(!check_mode_addr(MemAddrHintMode::Same32BNonExact, target_addr, 8, target_addr + 32));
-    assert!(!check_mode_addr(MemAddrHintMode::Same64BNonExact, target_addr, 8, target_addr));
-    assert!(check_mode_addr(MemAddrHintMode::Same64BNonExact, target_addr, 8, target_addr + 8));
-    assert!(check_mode_addr(MemAddrHintMode::Same64BNonExact, target_addr, 8, target_addr + 32));
-    assert!(!check_mode_addr(MemAddrHintMode::Same64BNonExact, target_addr, 8, target_addr + 64));
+    for overlap_addr in [0x1008u64, 0x100c, 0x1006, 0x1005, 0x100f] {
+        assert!(check_mode_addr(MemAddrHintMode::SpanOverlap, span_lo, span_len, read_bytes, overlap_addr));
+        assert!(!check_mode_addr(MemAddrHintMode::Same32BDisjoint, span_lo, span_len, read_bytes, overlap_addr));
+        assert!(!check_mode_addr(MemAddrHintMode::Same64BDisjoint, span_lo, span_len, read_bytes, overlap_addr));
+    }
+    for disjoint_32b_addr in [0x1000u64, 0x1004, 0x1010, 0x1014] {
+        assert!(!check_mode_addr(MemAddrHintMode::SpanOverlap, span_lo, span_len, read_bytes, disjoint_32b_addr));
+        assert!(check_mode_addr(MemAddrHintMode::Same32BDisjoint, span_lo, span_len, read_bytes, disjoint_32b_addr));
+        assert!(check_mode_addr(MemAddrHintMode::Same64BDisjoint, span_lo, span_len, read_bytes, disjoint_32b_addr));
+    }
+    assert!(!check_mode_addr(MemAddrHintMode::Same32BDisjoint, span_lo, span_len, read_bytes, 0x1020));
+    assert!(check_mode_addr(MemAddrHintMode::Same64BDisjoint, span_lo, span_len, read_bytes, 0x1020));
+    assert!(check_mode_addr(MemAddrHintMode::Same64BDisjoint, span_lo, span_len, read_bytes, 0x103c));
+    assert!(!check_mode_addr(MemAddrHintMode::Same64BDisjoint, span_lo, span_len, read_bytes, 0x1040));
+
+    assert!(!check_mode_addr(MemAddrHintMode::SpanOverlap, span_lo, span_len, 0, 0x1008));
+    assert!(!check_mode_addr(MemAddrHintMode::Same32BDisjoint, span_lo, span_len, 0, 0x1000));
+    assert!(!check_mode_addr(MemAddrHintMode::SpanOverlap, span_lo, 0, read_bytes, 0x1008));
+    assert!(check_mode_addr(MemAddrHintMode::SpanOverlap, span_lo, u64::MAX, read_bytes, 0x1000));
+    assert!(!check_mode_addr(MemAddrHintMode::Same32BDisjoint, span_lo, u64::MAX, read_bytes, 0x1000));
 
     // 2. prefer_mem_hazard=true 时，即使 SameClusterBurst 下 STORE(cluster=0) 与 LOAD(cluster=2) 异簇，
     //    退休 LOAD 仍严格排在退休 STORE 与异常 LOAD 之前。

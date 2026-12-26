@@ -464,6 +464,7 @@ pub struct CorpusEntry {
     prepend_chain_failures: usize,
     chain_available: bool,
     forward_chain_available: bool,
+    forward_chain_probed: bool,
     chain_credit: usize,
     pub chain_step_classes: Vec<super::dag_coverage::DagClassKey>,
     pub(super) context: crate::isarch::isa::ContextBucketKey,
@@ -702,6 +703,7 @@ impl CorpusEntry {
             prepend_chain_failures: 0,
             chain_available: false,
             forward_chain_available: false,
+            forward_chain_probed: false,
             chain_credit: 0,
             chain_step_classes: Vec::new(),
             context: crate::isarch::isa::ContextBucketKey::default(),
@@ -1405,9 +1407,9 @@ impl Schedule {
             // 向量模式收口为清晰三要素：
             // 1. 单一动态反馈 vec_mult * decay；
             // 2. 轻量拓扑引导 dag_boost；
-            // 3. 静态语义先验 cat.prior_weight()（不再叠加滑窗动态乘子与重复 flush_boost）。
-            let static_prior_boost = if self.prior_tracker.is_enabled() {
-                self.class_priors.get(index).copied().unwrap_or_default().prior_weight()
+            // 3. 动态滑窗语义先验 prior_tracker.weight(cat)（零增益饱和异常在 64 例滑窗内自然退权，有新收益异常保持高权）。
+            let prior_boost = if self.prior_tracker.is_enabled() {
+                self.prior_tracker.weight(self.class_priors.get(index).copied().unwrap_or_default())
             } else {
                 1.0
             };
@@ -1428,7 +1430,7 @@ impl Schedule {
                 self.last_vector_gain_round[index],
                 combined_energy,
                 dag_boost,
-                static_prior_boost,
+                prior_boost,
             );
             final_score
         } else {
@@ -1659,6 +1661,9 @@ impl Schedule {
         let base = self.classes[parent].clone();
         let item = &mut self.entries[parent][chosen_entry];
         item.selections += 1;
+        if matches!(slots, ShadowAttempt::Chained) && !prepend {
+            item.forward_chain_probed = true;
+        }
         let novelty_credit = match slots {
             ShadowAttempt::Chained => item.chain_credit,
             ShadowAttempt::Dead(_) => {
@@ -1757,43 +1762,57 @@ impl Schedule {
         let (chosen_parent, chosen_entry, slots, prepend) = match slots {
             ShadowAttempt::Dead(slots) => (parent, entry, ShadowAttempt::Dead(slots), false),
             ShadowAttempt::Chained => {
+                // 可前向延伸新条目在未显式锁死 100% 倒接时，首次 Chained 保底走前向链，
+                // 避免重退休父本在初始探底窗口被 70% prepend 连续劫持导致 children=0。
                 #[cfg(feature = "fuzz-shadow")]
-                let can_prepend = self.prepend_enabled && self.entries[parent][entry].prepend_chain_eligible();
-                #[cfg(feature = "fuzz-shadow")]
-                let want_prepend = super::shadow::choose_chain_is_prepend(
-                    rng.next_u64(),
-                    can_prepend,
-                    super::shadow::adaptive_prefix_chain_percent(
-                        self.prefix_chain_percent,
-                        self.prepend_attempts,
-                        self.prepend_successes,
-                        self.forward_attempts,
-                        self.forward_successes,
-                    ),
-                );
+                let prefix_locked_100 = self.prefix_chain_percent >= 100;
                 #[cfg(not(feature = "fuzz-shadow"))]
-                let want_prepend = false;
-                let in_compact_probe_overdue =
-                    self.weighted.as_ref().is_some_and(|w| w.in_compact_probe_overdue(parent));
-                if want_prepend {
-                    (parent, entry, ShadowAttempt::Chained, true)
-                } else if let Some(chain_entry) = self.select_forward_chain_entry(parent, feedback_none) {
-                    (parent, chain_entry, ShadowAttempt::Chained, false)
-                } else if let (ShadowSlots::FlushSlots(slots), (true, _)) = (self.entries[parent][entry].slots, choices)
-                {
-                    (parent, entry, ShadowAttempt::Dead(slots), false)
-                } else if !in_compact_probe_overdue {
-                    if let Some((fwd_parent, fwd_entry)) =
-                        self.select_cross_class_forward_chain(parent, fallback_order, feedback_none)
+                let prefix_locked_100 = false;
+                let force_forward_probe = !prefix_locked_100
+                    && self.entries[parent][entry].forward_chain_eligible()
+                    && !self.entries[parent][entry].forward_chain_probed;
+                if force_forward_probe {
+                    (parent, entry, ShadowAttempt::Chained, false)
+                } else {
+                    #[cfg(feature = "fuzz-shadow")]
+                    let can_prepend = self.prepend_enabled && self.entries[parent][entry].prepend_chain_eligible();
+                    #[cfg(feature = "fuzz-shadow")]
+                    let want_prepend = super::shadow::choose_chain_is_prepend(
+                        rng.next_u64(),
+                        can_prepend,
+                        super::shadow::adaptive_prefix_chain_percent(
+                            self.prefix_chain_percent,
+                            self.prepend_attempts,
+                            self.prepend_successes,
+                            self.forward_attempts,
+                            self.forward_successes,
+                        ),
+                    );
+                    #[cfg(not(feature = "fuzz-shadow"))]
+                    let want_prepend = false;
+                    let in_compact_probe_overdue =
+                        self.weighted.as_ref().is_some_and(|w| w.in_compact_probe_overdue(parent));
+                    if want_prepend {
+                        (parent, entry, ShadowAttempt::Chained, true)
+                    } else if let Some(chain_entry) = self.select_forward_chain_entry(parent, feedback_none) {
+                        (parent, chain_entry, ShadowAttempt::Chained, false)
+                    } else if let (ShadowSlots::FlushSlots(slots), (true, _)) =
+                        (self.entries[parent][entry].slots, choices)
                     {
-                        (fwd_parent, fwd_entry, ShadowAttempt::Chained, false)
+                        (parent, entry, ShadowAttempt::Dead(slots), false)
+                    } else if !in_compact_probe_overdue {
+                        if let Some((fwd_parent, fwd_entry)) =
+                            self.select_cross_class_forward_chain(parent, fallback_order, feedback_none)
+                        {
+                            (fwd_parent, fwd_entry, ShadowAttempt::Chained, false)
+                        } else {
+                            // 未命中倒接配额且全池均无可前向延伸父本时，不强行兜底切回倒接，把配额留给其他调度分支。
+                            return None;
+                        }
                     } else {
-                        // 未命中倒接配额且全池均无可前向延伸父本时，不强行兜底切回倒接，把配额留给其他调度分支。
+                        // 队首类正处于紧凑探底保底窗口时不跨类劫持，留给当前类原地完成探底。
                         return None;
                     }
-                } else {
-                    // 队首类正处于紧凑探底保底窗口时不跨类劫持，留给当前类原地完成探底。
-                    return None;
                 }
             }
         };

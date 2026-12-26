@@ -1216,9 +1216,7 @@ pub(in crate::isarch::fuzz) fn prepare(
                     }
                     if exit_traps {
                         if !matches!(case.expected, ExpectedOutcome::Retired { .. })
-                            || written
-                                && (exit_privilege == Privilege::Machine
-                                    || matches!(landing, Some(Landing::FetchFault(_))))
+                            || written && exit_privilege == Privilege::Machine
                         {
                             return Err(unobservable(name));
                         }
@@ -2643,5 +2641,82 @@ fn satp_write_allows_machine_and_traps_but_rejects_non_machine_retire() {
     assert_eq!(
         prepare(&s_retire_case, EntryMode::Mret, None, true).err(),
         Some(CaseGenerationError::UnobservableState("satp".into()))
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn mret_and_sret_landing_fetch_fault_12_observes_mstatus() {
+    use serde_json::json;
+    // MRET / SRET 返回到 Sv39 未映射页触发 Landing::FetchFault(12)，且 medeleg 未委托 bit 12：
+    // 陷入直接进入 M 态 trap_handler，对 mstatus 的压栈更新与 Landing::Ecall 完全同构，必须放行观测。
+    let root_pt = 0x8020_0000u64;
+    let satp_sv39 = (8u64 << 60) | (root_pt >> 12);
+    let m_trap_mask = 1u64 << 42; // xiangshan 缺省 m_trap_mstatus_set_mask (MDT)
+                                  // vpn2=1 (0x4000_0000..0x8000_0000) 放无效 PTE (V=0) -> 落点取指触发 Instruction Page Fault (12)。
+    let invalid_l2_slot = root_pt + 8;
+    // vpn2=2 (0x8000_0000..0xc000_0000) 放 1GB 恒等可执行巨页（D|A|X|W|R|V）供 S 态载荷正常取指。
+    let exec_l2_slot = root_pt + 2 * 8;
+    let exec_l2_pte = RiscvPte::new(0x8000_0000u64 >> 12, 0xcf).bits;
+
+    // 1. M 态 MRET 返回 S 态，落点 0x4000_5000 命中无效 PTE -> Landing::FetchFault(12)。
+    let mut mret_case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0x3020_0073u32.to_le_bytes());
+    mret_case.riscv_mut().privilege = Privilege::Machine;
+    mret_case.riscv_mut().status = 0x0000_000a_0000_0880; // MPP=S(1), MPIE=1
+    mret_case.riscv_mut().satp = satp_sv39;
+    mret_case.riscv_mut().csrs.insert("satp".into(), satp_sv39);
+    mret_case.riscv_mut().csrs.insert("medeleg".into(), 0);
+    mret_case.riscv_mut().pmp_entries = vec![crate::isarch::isa::riscv::PmpEntry { address: 0x2fff_ffff, cfg: 0x1f }];
+    mret_case.memory_writes.push(MemoryWrite { address: invalid_l2_slot, value: 0, expected_value: 0 });
+    let mret_post_mstatus = 0x0000_000a_0000_0088u64; // MRET 后 MPP=0, MPIE=1, MIE=1
+    mret_case
+        .riscv_mut()
+        .post_values
+        .insert("mstatus".into(), json!({"struct": {"bits": {"bits": format!("{mret_post_mstatus:064b}")}}}));
+    let mut mret_checks = isla_lib::executor::samples::ExpectedStateChecks::default();
+    mret_checks.written_registers.insert("mstatus".into());
+    mret_case.expected =
+        ExpectedOutcome::Retired { next_pc: 0x4000_5000, post_privilege: Privilege::Supervisor, checks: mret_checks };
+    let mret_harness = prepare(&mret_case, EntryMode::Mprv, None, true).unwrap();
+    let expected_mret_mstatus = mstatus_after_ecall(mret_post_mstatus, Privilege::Supervisor, m_trap_mask);
+    assert!(
+        mret_harness
+            .checks
+            .contains(&format!("ld t1, 256(t0)\n    li t2, {expected_mret_mstatus:#x}\n    bne t1, t2, fail_csr")),
+        "MRET Landing::FetchFault(12) 应观测压栈后 mstatus={expected_mret_mstatus:#x}，实际:\n{}",
+        mret_harness.checks
+    );
+
+    // 2. S 态 SRET 返回 U 态，落点 0x4000_6000 命中无效 PTE -> Landing::FetchFault(12)，同样放行观测 mstatus。
+    let mut sret_case = crate::isarch::fuzz::testcase::tests::case("xiangshan", &0x1020_0073u32.to_le_bytes());
+    sret_case.riscv_mut().privilege = Privilege::Supervisor;
+    sret_case.riscv_mut().status = 0x0000_000a_0000_0020; // SPP=U(0), SPIE=1
+    sret_case.riscv_mut().satp = satp_sv39;
+    sret_case.riscv_mut().csrs.insert("satp".into(), satp_sv39);
+    sret_case.riscv_mut().csrs.insert("medeleg".into(), 0);
+    sret_case.riscv_mut().pmp_entries = vec![crate::isarch::isa::riscv::PmpEntry { address: 0x2fff_ffff, cfg: 0x1f }];
+    sret_case.memory_writes.push(MemoryWrite {
+        address: exec_l2_slot,
+        value: exec_l2_pte,
+        expected_value: exec_l2_pte,
+    });
+    sret_case.memory_writes.push(MemoryWrite { address: invalid_l2_slot, value: 0, expected_value: 0 });
+    let sret_post_mstatus = 0x0000_000a_0000_0022u64; // SRET 后 SPP=0, SPIE=1, SIE=1
+    sret_case
+        .riscv_mut()
+        .post_values
+        .insert("mstatus".into(), json!({"struct": {"bits": {"bits": format!("{sret_post_mstatus:064b}")}}}));
+    let mut sret_checks = isla_lib::executor::samples::ExpectedStateChecks::default();
+    sret_checks.written_registers.insert("mstatus".into());
+    sret_case.expected =
+        ExpectedOutcome::Retired { next_pc: 0x4000_6000, post_privilege: Privilege::User, checks: sret_checks };
+    let sret_harness = prepare(&sret_case, EntryMode::Mprv, None, true).unwrap();
+    let expected_sret_mstatus = mstatus_after_ecall(sret_post_mstatus, Privilege::User, m_trap_mask);
+    assert!(
+        sret_harness
+            .checks
+            .contains(&format!("ld t1, 256(t0)\n    li t2, {expected_sret_mstatus:#x}\n    bne t1, t2, fail_csr")),
+        "SRET Landing::FetchFault(12) 应观测压栈后 mstatus={expected_sret_mstatus:#x}，实际:\n{}",
+        sret_harness.checks
     );
 }
