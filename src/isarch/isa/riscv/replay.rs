@@ -627,37 +627,53 @@ impl State {
         )?;
         let jump = define_into(solver, &mut assertions, Ty::Bool, and(retired, not(sequential)));
         if jump != Exp::Bool(false) {
+            let (first_pc, _, _, _) = fetches.first().unwrap();
+            let last_end = plus(last, *len);
+            let outside_payload = or(lt(next.clone(), first_pc.clone()), not(lt(next.clone(), last_end)));
+            let no_wrap = not(lt(plus(&next, 4), next.clone()));
+            let paged = if config.paging.is_some() {
+                define_into(
+                    solver,
+                    &mut assertions,
+                    Ty::Bool,
+                    and(not(eq(exit.clone(), machine)), not(field(&self.satp, 15 << 60, 0))),
+                )
+            } else {
+                Exp::Bool(false)
+            };
+            assertions.push(or(not(jump.clone()), and(field(&next, 1, 0), and(no_wrap, outside_payload))));
             let ram = installation_range(config, &next, 4, |r| r.is_ram() && r.attributes.executable);
-            let paged = and(not(eq(exit.clone(), machine)), not(field(&self.satp, 15 << 60, 0)));
+            assertions.push(or(not(and(jump.clone(), not(paged.clone()))), ram));
             assertions.push(or(not(and(jump.clone(), paged)), lt(mask(&next, 4095), word(4093))));
-            assertions.push(or(not(jump.clone()), and(ram, field(&next, 1, 0))));
+            let (install_ecall, landing_pa) = self
+                .fetch(
+                    &mut assertions,
+                    config,
+                    solver,
+                    &ranges,
+                    accesses,
+                    &mut plan,
+                    &mut pages,
+                    jump.clone(),
+                    &exit,
+                    &next,
+                    4,
+                    accesses.len(),
+                    true,
+                )?
+                .expect("落点取指必须返回安装守卫与目标物理地址");
             for (slot, active) in &seen {
                 check_interruptible_query()?;
                 assertions.push(not(and(
-                    and(jump.clone(), active.clone()),
-                    and(lt(next.clone(), plus(slot, 8)), lt(slot.clone(), plus(&next, 4))),
+                    and(install_ecall.clone(), active.clone()),
+                    and(lt(landing_pa.clone(), plus(slot, 8)), lt(slot.clone(), plus(&landing_pa, 4))),
                 )));
             }
-            self.fetch(
-                &mut assertions,
-                config,
-                solver,
-                &ranges,
-                accesses,
-                &mut plan,
-                &mut pages,
-                jump.clone(),
-                &exit,
-                &next,
-                4,
-                accesses.len(),
-                true,
-            )?;
             for (active, slot, _) in &plan.slots {
                 check_interruptible_query()?;
                 assertions.push(not(and(
-                    and(jump.clone(), active.clone()),
-                    and(lt(next.clone(), plus(slot, 8)), lt(slot.clone(), plus(&next, 4))),
+                    and(install_ecall.clone(), active.clone()),
+                    and(lt(landing_pa.clone(), plus(slot, 8)), lt(slot.clone(), plus(&landing_pa, 4))),
                 )));
             }
         }
@@ -686,54 +702,83 @@ impl State {
         len: u64,
         at: usize,
         landing: bool,
-    ) -> Result<(), ExecError> {
+    ) -> Result<Option<(Expr, Expr)>, ExecError> {
         check_interruptible_query()?;
         if guard == Exp::Bool(false) {
-            return Ok(());
+            return Ok(landing.then(|| (Exp::Bool(false), pc.clone())));
         }
         let machine = eq(privilege.clone(), bits64(3, 2));
-        if config.pmp.as_ref().is_some_and(|p| p.entries != 0) {
-            let mut executable = allows(ranges, pc, len, 4, machine.clone(), false);
-            if landing {
-                // 落点首半字被拒绝时，测试桩用取指访问异常作为跳转证据。
-                executable = or(executable, not(allows(ranges, pc, 2, 4, machine.clone(), false)));
-            }
-            assertions.push(or(not(guard.clone()), executable));
-        }
-        let Some(paging) = &config.paging else {
-            return Ok(());
+        let has_pmp = config.pmp.as_ref().is_some_and(|p| p.entries != 0);
+        let paged_mode = if config.paging.is_some() {
+            and(not(machine.clone()), not(field(&self.satp, 15 << 60, 0)))
+        } else {
+            Exp::Bool(false)
         };
-        let paged = define_into(
-            solver,
-            assertions,
-            Ty::Bool,
-            and(guard, and(not(machine), not(field(&self.satp, 15 << 60, 0)))),
-        );
+        let unpaged_exec = if has_pmp && landing {
+            // 未分页落点首半字被拒绝时，测试桩用取指访问异常作为跳转证据；分页落点在翻译后的叶物理地址上检查 PMP。
+            let unpaged = and(guard.clone(), not(paged_mode.clone()));
+            let pmp_4 = allows(ranges, pc, len, 4, machine.clone(), false);
+            let pmp_2 = allows(ranges, pc, 2, 4, machine.clone(), false);
+            assertions.push(or(not(unpaged), or(pmp_4.clone(), not(pmp_2))));
+            pmp_4
+        } else {
+            if has_pmp {
+                assertions.push(or(not(guard.clone()), allows(ranges, pc, len, 4, machine.clone(), false)));
+            }
+            Exp::Bool(true)
+        };
+        let Some(paging) = &config.paging else {
+            return Ok(landing.then(|| {
+                let install_ecall = define_into(solver, assertions, Ty::Bool, and(guard, unpaged_exec));
+                (install_ecall, pc.clone())
+            }));
+        };
+        let paged = define_into(solver, assertions, Ty::Bool, and(guard.clone(), paged_mode));
         if paged == Exp::Bool(false) {
-            return Ok(());
+            return Ok(landing.then(|| {
+                let install_ecall = define_into(solver, assertions, Ty::Bool, and(guard, unpaged_exec));
+                (install_ecall, pc.clone())
+            }));
         }
         let writes = accesses[..at].iter().filter(|e| !e.3).count();
-        let first = mask(pc, !4095);
-        let last = mask(&plus(pc, len - 1), !4095);
-        for (va, enabled) in [(first.clone(), paged.clone()), (last.clone(), and(paged, not(eq(first, last))))] {
+        let pa_overflow_mask = u64::MAX << (12 + config.harness.leaf_ppn_bits());
+        let mut paged_ecall = Exp::Bool(false);
+        let mut translated_pa = word(0);
+        let walks = if landing {
+            vec![(pc.clone(), paged.clone())]
+        } else {
+            let first = mask(pc, !4095);
+            let last = mask(&plus(pc, len - 1), !4095);
+            vec![(first.clone(), paged.clone()), (last.clone(), and(paged.clone(), not(eq(first, last))))]
+        };
+        for (va, enabled) in walks {
             if enabled == Exp::Bool(false) {
                 continue;
             }
-            if pages.iter().any(|(a, p, after, g)| {
-                *a == va && p == privilege && *after == writes && (*g == enabled || *g == Exp::Bool(true))
-            }) {
-                continue;
+            if !landing {
+                if pages.iter().any(|(a, p, after, g)| {
+                    *a == va && p == privilege && *after == writes && (*g == enabled || *g == Exp::Bool(true))
+                }) {
+                    continue;
+                }
+                pages.push((va.clone(), privilege.clone(), writes, enabled.clone()));
             }
-            pages.push((va.clone(), privilege.clone(), writes, enabled.clone()));
             let va = define_into(solver, assertions, Ty::BitVec(64), va);
             let sv48 = field(&self.satp, 15 << 60, 9 << 60);
             let canonical = |bits: u32| {
                 eq(va.clone(), Exp::SignExtend(64 - bits, Exp::Extract(bits - 1, 0, va.clone().into()).into()))
             };
-            assertions.push(or(not(enabled.clone()), ite(sv48.clone(), canonical(48), canonical(39))));
+            let is_canon = ite(sv48.clone(), canonical(48), canonical(39));
+            let mut active = if landing {
+                let is_canon = define_into(solver, assertions, Ty::Bool, is_canon);
+                define_into(solver, assertions, Ty::Bool, and(enabled, is_canon))
+            } else {
+                assertions.push(or(not(enabled.clone()), is_canon));
+                enabled
+            };
             let mut table = shl(&mask(&self.satp, PPN), 12);
-            let mut active = enabled;
-            let mut ancestors = Vec::new();
+            let mut ancestors: Vec<Expr> = Vec::new();
+            let mut parent_new_page = Exp::Bool(false);
             for level in (0..=if paging.sv48 { 3 } else { 2 }).rev() {
                 check_interruptible_query()?;
                 let shift = 12 + level * 9;
@@ -749,16 +794,62 @@ impl State {
                 let offset = mask(&shr(&va, shift - 3), 0xff8);
                 let address =
                     define_into(solver, assertions, Ty::BitVec(64), Exp::Bvor(table.clone().into(), offset.into()));
-                assertions
-                    .push(or(not(visit.clone()), installation_range(config, &address, 8, sample::Region::is_ram)));
-                if config.pmp.as_ref().is_some_and(|p| p.entries != 0) {
-                    assertions.push(or(not(visit.clone()), allows(ranges, &address, 8, 1, Exp::Bool(false), false)));
-                    assertions.push(or(not(visit.clone()), allows(ranges, &address, 8, 1, Exp::Bool(true), true)));
-                }
+                let visit_slot = if landing {
+                    let out_of_pa = not(field(&address, pa_overflow_mask, 0));
+                    let in_ram = installation_range(config, &address, 8, sample::Region::is_ram);
+                    let pmp_read_ok = if has_pmp && !ranges.is_empty() {
+                        allows(ranges, &address, 8, 1, Exp::Bool(false), false)
+                    } else {
+                        Exp::Bool(true)
+                    };
+                    let non_readable = region_matches(config, &address, 8, |r| !r.attributes.readable);
+                    let pte_access_fault = define_into(
+                        solver,
+                        assertions,
+                        Ty::Bool,
+                        or(out_of_pa.clone(), or(and(in_ram.clone(), not(pmp_read_ok.clone())), non_readable)),
+                    );
+                    let pte_readable_ram = and(not(out_of_pa), and(in_ram, pmp_read_ok));
+                    assertions.push(or(not(visit.clone()), or(pte_access_fault.clone(), pte_readable_ram)));
+                    let slot_guard =
+                        define_into(solver, assertions, Ty::Bool, and(visit.clone(), not(pte_access_fault)));
+                    if has_pmp {
+                        assertions
+                            .push(or(not(slot_guard.clone()), allows(ranges, &address, 8, 1, Exp::Bool(true), true)));
+                    }
+                    if parent_new_page != Exp::Bool(false) {
+                        let alloc_page =
+                            define_into(solver, assertions, Ty::Bool, and(parent_new_page.clone(), slot_guard.clone()));
+                        assertions.push(or(
+                            not(alloc_page.clone()),
+                            installation_range(config, &table, 4096, sample::Region::is_ram),
+                        ));
+                        for page in &ancestors {
+                            assertions.push(not(and(alloc_page.clone(), eq(table.clone(), page.clone()))));
+                        }
+                        for (a, _, guard, _) in accesses {
+                            check_interruptible_query()?;
+                            assertions.push(not(and(
+                                and(alloc_page.clone(), guard.clone()),
+                                eq(mask(a, !4095), table.clone()),
+                            )));
+                        }
+                    }
+                    slot_guard
+                } else {
+                    assertions
+                        .push(or(not(visit.clone()), installation_range(config, &address, 8, sample::Region::is_ram)));
+                    if has_pmp {
+                        assertions
+                            .push(or(not(visit.clone()), allows(ranges, &address, 8, 1, Exp::Bool(false), false)));
+                        assertions.push(or(not(visit.clone()), allows(ranges, &address, 8, 1, Exp::Bool(true), true)));
+                    }
+                    visit.clone()
+                };
                 let initial = Exp::Var(solver.declare_bitvector(64, SourceLoc::unknown()));
                 for (other, a, v) in &plan.slots {
                     check_interruptible_query()?;
-                    let same = and(and(visit.clone(), other.clone()), eq(a.clone(), address.clone()));
+                    let same = and(and(visit_slot.clone(), other.clone()), eq(a.clone(), address.clone()));
                     assertions.push(or(not(same), eq(initial.clone(), v.clone())));
                 }
                 // 每个字节按路径顺序与最近一次写绑定。未触及的字节由联合模型决定。
@@ -795,7 +886,7 @@ impl State {
                     }
                     if *read {
                         let byte = Exp::Extract(7, 0, Exp::Bvlshr(current.clone().into(), pos.into()).into());
-                        assertions.push(or(not(and(visit.clone(), hit)), eq(byte, v.clone())));
+                        assertions.push(or(not(and(visit_slot.clone(), hit)), eq(byte, v.clone())));
                     } else {
                         let clear = Exp::Bvnot(Exp::Bvshl(word(255).into(), pos.clone().into()).into());
                         let data = Exp::Bvshl(Exp::ZeroExtend(56, v.clone().into()).into(), pos.into());
@@ -811,19 +902,9 @@ impl State {
                 let valid_flags = if paging.nonleaf_reserved.unwrap_or(paging.standard_paging) { 0xd0 } else { 0 };
                 let directory = and(Exp::Bool(level != 0), field(&pte, (7 << 61) | valid_flags, 0));
                 let user = eq(privilege.clone(), bits64(0, 2));
-                let flags = and(field(&pte, 0x48, 0x48), eq(field(&pte, 16, 16), user));
-                let aligned = eq(next.clone(), mask(&va, u64::MAX << shift));
                 let napot = level == 0
                     && paging.standard_paging
-                    && paging.svnapot.as_ref().is_some_and(|e| e.platform && e.model);
-                let identity = ite(
-                    field(&pte, 1 << 63, 0),
-                    aligned,
-                    and(
-                        Exp::Bool(napot),
-                        and(field(&next, 0xf000, 0x8000), eq(mask(&next, !65535), mask(&va, !65535))),
-                    ),
-                );
+                    && paging.svnapot.as_ref().is_none_or(|e| e.platform && e.model);
                 let pbmt = paging.svpbmt.as_ref().is_some_and(|e| e.model && e.platform);
                 let pbmt_ok = or(
                     field(&pte, 3 << 61, 0),
@@ -832,46 +913,150 @@ impl State {
                         and(field(&self.menvcfg, 1 << 62, 1 << 62), not(field(&pte, 3 << 61, 3 << 61))),
                     ),
                 );
-                let leaf = and(flags, and(identity, pbmt_ok));
                 let reserved =
                     (0x1f << 54) | (if paging.svrsw60t59b.platform && paging.svrsw60t59b.model { 0 } else { 3 << 59 });
                 let legal = and(field(&pte, reserved | 1, 1), not(field(&pte, 6, 4)));
-                assertions.push(or(not(visit.clone()), and(legal, ite(nonleaf.clone(), directory, leaf))));
-                // 空槽可直接建立超级页，也可下钻到独占的 RAM 页。已存在的目录可与数据翻译共享。
                 let pointer = (PPN << 10) | 15;
                 let existing =
                     and(field(&observed, pointer, pointer), eq(mask(&initial, pointer), mask(&pte, pointer)));
-                let new_page =
-                    define_into(solver, assertions, Ty::Bool, and(and(visit.clone(), nonleaf.clone()), not(existing)));
-                ancestors.push(table.clone());
-                assertions
-                    .push(or(not(new_page.clone()), installation_range(config, &next, 4096, sample::Region::is_ram)));
-                for page in &ancestors {
-                    assertions.push(not(and(new_page.clone(), eq(next.clone(), page.clone()))));
+                if landing {
+                    let valid_nonleaf =
+                        define_into(solver, assertions, Ty::Bool, and(legal.clone(), and(nonleaf.clone(), directory)));
+                    let napot_ok = or(field(&pte, 1 << 63, 0), and(Exp::Bool(napot), field(&next, 0xf000, 0x8000)));
+                    let perm_ok = and(field(&pte, 8, 8), eq(field(&pte, 16, 16), user));
+                    let leaf_reach_a = define_into(
+                        solver,
+                        assertions,
+                        Ty::Bool,
+                        and(visit_slot.clone(), and(not(nonleaf), and(legal, and(pbmt_ok, and(napot_ok, perm_ok))))),
+                    );
+                    let a_set = field(&pte, 64, 64);
+                    if paging.svadu {
+                        assertions.push(or(
+                            not(and(leaf_reach_a.clone(), not(a_set.clone()))),
+                            not(field(&self.menvcfg, 1 << 61, 1 << 61)),
+                        ));
+                    }
+                    let offset_mask = (1u64 << shift) - 1;
+                    let aligned = field(&next, offset_mask, 0);
+                    let leaf_translated =
+                        define_into(solver, assertions, Ty::Bool, and(leaf_reach_a, and(a_set, aligned)));
+                    let normal_pa = Exp::Bvor(next.clone().into(), mask(&va, offset_mask).into()).eval();
+                    let pa = if napot {
+                        let napot_pa = Exp::Bvor(mask(&next, !0xffff).into(), mask(&va, 0xffff).into()).eval();
+                        ite(field(&pte, 1 << 63, 0), normal_pa, napot_pa)
+                    } else {
+                        normal_pa
+                    };
+                    let pa = define_into(solver, assertions, Ty::BitVec(64), pa);
+                    let pa_out_of_width = not(field(&pa, pa_overflow_mask, 0));
+                    let pa_pmp_2 =
+                        if has_pmp { allows(ranges, &pa, 2, 4, machine.clone(), false) } else { Exp::Bool(true) };
+                    let pa_pmp_4 =
+                        if has_pmp { allows(ranges, &pa, 4, 4, machine.clone(), false) } else { Exp::Bool(true) };
+                    let pa_any_region = region_matches(config, &pa, 4, |_| true);
+                    let pa_non_exec = region_matches(config, &pa, 4, |r| !r.attributes.executable);
+                    let pa_fault = or(pa_out_of_width.clone(), and(pa_any_region, or(pa_non_exec, not(pa_pmp_2))));
+                    let pa_exec = define_into(
+                        solver,
+                        assertions,
+                        Ty::Bool,
+                        and(
+                            not(pa_out_of_width),
+                            and(
+                                installation_range(config, &pa, 4, |r| r.is_ram() && r.attributes.executable),
+                                pa_pmp_4,
+                            ),
+                        ),
+                    );
+                    assertions.push(or(not(leaf_translated.clone()), or(pa_fault, pa_exec.clone())));
+                    let level_ecall = define_into(solver, assertions, Ty::Bool, and(leaf_translated, pa_exec));
+                    paged_ecall = or(paged_ecall, level_ecall.clone());
+                    translated_pa = ite(level_ecall, pa, translated_pa);
+                    parent_new_page = define_into(
+                        solver,
+                        assertions,
+                        Ty::Bool,
+                        and(and(visit_slot.clone(), valid_nonleaf.clone()), not(existing)),
+                    );
+                    ancestors.push(table.clone());
+                    plan.slots.push((visit_slot.clone(), address, initial));
+                    table = define_into(solver, assertions, Ty::BitVec(64), ite(visit_slot.clone(), next, table));
+                    active = define_into(
+                        solver,
+                        assertions,
+                        Ty::Bool,
+                        and(active, or(not(visit), and(visit_slot, valid_nonleaf))),
+                    );
+                } else {
+                    let flags = and(field(&pte, 0x48, 0x48), eq(field(&pte, 16, 16), user));
+                    let aligned = eq(next.clone(), mask(&va, u64::MAX << shift));
+                    let identity = ite(
+                        field(&pte, 1 << 63, 0),
+                        aligned,
+                        and(
+                            Exp::Bool(napot),
+                            and(field(&next, 0xf000, 0x8000), eq(mask(&next, !65535), mask(&va, !65535))),
+                        ),
+                    );
+                    let leaf = and(flags, and(identity, pbmt_ok));
+                    assertions.push(or(not(visit.clone()), and(legal, ite(nonleaf.clone(), directory, leaf))));
+                    // 空槽可直接建立超级页，也可下钻到独占的 RAM 页。已存在的目录可与数据翻译共享。
+                    let new_page = define_into(
+                        solver,
+                        assertions,
+                        Ty::Bool,
+                        and(and(visit.clone(), nonleaf.clone()), not(existing)),
+                    );
+                    ancestors.push(table.clone());
+                    assertions.push(or(
+                        not(new_page.clone()),
+                        installation_range(config, &next, 4096, sample::Region::is_ram),
+                    ));
+                    for page in &ancestors {
+                        assertions.push(not(and(new_page.clone(), eq(next.clone(), page.clone()))));
+                    }
+                    for (a, _, guard, _) in accesses {
+                        check_interruptible_query()?;
+                        assertions
+                            .push(not(and(and(new_page.clone(), guard.clone()), eq(mask(a, !4095), next.clone()))));
+                    }
+                    plan.slots.push((visit.clone(), address, initial));
+                    table = define_into(solver, assertions, Ty::BitVec(64), ite(visit.clone(), next, table));
+                    active = define_into(solver, assertions, Ty::Bool, and(active, or(not(visit), nonleaf)));
                 }
-                for (a, _, guard, _) in accesses {
-                    check_interruptible_query()?;
-                    assertions.push(not(and(and(new_page.clone(), guard.clone()), eq(mask(a, !4095), next.clone()))));
-                }
-                plan.slots.push((visit.clone(), address, initial));
-                table = define_into(solver, assertions, Ty::BitVec(64), ite(visit.clone(), next, table));
-                active = define_into(solver, assertions, Ty::Bool, and(active, or(not(visit), nonleaf)));
             }
         }
-        Ok(())
+        if landing {
+            let unpaged_ecall = and(guard, unpaged_exec);
+            let install_ecall =
+                define_into(solver, assertions, Ty::Bool, ite(paged.clone(), paged_ecall, unpaged_ecall));
+            let landing_pa = define_into(solver, assertions, Ty::BitVec(64), ite(paged, translated_pa, pc.clone()));
+            Ok(Some((install_ecall, landing_pa)))
+        } else {
+            Ok(None)
+        }
     }
 }
 
-fn installation_range(config: &RiscvReplayConfig, a: &Expr, n: u64, allowed: impl Fn(&sample::Region) -> bool) -> Expr {
-    let [start, end] = config.harness.reserved;
-    let outside = or(not(lt(word(start), plus(a, n))), not(lt(a.clone(), word(end))));
+fn region_valid(config: &RiscvReplayConfig, a: &Expr, n: u64, allowed: impl Fn(&sample::Region) -> bool) -> Expr {
     // 与具体化的 region() 一致，重叠区域以第一项为准。
     let mut valid = Exp::Bool(false);
     for r in config.regions.iter().rev().filter(|r| r.size >= n) {
         let inside = and(not(lt(a.clone(), word(r.base))), not(lt(word(r.base.saturating_add(r.size - n)), a.clone())));
         valid = ite(inside, Exp::Bool(allowed(r)), valid);
     }
-    and(not(lt(plus(a, n), a.clone())), and(outside, valid))
+    valid
+}
+
+fn region_matches(config: &RiscvReplayConfig, a: &Expr, n: u64, allowed: impl Fn(&sample::Region) -> bool) -> Expr {
+    and(not(lt(plus(a, n), a.clone())), region_valid(config, a, n, allowed))
+}
+
+fn installation_range(config: &RiscvReplayConfig, a: &Expr, n: u64, allowed: impl Fn(&sample::Region) -> bool) -> Expr {
+    let [start, end] = config.harness.reserved;
+    let outside = or(not(lt(word(start), plus(a, n))), not(lt(a.clone(), word(end))));
+    and(not(lt(plus(a, n), a.clone())), and(outside, region_valid(config, a, n, allowed)))
 }
 
 // 代理只接受整数访存及无特权副作用的整数运算。编码表同时用于 SMT 和实际入口。

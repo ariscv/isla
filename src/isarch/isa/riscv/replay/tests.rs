@@ -1006,9 +1006,9 @@ fn 多符号访存检查表按静态上界线性约束且不二次膨胀() {
     let (declares_16, defines_16, asserts_16) = measure(16);
     let (declares_32, defines_32, asserts_32) = measure(32);
     // 检查表按常量区间一次性约束，不再随访存数二次膨胀；replay 缩写全部走 Tseitin 声明+等式，无 DefineConst 内联，总声明数与断言数随 M 严格线性增长。
-    assert_eq!((declares_4, defines_4, asserts_4), (352, 0, 1030));
-    assert_eq!((declares_16, defines_16, asserts_16), (964, 0, 2218));
-    assert_eq!((declares_32, defines_32, asserts_32), (1780, 0, 3802));
+    assert_eq!((declares_4, defines_4, asserts_4), (334, 0, 850));
+    assert_eq!((declares_16, defines_16, asserts_16), (850, 0, 1834));
+    assert_eq!((declares_32, defines_32, asserts_32), (1538, 0, 3146));
 }
 
 #[test]
@@ -1403,5 +1403,342 @@ fn s态sret降权至u态的无内存写链在sv39_pte_u为0时被generate_case�
     assert_eq!(
         isa.generate_case(&sample).err(),
         Some(CaseGenerationError::UnobservableState("U 态测试桩取指映射".into()))
+    );
+}
+
+#[test]
+fn 分页跳转落点支持非恒等虚拟地址并对齐落点校验() {
+    use crate::isarch::isa::SampleCodec;
+    use isla_lib::smt::EnumMember;
+
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let cfg = config();
+    let isa = Riscv64Isa::with_replay(cfg.clone());
+    let ctx = Context::new(Config::for_model());
+
+    // 覆盖 U 态高半区规范地址、S 态高半区规范地址与低虚拟地址，均经 Sv39 1GiB 超级页映射到可执行 RAM (VA != PA)。
+    for (member, priv_enum, status, target_va, leaf_flags, expected_pa) in [
+        (0usize, Privilege::User, 0xa00000000u64, 0xffff_ffc0_0020_2002u64, 0xdbu64, 0x8020_2002u64),
+        (1usize, Privilege::Supervisor, 0xa00000800u64, 0xffff_ffc0_0020_2004u64, 0xcbu64, 0x8020_2004u64),
+        (0usize, Privilege::User, 0xa00000000u64, 0x0000_0000_0020_2004u64, 0xdbu64, 0x8020_2004u64),
+    ] {
+        let (mut shared, mut path) = user_path();
+        let priv_id = shared.symtab.intern("zPrivilege");
+        let priv_val = Val::Enum(EnumMember { enum_id: isla_lib::smt::EnumId::from_name(priv_id), member });
+        path.pre.insert("cur_privilege".into(), priv_val.clone());
+        path.post.insert("cur_privilege".into(), priv_val);
+        path.pre.insert("mstatus".into(), Val::Bits(B64::new(status, 64)));
+        path.pre.insert("$encoding".into(), Val::Bits(B64::new(0x0000_8067, 32)));
+        path.post.insert("nextPC".into(), Val::Bits(B64::new(target_va, 64)));
+        let mut addrs = vec![Val::Bits(B64::new(0, 64)); 64];
+        // NAPOT 0x2007_ffff 覆盖 0x8000_0000..0x8040_0000 (R|X)，同时覆盖载荷与 0x8020_2002/0x8020_2004 物理落点。
+        addrs[0] = Val::Bits(B64::new(0x2007_ffff, 64));
+        addrs[1] = Val::Bits(B64::new(PMP[1].1, 64));
+        path.pre.insert("pmpaddr_n".into(), Val::Vector(addrs));
+
+        let mut solver = Solver::new(&ctx);
+        let plan = isa.bind_replay(&[&path], ReplayContext::default(), EntryMode::Mret, &shared, &mut solver).unwrap();
+        // 锁定目标 VA 对应的根槽为 1GiB 超级页（基址 0x8000_0000），使 VA != PA 且精确落到 expected_pa。
+        let target_root_slot = sample::pte_address(0x8010_0000, target_va, 2);
+        let target_pte = RiscvPte::new(0x80000, leaf_flags).bits;
+        for (active, addr, val) in &plan.slots {
+            solver.assert(or(
+                not(and(active.clone(), eq(addr.clone(), word(target_root_slot)))),
+                eq(val.clone(), word(target_pte)),
+            ));
+        }
+        assert_eq!(solver.check_sat_for_witness(None).unwrap(), true);
+
+        let mut model = Model::new(&solver);
+        model.set_complete_model(true);
+        let mut sample = path.materialize(&mut model, &shared, "fork", 1, None).unwrap();
+        plan.concretize(&mut sample, &mut model).unwrap();
+        let case = isa.generate_case(&sample).unwrap();
+        let (outcome, visited) = validate_fetch(
+            &cfg,
+            &case.riscv().pmp_entries,
+            SATP,
+            0,
+            priv_enum,
+            target_va,
+            4,
+            &case.memory_writes,
+            FetchStage::Landing,
+        )
+        .unwrap();
+        assert_eq!(outcome, FetchOutcome::Executable(expected_pa));
+        assert_ne!(expected_pa, target_va);
+        assert_eq!(visited, vec![target_root_slot]);
+    }
+}
+
+#[test]
+fn 分页跳转落点支持取指页异常与取指访问异常() {
+    use crate::isarch::isa::SampleCodec;
+
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let cfg = config();
+    let isa = Riscv64Isa::with_replay(cfg.clone());
+    let ctx = Context::new(Config::for_model());
+
+    let run_fault = |target_va: u64, forced_pte: Option<u64>, expected_cause: u64, expected_visited: Vec<u64>| {
+        let (shared, mut path) = user_path();
+        path.pre.insert("$encoding".into(), Val::Bits(B64::new(0x0000_8067, 32)));
+        path.post.insert("nextPC".into(), Val::Bits(B64::new(target_va, 64)));
+        let mut addrs = vec![Val::Bits(B64::new(0, 64)); 64];
+        addrs[0] = Val::Bits(B64::new(PMP[0].1, 64));
+        addrs[1] = Val::Bits(B64::new(PMP[1].1, 64));
+        path.pre.insert("pmpaddr_n".into(), Val::Vector(addrs));
+
+        let mut solver = Solver::new(&ctx);
+        let plan = isa.bind_replay(&[&path], ReplayContext::default(), EntryMode::Mret, &shared, &mut solver).unwrap();
+        if let Some(pte_bits) = forced_pte {
+            let root_slot = sample::pte_address(0x8010_0000, target_va, 2);
+            for (active, addr, val) in &plan.slots {
+                solver.assert(or(
+                    not(and(active.clone(), eq(addr.clone(), word(root_slot)))),
+                    eq(val.clone(), word(pte_bits)),
+                ));
+            }
+        }
+        assert_eq!(solver.check_sat_for_witness(None).unwrap(), true);
+
+        let mut model = Model::new(&solver);
+        model.set_complete_model(true);
+        let installed_addrs: Vec<u64> = plan.words(&mut model).unwrap().into_iter().map(|(a, _)| a).collect();
+        let mut expected_installed = vec![ROOT];
+        expected_installed.extend(&expected_visited);
+        expected_installed.sort_unstable();
+        let mut actual_installed = installed_addrs;
+        actual_installed.sort_unstable();
+        assert_eq!(actual_installed, expected_installed);
+        let mut sample = path.materialize(&mut model, &shared, "fork", 1, None).unwrap();
+        plan.concretize(&mut sample, &mut model).unwrap();
+        let case = isa.generate_case(&sample).unwrap();
+        let (outcome, visited) = validate_fetch(
+            &cfg,
+            &case.riscv().pmp_entries,
+            SATP,
+            0,
+            Privilege::User,
+            target_va,
+            4,
+            &case.memory_writes,
+            FetchStage::Landing,
+        )
+        .unwrap();
+        assert_eq!(outcome, FetchOutcome::Fault(expected_cause));
+        assert_eq!(visited, expected_visited);
+    };
+
+    let high_va = 0xffff_ffc0_0020_2000u64;
+    let high_root = sample::pte_address(0x8010_0000, high_va, 2);
+    // 1. 非规范 Sv39 虚拟地址 -> 取指页异常 (12)，且不访问任何页表槽。
+    run_fault(0x0000_0040_0000_2000, None, 12, vec![]);
+    // 2. 规范虚拟地址但 V=0 -> 取指页异常 (12)。
+    run_fault(high_va, Some(0), 12, vec![high_root]);
+    // 3. 规范虚拟地址但叶 PTE 缺少 X 权限 (V|R|U|A = 0x53) -> 取指页异常 (12)。
+    run_fault(high_va, Some(RiscvPte::new(0x80000, 0x53).bits), 12, vec![high_root]);
+    // 4. 规范虚拟地址且叶 PTE 可执行，但翻译后物理地址 0xc020_2000 不在 PMP 允许范围 -> 取指访问异常 (1)。
+    run_fault(high_va, Some(RiscvPte::new(0xc0000, 0xdb).bits), 1, vec![high_root]);
+}
+
+#[test]
+fn 载荷本体取指仍严格要求恒等映射() {
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let cfg = config();
+    let ctx = Context::new(Config::for_model());
+    // 载荷 PC=0x8000_1000 的 1GiB 超级页映射到 0x8000_0000 (恒等) 必须 SAT，映射到 0xc000_0000 (非恒等) 必须 UNSAT。
+    for (ppn, expected) in [(0x80000u64, true), (0xc0000u64, false)] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let state = State {
+            hardware_only: Exp::Bool(false),
+            misa_reads: [Exp::Bool(false), Exp::Bool(false)],
+            privilege: bits64(0, 2),
+            status: word(0),
+            satp: word(SATP),
+            menvcfg: word(0),
+            pmp: vec![(bits64(0x1d, 8), word(0x3fff_ffff)), (bits64(0x19, 8), word(PMP[1].1))],
+        };
+        let plan = state
+            .constrain(
+                &cfg,
+                &mut solver,
+                &[],
+                Exp::Bool(false),
+                &[(word(PC), 4, 0, bits64(0, 2))],
+                bits64(0, 2),
+                Exp::Bool(true),
+                word(PC + 4),
+            )
+            .unwrap();
+        let root_slot = sample::pte_address(0x8010_0000, PC, 2);
+        for (active, addr, val) in &plan.slots {
+            solver.assert(or(
+                not(and(active.clone(), eq(addr.clone(), word(root_slot)))),
+                eq(val.clone(), word(RiscvPte::new(ppn, 0xdb).bits)),
+            ));
+        }
+        assert_eq!(solver.check_sat_for_witness(None).unwrap(), expected);
+    }
+}
+
+#[test]
+fn 空pmp向量下m到u分页跳转安装根槽且与validate_fetch一致() {
+    use crate::isarch::isa::SampleCodec;
+    use isla_lib::smt::EnumMember;
+
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let cfg = config();
+    let isa = Riscv64Isa::with_replay(cfg.clone());
+    let ctx = Context::new(Config::for_model());
+    let target_va = 0xffff_ffc0_0020_2000u64;
+    let target_root = sample::pte_address(0x8010_0000, target_va, 2);
+
+    for (pte_bits, expected_cause) in [(RiscvPte::new(0x80000, 0xdb).bits, 1u64), (0u64, 12u64)] {
+        let (mut shared, mut path) = user_path();
+        let priv_id = shared.symtab.intern("zPrivilege");
+        let machine = Val::Enum(EnumMember { enum_id: isla_lib::smt::EnumId::from_name(priv_id), member: 2 });
+        let user = Val::Enum(EnumMember { enum_id: isla_lib::smt::EnumId::from_name(priv_id), member: 0 });
+        path.pre.remove("pmpcfg_n");
+        path.pre.remove("pmpaddr_n");
+        path.pre.insert("cur_privilege".into(), machine);
+        path.post.insert("cur_privilege".into(), user);
+        path.pre.insert("$encoding".into(), Val::Bits(B64::new(0x3020_0073, 32)));
+        path.post.insert("nextPC".into(), Val::Bits(B64::new(target_va, 64)));
+
+        let mut solver = Solver::new(&ctx);
+        let plan = isa.bind_replay(&[&path], ReplayContext::default(), EntryMode::Mret, &shared, &mut solver).unwrap();
+        for (active, addr, val) in &plan.slots {
+            solver.assert(or(
+                not(and(active.clone(), eq(addr.clone(), word(target_root)))),
+                eq(val.clone(), word(pte_bits)),
+            ));
+        }
+        assert_eq!(solver.check_sat_for_witness(None).unwrap(), true);
+
+        let mut model = Model::new(&solver);
+        model.set_complete_model(true);
+        let installed: Vec<u64> = plan.words(&mut model).unwrap().into_iter().map(|(a, _)| a).collect();
+        assert_eq!(installed, vec![target_root]);
+        let mut sample = path.materialize(&mut model, &shared, "fork", 1, None).unwrap();
+        plan.concretize(&mut sample, &mut model).unwrap();
+        let case = isa.generate_case(&sample).unwrap();
+        assert_eq!(
+            validate_fetch(
+                &cfg,
+                &case.riscv().pmp_entries,
+                SATP,
+                0,
+                Privilege::User,
+                target_va,
+                4,
+                &case.memory_writes,
+                FetchStage::Landing,
+            )
+            .unwrap(),
+            (FetchOutcome::Fault(expected_cause), vec![target_root])
+        );
+    }
+}
+
+#[test]
+fn svnapot缺省为none时落点n位叶项与validate_fetch契约一致() {
+    use crate::isarch::isa::SampleCodec;
+
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let mut cfg = config();
+    cfg.paging.as_mut().unwrap().svnapot = None;
+    let isa = Riscv64Isa::with_replay(cfg.clone());
+    let ctx = Context::new(Config::for_model());
+
+    let target_va = 0xffff_ffc0_0000_3004u64;
+    let l2_slot = sample::pte_address(0x8010_0000, target_va, 2);
+    let l1_table = 0x8010_2000u64;
+    let l1_slot = sample::pte_address(l1_table, target_va, 1);
+    let l0_table = 0x8010_3000u64;
+    let l0_slot = sample::pte_address(l0_table, target_va, 0);
+    let l2_pte = RiscvPte::new(l1_table >> 12, 0x01).bits;
+    let l1_pte = RiscvPte::new(l0_table >> 12, 0x01).bits;
+    let l0_napot_pte = RiscvPte::new(0x80208, 0xdb).bits | (1 << 63);
+
+    let (shared, mut path) = user_path();
+    path.pre.insert("$encoding".into(), Val::Bits(B64::new(0x0000_8067, 32)));
+    path.post.insert("nextPC".into(), Val::Bits(B64::new(target_va, 64)));
+    let mut addrs = vec![Val::Bits(B64::new(0, 64)); 64];
+    addrs[0] = Val::Bits(B64::new(0x2007_ffff, 64));
+    addrs[1] = Val::Bits(B64::new(PMP[1].1, 64));
+    path.pre.insert("pmpaddr_n".into(), Val::Vector(addrs));
+
+    let mut solver = Solver::new(&ctx);
+    let plan = isa.bind_replay(&[&path], ReplayContext::default(), EntryMode::Mret, &shared, &mut solver).unwrap();
+    for &(slot_addr, pte_bits) in &[(l2_slot, l2_pte), (l1_slot, l1_pte), (l0_slot, l0_napot_pte)] {
+        for (active, addr, val) in &plan.slots {
+            solver.assert(or(
+                not(and(active.clone(), eq(addr.clone(), word(slot_addr)))),
+                eq(val.clone(), word(pte_bits)),
+            ));
+        }
+    }
+    assert_eq!(solver.check_sat_for_witness(None).unwrap(), true);
+
+    let mut model = Model::new(&solver);
+    model.set_complete_model(true);
+    let mut sample = path.materialize(&mut model, &shared, "fork", 1, None).unwrap();
+    plan.concretize(&mut sample, &mut model).unwrap();
+    let case = isa.generate_case(&sample).unwrap();
+    assert_eq!(
+        validate_fetch(
+            &cfg,
+            &case.riscv().pmp_entries,
+            SATP,
+            0,
+            Privilege::User,
+            target_va,
+            4,
+            &case.memory_writes,
+            FetchStage::Landing,
+        )
+        .unwrap(),
+        (FetchOutcome::Executable(0x8020_3004), vec![l2_slot, l1_slot, l0_slot])
+    );
+}
+
+#[test]
+fn 未分页pmp拒绝落点不施加ecall重叠约束() {
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let cfg = config();
+    let ctx = Context::new(Config::for_model());
+    let target = 0x8020_0000u64;
+    // 锁定 PMP 项仅允许读 (L|NAPOT|R = 0x99) 覆盖 0x8020_0000..0x8020_1000，阻止 M 态取指但允许数据读。
+    let pmp = vec![(bits64(0x99, 8), word(0x2008_01ff)), (bits64(0, 8), word(0))];
+    let state = State {
+        hardware_only: Exp::Bool(false),
+        misa_reads: [Exp::Bool(false), Exp::Bool(false)],
+        privilege: bits64(3, 2),
+        status: word(0),
+        satp: word(0),
+        menvcfg: word(0),
+        pmp,
+    };
+    let accesses = [(word(target), bits64(0x5a, 8), Exp::Bool(true), true)];
+    let mut solver = Solver::<B64>::new(&ctx);
+    state
+        .constrain(
+            &cfg,
+            &mut solver,
+            &accesses,
+            Exp::Bool(false),
+            &[(word(PC), 4, 0, bits64(3, 2))],
+            bits64(3, 2),
+            Exp::Bool(true),
+            word(target),
+        )
+        .unwrap();
+    assert_eq!(solver.check_sat_for_witness(None).unwrap(), true);
+    let entries = [PmpEntry { cfg: 0x99, address: 0x2008_01ff }, PmpEntry { cfg: 0, address: 0 }];
+    assert_eq!(
+        validate_fetch(&cfg, &entries, 0, 0, Privilege::Machine, target, 4, &[], FetchStage::Landing).unwrap(),
+        (FetchOutcome::Fault(1), vec![])
     );
 }
