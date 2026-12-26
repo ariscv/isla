@@ -2391,10 +2391,42 @@ fn consume(
         if let Some(hardware) = hardware.as_mut() {
             hardware.ensure_worker_pool(needed_build, needed_sim);
         }
-        // 在无分歧风险（或未启用 stop_on_bugs）时先立刻补发满硬件队列，消除多 worker 同时完成时的派发空洞。
-        let defer_dispatch_for_bug_stop = options.stop_on_bugs.is_some()
-            && completed_batch.iter().any(|(_, _, r)| !r.as_ref().is_ok_and(|res| res.observation.agree));
-        if !defer_dispatch_for_bug_stop && fatal_error.is_none() {
+        // 生产长跑（无 stall_limit / max_rounds / stop_on_bugs 强序截断）先立刻补发满硬件队列，消除多 worker 同时完成时的派发空洞；
+        // 含强序停机截断或单测无核池时先结算本批结果，避免多派发超出停机边界的样本。
+        let dispatch_before_record = core_pool.is_some()
+            && options.stop_on_bugs.is_none()
+            && options.stall_samples.is_none()
+            && options.max_rounds.is_none()
+            && fatal_error.is_none();
+        let record_batch = |batch: Vec<(usize, Submission, std::thread::Result<ExecutionResult>)>,
+                            writer: &mut CampaignOutput,
+                            panic_slot: &mut Option<Box<dyn std::any::Any + Send>>| {
+            let had_records = !batch.is_empty();
+            for (_index, submission, result) in batch {
+                match result {
+                    Ok(result) => {
+                        writer.record(options, classes, schedule, submission, Some(result));
+                    }
+                    Err(payload) => {
+                        drop(submission);
+                        panic_slot.get_or_insert(payload);
+                    }
+                }
+            }
+            if had_records {
+                writer.flush_streams();
+            }
+        };
+        if !dispatch_before_record {
+            record_batch(std::mem::take(&mut completed_batch), writer, &mut panic);
+            if schedule.producer_stop.requested() {
+                drop(prepared.take());
+                if let Some(pool) = core_pool {
+                    pool.set_ready_prepared(0);
+                }
+            }
+        }
+        if fatal_error.is_none() {
             loop {
                 let Some(queue) =
                     prepared.as_ref().filter(|_| hardware.as_ref().is_none_or(|hw| hw.pending() < max_in_flight))
@@ -2464,17 +2496,8 @@ fn consume(
                 }
             }
         }
-        // 按接收顺序逐条结算本批硬件结果的反馈与落盘，严格保持编号与 stop-on-bugs 语义不变。
-        for (_index, submission, result) in completed_batch {
-            match result {
-                Ok(result) => {
-                    writer.record(options, classes, schedule, submission, Some(result));
-                }
-                Err(payload) => {
-                    drop(submission);
-                    panic.get_or_insert(payload);
-                }
-            }
+        if !completed_batch.is_empty() {
+            record_batch(completed_batch, writer, &mut panic);
         }
         if prepared.is_none() && in_flight.is_empty() {
             break;
@@ -3114,17 +3137,12 @@ pub(super) fn run_with_chain_classes<B: BV>(
             min_cpu_percent,
             Some(control_file),
         ))
-    } else if is_local_difftest {
-        if options.fuzz_producers.is_none() && options.fuzz_init_workers.is_none() {
-            Some(SharedCorePool::new_auto(threads.max(2), min_cpu_percent, Some(control_file)))
-        } else {
-            Some(SharedCorePool::new_manual(
-                fixed_producers.max(1),
-                fixed_workers.max(1),
-                min_cpu_percent,
-                Some(control_file),
-            ))
-        }
+    } else if is_local_difftest
+        && options.fuzz_producers.is_none()
+        && options.fuzz_init_workers.is_none()
+        && threads >= 2
+    {
+        Some(SharedCorePool::new_auto(threads, min_cpu_percent, Some(control_file)))
     } else {
         None
     };
@@ -3139,8 +3157,9 @@ pub(super) fn run_with_chain_classes<B: BV>(
         options.difftest.clone().map(|settings| settings.start(&options.output, selection.clone(), core_pool.clone()));
     let _soft_stop_guard = program_control::SoftStopGuard::new();
     let program_checks = program_control::active() || options.time_limit_seconds.is_some();
-    let capacity = if let Some(pool) = &core_pool {
-        prepared_capacity(workers, producer_threads).max(pool.high_water()).max(16)
+    let capacity = if options.fuzz_core_budget.is_some() {
+        let hw = core_pool.as_ref().map_or(16, |p| p.high_water());
+        prepared_capacity(workers, producer_threads).max(hw).max(16)
     } else {
         prepared_capacity(workers, producer_threads)
     };

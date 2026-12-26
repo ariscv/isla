@@ -241,8 +241,7 @@ impl Journal {
         }
     }
 
-    #[cfg(test)]
-    fn flush_streams(&mut self) {
+    pub(super) fn flush_streams(&mut self) {
         for name in &self.dirty {
             self.streams.get_mut(name).unwrap().flush();
         }

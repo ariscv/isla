@@ -285,16 +285,9 @@ impl DifftestExecutor {
     ) -> JoinHandle<()> {
         std::thread::spawn(move || {
             for (index, sample) in input_rx {
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                let lease = match core_pool.as_ref() {
-                    Some(pool) => match pool.acquire(Phase::Build) {
-                        Some(lease) => Some(lease),
-                        None => break,
-                    },
-                    None => None,
-                };
+                // 即使池已关闭（取消/超时），仍必须让 build_fn 返回 Cancelled 结果回传 output_tx，
+                // 确保 consume 的 in_flight 完整排空、绝不因丢弃已派发任务而死锁。
+                let lease = core_pool.as_ref().and_then(|pool| pool.acquire(Phase::Build));
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_fn(index, sample, &stop)));
                 // 必须在阻塞投递 built_tx 之前立刻归还 Build 核租约。
                 drop(lease);
@@ -333,9 +326,6 @@ impl DifftestExecutor {
         sim_fn: SimFn,
     ) -> JoinHandle<()> {
         std::thread::spawn(move || loop {
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
             let wait_started = Instant::now();
             let Ok(built) = built_rx.recv() else {
                 break;
@@ -348,13 +338,8 @@ impl DifftestExecutor {
                 }
             }
             let index = built.index();
-            let lease = match core_pool.as_ref() {
-                Some(pool) => match pool.acquire(Phase::Simulate) {
-                    Some(lease) => Some(lease),
-                    None => break,
-                },
-                None => None,
-            };
+            // 即使池已关闭，仍须让 sim_fn 快速返回 Cancelled 结果以排空已派发的 in_flight。
+            let lease = core_pool.as_ref().and_then(|pool| pool.acquire(Phase::Simulate));
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let started = Instant::now();
                 let mut result = sim_fn(built, &stop);
@@ -524,7 +509,6 @@ impl DifftestExecutor {
             self.pending -= 1;
             return Some(result);
         }
-        self.assert_workers_alive();
         match self.output.recv_timeout(timeout) {
             Ok(result) => {
                 self.pending -= 1;
@@ -549,19 +533,17 @@ impl Drop for DifftestExecutor {
         if let Some(pool) = &self.core_pool {
             pool.close();
         }
-        // 先关闭输入并释放执行器自身保留的通道端，避免阻塞发送者。
+        // 关闭输入端后先排空并回收 Build 线程，再关闭 built_tx 让 Simulate 线程排空退出。
         drop(self.input.take());
         drop(self.input_rx.take());
+        for worker in self.build_workers.drain(..) {
+            worker.join().expect("硬件 Build worker 异常退出");
+        }
         drop(self.built_tx.take());
         drop(self.built_rx.take());
         drop(self.output_tx.take());
-        // 先等 Build 线程退出（此时若 built 满且 sim 在跑，sim 仍可消费或因 pool.close 退出）；
-        // 若 pool 已关闭导致 sim 先退出，built_rx 归零后 build 立刻收到 SendError 退出，绝不死锁。
         for worker in self.sim_workers.drain(..) {
             worker.join().expect("硬件 Simulate worker 异常退出");
-        }
-        for worker in self.build_workers.drain(..) {
-            worker.join().expect("硬件 Build worker 异常退出");
         }
         unsafe {
             assert_eq!(libc::prctl(libc::PR_SET_CHILD_SUBREAPER, self.subreaper), 0);

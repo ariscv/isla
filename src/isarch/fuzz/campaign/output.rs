@@ -1231,6 +1231,10 @@ impl<'a> CampaignOutput<'a> {
         }
     }
 
+    pub(super) fn flush_streams(&mut self) {
+        self.journal.flush_streams();
+    }
+
     pub(super) fn set_feedback_diagnostics(&mut self, diagnostics: Value) {
         self.feedback_diagnostics = Some(diagnostics);
     }
