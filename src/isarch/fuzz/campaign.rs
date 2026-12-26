@@ -1764,7 +1764,11 @@ impl Schedule {
             ShadowAttempt::Chained => {
                 // 可前向延伸新条目在未显式锁死 100% 倒接时，首次 Chained 保底走前向链，
                 // 避免重退休父本在初始探底窗口被 70% prepend 连续劫持导致 children=0。
-                let force_forward_probe = self.prefix_chain_percent < 100
+                #[cfg(feature = "fuzz-shadow")]
+                let prefix_locked_100 = self.prefix_chain_percent >= 100;
+                #[cfg(not(feature = "fuzz-shadow"))]
+                let prefix_locked_100 = false;
+                let force_forward_probe = !prefix_locked_100
                     && self.entries[parent][entry].forward_chain_eligible()
                     && !self.entries[parent][entry].forward_chain_probed;
                 if force_forward_probe {
