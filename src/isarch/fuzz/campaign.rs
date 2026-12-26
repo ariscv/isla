@@ -207,6 +207,13 @@ impl FeedbackScheduler {
         self.position.saturating_sub(self.last_served[class]) >= self.overdue_threshold(class)
     }
 
+    /// 判断某类是否正处于紧凑探底保底窗口（未完成 `MIN_PROBE_COUNT` 次有效探底、
+    /// 未超 `MAX_PROBE_DISPATCHES` 且已触发 `overdue`）。
+    #[inline]
+    fn in_compact_probe_overdue(&self, class: usize) -> bool {
+        self.counts[class] < MIN_PROBE_COUNT && self.dispatches[class] < MAX_PROBE_DISPATCHES && self.is_overdue(class)
+    }
+
     #[cfg(test)]
     #[inline]
     fn count(&self, class: usize) -> usize {
@@ -974,13 +981,9 @@ struct Schedule {
     #[cfg(feature = "fuzz-shadow")]
     prepend_successes: usize,
     #[cfg(feature = "fuzz-shadow")]
-    prepend_cpu: Duration,
-    #[cfg(feature = "fuzz-shadow")]
     forward_attempts: usize,
     #[cfg(feature = "fuzz-shadow")]
     forward_successes: usize,
-    #[cfg(feature = "fuzz-shadow")]
-    forward_cpu: Duration,
     #[cfg(feature = "fuzz-drvfuzz")]
     drvfuzz_mode: super::drvfuzz::DrvFuzzMode,
     #[cfg(feature = "fuzz-drvfuzz")]
@@ -1069,13 +1072,9 @@ impl Schedule {
             #[cfg(feature = "fuzz-shadow")]
             prepend_successes: 0,
             #[cfg(feature = "fuzz-shadow")]
-            prepend_cpu: Duration::ZERO,
-            #[cfg(feature = "fuzz-shadow")]
             forward_attempts: 0,
             #[cfg(feature = "fuzz-shadow")]
             forward_successes: 0,
-            #[cfg(feature = "fuzz-shadow")]
-            forward_cpu: Duration::ZERO,
             #[cfg(feature = "fuzz-drvfuzz")]
             drvfuzz_mode: super::drvfuzz::DrvFuzzMode::Off,
             #[cfg(feature = "fuzz-drvfuzz")]
@@ -1616,21 +1615,19 @@ impl Schedule {
         }
     }
 
-    /// 记录一次链式合成尝试（倒接或前向）的完成结果与求解 CPU 耗时，用于成本感知自适应调整链方向配比。
+    /// 记录一次链式合成尝试（倒接或前向）的完成结果，用于自适应调整链方向配比。
     #[cfg(feature = "fuzz-shadow")]
-    fn record_chain_direction_outcome(&mut self, prepend: bool, succeeded: bool, cpu_elapsed: Duration) {
+    fn record_chain_direction_outcome(&mut self, prepend: bool, succeeded: bool) {
         if prepend {
             self.prepend_attempts += 1;
             if succeeded {
                 self.prepend_successes += 1;
             }
-            self.prepend_cpu = self.prepend_cpu.saturating_add(cpu_elapsed);
         } else {
             self.forward_attempts += 1;
             if succeeded {
                 self.forward_successes += 1;
             }
-            self.forward_cpu = self.forward_cpu.saturating_add(cpu_elapsed);
         }
     }
 
@@ -1770,27 +1767,32 @@ impl Schedule {
                         self.prefix_chain_percent,
                         self.prepend_attempts,
                         self.prepend_successes,
-                        self.prepend_cpu,
                         self.forward_attempts,
                         self.forward_successes,
-                        self.forward_cpu,
                     ),
                 );
                 #[cfg(not(feature = "fuzz-shadow"))]
                 let want_prepend = false;
+                let in_compact_probe_overdue =
+                    self.weighted.as_ref().is_some_and(|w| w.in_compact_probe_overdue(parent));
                 if want_prepend {
                     (parent, entry, ShadowAttempt::Chained, true)
                 } else if let Some(chain_entry) = self.select_forward_chain_entry(parent, feedback_none) {
                     (parent, chain_entry, ShadowAttempt::Chained, false)
-                } else if let Some((fwd_parent, fwd_entry)) =
-                    self.select_cross_class_forward_chain(parent, fallback_order, feedback_none)
-                {
-                    (fwd_parent, fwd_entry, ShadowAttempt::Chained, false)
                 } else if let (ShadowSlots::FlushSlots(slots), (true, _)) = (self.entries[parent][entry].slots, choices)
                 {
                     (parent, entry, ShadowAttempt::Dead(slots), false)
+                } else if !in_compact_probe_overdue {
+                    if let Some((fwd_parent, fwd_entry)) =
+                        self.select_cross_class_forward_chain(parent, fallback_order, feedback_none)
+                    {
+                        (fwd_parent, fwd_entry, ShadowAttempt::Chained, false)
+                    } else {
+                        // 未命中倒接配额且全池均无可前向延伸父本时，不强行兜底切回倒接，把配额留给其他调度分支。
+                        return None;
+                    }
                 } else {
-                    // 未命中倒接配额且全池均无可前向延伸父本时，不强行兜底切回倒接，把配额留给其他调度分支。
+                    // 队首类正处于紧凑探底保底窗口时不跨类劫持，留给当前类原地完成探底。
                     return None;
                 }
             }
@@ -4032,9 +4034,6 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         } = scheduled
                         {
                             let generate_started = Instant::now();
-                            #[cfg(feature = "fuzz-shadow")]
-                            let chain_cpu_started =
-                                matches!(slots, ShadowAttempt::Chained).then(super::shadow::thread_cpu_time).flatten();
                             let mut claimed = None;
                             let mut synth_unknown = false;
                             let mut synth_cancelled = false;
@@ -4413,21 +4412,13 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 }
                             }
                             preparation.mutate.record(generate_started.elapsed());
-                            #[cfg(feature = "fuzz-shadow")]
-                            let chain_cpu_elapsed = chain_cpu_started
-                                .zip(super::shadow::thread_cpu_time())
-                                .map_or(Duration::ZERO, |(start, end)| end.saturating_sub(start));
                             if synth_cancelled {
                                 break 'produce;
                             }
                             if claimed.is_none() && synth_unknown {
                                 #[cfg(feature = "fuzz-shadow")]
                                 if matches!(slots, ShadowAttempt::Chained) {
-                                    schedule.state.lock().unwrap().record_chain_direction_outcome(
-                                        prepend,
-                                        false,
-                                        chain_cpu_elapsed,
-                                    );
+                                    schedule.state.lock().unwrap().record_chain_direction_outcome(prepend, false);
                                 }
                                 // UNKNOWN 为暂时性求解未决，不计入确定耗尽或重复。
                                 preparation.shadow_unknown += 1;
@@ -4446,7 +4437,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     let mut state = schedule.state.lock().unwrap();
                                     #[cfg(feature = "fuzz-shadow")]
                                     if matches!(slots, ShadowAttempt::Chained) {
-                                        state.record_chain_direction_outcome(prepend, false, chain_cpu_elapsed);
+                                        state.record_chain_direction_outcome(prepend, false);
                                     }
                                     let (p_idx, e_idx) = parent_entry;
                                     let failures = state.entries[p_idx][e_idx].failures(slots, prepend);
@@ -4463,7 +4454,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 let mut state = schedule.state.lock().unwrap();
                                 #[cfg(feature = "fuzz-shadow")]
                                 if matches!(slots, ShadowAttempt::Chained) {
-                                    state.record_chain_direction_outcome(prepend, true, chain_cpu_elapsed);
+                                    state.record_chain_direction_outcome(prepend, true);
                                 }
                                 *state.entries[parent_entry.0][parent_entry.1].failures(slots, prepend) = 0;
                             }

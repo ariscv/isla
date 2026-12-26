@@ -277,19 +277,16 @@ pub(in crate::isarch::fuzz) fn choose_chain_is_prepend(
     has_leading_clauses && (rng_u64 % 100) < prepend_percent.min(100)
 }
 
-/// 基于当前 campaign 实测的前向链/倒接成功数与累计求解 CPU 时间自适应调整前缀链占比（100% 模型无关）：
+/// 基于当前 campaign 实测的前向链/倒接成功与尝试计数自适应调整前缀链占比（100% 模型无关）：
 /// - `base_percent == 0` / `>= 100` 严格尊重显式开关；
 /// - 累计尝试不足 8 次（冷启动）时维持 `base_percent` 初始先验；
-/// - 样本充足后按平滑单位 CPU 产出率 `(successes + 1) / (cpu_secs + 1)` 与先验加权计算份额，
-///   并钳制在 `[5, 95]` 防止任一方向完全饿死，避免高耗时零产出倒接挤占前向配额。
+/// - 样本充足后按 Laplace 平滑成功率与先验加权计算份额，并钳制在 `[5, 95]` 防止任一方向完全饿死。
 pub(in crate::isarch::fuzz) fn adaptive_prefix_chain_percent(
     base_percent: u64,
     prepend_attempts: usize,
     prepend_successes: usize,
-    prepend_cpu: Duration,
     forward_attempts: usize,
     forward_successes: usize,
-    forward_cpu: Duration,
 ) -> u64 {
     if base_percent == 0 {
         return 0;
@@ -300,12 +297,12 @@ pub(in crate::isarch::fuzz) fn adaptive_prefix_chain_percent(
     if prepend_attempts.saturating_add(forward_attempts) < 8 {
         return base_percent;
     }
-    let rate_pre = (prepend_successes as f64 + 1.0) / (prepend_cpu.as_secs_f64() + 1.0);
-    let rate_fwd = (forward_successes as f64 + 1.0) / (forward_cpu.as_secs_f64() + 1.0);
+    let p_pre = (prepend_successes as f64 + 1.0) / (prepend_attempts as f64 + 2.0);
+    let p_fwd = (forward_successes as f64 + 1.0) / (forward_attempts as f64 + 2.0);
     let prior_pre = base_percent as f64 / 100.0;
     let prior_fwd = 1.0 - prior_pre;
-    let w_pre = prior_pre * rate_pre;
-    let w_fwd = prior_fwd * rate_fwd;
+    let w_pre = prior_pre * p_pre;
+    let w_fwd = prior_fwd * p_fwd;
     let pct = (100.0 * w_pre / (w_pre + w_fwd)).round() as u64;
     pct.clamp(5, 95)
 }
@@ -1020,6 +1017,92 @@ fn classify_step_exec_error(err: ExecError) -> StepSolveOutcome {
     }
 }
 
+/// 写后访存地址引导模式：在精确同址、同 32B 非同址与同 64B 非同址间等权轮换，
+/// 解除纯零偏移死锁，自然覆盖零偏移、部分重叠与同缓存行紧邻 LSU 窗口。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::isarch::fuzz) enum MemAddrHintMode {
+    Exact,
+    Same32BNonExact,
+    Same64BNonExact,
+}
+
+impl MemAddrHintMode {
+    pub(in crate::isarch::fuzz) fn pick(rng_u64: u64) -> Self {
+        match rng_u64 % 3 {
+            0 => Self::Exact,
+            1 => Self::Same32BNonExact,
+            _ => Self::Same64BNonExact,
+        }
+    }
+
+    pub(in crate::isarch::fuzz) fn secondary(self) -> Self {
+        match self {
+            Self::Exact => Self::Same64BNonExact,
+            Self::Same32BNonExact | Self::Same64BNonExact => Self::Exact,
+        }
+    }
+
+    pub(in crate::isarch::fuzz) fn constraint(self, addr_exp: &Exp<Sym>, target_addr: u64) -> Exp<Sym> {
+        let target_bv = Exp::Bits64(B64::new(target_addr, 64));
+        match self {
+            Self::Exact => Exp::Eq(Box::new(addr_exp.clone()), Box::new(target_bv)).eval(),
+            Self::Same32BNonExact => {
+                let mask = Exp::Bits64(B64::new(!31u64, 64));
+                let same_32b = Exp::Eq(
+                    Box::new(Exp::Bvand(Box::new(addr_exp.clone()), Box::new(mask))),
+                    Box::new(Exp::Bits64(B64::new(target_addr & !31, 64))),
+                );
+                let neq = Exp::Neq(Box::new(addr_exp.clone()), Box::new(target_bv));
+                Exp::And(Box::new(same_32b), Box::new(neq)).eval()
+            }
+            Self::Same64BNonExact => {
+                let mask = Exp::Bits64(B64::new(!63u64, 64));
+                let same_64b = Exp::Eq(
+                    Box::new(Exp::Bvand(Box::new(addr_exp.clone()), Box::new(mask))),
+                    Box::new(Exp::Bits64(B64::new(target_addr & !63, 64))),
+                );
+                let neq = Exp::Neq(Box::new(addr_exp.clone()), Box::new(target_bv));
+                Exp::And(Box::new(same_64b), Box::new(neq)).eval()
+            }
+        }
+    }
+}
+
+/// 前向链单步是否优先选择可退休候选：非末步 100% 优先 `can_retire`，末步 75% 优先、25% 不区分。
+pub(in crate::isarch::fuzz) fn chain_step_prefer_retire(is_final_step: bool, rng_u64: u64) -> bool {
+    !is_final_step || (rng_u64 % 4) != 0
+}
+
+/// 前向链候选统一排序键（100% 模型无关）：
+/// 1. `retire_priority`：非末步 100% / 末步 75% 优先可退休候选；
+/// 2. `mem_priority`：`prefer_mem_hazard` 时排在 `cluster_priority` 之前，确保 `STORE -> LOAD` 退休读不被异簇压到底；
+/// 3. `cluster_priority` -> `raw_priority` -> `clause_used`。
+#[allow(clippy::too_many_arguments)]
+pub(in crate::isarch::fuzz) fn chain_candidate_sort_key(
+    can_retire: bool,
+    prefer_retire: bool,
+    prefer_mem_hazard: bool,
+    has_mem_read: bool,
+    has_mem_write: bool,
+    cluster_priority: u8,
+    raw_priority: u8,
+    clause_used: u8,
+) -> (u8, u8, u8, u8, u8) {
+    let retire_priority = if prefer_retire { u8::from(!can_retire) } else { 0u8 };
+    let mem_priority = if prefer_mem_hazard {
+        if has_mem_read {
+            0u8
+        } else if has_mem_write {
+            1u8
+        } else {
+            2u8
+        }
+    } else {
+        0u8
+    };
+    (retire_priority, mem_priority, cluster_priority, raw_priority, clause_used)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_next_step<B: BV>(
     paths: &[ResidentPath<B>],
@@ -1032,7 +1115,7 @@ fn solve_next_step<B: BV>(
     pc_name: &str,
     next_name: &str,
     desired_raw_reg: Option<&str>,
-    target_mem_addr: Option<u64>,
+    target_mem_addr: Option<(u64, MemAddrHintMode)>,
     max_chain_bytes: u64,
     shared: &SharedState<B>,
     isa: &dyn Isa,
@@ -1228,61 +1311,35 @@ fn solve_next_step<B: BV>(
             }
 
             // 优先尝试（最多 3 组）：
-            // - 有写内存前序时：精确同址 (+RAW+retire) -> 同 64B 缓存行 (+RAW+retire) -> 无引导基础组；
+            // - 有写内存前序时：首组按 primary_mode（精确同址 / 同 32B 非同址 / 同 64B 非同址等权轮换）(+RAW+retire)
+            //   -> 次组按 secondary_mode (+RAW+retire) -> 无引导基础组；
             // - 无写内存前序时：RAW (+retire) 或 retire -> 无引导基础组。
             let mut candidate_attempts: Vec<(Vec<Exp<Sym>>, bool)> = Vec::new();
             let mut added_mem_hints = false;
-            if let Some(target_addr) = target_mem_addr {
+            if let Some((target_addr, primary_mode)) = target_mem_addr {
                 let has_read = mem_events.iter().any(|(_, _, _, is_write)| !*is_write);
                 let matched_events: Vec<_> = mem_events
                     .iter()
                     .filter(|(_, _, _, is_write)| if has_read { !*is_write } else { *is_write })
                     .collect();
                 if !matched_events.is_empty() {
-                    let exact_disj = matched_events
-                        .iter()
-                        .map(|(addr_exp, commit, _, _)| {
-                            Exp::And(
-                                Box::new(commit.clone()),
-                                Box::new(Exp::Eq(
-                                    Box::new(addr_exp.clone()),
-                                    Box::new(Exp::Bits64(B64::new(target_addr, 64))),
-                                )),
-                            )
-                            .eval()
-                        })
-                        .reduce(|a, b| Exp::Or(Box::new(a), Box::new(b)))
-                        .unwrap()
-                        .eval();
-                    let mut exact = raw_exprs.clone();
-                    exact.push(exact_disj);
-                    if let Some(retire) = &retire_hint {
-                        exact.push(retire.clone());
+                    for mode in [primary_mode, primary_mode.secondary()] {
+                        let disj = matched_events
+                            .iter()
+                            .map(|(addr_exp, commit, _, _)| {
+                                Exp::And(Box::new(commit.clone()), Box::new(mode.constraint(addr_exp, target_addr)))
+                                    .eval()
+                            })
+                            .reduce(|a, b| Exp::Or(Box::new(a), Box::new(b)))
+                            .unwrap()
+                            .eval();
+                        let mut attempt_hints = raw_exprs.clone();
+                        attempt_hints.push(disj);
+                        if let Some(retire) = &retire_hint {
+                            attempt_hints.push(retire.clone());
+                        }
+                        candidate_attempts.push((attempt_hints, raw_guided));
                     }
-                    candidate_attempts.push((exact, raw_guided));
-
-                    let line_mask = Exp::Bits64(B64::new(!63u64, 64));
-                    let same_line_disj = matched_events
-                        .iter()
-                        .map(|(addr_exp, commit, _, _)| {
-                            Exp::And(
-                                Box::new(commit.clone()),
-                                Box::new(Exp::Eq(
-                                    Box::new(Exp::Bvand(Box::new(addr_exp.clone()), Box::new(line_mask.clone()))),
-                                    Box::new(Exp::Bits64(B64::new(target_addr & !63, 64))),
-                                )),
-                            )
-                            .eval()
-                        })
-                        .reduce(|a, b| Exp::Or(Box::new(a), Box::new(b)))
-                        .unwrap()
-                        .eval();
-                    let mut same_line = raw_exprs.clone();
-                    same_line.push(same_line_disj);
-                    if let Some(retire) = &retire_hint {
-                        same_line.push(retire.clone());
-                    }
-                    candidate_attempts.push((same_line, raw_guided));
                     added_mem_hints = true;
                 }
             }
@@ -1773,25 +1830,20 @@ impl<B: BV> ShadowCatalog<B> {
                 terminated_reason = Some("step_unknown");
                 break;
             }
+            let is_final_step = 2 + state.suffix.len() >= target_len;
+            let prefer_retire = chain_step_prefer_retire(is_final_step, rng.next_u64());
             let prefer_mem_hazard = !state.recent_written_addrs.is_empty();
             let raw_target = state.last_written_regs.choose(rng).map(|(_, r)| r.clone());
-            let target_mem_addr = state.recent_written_addrs.first().copied();
+            let target_mem_addr = state
+                .recent_written_addrs
+                .choose(rng)
+                .copied()
+                .map(|addr| (addr, MemAddrHintMode::pick(rng.next_u64())));
 
             order.shuffle(rng);
             order.sort_by_key(|&idx| {
                 let sig = &self.signatures[idx];
                 let prof = &self.chain_profiles[idx];
-                let mem_priority = if prefer_mem_hazard {
-                    if prof.has_mem_read {
-                        0u8 // Store-to-Load Forwarding 最高优先级
-                    } else if prof.has_mem_write {
-                        1u8 // Store-to-Store 合并次之
-                    } else {
-                        2u8
-                    }
-                } else {
-                    0u8
-                };
                 let raw_priority = if let Some(ref reg) = raw_target {
                     if sig.srcs.iter().any(|r| r.domain.contains_key(reg)) || sig.implicit_srcs.contains(reg) {
                         0u8
@@ -1824,8 +1876,16 @@ impl<B: BV> ShadowCatalog<B> {
                     }
                     _ => 0u8,
                 };
-                // 优先顺序：结构冒险簇策略 -> 访存冒险命中 -> RAW 寄存器命中 -> 新子句多样性。
-                (cluster_priority, mem_priority, raw_priority, clause_used)
+                chain_candidate_sort_key(
+                    sig.can_retire,
+                    prefer_retire,
+                    prefer_mem_hazard,
+                    prof.has_mem_read,
+                    prof.has_mem_write,
+                    cluster_priority,
+                    raw_priority,
+                    clause_used,
+                )
             });
 
             let mut step_done = false;
@@ -2263,7 +2323,7 @@ mod timeout_mapping_tests {
             "PC",
             "nextPC",
             None,
-            Some(target_addr),
+            Some((target_addr, MemAddrHintMode::Exact)),
             16,
             &shared,
             &isa,
@@ -2299,7 +2359,7 @@ mod timeout_mapping_tests {
             "PC",
             "nextPC",
             None,
-            Some(target_addr),
+            Some((target_addr, MemAddrHintMode::Exact)),
             16,
             &shared,
             &isa,
@@ -2443,7 +2503,7 @@ mod timeout_mapping_tests {
             "PC",
             "nextPC",
             None,
-            Some(target_addr),
+            Some((target_addr, MemAddrHintMode::Exact)),
             16,
             &shared,
             &isa,

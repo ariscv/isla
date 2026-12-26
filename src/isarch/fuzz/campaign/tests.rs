@@ -7114,22 +7114,20 @@ fn schedule_shadow根据链方向实测计数自适应下调倒接配比() {
     let cold_prepends = count_prepend(&mut state);
     assert_eq!(cold_prepends, 67);
 
-    // 记入 0/68 倒接（60s CPU）与 5/12 前向（2s CPU）后，成本感知配比钳制到下界 5%，前向链占比大幅提升。
+    // 记入 0/68 倒接与 5/12 前向后，自适应配比降至 7%，前向链占比大幅提升。
     for _ in 0..68 {
-        state.record_chain_direction_outcome(true, false, Duration::from_secs(1));
+        state.record_chain_direction_outcome(true, false);
     }
     for i in 0..12 {
-        state.record_chain_direction_outcome(false, i < 5, Duration::from_millis(200));
+        state.record_chain_direction_outcome(false, i < 5);
     }
     assert_eq!(state.prepend_attempts, 68);
     assert_eq!(state.prepend_successes, 0);
-    assert_eq!(state.prepend_cpu, Duration::from_secs(68));
     assert_eq!(state.forward_attempts, 12);
     assert_eq!(state.forward_successes, 5);
-    assert_eq!(state.forward_cpu, Duration::from_millis(2400));
 
     let adapted_prepends = count_prepend(&mut state);
-    assert_eq!(adapted_prepends, 6);
+    assert_eq!(adapted_prepends, 8);
 }
 
 #[cfg(feature = "fuzz-shadow")]
@@ -7159,10 +7157,10 @@ fn prepend_concrete_timeout与纯异常类未命中倒接配额时不强塞倒�
     state.prepend_enabled = true;
     state.prefix_chain_percent = 70;
     for _ in 0..68 {
-        state.record_chain_direction_outcome(true, false, Duration::from_secs(1));
+        state.record_chain_direction_outcome(true, false);
     }
     for i in 0..12 {
-        state.record_chain_direction_outcome(false, i < 5, Duration::from_millis(200));
+        state.record_chain_direction_outcome(false, i < 5);
     }
 
     let mut rng = random_stream(0, "exc-no-fallback", 0);
@@ -7185,8 +7183,8 @@ fn prepend_concrete_timeout与纯异常类未命中倒接配额时不强塞倒�
             _ => panic!("纯异常类只应按配额走倒接或返回 None"),
         }
     }
-    assert_eq!(prepends, 7);
-    assert_eq!(skipped, 93);
+    assert_eq!(prepends, 8);
+    assert_eq!(skipped, 92);
 }
 
 #[cfg(feature = "fuzz-shadow")]
@@ -7233,10 +7231,10 @@ fn shadow_skip_无smt目标或mab阴影臂必须跳过且全池仅剩倒接类�
     state.prepend_enabled = true;
     state.prefix_chain_percent = 70;
     for _ in 0..68 {
-        state.record_chain_direction_outcome(true, false, Duration::from_secs(1));
+        state.record_chain_direction_outcome(true, false);
     }
     for i in 0..12 {
-        state.record_chain_direction_outcome(false, i < 5, Duration::from_millis(200));
+        state.record_chain_direction_outcome(false, i < 5);
     }
 
     let mut rng = random_stream(0, "only-prepend-class", 0);
@@ -7584,4 +7582,107 @@ fn 倒接确定性失败耗尽不污染同一条目的前向链调度资格() {
     *state.entries[0][0].failures(ShadowAttempt::Chained, false) = 0;
     assert_eq!(state.entries[0][0].forward_chain_failures, 0);
     assert_eq!(state.entries[0][0].prepend_chain_failures, SHADOW_EXHAUST_LIMIT);
+}
+
+#[cfg(feature = "fuzz-shadow")]
+#[test]
+fn 紧凑探底overdue类不被跨类前向劫持且flush_slots死阴影优先保留原生份额() {
+    let classes = vec![
+        ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "COLD_TRAP".into(),
+            path_signature: 1,
+            guard_vector: "0".into(),
+        },
+        ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "HOT_RETIRE".into(),
+            path_signature: 2,
+            guard_vector: "0".into(),
+        },
+    ];
+    let mut cold = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "cold".into(),
+        "initial",
+        ShadowSlots::ChainedOnly,
+        true,
+    );
+    cold.chain_available = true;
+    cold.forward_chain_available = false;
+
+    let mut hot = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "hot".into(),
+        "initial",
+        ShadowSlots::ChainedOnly,
+        true,
+    );
+    hot.chain_available = true;
+    hot.forward_chain_available = true;
+
+    let mut state =
+        Schedule::new(vec![vec![cold], vec![hot]], FeedbackState::new(&FeedbackSelection::None), true, Instant::now());
+    state.classes = classes;
+    state.shadow_enabled = true;
+    state.dead_enabled = true;
+    state.chain_limit = 6;
+    state.prepend_enabled = true;
+    state.prefix_chain_percent = 0;
+
+    // 1. 推动类 1 连续调度直至类 0 进入紧凑探底保底窗口（counts=0 < MIN_PROBE_COUNT && is_overdue）。
+    let win = state.weighted.as_ref().unwrap().initial_overdue_window();
+    for _ in 0..win {
+        state.weighted.as_mut().unwrap().scheduled(1);
+    }
+    assert!(state.weighted.as_ref().unwrap().in_compact_probe_overdue(0));
+    assert_eq!(state.weighted.as_ref().unwrap().order_slice()[0], 0);
+
+    // 队首类 0 正处于紧凑探底 overdue 窗口时，绝不得被跨类劫持到类 1（返回 None 留给类 0 原地完成探底）。
+    let mut rng = random_stream(0, "compact-probe-guard", 0);
+    assert!(state
+        .schedule_shadow(
+            0,
+            0,
+            1,
+            &mut rng,
+            false,
+            false,
+            &[],
+            #[cfg(feature = "fuzz-mab")]
+            None,
+        )
+        .is_none());
+    assert_eq!(state.entries[1][0].selections, 0);
+
+    // 2. 类 0 离开紧凑探底 overdue 后，若具备 FlushSlots，Chained->!want_prepend 优先走本类 Dead 阴影，
+    //    保留 FlushSlots 原生死阴影份额而非被类 1 跨类抢占。
+    state.weighted.as_mut().unwrap().scheduled(0);
+    assert!(!state.weighted.as_ref().unwrap().in_compact_probe_overdue(0));
+    state.entries[0][0].slots =
+        ShadowSlots::FlushSlots(FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true });
+    let (scheduled, dispatched_parent, _) = state
+        .schedule_shadow(
+            0,
+            0,
+            2,
+            &mut rng,
+            false,
+            false,
+            &[],
+            #[cfg(feature = "fuzz-mab")]
+            None,
+        )
+        .expect("带 FlushSlots 的类 0 必须保留本类 Dead 阴影份额");
+    assert_eq!(dispatched_parent, Some(0));
+    match scheduled {
+        Scheduled::Shadow { slots, prepend, parent_entry, .. } => {
+            assert!(matches!(slots, ShadowAttempt::Dead(_)));
+            assert!(!prepend);
+            assert_eq!(parent_entry, (0, 0));
+        }
+        _ => panic!("必须优先调度本类 Dead 阴影"),
+    }
+    assert_eq!(state.entries[0][0].selections, 1);
+    assert_eq!(state.entries[1][0].selections, 0);
 }
