@@ -1449,6 +1449,101 @@ fn 前向链式墙钟余量与累计cpu单次宽限降级与前缀对称() {
 }
 
 #[test]
+fn 前向链单候选超时上限与真实调用路径截断() {
+    // 1. 纯函数精确固定值：60s -> 20s, 30s -> 10s, 10s -> 5s, 3s -> 3s, 0s -> 0s。
+    assert_eq!(super::chain::forward_step_candidate_timeout(Duration::from_secs(60)), Duration::from_secs(20));
+    assert_eq!(super::chain::forward_step_candidate_timeout(Duration::from_secs(30)), Duration::from_secs(10));
+    assert_eq!(super::chain::forward_step_candidate_timeout(Duration::from_secs(10)), Duration::from_secs(5));
+    assert_eq!(super::chain::forward_step_candidate_timeout(Duration::from_secs(3)), Duration::from_secs(3));
+    assert_eq!(super::chain::forward_step_candidate_timeout(Duration::ZERO), Duration::ZERO);
+
+    // 2. 单步预算截断：剩余 120s + smt_timeout=60s 时取单候选上限 20s；剩余 12s 时取 12s；剩余 0s 时取 0s。
+    assert_eq!(
+        super::chain::forward_step_budget(Duration::from_secs(120), Duration::from_secs(60)),
+        Duration::from_secs(20)
+    );
+    assert_eq!(
+        super::chain::forward_step_budget(Duration::from_secs(12), Duration::from_secs(60)),
+        Duration::from_secs(12)
+    );
+    assert_eq!(super::chain::forward_step_budget(Duration::ZERO, Duration::from_secs(60)), Duration::ZERO);
+
+    // 3. 真实调用路径（synthesize_chained_sequence -> solve_next_step）：
+    //    smt_timeout=60s、整链墙钟 120s 时，实际传给 solve_next_step 的单候选预算精确截断为 20s。
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let target = crate::isarch::target::riscv::RV64::<B64>::default();
+    let (shared, paths) = build_chain_raw_paths();
+    let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+    let bits64 = |v: u64| json!({"bits": format!("{v:064b}")});
+    let parent = Sample {
+        terminal: Terminal::Normal,
+        schema_version: 1,
+        sample_id: 1,
+        mode: "fork".into(),
+        path_signature: 101,
+        clause_id: "zADD_X5".into(),
+        class_id: Some(0),
+        truncated: false,
+        pre_registers: BTreeMap::from([
+            ("$encoding".into(), json!({"bits": format!("{:032b}", 0x0100_8293u32)})),
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x0)),
+            ("x6".into(), bits64(0x0)),
+        ]),
+        post_registers: BTreeMap::from([
+            ("PC".into(), bits64(0x8000_1000)),
+            ("nextPC".into(), bits64(0x8000_1004)),
+            ("x1".into(), bits64(0x100)),
+            ("x5".into(), bits64(0x110)),
+            ("x6".into(), bits64(0x0)),
+        ]),
+        checks: isla_lib::executor::samples::ExpectedStateChecks {
+            written_registers: BTreeSet::from(["x5".into()]),
+            preserved_registers: BTreeSet::from(["x1".into(), "x6".into()]),
+            written_memory: BTreeSet::new(),
+            nondeterministic_registers: BTreeSet::new(),
+        },
+        isa_state: BTreeMap::new(),
+        pre_tags: Default::default(),
+        post_tags: Default::default(),
+        pre_memory: Vec::new(),
+        post_memory: Vec::new(),
+        result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+        ret_val: "Retire_Success(())".into(),
+        shadow: None,
+    };
+    let cfg = ShadowGrowthConfig {
+        initial_chain_len: 2,
+        max_chain_len: 2,
+        chain_fast_fallback_cpu_ms: 0,
+        ..Default::default()
+    };
+
+    let mut ctx = ManagedContext::new(Config::for_model());
+    let mut rng = ChaCha8Rng::seed_from_u64(7);
+    let mut metrics = ChainMetrics::default();
+    chain::TEST_RECORDED_STEP_TIMEOUTS.replace(Some(Vec::new()));
+    let out = catalog.synthesize_chained_sequence(
+        &parent,
+        0,
+        cfg,
+        &target,
+        &shared,
+        &isa,
+        &mut rng,
+        &paths,
+        Solvers::Scan(&mut ctx),
+        &mut metrics,
+        Duration::from_secs(60),
+    );
+    let recorded = chain::TEST_RECORDED_STEP_TIMEOUTS.replace(None).unwrap();
+    assert!(matches!(out, ShadowSynthesizeOutcome::Synthesized(..)));
+    assert_eq!(recorded, vec![Duration::from_secs(20)]);
+}
+
+#[test]
 fn 前向链式累计线程cpu耗尽时降级跳过慢路径而禁用降级不跳过() {
     let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
     let target = crate::isarch::target::riscv::RV64::<B64>::default();

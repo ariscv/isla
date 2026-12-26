@@ -323,6 +323,18 @@ pub(in crate::isarch::fuzz) fn forward_chain_wall_budget(
     }
 }
 
+/// 前向链单候选路径求解预算：取 `smt_timeout / 3`（下限 5s，上限 `smt_timeout`），
+/// 对称于倒接具体态预算切分，避免单个难候选独占整链预算（60s 下单候选上限 20s，
+/// 10s 下保底 5s，小超时 `<= 5s` 原样返回）。
+pub(in crate::isarch::fuzz) fn forward_step_candidate_timeout(smt_timeout: Duration) -> Duration {
+    (smt_timeout / 3).max(Duration::from_secs(5)).min(smt_timeout)
+}
+
+/// 前向链单次候选调用的实际预算：取整链剩余时间 `remaining` 与单候选上限的较小值。
+pub(in crate::isarch::fuzz) fn forward_step_budget(remaining: Duration, smt_timeout: Duration) -> Duration {
+    remaining.min(forward_step_candidate_timeout(smt_timeout))
+}
+
 /// 前向链超时降级状态机：仅在首次达到累计线程 CPU 预算时置 `fast_only = true` 并授予一次 `smt_timeout` 宽限窗口。
 pub(in crate::isarch::fuzz) fn maybe_downgrade_forward_to_fast(
     fast_only: &mut bool,
@@ -979,6 +991,8 @@ impl ChainState {
 #[cfg(test)]
 thread_local! {
     pub(super) static TEST_STEP_BUDGETS: std::cell::RefCell<Vec<Duration>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(super) static TEST_RECORDED_STEP_TIMEOUTS: std::cell::RefCell<Option<Vec<Duration>>> =
+        const { std::cell::RefCell::new(None) };
     pub(super) static TEST_HINT_GROUP_BUDGETS: std::cell::RefCell<std::collections::VecDeque<Duration>> =
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
@@ -1172,6 +1186,12 @@ fn solve_next_step<B: BV>(
         return StepSolveOutcome::Unsat;
     }
 
+    #[cfg(test)]
+    TEST_RECORDED_STEP_TIMEOUTS.with_borrow_mut(|log| {
+        if let Some(entries) = log.as_mut() {
+            entries.push(step_timeout);
+        }
+    });
     #[cfg(test)]
     let step_timeout = TEST_STEP_BUDGETS.with_borrow_mut(Vec::pop).unwrap_or(step_timeout);
     let step_budget = chain_deadline.saturating_duration_since(Instant::now()).min(step_timeout);
@@ -1971,7 +1991,8 @@ impl<B: BV> ShadowCatalog<B> {
                 if fast_only && sig.solve_cost_tier(self.chain_profiles[idx].has_mem_write) > 1 {
                     continue;
                 }
-                if Instant::now() >= chain_deadline {
+                let remaining = chain_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     step_unknown = true;
                     saw_unknown = true;
                     metrics.step_timeout_skips += 1;
@@ -1996,7 +2017,7 @@ impl<B: BV> ShadowCatalog<B> {
                     shared,
                     isa,
                     solvers.reborrow(),
-                    smt_timeout,
+                    forward_step_budget(remaining, smt_timeout),
                     chain_deadline,
                 );
                 let step_cpu =
