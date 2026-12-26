@@ -297,7 +297,7 @@ impl DifftestExecutor {
                             break;
                         }
                         if let Some(pool) = &core_pool {
-                            pool.set_ready_built(built_tx.len());
+                            pool.refresh_ready_built(|| built_tx.len());
                         }
                     }
                     Ok(Err(early_result)) => {
@@ -331,7 +331,7 @@ impl DifftestExecutor {
                 break;
             };
             if let Some(pool) = &core_pool {
-                pool.set_ready_built(built_rx.len());
+                pool.refresh_ready_built(|| built_rx.len());
                 let starved = wait_started.elapsed();
                 if starved >= Duration::from_millis(5) {
                     pool.record_sim_starved(starved);
@@ -485,7 +485,7 @@ impl DifftestExecutor {
     pub(super) fn cancel(&self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(pool) = &self.core_pool {
-            pool.close();
+            pool.cancel_all();
         }
     }
 
@@ -531,7 +531,7 @@ impl Drop for DifftestExecutor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(pool) = &self.core_pool {
-            pool.close();
+            pool.cancel_all();
         }
         // 关闭输入端后先排空并回收 Build 线程，再关闭 built_tx 让 Simulate 线程排空退出。
         drop(self.input.take());

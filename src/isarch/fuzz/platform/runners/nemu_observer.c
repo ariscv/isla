@@ -18,23 +18,6 @@ enum {
  REG_MTVAL = 69, REG_MCAUSE = 73, REG_SATP = 75, REG_PC = 82, REG_COUNT = 175
 };
 static int observed;
-static pid_t g_nemu_child = -1;
-static void wait_nemu_child(void) {
- if (g_nemu_child <= 0) return;
- pid_t child = g_nemu_child;
- g_nemu_child = -1;
- int status = 0;
- pid_t waited;
- do {
-  waited = waitpid(child, &status, 0);
- } while (waited < 0 && errno == EINTR);
- if (waited != child) abort();
- fprintf(stderr, "ECFG3_NATIVE child_status=%d\n", status);
- fflush(stderr);
-}
-__attribute__((destructor)) static void wait_nemu_child_destructor(void) {
- wait_nemu_child();
-}
 static uint64_t limit_from_env(const char *name) {
  const char *value = getenv(name);
  if (!value) return 0;
@@ -94,8 +77,13 @@ static void native(uint64_t *before) {
   }
   fclose(f);_exit(6);
  }
- g_nemu_child = child;
- atexit(wait_nemu_child);
+ int status;
+ pid_t waited;
+ do {
+  waited=waitpid(child,&status,0);
+ } while(waited<0 && errno==EINTR);
+ if(waited!=child)abort();
+ fprintf(stderr,"ECFG3_NATIVE child_status=%d\n",status);
 }
 void difftest_regcpy(void *r,bool direction,bool restore){
  void (*call)(void *,bool,bool)=dlsym(original(),"difftest_regcpy");if(!call)abort();

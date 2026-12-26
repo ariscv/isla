@@ -27,13 +27,10 @@ impl ScopeBudget<'_> {
     /// 仅采样，不消耗任务配额。本轮峰值不会因释放部分求解器而下降。
     #[must_use]
     pub fn should_recycle(&mut self) -> bool {
-        let sample = memory_reclaim::MemorySample::current();
         let peak = self.context.peak_bytes.as_ref().unwrap();
-        peak.set(peak.get().max(sample.estimated_bytes()));
+        peak.set(peak.get().max(memory_reclaim::estimated_bytes()));
         let memory = self.context.config.solver_options.memory;
-        memory.under_pressure(peak.get())
-            || memory.under_pressure_sample(&sample)
-            || *self.jobs >= memory.cache_jobs.max(1)
+        memory.under_pressure(peak.get()) || *self.jobs >= memory.cache_jobs.max(1)
     }
 }
 

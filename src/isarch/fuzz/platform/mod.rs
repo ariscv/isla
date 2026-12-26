@@ -106,6 +106,7 @@ pub struct Platform {
     rule_ids: Vec<String>,
     rules: MismatchRules,
     manifest: Value,
+    is_local_host: bool,
 }
 
 impl std::fmt::Debug for Platform {
@@ -122,7 +123,7 @@ impl Platform {
     ) -> Result<Self, String> {
         let tools = BuildTools::Separate(config.toolchain(None)?);
         let manifest = config.manifest();
-        Ok(Self::configured(config, isa, runner, tools, manifest))
+        Ok(Self::configured(config, isa, runner, tools, manifest, true))
     }
 
     fn configured(
@@ -131,6 +132,7 @@ impl Platform {
         runner: Arc<dyn PlatformRunner>,
         tools: BuildTools,
         manifest: Value,
+        is_local_host: bool,
     ) -> Self {
         let rules = MismatchRules::new(&config.rules, runner.mismatch_predicates());
         let rule_ids =
@@ -145,6 +147,7 @@ impl Platform {
             ref_name: config.reference.name.clone(),
             config,
             manifest,
+            is_local_host,
         }
     }
 
@@ -182,7 +185,8 @@ impl Platform {
             "timeout": overrides.timeout,
             "known_bug_policy": overrides.known_bug_policy,
         });
-        Ok(Self::configured(config, isa, runner, tools, manifest))
+        let is_local_host = matches!(overrides.host, None | Some(super::options::EmuHost::Local));
+        Ok(Self::configured(config, isa, runner, tools, manifest, is_local_host))
     }
 
     pub fn config(&self) -> &PlatformConfig {
@@ -202,8 +206,7 @@ impl Platform {
     }
 
     pub(super) fn is_local_host(&self) -> bool {
-        let host = &self.manifest["overrides"]["host"];
-        host.is_null() || host.as_str().is_some_and(|s| s.eq_ignore_ascii_case("local"))
+        self.is_local_host
     }
 
     pub(super) fn supported_feedback(&self) -> Vec<&'static str> {
@@ -372,7 +375,6 @@ impl Platform {
             result
         };
         io::write_json(&built.directory.join("result.json"), &result.observation);
-        result.prefetch_coverage();
         result.execution_time = built.build_elapsed + started.elapsed();
         result
     }

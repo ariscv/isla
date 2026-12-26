@@ -1903,7 +1903,7 @@ impl ProducerStop {
         self.reason.lock().unwrap().get_or_insert(reason);
         drop(self.sender.lock().unwrap().take());
         if let Some(pool) = &self.core_pool {
-            pool.close();
+            pool.close_solve();
         }
         changed.notify_all();
     }
@@ -2339,7 +2339,7 @@ fn consume(
         if schedule.producer_stop.requested() {
             drop(prepared.take());
             if let Some(pool) = core_pool {
-                pool.set_ready_prepared(0);
+                pool.refresh_ready_prepared(|| 0);
             }
         }
         let mut progressed = false;
@@ -2391,11 +2391,17 @@ fn consume(
         if let Some(hardware) = hardware.as_mut() {
             hardware.ensure_worker_pool(needed_build, needed_sim);
         }
-        // 生产长跑（无 stall_limit / max_rounds / stop_on_bugs 强序截断）先立刻补发满硬件队列，消除多 worker 同时完成时的派发空洞；
-        // 含强序停机截断或单测无核池时先结算本批结果，避免多派发超出停机边界的样本。
+        // 生产长跑（无强序停机截断且本批全为有效完成结果）先立刻补发满硬件队列，消除多 worker 同时完成时的派发空洞；
+        // 含强序停机截断（stop_on_bugs / stall_samples / stall_seconds / max_rounds）、非完成结果（consecutive_invalid）
+        // 或单测无核池时先结算本批结果，避免多派发超出停机边界。
+        let batch_all_completed = completed_batch.iter().all(|(_, _, r)| {
+            r.as_ref().is_ok_and(|res| res.observation.status == super::platform::observation::RunStatus::Completed)
+        });
         let dispatch_before_record = core_pool.is_some()
+            && batch_all_completed
             && options.stop_on_bugs.is_none()
             && options.stall_samples.is_none()
+            && options.stall_seconds.is_none()
             && options.max_rounds.is_none()
             && fatal_error.is_none();
         let record_batch = |batch: Vec<(usize, Submission, std::thread::Result<ExecutionResult>)>,
@@ -2422,7 +2428,7 @@ fn consume(
             if schedule.producer_stop.requested() {
                 drop(prepared.take());
                 if let Some(pool) = core_pool {
-                    pool.set_ready_prepared(0);
+                    pool.refresh_ready_prepared(|| 0);
                 }
             }
         }
@@ -2436,7 +2442,7 @@ fn consume(
                 match queue.try_recv() {
                     Ok(mut submission) => {
                         if let Some(pool) = core_pool {
-                            pool.set_ready_prepared(queue.len());
+                            pool.refresh_ready_prepared(|| queue.len());
                         }
                         if !schedule.producer_stop.requested() && !difftest::cancelled_requested() {
                             let index = next_id;
@@ -2475,7 +2481,12 @@ fn consume(
                                     }
                                 }
                                 _ => {
+                                    // 遇到无需上硬件、需直接 record 的样本时，先按序结算已有硬件结果，绝不逆转反馈顺序。
+                                    if !completed_batch.is_empty() {
+                                        record_batch(std::mem::take(&mut completed_batch), writer, &mut panic);
+                                    }
                                     writer.record(options, classes, schedule, submission, None);
+                                    writer.flush_streams();
                                     next_id = next_id.checked_add(1).expect("样本编号耗尽");
                                 }
                             }
@@ -2488,7 +2499,7 @@ fn consume(
                     Err(TryRecvError::Disconnected) => {
                         drop(prepared.take());
                         if let Some(pool) = core_pool {
-                            pool.set_ready_prepared(0);
+                            pool.refresh_ready_prepared(|| 0);
                         }
                         break;
                     }
@@ -2823,7 +2834,7 @@ pub(super) fn finish_empty<B: BV>(
         options,
         &json!({
             "campaign_seconds":0.0,"producers":0,"prepared_capacity":0,"stages":stages.snapshot(),
-            "auto_balance":options.fuzz_core_budget.map(|budget| SharedCorePool::new_auto(budget, min_cpu_percent, None).summary_json()),
+            "auto_balance":options.fuzz_core_budget.map(|budget| SharedCorePool::new_auto(budget, min_cpu_percent, options.fuzz_producers, options.fuzz_init_workers, None).summary_json()),
             "generate_seconds":0.0,"fast_seconds":0.0,"hardware_seconds":0.0,"certify_seconds":0.0,
             "solver_attempts":0,"duplicate_candidates":0,"exhausted_requests":0,"certified":0,"corpus_added":0,
             "deferred_smt":0,"deferred_smt_reasons":{},
@@ -3129,7 +3140,13 @@ pub(super) fn run_with_chain_classes<B: BV>(
     let control_file = options.fuzz_control_file.clone().unwrap_or_else(|| options.output.join("runtime-control.toml"));
     let is_local_difftest = options.difftest.as_ref().is_some_and(|sel| sel.platform.is_local_host());
     let core_pool = if let Some(core_budget) = options.fuzz_core_budget {
-        Some(SharedCorePool::new_auto(core_budget, min_cpu_percent, Some(control_file)))
+        Some(SharedCorePool::new_auto(
+            core_budget,
+            min_cpu_percent,
+            options.fuzz_producers,
+            options.fuzz_init_workers,
+            Some(control_file),
+        ))
     } else if options.fuzz_control_file.is_some() {
         Some(SharedCorePool::new_manual(
             fixed_producers.max(1),
@@ -3137,12 +3154,13 @@ pub(super) fn run_with_chain_classes<B: BV>(
             min_cpu_percent,
             Some(control_file),
         ))
-    } else if is_local_difftest
+    } else if !options.fuzz_core_budget_disabled
+        && is_local_difftest
         && options.fuzz_producers.is_none()
         && options.fuzz_init_workers.is_none()
         && threads >= 2
     {
-        Some(SharedCorePool::new_auto(threads, min_cpu_percent, Some(control_file)))
+        Some(SharedCorePool::new_auto(threads, min_cpu_percent, None, None, Some(control_file)))
     } else {
         None
     };
@@ -3172,8 +3190,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
     } else {
         None
     };
-    // 记录常驻 DAG / ShadowCatalog 加载完毕后的基线 RSS，避免常驻内存触发每任务误回收。
-    isla_lib::smt::memory_reclaim::record_baseline_rss();
+    // RAII 记录常驻 DAG / ShadowCatalog 加载完毕后的基线 RSS，退出或 panic 展开时自动恢复旧基线。
+    let _baseline_rss_guard = isla_lib::smt::memory_reclaim::enter_baseline_rss();
     // Start the campaign timer right before the producer/consumer fuzzing loop so every arm
     // receives its full `--fuzz-time-limit` budget regardless of ShadowCatalog/corpus startup.
     let started = Instant::now();
@@ -3335,7 +3353,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 return false;
                             }
                             if let Some(pool) = core_pool {
-                                pool.set_ready_prepared(prepared_tx.len());
+                                pool.refresh_ready_prepared(|| prepared_tx.len());
                                 pool.record_produce(elapsed);
                             }
                             true
@@ -4112,15 +4130,6 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             },
                         };
                         let solve_started = Instant::now();
-                        if matches!(
-                            scheduled,
-                            Scheduled::LazyPrestate { .. }
-                                | Scheduled::Shadow { .. }
-                                | Scheduled::PathJump { .. }
-                        ) || matches!(scheduled, Scheduled::Mutation { operator, .. } if operator.requires_smt_parent())
-                        {
-                            did_smt_job = true;
-                        }
                         if let Scheduled::Shadow {
                             mut job,
                             slots,
@@ -4143,6 +4152,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             #[cfg(not(feature = "fuzz-shadow"))]
                             let prepend = false;
                             if prepend {
+                                did_smt_job = true;
                                 #[cfg(feature = "fuzz-shadow")]
                                 {
                                     let prepend_strategy = if job.rng.next_u64() & 1 == 0 {
@@ -4313,6 +4323,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                             ctx,
                                             smt_timeout,
                                         );
+                                        did_smt_job = true;
                                         synthesized
                                     }
                                 };
@@ -4452,6 +4463,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 };
                                 // 更换阴影窗口后也核对实际安装入口，不能从父本手工拼出证书。
                                 let started = Instant::now();
+                                did_smt_job = true;
                                 let checked = certifier.certify_candidate(
                                     &candidate,
                                     &mut job.record,
@@ -5136,6 +5148,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         "operator": "A",
                                         "target_identity": &within_id,
                                     });
+                                    did_smt_job = true;
                                     let candidate = solve_jump_target(deadline, Instant::now(), || {
                                         let mutator =
                                             mutators.for_path(resident, facts.get(pidx), ctx, shared, target)?;
@@ -5229,6 +5242,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         shared,
                                         target,
                                     )?;
+                                    did_smt_job = true;
                                     mutator.generate_with_reason(&job.parent, &job.record, &mut job.rng)
                                 });
                                 preparation.mutate.record(generate_started.elapsed());
@@ -5332,6 +5346,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 recorded.push(candidate_smt_timeout);
                             }
                             let started = Instant::now();
+                            did_smt_job = true;
                             let result = certifier.certify_candidate(
                                 &sample,
                                 &mut record,
@@ -5369,6 +5384,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                         } else {
                             let certified = options.difftest.is_some() && !options.certify_all;
                             let classification_started = Instant::now();
+                            did_smt_job = true;
                             let judged = classify_until_stop(
                                 classify(&sample, certified, Solvers::Cached(ctx, &mut certification)),
                                 "fuzz 判定失败",
@@ -5445,6 +5461,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             judged.clone()
                         } else if needs_certificate {
                             let started = Instant::now();
+                            did_smt_job = true;
                             let certified = classify_until_stop(
                                 classify(&sample, true, Solvers::Cached(ctx, &mut certification)),
                                 "fuzz 认证判定失败",

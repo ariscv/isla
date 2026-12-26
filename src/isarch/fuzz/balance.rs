@@ -359,7 +359,10 @@ struct PoolState {
     waiting_sim: usize,
     ready_prepared: usize,
     ready_built: usize,
-    closed: bool,
+    initial_producers: Option<usize>,
+    initial_workers: Option<usize>,
+    solve_closed: bool,
+    all_closed: bool,
     ema_produce_secs: Option<f64>,
     ema_execute_secs: Option<f64>,
     last_actual_self_cores: Option<f64>,
@@ -407,15 +410,21 @@ impl PoolState {
         self.max_sim_slots()
     }
 
+    fn is_closed(&self, phase: Phase) -> bool {
+        self.all_closed || (phase == Phase::Solve && self.solve_closed)
+    }
+
     fn pool_sizes(&self) -> (usize, usize, usize) {
         let budget_cores = (self.budget_mcpu / MCPU_PER_CORE).max(1);
         let sim_slots = self.max_sim_slots();
-        let solve_threads = self.solve_cap.unwrap_or(budget_cores).max(1);
+        let solve_threads =
+            self.solve_cap.or(self.initial_producers).map_or(budget_cores, |init| init.max(budget_cores)).max(1);
+        let sim_threads = self.sim_cap.or(self.initial_workers).map_or(sim_slots, |init| init.max(sim_slots)).max(1);
         let build_threads = match self.mode {
-            ControlMode::AutoBalance => sim_slots.clamp(2, 8).min(budget_cores.max(1)),
-            ControlMode::Manual => sim_slots.clamp(1, 8),
+            ControlMode::AutoBalance => sim_threads.clamp(2, 8).min(budget_cores.max(1)),
+            ControlMode::Manual => sim_threads.clamp(1, 8),
         };
-        (solve_threads, build_threads, sim_slots)
+        (solve_threads, build_threads, sim_threads)
     }
 
     fn settle_budget_core_seconds(&mut self, now: Instant) {
@@ -654,6 +663,8 @@ impl SharedCorePool {
     pub(super) fn new_auto(
         core_budget: usize,
         min_cpu_percent: Option<f64>,
+        initial_producers: Option<usize>,
+        initial_workers: Option<usize>,
         control_file: Option<PathBuf>,
     ) -> Arc<Self> {
         assert!(core_budget >= 1, "核心预算必须大于等于 1");
@@ -677,7 +688,10 @@ impl SharedCorePool {
                 waiting_sim: 0,
                 ready_prepared: 0,
                 ready_built: 0,
-                closed: false,
+                initial_producers,
+                initial_workers,
+                solve_closed: false,
+                all_closed: false,
                 ema_produce_secs: None,
                 ema_execute_secs: None,
                 last_actual_self_cores: None,
@@ -723,7 +737,10 @@ impl SharedCorePool {
                 waiting_sim: 0,
                 ready_prepared: 0,
                 ready_built: 0,
-                closed: false,
+                initial_producers: Some(producers),
+                initial_workers: Some(workers),
+                solve_closed: false,
+                all_closed: false,
                 ema_produce_secs: None,
                 ema_execute_secs: None,
                 last_actual_self_cores: None,
@@ -757,10 +774,10 @@ impl SharedCorePool {
         })
     }
 
-    /// 阻塞获取指定阶段的核租约；池关闭时立即返回 `None`。
+    /// 阻塞获取指定阶段的核租约；对应阶段关闭时立即返回 `None`。
     pub(super) fn acquire(self: &Arc<Self>, phase: Phase) -> Option<CoreLease> {
         let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
-        if state.closed {
+        if state.is_closed(phase) {
             return None;
         }
         if let Some(mcpu) = state.can_grant(phase) {
@@ -770,7 +787,7 @@ impl SharedCorePool {
         let wait_started = Instant::now();
         let backpressured = phase == Phase::Solve && state.ready_prepared >= state.high_water();
         state.inc_waiting(phase);
-        while !state.closed {
+        while !state.is_closed(phase) {
             if let Some(mcpu) = state.can_grant(phase) {
                 state.dec_waiting(phase);
                 state.inc_active(phase, mcpu);
@@ -793,7 +810,7 @@ impl SharedCorePool {
     /// 带超时的核租约获取，供空闲线程在等待超时后释放冷上下文。
     pub(super) fn acquire_timeout(self: &Arc<Self>, phase: Phase, timeout: Duration) -> AcquireOutcome {
         let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
-        if state.closed {
+        if state.is_closed(phase) {
             return AcquireOutcome::Closed;
         }
         if let Some(mcpu) = state.can_grant(phase) {
@@ -804,7 +821,7 @@ impl SharedCorePool {
         let deadline = wait_started + timeout;
         let backpressured = phase == Phase::Solve && state.ready_prepared >= state.high_water();
         state.inc_waiting(phase);
-        while !state.closed {
+        while !state.is_closed(phase) {
             if let Some(mcpu) = state.can_grant(phase) {
                 state.dec_waiting(phase);
                 state.inc_active(phase, mcpu);
@@ -834,7 +851,7 @@ impl SharedCorePool {
             let (next, wait_res) =
                 self.changed.wait_timeout(state, remaining).unwrap_or_else(|poison| poison.into_inner());
             state = next;
-            if wait_res.timed_out() && !state.closed && state.can_grant(phase).is_none() {
+            if wait_res.timed_out() && !state.is_closed(phase) && state.can_grant(phase).is_none() {
                 state.dec_waiting(phase);
                 if phase == Phase::Solve {
                     let nanos = wait_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -851,26 +868,40 @@ impl SharedCorePool {
         AcquireOutcome::Closed
     }
 
-    /// 标记池关闭并立即广播唤醒全部等待线程，保证停机/取消绝不死锁。
-    pub(super) fn close(&self) {
+    /// 正常停止生产时仅关闭 `Phase::Solve` 入口并唤醒等待的生产者；`Build`/`Simulate` 继续在核预算内排空。
+    pub(super) fn close_solve(&self) {
         let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
-        if !state.closed {
-            state.closed = true;
+        if !state.solve_closed {
+            state.solve_closed = true;
             self.changed.notify_all();
         }
     }
 
-    pub(super) fn set_ready_prepared(&self, len: usize) {
+    /// 硬取消/超时/panic 时关闭全池并唤醒全部等待线程，保证停机绝不死锁。
+    pub(super) fn cancel_all(&self) {
         let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        if !state.all_closed || !state.solve_closed {
+            state.solve_closed = true;
+            state.all_closed = true;
+            self.changed.notify_all();
+        }
+    }
+
+    /// 在池锁内采样 `prepared` 队列长度，避免锁外旧快照覆盖新空队列导致永久背压死锁。
+    pub(super) fn refresh_ready_prepared(&self, sample_len: impl FnOnce() -> usize) {
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        let len = sample_len();
         let decreased = len < state.ready_prepared;
         state.ready_prepared = len;
-        if decreased {
+        if decreased || len < state.high_water() {
             self.changed.notify_all();
         }
     }
 
-    pub(super) fn set_ready_built(&self, len: usize) {
+    /// 在池锁内采样 `built` 队列长度，保持反饥饿水位统计与真实队列单调一致。
+    pub(super) fn refresh_ready_built(&self, sample_len: impl FnOnce() -> usize) {
         let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        let len = sample_len();
         let decreased = len < state.ready_built;
         state.ready_built = len;
         if decreased {
@@ -973,52 +1004,42 @@ impl SharedCorePool {
     }
 
     /// 检查控制文件 `mtime` 并在变化时热重载；`force = false` 时顺带按 `HOST_POLL_INTERVAL` 周期采样宿主机负载。
+    /// 读取、解析与指令应用均在 `watcher` 锁内串行化（严格单向锁序 `watcher -> state`），避免旧版本覆盖新版本。
     pub(super) fn poll_control_file(&self, force: bool) -> bool {
         if !force {
             self.poll_host_load();
         }
-        let read_result: Option<(PathBuf, Result<String, std::io::Error>)> = {
-            let mut guard = self.watcher.lock().unwrap_or_else(|poison| poison.into_inner());
-            let Some(watcher) = guard.as_mut() else {
-                return false;
-            };
-            let now = Instant::now();
-            if !force && watcher.last_checked.is_some_and(|t| now.duration_since(t) < CONTROL_POLL_INTERVAL) {
-                return false;
-            }
-            watcher.last_checked = Some(now);
-            let meta = match std::fs::metadata(&watcher.path) {
-                Ok(meta) => meta,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
-                Err(err) => {
-                    let msg =
-                        format!("[FUZZ_HOT_RELOAD] 读取控制文件元信息失败 path={}: {err}", watcher.path.display());
-                    log!(log::SYM_EXEC, &msg);
-                    eprintln!("{msg}");
-                    return false;
-                }
-            };
-            let Some(stamp) = FileStamp::from_metadata(&meta) else {
-                return false;
-            };
-            if watcher.last_stamp == Some(stamp) {
-                return false;
-            }
-            let path = watcher.path.clone();
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    watcher.last_stamp = Some(stamp);
-                    Some((path, Ok(text)))
-                }
-                Err(err) => Some((path, Err(err))),
-            }
-        };
-
-        let Some((path, content)) = read_result else {
+        let mut guard = self.watcher.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(watcher) = guard.as_mut() else {
             return false;
         };
-        let content = match content {
-            Ok(text) => text,
+        let now = Instant::now();
+        if !force && watcher.last_checked.is_some_and(|t| now.duration_since(t) < CONTROL_POLL_INTERVAL) {
+            return false;
+        }
+        watcher.last_checked = Some(now);
+        let meta = match std::fs::metadata(&watcher.path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(err) => {
+                let msg = format!("[FUZZ_HOT_RELOAD] 读取控制文件元信息失败 path={}: {err}", watcher.path.display());
+                log!(log::SYM_EXEC, &msg);
+                eprintln!("{msg}");
+                return false;
+            }
+        };
+        let Some(stamp) = FileStamp::from_metadata(&meta) else {
+            return false;
+        };
+        if watcher.last_stamp == Some(stamp) {
+            return false;
+        }
+        let path = watcher.path.clone();
+        let content = match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                watcher.last_stamp = Some(stamp);
+                text
+            }
             Err(err) => {
                 let msg = format!("[FUZZ_HOT_RELOAD] 读取控制文件失败 path={}: {err}（保持原配置）", path.display());
                 log!(log::SYM_EXEC, &msg);
@@ -1052,6 +1073,7 @@ impl SharedCorePool {
                 state.hot_reloads,
             )
         };
+        drop(guard);
         let (mode, user_budget, budget_mcpu, producers, workers, hot_reloads) = applied;
         let msg = format!(
             "[FUZZ_HOT_RELOAD] path={} mode={} core_budget={} budget_mcpu={} producers={} workers={} hot_reloads={}",
@@ -1171,7 +1193,7 @@ cpu3 300 25 150 525 100 13 12 0 3 5
     fn four_core_sim_uses_exact_millicore_remainder_without_floor_waste() {
         // 预算 10 核（10000 mCPU），4 核仿真（min_cpu_percent = 350% -> floor = 4000 mCPU）。
         // 2 个仿真槽占 8000 mCPU 后，剩余 2000 mCPU 应精确分配给 1 Build + 1 Solve，零余数核浪费。
-        let pool = SharedCorePool::new_auto(10, Some(350.0), None);
+        let pool = SharedCorePool::new_auto(10, Some(350.0), None, None, None);
         let sim1 = pool.acquire(Phase::Simulate).unwrap();
         let sim2 = pool.acquire(Phase::Simulate).unwrap();
         assert_eq!(sim1.mcpu(), 4000);
@@ -1198,7 +1220,7 @@ cpu3 300 25 150 525 100 13 12 0 3 5
     #[test]
     fn empty_queue_lends_100_percent_cores_to_solve() {
         // 预算 6 核，4 核仿真配置下，当无 Build/Simulate 活跃与等待时，全部 6 核都可立即借给 Solve。
-        let pool = SharedCorePool::new_auto(6, Some(350.0), None);
+        let pool = SharedCorePool::new_auto(6, Some(350.0), None, None, None);
         assert_eq!(pool.initial_pool_sizes(), (6, 2, 1));
         let leases: Vec<_> = (0..6).map(|_| pool.acquire(Phase::Solve).unwrap()).collect();
         assert_eq!(pool.snapshot_counts(), (6, 0, 0, 6000));
@@ -1209,10 +1231,10 @@ cpu3 300 25 150 525 100 13 12 0 3 5
 
     #[test]
     fn high_water_backpressure_pauses_solve_and_gives_all_cores_to_build_and_sim() {
-        let pool = SharedCorePool::new_auto(8, Some(350.0), None);
+        let pool = SharedCorePool::new_auto(8, Some(350.0), None, None, None);
         let hw = pool.high_water();
         assert_eq!(hw, 8);
-        pool.set_ready_prepared(hw);
+        pool.refresh_ready_prepared(|| hw);
 
         // prepared 达到高水位时，Solve 被背压阻塞。
         assert!(matches!(pool.acquire_timeout(Phase::Solve, Duration::from_millis(15)), AcquireOutcome::TimedOut));
@@ -1225,7 +1247,7 @@ cpu3 300 25 150 525 100 13 12 0 3 5
         assert_eq!(pool.snapshot_counts(), (0, 1, 1, 5000));
 
         // 队列消费下降后，Solve 立即解除背压。
-        pool.set_ready_prepared(hw - 1);
+        pool.refresh_ready_prepared(|| hw - 1);
         let solve1 = pool.acquire(Phase::Solve).unwrap();
         assert_eq!(pool.snapshot_counts(), (1, 1, 1, 6000));
         drop(solve1);
@@ -1236,7 +1258,7 @@ cpu3 300 25 150 525 100 13 12 0 3 5
     #[test]
     fn single_slot_floor_prevents_deadlock_when_sim_exceeds_budget() {
         // 预算 2 核（2000 mCPU），4 核仿真（4000 mCPU）：仍允许至多 1 个仿真槽运行且绝不并发第 2 个。
-        let pool = SharedCorePool::new_auto(2, Some(350.0), None);
+        let pool = SharedCorePool::new_auto(2, Some(350.0), None, None, None);
         let sim1 = pool.acquire(Phase::Simulate).unwrap();
         assert_eq!(sim1.mcpu(), 4000);
         assert_eq!(pool.snapshot_counts(), (0, 0, 1, 4000));
@@ -1248,7 +1270,7 @@ cpu3 300 25 150 525 100 13 12 0 3 5
 
     #[test]
     fn atomic_handover_never_oversubscribes_under_concurrency() {
-        let pool = SharedCorePool::new_auto(8, Some(350.0), None);
+        let pool = SharedCorePool::new_auto(8, Some(350.0), None, None, None);
         let oversubscribed = Arc::new(AtomicUsize::new(0));
         let completed = Arc::new(AtomicUsize::new(0));
         let mut handles = Vec::new();
@@ -1286,7 +1308,7 @@ cpu3 300 25 150 525 100 13 12 0 3 5
     fn hot_reload_switches_budget_manual_and_ignores_invalid_toml() {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let control_path = std::env::temp_dir().join(format!("isla-core-pool-ctrl-{nonce}.toml"));
-        let pool = SharedCorePool::new_auto(8, None, Some(control_path.clone()));
+        let pool = SharedCorePool::new_auto(8, None, None, None, Some(control_path.clone()));
         assert_eq!(pool.budget_cores(), 8);
 
         // 1. 热扩容 core_budget = 16
@@ -1317,7 +1339,7 @@ cpu3 300 25 150 525 100 13 12 0 3 5
 
     #[test]
     fn close_unblocks_all_waiting_phases_without_deadlock() {
-        let pool = SharedCorePool::new_auto(4, Some(350.0), None);
+        let pool = SharedCorePool::new_auto(4, Some(350.0), None, None, None);
         let holder = pool.acquire(Phase::Simulate).unwrap();
         let mut waiters = Vec::new();
         for phase in [Phase::Simulate, Phase::Build, Phase::Solve] {
@@ -1328,11 +1350,60 @@ cpu3 300 25 150 525 100 13 12 0 3 5
         assert!(pool.wait_for_waiters(Phase::Build, 1, Duration::from_secs(2)));
         assert!(pool.wait_for_waiters(Phase::Solve, 1, Duration::from_secs(2)));
 
-        pool.close();
+        pool.cancel_all();
         for handle in waiters {
             assert_eq!(handle.join().unwrap(), true);
         }
         drop(holder);
+        assert_eq!(pool.snapshot_counts(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn refresh_ready_prepared_serializes_length_sampling_under_pool_lock() {
+        let pool = SharedCorePool::new_auto(8, Some(350.0), None, None, None);
+        let hw = pool.high_water();
+        assert_eq!(hw, 8);
+        let (tx, rx) = crossbeam::channel::bounded::<usize>(hw);
+        for i in 0..hw {
+            tx.send(i).unwrap();
+        }
+        pool.refresh_ready_prepared(|| tx.len());
+        assert!(matches!(pool.acquire_timeout(Phase::Solve, Duration::from_millis(15)), AcquireOutcome::TimedOut));
+        // 排空队列并在池锁内重采样，绝不被过期快照覆盖导致永久背压。
+        while rx.try_recv().is_ok() {}
+        pool.refresh_ready_prepared(|| rx.len());
+        let lease = pool.acquire(Phase::Solve).unwrap();
+        assert_eq!(lease.mcpu(), 1000);
+        drop(lease);
+        assert_eq!(pool.snapshot_counts(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn close_solve_keeps_build_and_sim_within_budget_while_unblocking_solve() {
+        // 预算 8 核（4 核仿真）：正常停止生产只关闭 Solve，排空期间 Build/Simulate 仍严格受 8 核预算约束。
+        let pool = SharedCorePool::new_auto(8, Some(350.0), Some(10), Some(3), None);
+        assert_eq!(pool.initial_pool_sizes(), (10, 3, 3));
+        let sim1 = pool.acquire(Phase::Simulate).unwrap();
+        let sim2 = pool.acquire(Phase::Simulate).unwrap();
+        assert_eq!(pool.snapshot_counts(), (0, 0, 2, 8000));
+
+        let p = Arc::clone(&pool);
+        let solve_waiter = std::thread::spawn(move || p.acquire(Phase::Solve).is_none());
+        assert!(pool.wait_for_waiters(Phase::Solve, 1, Duration::from_secs(2)));
+
+        pool.close_solve();
+        assert_eq!(solve_waiter.join().unwrap(), true);
+        // 此时预算已满（8000/8000），排空中的 Simulate/Build 依然被阻塞，绝不绕过核预算！
+        assert!(matches!(pool.acquire_timeout(Phase::Simulate, Duration::from_millis(15)), AcquireOutcome::TimedOut));
+        assert!(matches!(pool.acquire_timeout(Phase::Build, Duration::from_millis(15)), AcquireOutcome::TimedOut));
+
+        drop(sim2);
+        // 归还 4000 mCPU 后，排空中的 Build/Simulate 正常获取租约，Solve 仍保持关闭。
+        let build = pool.acquire(Phase::Build).unwrap();
+        assert_eq!(pool.snapshot_counts(), (0, 1, 1, 5000));
+        assert!(pool.acquire(Phase::Solve).is_none());
+        drop(build);
+        drop(sim1);
         assert_eq!(pool.snapshot_counts(), (0, 0, 0, 0));
     }
 }

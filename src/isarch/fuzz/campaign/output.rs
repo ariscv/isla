@@ -633,7 +633,7 @@ impl<'a> CampaignOutput<'a> {
             if history_max > journal_max {
                 output.journal.import(FeedbackRecord { sample_id: history_max, ..FeedbackRecord::default() }, None);
             }
-            output.journal.streams[ADMISSIONS].sync();
+            output.journal.streams.get_mut(ADMISSIONS).unwrap().sync();
             let path = options.output.join(CORPUS);
             let pending = io::temporary_path(&path);
             io::write_lines(&pending, corpus);

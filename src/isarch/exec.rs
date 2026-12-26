@@ -4101,6 +4101,7 @@ mod tests {
                 fuzz_producers: None,
                 fuzz_init_workers: None,
                 fuzz_core_budget: None,
+                fuzz_core_budget_disabled: false,
                 fuzz_control_file: None,
                 class_limit: None,
                 target_scope: crate::isarch::fuzz::TargetScope::default(),

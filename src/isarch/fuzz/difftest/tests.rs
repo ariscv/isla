@@ -291,7 +291,7 @@ fn recv_timeout_panics_when_all_workers_exited_even_with_kept_channel_handles() 
 fn build_stage_early_exits_unreplayable_without_consuming_simulate_slot() {
     use std::sync::atomic::AtomicUsize;
     let _lock = super::SIGNAL_TEST_LOCK.lock().unwrap();
-    let pool = SharedCorePool::new_auto(8, Some(350.0), None);
+    let pool = SharedCorePool::new_auto(8, Some(350.0), None, None, None);
     let sim_calls = Arc::new(AtomicUsize::new(0));
     let sim_calls_inner = Arc::clone(&sim_calls);
     let build_fn: BuildFn = Arc::new(|index, sample, _| {
