@@ -403,11 +403,11 @@ impl PoolState {
     }
 
     fn final_producers(&self) -> usize {
-        self.solve_cap.unwrap_or_else(|| (self.budget_mcpu / MCPU_PER_CORE).max(1))
+        self.solve_cap.or(self.initial_producers).unwrap_or_else(|| (self.budget_mcpu / MCPU_PER_CORE).max(1)).max(1)
     }
 
     fn final_workers(&self) -> usize {
-        self.max_sim_slots()
+        self.sim_cap.or(self.initial_workers).unwrap_or_else(|| self.max_sim_slots()).max(1)
     }
 
     fn is_closed(&self, phase: Phase) -> bool {

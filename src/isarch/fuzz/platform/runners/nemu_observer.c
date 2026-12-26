@@ -104,6 +104,20 @@ static void native(uint64_t *before) {
   waited=waitpid(child,&status,0);
  } while(waited<0 && errno==EINTR);
  if(waited!=child)abort();
+ if(WIFSIGNALED(status) && WTERMSIG(status)==SIGALRM){
+  FILE *tf=fopen("native-nemu-trace.jsonl","r+b");
+  if(tf){
+   if(fseek(tf,0,SEEK_END)==0){
+    long sz=ftell(tf);
+    long keep=0;
+    for(long pos=sz-1;pos>=0;pos--){
+     if(fseek(tf,pos,SEEK_SET)==0 && fgetc(tf)=='\n'){keep=pos+1;break;}
+    }
+    if(keep<sz && ftruncate(fileno(tf),(off_t)keep)!=0){}
+   }
+   fclose(tf);
+  }
+ }
  fprintf(stderr,"ECFG3_NATIVE child_status=%d\n",status);
 }
 void difftest_regcpy(void *r,bool direction,bool restore){

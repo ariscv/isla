@@ -4282,8 +4282,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     ShadowAttempt::Chained => {
                                         #[cfg(feature = "fuzz-shadow")]
                                         {
-                                            did_smt_job = true;
-                                            shadow_catalog.synthesize_chained_sequence(
+                                            let res = shadow_catalog.synthesize_chained_sequence(
                                                 &job.parent,
                                                 novelty_credit,
                                                 shadow_growth,
@@ -4295,7 +4294,11 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 Solvers::Cached(ctx, &mut certification),
                                                 &mut preparation.chain_metrics,
                                                 smt_timeout,
-                                            )
+                                            );
+                                            if !matches!(res, super::shadow::ShadowSynthesizeOutcome::NoCandidate) {
+                                                did_smt_job = true;
+                                            }
+                                            res
                                         }
                                         #[cfg(not(feature = "fuzz-shadow"))]
                                         {
