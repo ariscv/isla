@@ -4667,6 +4667,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         witness_seed,
                                         sample_id_hint,
                                         candidate_smt_timeout,
+                                        is_retry,
                                     )
                                 };
                                 preparation.lazy_prestate.solve.record(solve_started.elapsed());

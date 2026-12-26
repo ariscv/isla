@@ -7290,6 +7290,34 @@ fn shadow_skip_无smt目标或mab阴影臂必须跳过且全池仅剩倒接类�
 }
 
 #[test]
+fn check_sat_with_sparse_preference_不吞掉取消信号() {
+    if !run_in_program_control_process(concat!(module_path!(), "::check_sat_with_sparse_preference_不吞掉取消信号"))
+    {
+        return;
+    }
+    let _control = program_control::ProgramControl::install();
+    use isla_lib::smt::smtlib::{Exp, Ty};
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::for_model());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new_for_randomized_witness(&ctx, 13);
+    let g1 = solver.declare_const(Ty::Bool, info);
+    let g2 = solver.declare_const(Ty::Bool, info);
+    let prefs = [Exp::Not(Box::new(Exp::Var(g1))), Exp::Not(Box::new(Exp::Var(g2)))];
+
+    let _soft = program_control::SoftStopGuard;
+    let _checks = program_control::CheckScope::enter(true);
+    program_control::request_soft_stop();
+    let res = crate::isarch::samples::check_sat_with_sparse_preference(
+        &mut solver,
+        &None,
+        &prefs,
+        Some(Instant::now() + Duration::from_secs(10)),
+    );
+    assert!(matches!(res, Err(ExecError::ProgramStopped)));
+}
+
+#[test]
 fn classify_until_stop_and_solve_jump_target_defer_nonfatal_smt_errors() {
     use isla_lib::error::{Z3QueryFailure, Z3Timeout};
     let loc = SourceLoc::unknown();

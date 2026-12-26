@@ -423,19 +423,38 @@ pub(super) fn sparse_memory_preferences<B: BV>(
     Ok(prefs)
 }
 
-/// 优先利用 `try_witness_preferences_core` 抑制非必要条件访存分支，
-/// 非常量访存守卫少于 2 项时零开销退化为裸 `check_sat_for_witness(idle)`。
+/// 为 `try_witness_preferences_core` 切出独立子预算（`remaining / 4`），
+/// 保证即使软偏好 UNSAT-core 收缩耗时偏长，也至少保留 75% 的臂预算给裸 `check_sat_for_witness`。
+pub(super) fn sparse_pref_subbudget(remaining: std::time::Duration) -> std::time::Duration {
+    remaining / 4
+}
+
+/// 优先利用 `try_witness_preferences_core` 在独立子预算（`remaining / 4`）内抑制非必要条件访存分支，
+/// 非常量访存守卫少于 2 项时零开销退化为裸 `check_sat_for_witness(idle)`；
+/// 子预算到期（且未触发全局停止）时安全回退裸求解，严禁吞掉取消信号或内部错误。
 pub(super) fn check_sat_with_sparse_preference<B: BV>(
     solver: &mut Solver<B>,
     idle: &Option<Exp<isla_lib::smt::Sym>>,
     sparse_mem_prefs: &[Exp<isla_lib::smt::Sym>],
     arm_deadline: Option<std::time::Instant>,
 ) -> Result<bool, ExecError> {
-    if !sparse_mem_prefs.is_empty() && arm_deadline.is_none_or(|d| std::time::Instant::now() < d) {
+    if !sparse_mem_prefs.is_empty() {
+        let now = std::time::Instant::now();
         let outcome = match arm_deadline {
-            Some(d) => isla_lib::smt::with_interruptible_query_until(d, || {
-                solver.try_witness_preferences_core(sparse_mem_prefs, idle.as_ref(), MAX_SPARSE_CORE_ROUNDS).map(Some)
-            })?,
+            Some(d) => {
+                let sub_budget = sparse_pref_subbudget(d.saturating_duration_since(now));
+                if !sub_budget.is_zero() {
+                    // `with_interruptible_query_until` 仅在子时限到期且 `!program_control::stopping()` 时
+                    // 将子超时映射为 `Ok(None)`，取消信号与内部错误均原样向上传播。
+                    isla_lib::smt::with_interruptible_query_until(now + sub_budget, || {
+                        solver
+                            .try_witness_preferences_core(sparse_mem_prefs, idle.as_ref(), MAX_SPARSE_CORE_ROUNDS)
+                            .map(Some)
+                    })?
+                } else {
+                    None
+                }
+            }
             None => {
                 Some(solver.try_witness_preferences_core(sparse_mem_prefs, idle.as_ref(), MAX_SPARSE_CORE_ROUNDS)?)
             }
