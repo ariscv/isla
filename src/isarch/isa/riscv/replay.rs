@@ -700,25 +700,31 @@ impl State {
         } else {
             Exp::Bool(false)
         };
-        if has_pmp {
-            if landing {
-                // 未分页落点首半字被拒绝时，测试桩用取指访问异常作为跳转证据；分页落点在翻译后的叶物理地址上检查 PMP。
-                let unpaged = and(guard.clone(), not(paged_mode.clone()));
-                let executable = or(
-                    allows(ranges, pc, len, 4, machine.clone(), false),
-                    not(allows(ranges, pc, 2, 4, machine.clone(), false)),
-                );
-                assertions.push(or(not(unpaged), executable));
-            } else {
+        let unpaged_exec = if has_pmp && landing {
+            // 未分页落点首半字被拒绝时，测试桩用取指访问异常作为跳转证据；分页落点在翻译后的叶物理地址上检查 PMP。
+            let unpaged = and(guard.clone(), not(paged_mode.clone()));
+            let pmp_4 = allows(ranges, pc, len, 4, machine.clone(), false);
+            let pmp_2 = allows(ranges, pc, 2, 4, machine.clone(), false);
+            assertions.push(or(not(unpaged), or(pmp_4.clone(), not(pmp_2))));
+            pmp_4
+        } else {
+            if has_pmp {
                 assertions.push(or(not(guard.clone()), allows(ranges, pc, len, 4, machine.clone(), false)));
             }
-        }
+            Exp::Bool(true)
+        };
         let Some(paging) = &config.paging else {
-            return Ok(landing.then(|| (guard, pc.clone())));
+            return Ok(landing.then(|| {
+                let install_ecall = define_into(solver, assertions, Ty::Bool, and(guard, unpaged_exec));
+                (install_ecall, pc.clone())
+            }));
         };
         let paged = define_into(solver, assertions, Ty::Bool, and(guard.clone(), paged_mode));
         if paged == Exp::Bool(false) {
-            return Ok(landing.then(|| (guard, pc.clone())));
+            return Ok(landing.then(|| {
+                let install_ecall = define_into(solver, assertions, Ty::Bool, and(guard, unpaged_exec));
+                (install_ecall, pc.clone())
+            }));
         }
         let writes = accesses[..at].iter().filter(|e| !e.3).count();
         let pa_overflow_mask = u64::MAX << (12 + config.harness.leaf_ppn_bits());
@@ -777,8 +783,11 @@ impl State {
                 let visit_slot = if landing {
                     let out_of_pa = not(field(&address, pa_overflow_mask, 0));
                     let in_ram = installation_range(config, &address, 8, sample::Region::is_ram);
-                    let pmp_read_ok =
-                        if has_pmp { allows(ranges, &address, 8, 1, Exp::Bool(false), false) } else { Exp::Bool(true) };
+                    let pmp_read_ok = if has_pmp && !ranges.is_empty() {
+                        allows(ranges, &address, 8, 1, Exp::Bool(false), false)
+                    } else {
+                        Exp::Bool(true)
+                    };
                     let non_readable = region_matches(config, &address, 8, |r| !r.attributes.readable);
                     let pte_access_fault = define_into(
                         solver,
@@ -881,7 +890,7 @@ impl State {
                 let user = eq(privilege.clone(), bits64(0, 2));
                 let napot = level == 0
                     && paging.standard_paging
-                    && paging.svnapot.as_ref().is_some_and(|e| e.platform && e.model);
+                    && paging.svnapot.as_ref().is_none_or(|e| e.platform && e.model);
                 let pbmt = paging.svpbmt.as_ref().is_some_and(|e| e.model && e.platform);
                 let pbmt_ok = or(
                     field(&pte, 3 << 61, 0),
@@ -1005,7 +1014,9 @@ impl State {
             }
         }
         if landing {
-            let install_ecall = define_into(solver, assertions, Ty::Bool, ite(paged.clone(), paged_ecall, guard));
+            let unpaged_ecall = and(guard, unpaged_exec);
+            let install_ecall =
+                define_into(solver, assertions, Ty::Bool, ite(paged.clone(), paged_ecall, unpaged_ecall));
             let landing_pa = define_into(solver, assertions, Ty::BitVec(64), ite(paged, translated_pa, pc.clone()));
             Ok(Some((install_ecall, landing_pa)))
         } else {
