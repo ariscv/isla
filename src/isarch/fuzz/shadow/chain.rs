@@ -246,24 +246,7 @@ pub(in crate::isarch::fuzz) fn try_prepend_with_fallback<C, T>(
     }
 }
 
-/// 读取当前线程实际消耗的 CPU 时间（`CLOCK_THREAD_CPUTIME_ID`），避免多核争用未被调度时
-/// 墙钟时间误触发降级。
-pub(in crate::isarch::fuzz) fn thread_cpu_time() -> Option<Duration> {
-    #[cfg(unix)]
-    {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: `ts` 为栈上有效可写结构，`CLOCK_THREAD_CPUTIME_ID` 仅读取当前线程 CPU 时钟。
-        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-        if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
-            return Some(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32));
-        }
-        None
-    }
-    #[cfg(not(unix))]
-    {
-        None
-    }
-}
+pub(in crate::isarch::fuzz) use crate::isarch::fuzz::thread_cpu_time;
 
 /// 前后多指令堆叠共用同一套对称机制（簇策略 + 线程 CPU 限时降级到 Fast/Medium），
 /// 方向上偏向触发前缀问题（70% 前缀 / 30% 后缀）。
@@ -770,6 +753,30 @@ impl ChainState {
         })
     }
 
+    /// 从随机抽中的已写字节地址 `byte_addr` 向两侧扫描 `written_addrs`，
+    /// 求出极大连续已写区间 `(span_lo, m)`（`m = span_hi - span_lo >= 1`，零 ISA 假设）。
+    pub(super) fn contiguous_written_span(&self, byte_addr: u64) -> (u64, u64) {
+        let mut lo = byte_addr;
+        for &addr in self.written_addrs.range(..byte_addr).rev() {
+            if lo.checked_sub(1) == Some(addr) {
+                lo = addr;
+            } else {
+                break;
+            }
+        }
+        let mut hi = byte_addr;
+        if let Some(start) = byte_addr.checked_add(1) {
+            for &addr in self.written_addrs.range(start..) {
+                if hi.checked_add(1) == Some(addr) {
+                    hi = addr;
+                } else {
+                    break;
+                }
+            }
+        }
+        (lo, (hi - lo).saturating_add(1))
+    }
+
     /// 将一步物化后的 `step_sample` 合并到链式状态中。
     /// 先完成全部前置校验再写入状态，失败时绝不破坏原状态。
     #[allow(clippy::too_many_arguments)]
@@ -1017,63 +1024,72 @@ fn classify_step_exec_error(err: ExecError) -> StepSolveOutcome {
     }
 }
 
-/// 写后访存地址引导模式：在真实字节重叠（`bvult(bvsub(w, a), n)`）、同 32B 非同址与同 64B 非同址间
-/// 等权轮换，天然覆盖精确同址、前向/反向部分重叠、子字前递、非对齐跨边界与同缓存行紧邻 LSU 窗口。
+/// 写后访存地址引导模式：基于极大连续已写区间 `[span_lo, span_lo + m)` 与候选访问长度 `n`，
+/// 在真·区间重叠（`bvult(bvsub(bvadd(a, n - 1), span_lo), m + n - 1)`）、同 32B 真·零字节重叠
+/// 与同 64B 真·零字节重叠间等权轮换，天然覆盖精确同址、前向/反向部分重叠、子字前递、非对齐跨边界
+/// 以及同缓存行真不重叠的相邻 LSU 窗口。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::isarch::fuzz) enum MemAddrHintMode {
-    ByteOverlap,
-    Same32BNonExact,
-    Same64BNonExact,
+    SpanOverlap,
+    Same32BDisjoint,
+    Same64BDisjoint,
 }
 
 impl MemAddrHintMode {
     pub(in crate::isarch::fuzz) fn pick(rng_u64: u64) -> Self {
         match rng_u64 % 3 {
-            0 => Self::ByteOverlap,
-            1 => Self::Same32BNonExact,
-            _ => Self::Same64BNonExact,
+            0 => Self::SpanOverlap,
+            1 => Self::Same32BDisjoint,
+            _ => Self::Same64BDisjoint,
         }
     }
 
     pub(in crate::isarch::fuzz) fn secondary(self) -> Self {
         match self {
-            Self::ByteOverlap => Self::Same64BNonExact,
-            Self::Same32BNonExact | Self::Same64BNonExact => Self::ByteOverlap,
+            Self::SpanOverlap => Self::Same64BDisjoint,
+            Self::Same32BDisjoint | Self::Same64BDisjoint => Self::SpanOverlap,
         }
     }
 
     pub(in crate::isarch::fuzz) fn constraint(
         self,
         addr_exp: &Exp<Sym>,
-        target_addr: u64,
+        span_lo: u64,
+        span_len: u64,
         access_bytes: u32,
     ) -> Exp<Sym> {
-        let target_bv = Exp::Bits64(B64::new(target_addr, 64));
+        let n = u64::from(access_bytes);
+        if n == 0 || span_len == 0 {
+            return Exp::Bool(false);
+        }
+        let Some(window) = span_len.checked_add(n - 1) else {
+            return match self {
+                Self::SpanOverlap => Exp::Bool(true),
+                Self::Same32BDisjoint | Self::Same64BDisjoint => Exp::Bool(false),
+            };
+        };
+        let end_addr = Exp::Bvadd(Box::new(addr_exp.clone()), Box::new(Exp::Bits64(B64::new(n - 1, 64))));
+        let diff = Exp::Bvsub(Box::new(end_addr), Box::new(Exp::Bits64(B64::new(span_lo, 64))));
+        let window_bv = Exp::Bits64(B64::new(window, 64));
         match self {
-            Self::ByteOverlap => {
-                if access_bytes == 0 {
-                    return Exp::Bool(false);
-                }
-                let diff = Exp::Bvsub(Box::new(target_bv), Box::new(addr_exp.clone()));
-                Exp::Bvult(Box::new(diff), Box::new(Exp::Bits64(B64::new(u64::from(access_bytes), 64)))).eval()
-            }
-            Self::Same32BNonExact => {
+            Self::SpanOverlap => Exp::Bvult(Box::new(diff), Box::new(window_bv)).eval(),
+            Self::Same32BDisjoint => {
                 let mask = Exp::Bits64(B64::new(!31u64, 64));
                 let same_32b = Exp::Eq(
                     Box::new(Exp::Bvand(Box::new(addr_exp.clone()), Box::new(mask))),
-                    Box::new(Exp::Bits64(B64::new(target_addr & !31, 64))),
+                    Box::new(Exp::Bits64(B64::new(span_lo & !31, 64))),
                 );
-                let neq = Exp::Neq(Box::new(addr_exp.clone()), Box::new(target_bv));
-                Exp::And(Box::new(same_32b), Box::new(neq)).eval()
+                let disjoint = Exp::Bvuge(Box::new(diff), Box::new(window_bv));
+                Exp::And(Box::new(same_32b), Box::new(disjoint)).eval()
             }
-            Self::Same64BNonExact => {
+            Self::Same64BDisjoint => {
                 let mask = Exp::Bits64(B64::new(!63u64, 64));
                 let same_64b = Exp::Eq(
                     Box::new(Exp::Bvand(Box::new(addr_exp.clone()), Box::new(mask))),
-                    Box::new(Exp::Bits64(B64::new(target_addr & !63, 64))),
+                    Box::new(Exp::Bits64(B64::new(span_lo & !63, 64))),
                 );
-                let neq = Exp::Neq(Box::new(addr_exp.clone()), Box::new(target_bv));
-                Exp::And(Box::new(same_64b), Box::new(neq)).eval()
+                let disjoint = Exp::Bvuge(Box::new(diff), Box::new(window_bv));
+                Exp::And(Box::new(same_64b), Box::new(disjoint)).eval()
             }
         }
     }
@@ -1127,7 +1143,7 @@ fn solve_next_step<B: BV>(
     next_name: &str,
     prefer_retire: bool,
     desired_raw_reg: Option<&str>,
-    target_mem_addr: Option<(u64, MemAddrHintMode)>,
+    target_mem_addr: Option<(u64, u64, MemAddrHintMode)>,
     max_chain_bytes: u64,
     shared: &SharedState<B>,
     isa: &dyn Isa,
@@ -1338,12 +1354,12 @@ fn solve_next_step<B: BV>(
                         }
 
                         // 优先尝试（最多 3 组）：
-                        // - 有写内存前序时：首组按 primary_mode（真实字节重叠 / 同 32B 非同址 / 同 64B 非同址等权轮换）(+RAW+retire)
+                        // - 有写内存前序时：首组按 primary_mode（真·区间重叠 / 同 32B 真不重叠 / 同 64B 真不重叠等权轮换）(+RAW+retire)
                         //   -> 次组按 secondary_mode (+RAW+retire) -> 无引导基础组；
                         // - 无写内存前序时：RAW (+retire) 或 retire -> 无引导基础组。
                         let mut candidate_attempts: Vec<(Vec<Exp<Sym>>, bool)> = Vec::new();
                         let mut added_mem_hints = false;
-                        if let Some((target_addr, primary_mode)) = target_mem_addr {
+                        if let Some((span_lo, span_len, primary_mode)) = target_mem_addr {
                             let has_write = mem_events.iter().any(|(_, _, _, is_write)| *is_write);
                             let matched_events: Vec<_> = mem_events
                                 .iter()
@@ -1353,11 +1369,11 @@ fn solve_next_step<B: BV>(
                                 for mode in [primary_mode, primary_mode.secondary()] {
                                     let Some(disj) = matched_events
                                         .iter()
-                                        .filter(|(_, _, count, _)| mode != MemAddrHintMode::ByteOverlap || *count > 0)
+                                        .filter(|(_, _, count, _)| *count > 0)
                                         .map(|(addr_exp, commit, count, _)| {
                                             Exp::And(
                                                 Box::new(commit.clone()),
-                                                Box::new(mode.constraint(addr_exp, target_addr, *count)),
+                                                Box::new(mode.constraint(addr_exp, span_lo, span_len, *count)),
                                             )
                                             .eval()
                                         })
@@ -1889,11 +1905,10 @@ impl<B: BV> ShadowCatalog<B> {
             let prefer_retire = chain_step_prefer_retire(is_final_step, rng.next_u64());
             let prefer_mem_hazard = !state.recent_written_addrs.is_empty();
             let raw_target = state.last_written_regs.choose(rng).map(|(_, r)| r.clone());
-            let target_mem_addr = state
-                .recent_written_addrs
-                .choose(rng)
-                .copied()
-                .map(|addr| (addr, MemAddrHintMode::pick(rng.next_u64())));
+            let target_mem_addr = state.recent_written_addrs.choose(rng).copied().map(|addr| {
+                let (span_lo, span_len) = state.contiguous_written_span(addr);
+                (span_lo, span_len, MemAddrHintMode::pick(rng.next_u64()))
+            });
 
             order.shuffle(rng);
             order.sort_by_key(|&idx| {
@@ -2380,7 +2395,7 @@ mod timeout_mapping_tests {
             "nextPC",
             true,
             None,
-            Some((target_addr, MemAddrHintMode::ByteOverlap)),
+            Some((target_addr, 1, MemAddrHintMode::SpanOverlap)),
             16,
             &shared,
             &isa,
@@ -2417,7 +2432,7 @@ mod timeout_mapping_tests {
             "nextPC",
             true,
             None,
-            Some((target_addr, MemAddrHintMode::ByteOverlap)),
+            Some((target_addr, 1, MemAddrHintMode::SpanOverlap)),
             16,
             &shared,
             &isa,
@@ -2562,7 +2577,7 @@ mod timeout_mapping_tests {
             "nextPC",
             true,
             None,
-            Some((target_addr, MemAddrHintMode::ByteOverlap)),
+            Some((target_addr, 1, MemAddrHintMode::SpanOverlap)),
             16,
             &shared,
             &isa,
@@ -2719,7 +2734,7 @@ mod timeout_mapping_tests {
             "nextPC",
             true,
             None,
-            Some((target_addr, MemAddrHintMode::ByteOverlap)),
+            Some((target_addr, 1, MemAddrHintMode::SpanOverlap)),
             16,
             &shared,
             &isa,
@@ -2882,7 +2897,7 @@ mod timeout_mapping_tests {
             "nextPC",
             true,
             None,
-            Some((target_addr, MemAddrHintMode::ByteOverlap)),
+            Some((target_addr, 1, MemAddrHintMode::SpanOverlap)),
             16,
             &shared,
             &isa,
@@ -2912,7 +2927,7 @@ mod timeout_mapping_tests {
             "nextPC",
             false,
             None,
-            Some((target_addr, MemAddrHintMode::ByteOverlap)),
+            Some((target_addr, 1, MemAddrHintMode::SpanOverlap)),
             16,
             &shared,
             &isa,
@@ -3071,7 +3086,7 @@ mod timeout_mapping_tests {
                 "nextPC",
                 true,
                 None,
-                Some((expected_addr, MemAddrHintMode::ByteOverlap)),
+                Some((expected_addr, 1, MemAddrHintMode::SpanOverlap)),
                 16,
                 &shared,
                 &isa,
@@ -3097,7 +3112,7 @@ mod timeout_mapping_tests {
                 "nextPC",
                 true,
                 None,
-                Some((expected_addr, MemAddrHintMode::ByteOverlap)),
+                Some((expected_addr, 1, MemAddrHintMode::SpanOverlap)),
                 16,
                 &shared,
                 &isa,
@@ -3262,7 +3277,7 @@ mod timeout_mapping_tests {
             "nextPC",
             true,
             None,
-            Some((target_addr, MemAddrHintMode::ByteOverlap)),
+            Some((target_addr, 1, MemAddrHintMode::SpanOverlap)),
             16,
             &shared,
             &isa,
@@ -3288,7 +3303,7 @@ mod timeout_mapping_tests {
             "nextPC",
             true,
             None,
-            Some((target_addr, MemAddrHintMode::ByteOverlap)),
+            Some((target_addr, 1, MemAddrHintMode::SpanOverlap)),
             16,
             &shared,
             &isa,
@@ -3314,7 +3329,7 @@ mod timeout_mapping_tests {
             "nextPC",
             true,
             None,
-            Some((target_addr, MemAddrHintMode::ByteOverlap)),
+            Some((target_addr, 1, MemAddrHintMode::SpanOverlap)),
             16,
             &shared,
             &isa,
@@ -3343,7 +3358,7 @@ mod timeout_mapping_tests {
             "nextPC",
             true,
             None,
-            Some((target_addr, MemAddrHintMode::ByteOverlap)),
+            Some((target_addr, 1, MemAddrHintMode::SpanOverlap)),
             16,
             &shared,
             &isa,
@@ -3427,5 +3442,51 @@ mod timeout_mapping_tests {
         assert!(matches!(sparse_out, StepSolveOutcome::Solved { .. }));
         assert_eq!(cache.len(), 0);
         assert_eq!(TEST_SCAN.get(), (0, 1, 3));
+    }
+
+    #[test]
+    fn contiguous_written_span_scans_maximal_adjacent_bytes_without_overflow() {
+        let mut written_addrs = BTreeSet::new();
+        for addr in 0x1008u64..0x1010u64 {
+            written_addrs.insert(addr);
+        }
+        for addr in 0x1020u64..0x1024u64 {
+            written_addrs.insert(addr);
+        }
+        written_addrs.insert(0x2000);
+        written_addrs.insert(0);
+        written_addrs.insert(1);
+        written_addrs.insert(u64::MAX - 1);
+        written_addrs.insert(u64::MAX);
+
+        let state = ChainState {
+            initial_regs: BTreeMap::new(),
+            initial_mem: BTreeMap::new(),
+            current_regs: BTreeMap::new(),
+            current_mem: BTreeMap::new(),
+            initial_tags: BTreeMap::new(),
+            current_tags: BTreeMap::new(),
+            written_addrs,
+            step_writes: Vec::new(),
+            written_registers: BTreeSet::new(),
+            nondeterministic_registers: BTreeSet::new(),
+            start_pc: 0x8000_1000,
+            pc_width: 64,
+            current_pc: 0x8000_1004,
+            suffix: Vec::new(),
+            terminal: Terminal::Normal,
+            result: Value::Null,
+            ret_val: String::new(),
+            last_written_regs: Vec::new(),
+            recent_written_addrs: Vec::new(),
+        };
+
+        assert_eq!(state.contiguous_written_span(0x1008), (0x1008, 8));
+        assert_eq!(state.contiguous_written_span(0x100c), (0x1008, 8));
+        assert_eq!(state.contiguous_written_span(0x100f), (0x1008, 8));
+        assert_eq!(state.contiguous_written_span(0x1022), (0x1020, 4));
+        assert_eq!(state.contiguous_written_span(0x2000), (0x2000, 1));
+        assert_eq!(state.contiguous_written_span(0), (0, 2));
+        assert_eq!(state.contiguous_written_span(u64::MAX), (u64::MAX - 1, 2));
     }
 }

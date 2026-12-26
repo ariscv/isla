@@ -1025,7 +1025,7 @@ impl<'a> CampaignOutput<'a> {
             }
             let global_score_changed = state.rounds.completed != prev_round
                 || was_new_dynamic_class
-                || (effective && !state.feedback.mode.is_vector() && state.prior_tracker.is_enabled())
+                || (effective && state.prior_tracker.is_enabled())
                 || (new_coverage != 0 && state.feedback.mode.is_vector())
                 || (new_coverage != 0 && state.feedback.model.is_some())
                 || model.as_ref().is_some_and(|m| !m.context.is_empty());

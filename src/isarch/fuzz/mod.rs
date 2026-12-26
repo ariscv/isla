@@ -36,6 +36,26 @@ mod shadow;
 #[cfg(feature = "fuzz-simfuzz")]
 pub(crate) mod simfuzz;
 mod solver_cache;
+
+/// 读取当前线程实际消耗的 CPU 时间（`CLOCK_THREAD_CPUTIME_ID`），避免多核争用未被调度时
+/// 墙钟时间误触发降级或污染缓存恢复耗时。
+pub(in crate::isarch::fuzz) fn thread_cpu_time() -> Option<std::time::Duration> {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `ts` 为栈上有效可写结构，`CLOCK_THREAD_CPUTIME_ID` 仅读取当前线程 CPU 时钟。
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+            return Some(std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32));
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlushSlots {
     pub fallthrough: bool,

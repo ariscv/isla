@@ -6328,30 +6328,25 @@ fn vector_mode_three_factor_scoring_omits_flush_boost_and_sliding_prior() {
     assert_eq!(state.compute_class_score(0, &c_flush), 1.0, "向量模式不应叠加重复 flush_boost");
     assert_eq!(state.compute_class_score(1, &c_plain), 1.0);
 
-    // 2. prior_tracker 开启时：向量模式仅使用静态 cat.prior_weight()，不与滑窗效率乘子双重叠乘。
+    // 2. prior_tracker 开启时：向量模式接入滑窗动态先验 prior_tracker.weight(cat)。
     state.prior_tracker.set_enabled(true);
     assert_eq!(state.compute_class_score(0, &c_flush), SemanticPriorClass::ExceptionTrap.prior_weight());
     assert_eq!(state.compute_class_score(1, &c_plain), SemanticPriorClass::PlainAlu.prior_weight());
 
-    // 即使向滑窗写入大量观测改变了 tracker.weight(cat)，向量模式静态先验部分仍保持稳定。
+    // 向滑窗写入 8 次零增益 ExceptionTrap 与正增益 PlainAlu 后，零增益异常自然退权，向量分数精确同步。
     for _ in 0..8 {
         state.prior_tracker.record(SemanticPriorClass::ExceptionTrap, 0.0);
         state.prior_tracker.record(SemanticPriorClass::PlainAlu, 1.0);
     }
-    assert_ne!(
-        state.prior_tracker.weight(SemanticPriorClass::ExceptionTrap),
-        SemanticPriorClass::ExceptionTrap.prior_weight()
-    );
-    assert_eq!(
-        state.compute_class_score(0, &c_flush),
-        SemanticPriorClass::ExceptionTrap.prior_weight(),
-        "向量模式应使用静态 prior_weight，不与 vec_mult*decay 发生双重动态叠乘"
-    );
-    assert_eq!(state.compute_class_score(1, &c_plain), SemanticPriorClass::PlainAlu.prior_weight());
+    let decayed_exc = state.prior_tracker.weight(SemanticPriorClass::ExceptionTrap);
+    let boosted_alu = state.prior_tracker.weight(SemanticPriorClass::PlainAlu);
+    assert!(decayed_exc < SemanticPriorClass::ExceptionTrap.prior_weight());
+    assert_eq!(state.compute_class_score(0, &c_flush), decayed_exc);
+    assert_eq!(state.compute_class_score(1, &c_plain), boosted_alu);
 
     // 3. 合成倍率上限放宽至 32.0，且对 NaN / 负能量 / Inf 能量做防御性归零而不透传 NaN。
-    state.class_vector_gain[0] = [1_000_000.0; CORE_SUBSPACE_COUNT];
-    let capped = state.compute_class_score(0, &c_flush);
+    state.class_vector_gain[1] = [1_000_000.0; CORE_SUBSPACE_COUNT];
+    let capped = state.compute_class_score(1, &c_plain);
     assert!((capped - COMBINED_FEEDBACK_MULT_MAX).abs() < 1e-9);
     assert_eq!(COMBINED_FEEDBACK_MULT_MAX, 32.0);
     for bad_energy in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY, -10.0] {
@@ -7110,9 +7105,9 @@ fn schedule_shadow根据链方向实测计数自适应下调倒接配比() {
         prepends
     };
 
-    // 冷启动保持 70% 先验。
+    // 冷启动保持 70% 先验（含首轮 forward_chain_probed 保底强制前向的 1 次）。
     let cold_prepends = count_prepend(&mut state);
-    assert_eq!(cold_prepends, 67);
+    assert_eq!(cold_prepends, 66);
 
     // 记入 0/68 倒接与 5/12 前向后，自适应配比降至 7%，前向链占比大幅提升。
     for _ in 0..68 {
@@ -7685,4 +7680,97 @@ fn 紧凑探底overdue类不被跨类前向劫持且flush_slots死阴影优先�
     }
     assert_eq!(state.entries[0][0].selections, 1);
     assert_eq!(state.entries[1][0].selections, 0);
+}
+
+#[test]
+fn forward_chain_probed_forces_first_chained_to_forward_unless_prefix_locked_100() {
+    let class = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "zLOAD".into(),
+        path_signature: 1,
+        guard_vector: "1".into(),
+    };
+    let make_state = |prefix_chain_percent: u64| {
+        let mut entry = CorpusEntry::new(
+            super::super::tests::example_sample(),
+            "0".into(),
+            "initial",
+            ShadowSlots::ChainedOnly,
+            true,
+        );
+        entry.chain_available = true;
+        entry.forward_chain_available = true;
+        let mut state =
+            Schedule::new(vec![vec![entry]], FeedbackState::new(&FeedbackSelection::None), false, Instant::now());
+        state.classes = vec![class.clone()];
+        state.shadow_enabled = true;
+        state.chain_limit = 4;
+        state.prepend_enabled = true;
+        state.prefix_chain_percent = prefix_chain_percent;
+        state
+    };
+
+    // 1. prefix_chain_percent = 99（未显式锁死 100）：即便极高倒接占比，首次 Chained 必走前向链并置 forward_chain_probed=true。
+    let mut state = make_state(99);
+    let mut rng = random_stream(0, "forward_probe", 0);
+    assert!(!state.entries[0][0].forward_chain_probed);
+    let (first, _, _) = state
+        .schedule_shadow(
+            0,
+            0,
+            0,
+            &mut rng,
+            false,
+            false,
+            &[],
+            #[cfg(feature = "fuzz-mab")]
+            None,
+        )
+        .unwrap();
+    match first {
+        Scheduled::Shadow { slots: ShadowAttempt::Chained, prepend, .. } => assert!(!prepend),
+        _ => panic!("首次 Chained 必须走前向链"),
+    }
+    assert!(state.entries[0][0].forward_chain_probed);
+
+    // 后续 Chained 恢复正常概率路由（99% 下命中倒接）。
+    let (second, _, _) = state
+        .schedule_shadow(
+            0,
+            0,
+            1,
+            &mut rng,
+            false,
+            false,
+            &[],
+            #[cfg(feature = "fuzz-mab")]
+            None,
+        )
+        .unwrap();
+    match second {
+        Scheduled::Shadow { slots: ShadowAttempt::Chained, prepend, .. } => assert!(prepend),
+        _ => panic!("后续 Chained 应恢复概率路由命中倒接"),
+    }
+
+    // 2. prefix_chain_percent = 100（显式锁死倒接）：严格尊重开关，首轮仍走倒接且不置位 forward_chain_probed。
+    let mut locked = make_state(100);
+    let mut locked_rng = random_stream(0, "forward_probe", 0);
+    let (locked_first, _, _) = locked
+        .schedule_shadow(
+            0,
+            0,
+            0,
+            &mut locked_rng,
+            false,
+            false,
+            &[],
+            #[cfg(feature = "fuzz-mab")]
+            None,
+        )
+        .unwrap();
+    match locked_first {
+        Scheduled::Shadow { slots: ShadowAttempt::Chained, prepend, .. } => assert!(prepend),
+        _ => panic!("prefix_chain_percent == 100 时必须走倒接"),
+    }
+    assert!(!locked.entries[0][0].forward_chain_probed);
 }
