@@ -123,13 +123,42 @@ pub(super) fn certify_rematerialized_on_path<'a, 'ctx, 'ir, B: BV>(
     }
 }
 
-/// 任何类（含初始冷门类与动态新类）享受紧凑 `overdue` 保底窗口的最大探底次数。
-/// 完成前 2 次探底后自动退回常规低频窗口 `2 * counts.len()`，防止零增益冷类在长跑中反复插队抢占热点预算。
+/// 任何类（含初始冷门类与动态新类）享受紧凑 `overdue` 保底窗口的最大有效探底次数。
+/// 完成前 2 次有效探底后自动退回常规低频窗口 `2 * counts.len()`，防止零增益冷类在长跑中反复插队抢占热点预算。
 const MIN_PROBE_COUNT: usize = 2;
+
+/// 单个类在探底保底窗口内允许的总派发上限（含 `deferred_smt` / `shadow_unknown` 失败退还的尝试），
+/// 防止极重路径反复超时永久霸占紧凑 `overdue` 窗口。
+const MAX_PROBE_DISPATCHES: usize = 2 * MIN_PROBE_COUNT;
+
+/// 在 `path_jump_active` 下决定是否选择 `Shadow`：
+/// - 仅一侧可用或显式关闭阴影时直接走唯一可用侧；
+/// - 双方均可用且该类仍在探底期内（`probe_dispatches < MIN_PROBE_COUNT`）时，
+///   按派发奇偶交替选择 `path_jump`（偶）与 `shadow`（奇），确保每个新类至少各探底一次；
+/// - 探底完成后按 `shadow_pct` 随机选择。
+fn pick_shadow_for_path_jump(
+    can_shadow: bool,
+    has_path_move: bool,
+    shadow_pct: u8,
+    probe_dispatches: Option<usize>,
+    mut next_u64: impl FnMut() -> u64,
+) -> bool {
+    if !can_shadow || shadow_pct == 0 {
+        return false;
+    }
+    if !has_path_move {
+        return true;
+    }
+    if let Some(d) = probe_dispatches.filter(|&d| d < MIN_PROBE_COUNT) {
+        return d % 2 == 1;
+    }
+    (next_u64() % 100) < u64::from(shadow_pct)
+}
 
 pub(super) struct FeedbackScheduler {
     initial_len: usize,
     counts: Vec<usize>,
+    dispatches: Vec<usize>,
     scores: Vec<f64>,
     last_served: Vec<usize>,
     position: usize,
@@ -142,6 +171,7 @@ impl FeedbackScheduler {
         let mut sched = Self {
             initial_len: len,
             counts: vec![0; len],
+            dispatches: vec![0; len],
             last_served: vec![0; len],
             scores,
             position: 0,
@@ -151,8 +181,8 @@ impl FeedbackScheduler {
         sched
     }
 
-    /// 锚定初始类数的紧凑探底保底窗口，仅用于尚未完成 `MIN_PROBE_COUNT` 次探底的类，
-    /// 防止动态 `grow()` 将类数撑大后稀释冷门类的首次探底触发。
+    /// 锚定初始类数的紧凑探底保底窗口，仅用于尚未完成 `MIN_PROBE_COUNT` 次有效探底
+    /// 且总派发未超 `MAX_PROBE_DISPATCHES` 的类，防止动态 `grow()` 稀释冷门类探底也防重路径死循环。
     #[inline]
     pub(super) fn initial_overdue_window(&self) -> usize {
         (2 * self.initial_len).max(64).min(2 * self.counts.len().max(1))
@@ -160,11 +190,16 @@ impl FeedbackScheduler {
 
     #[inline]
     fn overdue_threshold(&self, class: usize) -> usize {
-        if self.counts[class] < MIN_PROBE_COUNT {
+        if self.counts[class] < MIN_PROBE_COUNT && self.dispatches[class] < MAX_PROBE_DISPATCHES {
             self.initial_overdue_window()
         } else {
             2 * self.counts.len()
         }
+    }
+
+    #[inline]
+    fn dispatch_count(&self, class: usize) -> usize {
+        self.dispatches[class]
     }
 
     #[inline]
@@ -245,6 +280,7 @@ impl FeedbackScheduler {
     pub(super) fn scheduled(&mut self, class: usize) {
         self.position += 1;
         self.counts[class] += 1;
+        self.dispatches[class] += 1;
         self.last_served[class] = self.position;
         let win_init = self.initial_overdue_window();
         let win_dyn = 2 * self.counts.len();
@@ -275,10 +311,20 @@ impl FeedbackScheduler {
         self.reposition(class);
     }
 
+    /// 当某类的派发因 `deferred_smt` / `shadow_unknown` 未产出有效样本时退还 1 次探底计数，
+    /// 保留 `dispatches` 与 `last_served` 不变，确保重路径不会因一两次超时永久失去保底，也不致死循环霸占队首。
+    pub(super) fn refund_unproductive_probe(&mut self, class: usize) {
+        if self.dispatches[class] <= MAX_PROBE_DISPATCHES && self.counts[class] <= MIN_PROBE_COUNT {
+            self.counts[class] = self.counts[class].saturating_sub(1);
+            self.reposition(class);
+        }
+    }
+
     pub(super) fn grow(&mut self, initial_score: f64) {
         assert!(initial_score.is_finite() && initial_score > 0.0);
         let new_idx = self.counts.len();
         self.counts.push(0);
+        self.dispatches.push(0);
         self.scores.push(initial_score);
         self.last_served.push(self.position);
         // 类别总数变化会改变过期阈值，同步重排一次。
@@ -1928,6 +1974,15 @@ struct Reservation {
 }
 
 impl Reservation {
+    fn refund_unproductive_probe(&self) {
+        if let Some(class) = self.class {
+            let mut state = self.schedule.state.lock().unwrap_or_else(|poison| poison.into_inner());
+            if let Some(weighted) = &mut state.weighted {
+                weighted.refund_unproductive_probe(class);
+            }
+        }
+    }
+
     fn generated(&mut self, exhausted: Option<&RoundEligibility>) {
         if let Some(key) = self.mutation.take() {
             let mut state = self.schedule.state.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -3300,9 +3355,15 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 continue;
                                             }
                                             let shadow_pct = options.shadow_prob.unwrap_or(35);
-                                            let pick_shadow = can_shadow
-                                                && shadow_pct > 0
-                                                && (!has_path_move || (rng.next_u64() % 100) < u64::from(shadow_pct));
+                                            let probe_dispatches =
+                                                state.weighted.as_ref().map(|w| w.dispatch_count(parent));
+                                            let pick_shadow = pick_shadow_for_path_jump(
+                                                can_shadow,
+                                                has_path_move,
+                                                shadow_pct,
+                                                probe_dispatches,
+                                                || rng.next_u64(),
+                                            );
                                             if pick_shadow {
                                                 if let Some(sched) = state.schedule_shadow(
                                                     parent,
@@ -4296,6 +4357,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 }
                                 // UNKNOWN 为暂时性求解未决，不计入确定耗尽或重复。
                                 preparation.shadow_unknown += 1;
+                                reservation.refund_unproductive_probe();
                                 isla_lib::log!(
                                     isla_lib::log::SYM_EXEC,
                                     &format!(
@@ -4729,6 +4791,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 let deadline = generate_started.checked_add(smt_timeout).expect("跳转计划截止时间溢出");
                                 let mut jumped = None;
                                 let mut stopped = false;
+                                let mut path_jump_deferred = false;
 
                                 'plan: for step in &plan {
                                     if schedule.producer_stop.requested() || difftest::cancelled_requested() {
@@ -4781,6 +4844,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                             }
                                             Attempt::Deferred => {
                                                 preparation.deferred_smt += 1;
+                                                path_jump_deferred = true;
                                                 isla_lib::log!(
                                                     isla_lib::log::SYM_EXEC,
                                                     &format!(
@@ -4790,6 +4854,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 );
                                                 if Instant::now() >= deadline {
                                                     preparation.mutate.record(generate_started.elapsed());
+                                                    reservation.refund_unproductive_probe();
                                                     continue 'produce;
                                                 }
                                                 break;
@@ -4915,6 +4980,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         Attempt::Stopped => break 'produce,
                                         Attempt::Deferred => {
                                             preparation.deferred_smt += 1;
+                                            reservation.refund_unproductive_probe();
                                             isla_lib::log!(
                                                 isla_lib::log::SYM_EXEC,
                                                 &format!(
@@ -4959,6 +5025,9 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     }
                                 } else {
                                     preparation.mutate.record(generate_started.elapsed());
+                                    if path_jump_deferred {
+                                        reservation.refund_unproductive_probe();
+                                    }
                                     reservation.generated(None);
                                     continue;
                                 }
@@ -5001,6 +5070,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     Attempt::Stopped => break 'produce,
                                     Attempt::Deferred => {
                                         preparation.deferred_smt += 1;
+                                        reservation.refund_unproductive_probe();
                                         isla_lib::log!(
                                             isla_lib::log::SYM_EXEC,
                                             &format!(
@@ -5108,6 +5178,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 CertifyOutcome::Accepted(proof) => proof,
                                 CertifyOutcome::Rejected(_) => continue,
                                 CertifyOutcome::Unknown(reason) => {
+                                    reservation.refund_unproductive_probe();
                                     preparation.defer_certification(reason, schedule, lazy_retry);
                                     continue;
                                 }
@@ -5147,6 +5218,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     if let Some((entry_ref, sig)) = direct_seed_claim {
                                         schedule.release_seed(&sample, sig, entry_ref);
                                     }
+                                    reservation.refund_unproductive_probe();
                                     preparation.defer_certification(reason, schedule, None);
                                     continue;
                                 }
@@ -5218,6 +5290,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     if let Some((entry_ref, sig)) = direct_seed_claim {
                                         schedule.release_seed(&sample, sig, entry_ref);
                                     }
+                                    reservation.refund_unproductive_probe();
                                     preparation.defer_certification(reason, schedule, None);
                                     continue;
                                 }
