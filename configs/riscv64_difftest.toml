@@ -128,19 +128,6 @@ get_config_use_abi_names = "false"
 # size = "0x1000000"
 # region_type = "symbolic"
 #
-# Page table configuration — pre-populate page tables
-# [page_table_config]
-# mode = "sv39"         # "sv39" or "sv48"
-# preset = "identity"   # "identity", "offset", "protected", "symbolic"
-# base = "0x300000"     # page table physical base address
-# page_size = 4096
-# offset = "0x10000000" # only for "offset" preset
-#
-# Optional: add protected ranges when using the "protected" preset
-# protected_ranges = [
-# #   { base = "0x80000000", size = "0x1000", flags = "rx" },
-# ]
-#
 # PMP (Physical Memory Protection) configuration
 # [pmp]
 # symbolic = false

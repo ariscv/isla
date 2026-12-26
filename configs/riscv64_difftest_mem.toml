@@ -131,19 +131,6 @@ region_type = "symbolic"
 # CLINT toggle — 保持默认（启用），如需关闭再取消注释
 # clint_enabled = true
 #
-# Page table configuration — pre-populate page tables
-# [page_table_config]
-# mode = "sv39"         # "sv39" or "sv48"
-# preset = "identity"   # "identity", "offset", "protected", "symbolic"
-# base = "0x300000"     # page table physical base address
-# page_size = 4096
-# offset = "0x10000000" # only for "offset" preset
-#
-# Optional: add protected ranges when using the "protected" preset
-# protected_ranges = [
-# #   { base = "0x80000000", size = "0x1000", flags = "rx" },
-# ]
-#
 # PMP (Physical Memory Protection) configuration
 # [pmp]
 # symbolic = false

@@ -333,6 +333,9 @@ pub(crate) fn pmp_allows_s_access(
     bytes: u64,
     permission: u8,
 ) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
     for address in (start..start.saturating_add(bytes)).step_by(bytes as usize) {
         let address = u128::from(address);
         for index in 0..entries.len() {

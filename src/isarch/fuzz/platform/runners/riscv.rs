@@ -338,14 +338,13 @@ fn untaken_shadow_landing(case: &GeneratedCase, writes: &[MemoryWrite], pmp: Opt
     if !region.is_ram() || !region.attributes.executable {
         return None;
     }
-    let pmp_ok = sys.pmp_entries.is_empty()
-        || pmp.is_none_or(|pmp| {
-            if post_privilege == Privilege::Machine {
-                pmp_allows_m_instruction_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, physical_address, end)
-            } else {
-                pmp_allows_s_instruction_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, physical_address, end)
-            }
-        });
+    let pmp_ok = pmp.is_none_or(|pmp| {
+        if post_privilege == Privilege::Machine {
+            pmp_allows_m_instruction_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, physical_address, end)
+        } else {
+            pmp_allows_s_instruction_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, physical_address, end)
+        }
+    });
     if !pmp_ok {
         return None;
     }

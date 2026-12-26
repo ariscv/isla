@@ -1,6 +1,6 @@
 //! 在选择见证之前，把安装入口、测试桩和路径访问绑定到同一份内存。
 use super::*;
-use crate::isarch::samples::{ReplayContext, ReplayPlan};
+use crate::isarch::samples::{ReplayContext, ReplayPlan, ReplayVector};
 use isla_lib::{
     error::ExecError,
     executor::samples::{MemoryAccess, SamplePath},
@@ -151,8 +151,7 @@ pub(crate) fn validate_fetch(
             if privilege == Privilege::Machine {
                 pmp_allows_m_instruction_fetch(entries, p.address_bits, p.grain, physical, physical + n)
             } else {
-                !entries.is_empty()
-                    && pmp_allows_s_instruction_fetch(entries, p.address_bits, p.grain, physical, physical + n)
+                pmp_allows_s_instruction_fetch(entries, p.address_bits, p.grain, physical, physical + n)
             }
         })
     };
@@ -179,11 +178,14 @@ pub(crate) fn validate_fetch(
                 let pmp_denied = config
                     .pmp
                     .as_ref()
+                    .filter(|p| p.entries != 0)
                     .is_some_and(|p| !pmp_allows_s_access(entries, p.address_bits, p.grain, a, 8, 1));
+                let region = config.region(a, 8);
+                let forbidden = region.is_some_and(|r| r.forbidden);
                 if landing
                     && (out_of_pa
-                        || (config.ram(a) && pmp_denied)
-                        || config.region(a, 8).is_some_and(|r| !r.attributes.readable))
+                        || (!forbidden
+                            && ((config.ram(a) && pmp_denied) || region.is_none_or(|r| !r.attributes.readable))))
                 {
                     return Ok((FetchOutcome::Fault(1), visited));
                 }
@@ -225,7 +227,12 @@ pub(crate) fn validate_fetch(
         if physical >> (12 + config.harness.leaf_ppn_bits()) != 0 {
             return Ok((FetchOutcome::Fault(1), visited));
         }
-        let region = config.region(physical, bytes).ok_or_else(error)?;
+        let Some(region) = config.region(physical, bytes) else {
+            return Ok((FetchOutcome::Fault(1), visited));
+        };
+        if region.forbidden {
+            return Err(error());
+        }
         if !region.attributes.executable || !allowed(physical, 2) {
             return Ok((FetchOutcome::Fault(1), visited));
         }
@@ -642,8 +649,6 @@ impl State {
                 Exp::Bool(false)
             };
             assertions.push(or(not(jump.clone()), and(field(&next, 1, 0), and(no_wrap, outside_payload))));
-            let ram = installation_range(config, &next, 4, |r| r.is_ram() && r.attributes.executable);
-            assertions.push(or(not(and(jump.clone(), not(paged.clone()))), ram));
             assertions.push(or(not(and(jump.clone(), paged)), lt(mask(&next, 4095), word(4093))));
             let (install_ecall, landing_pa) = self
                 .fetch(
@@ -714,13 +719,40 @@ impl State {
         } else {
             Exp::Bool(false)
         };
-        let unpaged_exec = if has_pmp && landing {
-            // 未分页落点首半字被拒绝时，测试桩用取指访问异常作为跳转证据；分页落点在翻译后的叶物理地址上检查 PMP。
-            let unpaged = and(guard.clone(), not(paged_mode.clone()));
-            let pmp_4 = allows(ranges, pc, len, 4, machine.clone(), false);
-            let pmp_2 = allows(ranges, pc, 2, 4, machine.clone(), false);
-            assertions.push(or(not(unpaged), or(pmp_4.clone(), not(pmp_2))));
-            pmp_4
+        let pa_overflow_mask = u64::MAX << (12 + config.harness.leaf_ppn_bits());
+        let landing_pa_exec = |assertions: &mut Vec<Expr>,
+                               solver: &mut Solver<B>,
+                               active: Expr,
+                               pa: &Expr,
+                               bytes: u64|
+         -> Expr {
+            let pa_out_of_width = not(field(pa, pa_overflow_mask, 0));
+            let pa_forbidden = region_matches(config, pa, bytes, |r| r.forbidden);
+            let pa_exec_region = region_matches(config, pa, bytes, |r| r.attributes.executable);
+            let pa_pmp_2 = if has_pmp { allows(ranges, pa, 2, 4, machine.clone(), false) } else { Exp::Bool(true) };
+            let pa_pmp_full =
+                if has_pmp { allows(ranges, pa, bytes, 4, machine.clone(), false) } else { Exp::Bool(true) };
+            let pa_fault = or(pa_out_of_width.clone(), and(not(pa_forbidden), or(not(pa_exec_region), not(pa_pmp_2))));
+            let pa_exec = define_into(
+                solver,
+                assertions,
+                Ty::Bool,
+                and(
+                    not(pa_out_of_width),
+                    and(installation_range(config, pa, bytes, |r| r.is_ram() && r.attributes.executable), pa_pmp_full),
+                ),
+            );
+            assertions.push(or(not(active), or(pa_fault, pa_exec.clone())));
+            pa_exec
+        };
+        let unpaged_exec = if landing {
+            // 未分页落点与分页落点统一：允许越界 PA、空洞、不可执行区或 PMP 拒绝自然产出 FetchFault(1)，仅可执行 RAM 安装 ecall。
+            let unpaged = define_into(solver, assertions, Ty::Bool, and(guard.clone(), not(paged_mode.clone())));
+            if unpaged == Exp::Bool(false) {
+                Exp::Bool(false)
+            } else {
+                landing_pa_exec(assertions, solver, unpaged, pc, len)
+            }
         } else {
             if has_pmp {
                 assertions.push(or(not(guard.clone()), allows(ranges, pc, len, 4, machine.clone(), false)));
@@ -741,7 +773,6 @@ impl State {
             }));
         }
         let writes = accesses[..at].iter().filter(|e| !e.3).count();
-        let pa_overflow_mask = u64::MAX << (12 + config.harness.leaf_ppn_bits());
         let mut paged_ecall = Exp::Bool(false);
         let mut translated_pa = word(0);
         let walks = if landing {
@@ -797,12 +828,11 @@ impl State {
                 let visit_slot = if landing {
                     let out_of_pa = not(field(&address, pa_overflow_mask, 0));
                     let in_ram = installation_range(config, &address, 8, sample::Region::is_ram);
-                    let pmp_read_ok = if has_pmp && !ranges.is_empty() {
-                        allows(ranges, &address, 8, 1, Exp::Bool(false), false)
-                    } else {
-                        Exp::Bool(true)
-                    };
-                    let non_readable = region_matches(config, &address, 8, |r| !r.attributes.readable);
+                    let pmp_read_ok =
+                        if has_pmp { allows(ranges, &address, 8, 1, Exp::Bool(false), false) } else { Exp::Bool(true) };
+                    let forbidden = region_matches(config, &address, 8, |r| r.forbidden);
+                    let non_readable =
+                        and(not(forbidden), not(region_matches(config, &address, 8, |r| r.attributes.readable)));
                     let pte_access_fault = define_into(
                         solver,
                         assertions,
@@ -949,27 +979,7 @@ impl State {
                         normal_pa
                     };
                     let pa = define_into(solver, assertions, Ty::BitVec(64), pa);
-                    let pa_out_of_width = not(field(&pa, pa_overflow_mask, 0));
-                    let pa_pmp_2 =
-                        if has_pmp { allows(ranges, &pa, 2, 4, machine.clone(), false) } else { Exp::Bool(true) };
-                    let pa_pmp_4 =
-                        if has_pmp { allows(ranges, &pa, 4, 4, machine.clone(), false) } else { Exp::Bool(true) };
-                    let pa_any_region = region_matches(config, &pa, 4, |_| true);
-                    let pa_non_exec = region_matches(config, &pa, 4, |r| !r.attributes.executable);
-                    let pa_fault = or(pa_out_of_width.clone(), and(pa_any_region, or(pa_non_exec, not(pa_pmp_2))));
-                    let pa_exec = define_into(
-                        solver,
-                        assertions,
-                        Ty::Bool,
-                        and(
-                            not(pa_out_of_width),
-                            and(
-                                installation_range(config, &pa, 4, |r| r.is_ram() && r.attributes.executable),
-                                pa_pmp_4,
-                            ),
-                        ),
-                    );
-                    assertions.push(or(not(leaf_translated.clone()), or(pa_fault, pa_exec.clone())));
+                    let pa_exec = landing_pa_exec(assertions, solver, leaf_translated.clone(), &pa, len);
                     let level_ecall = define_into(solver, assertions, Ty::Bool, and(leaf_translated, pa_exec));
                     paged_ecall = or(paged_ecall, level_ecall.clone());
                     translated_pa = ite(level_ecall, pa, translated_pa);
@@ -1197,7 +1207,10 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
                         let values = (0..cfg.len())
                             .map(|_| Exp::Var(solver.declare_bitvector(XLEN as u32, info)))
                             .collect::<Vec<_>>();
-                        vectors.insert("pmpaddr_n".to_owned(), values.clone());
+                        vectors.insert(
+                            "pmpaddr_n".to_owned(),
+                            ReplayVector { struct_field: None, values: values.clone() },
+                        );
                         values
                     }
                     _ => panic!("PMP 地址数组类型错误"),
@@ -1206,8 +1219,44 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
                 for (c, a) in cfg.iter().zip(addrs) {
                     pmp.push((scalar(c)?, wide(a)));
                 }
-            } else if p.entries != 0 && reg("pmpaddr_n").is_some() {
-                return Err(ExecError::Type("回放路径缺少 PMP 配置数组".into(), info));
+            } else if p.entries != 0 {
+                // 未读取 PMP 数组的路径仍需由 SMT 求解完整硬件 PMP 配置，使 U/S 取指与 M→U 跳转语义与硬件复位一致。
+                let addrs = match reg("pmpaddr_n") {
+                    Some(Val::Vector(values)) => values.iter().map(scalar).collect::<Result<Vec<_>, _>>()?,
+                    None => {
+                        let values = (0..64)
+                            .map(|i| {
+                                if i < p.usable_entries {
+                                    Exp::Var(solver.declare_bitvector(XLEN as u32, info))
+                                } else {
+                                    bits64(0, XLEN as u32)
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        vectors.insert(
+                            "pmpaddr_n".to_owned(),
+                            ReplayVector { struct_field: None, values: values.clone() },
+                        );
+                        values
+                    }
+                    _ => panic!("PMP 地址数组类型错误"),
+                };
+                assert!(addrs.len() >= p.entries);
+                let cfgs =
+                    (0..addrs.len())
+                        .map(|i| {
+                            if i < p.usable_entries {
+                                Exp::Var(solver.declare_bitvector(8, info))
+                            } else {
+                                bits64(0, 8)
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                vectors
+                    .insert("pmpcfg_n".to_owned(), ReplayVector { struct_field: Some("bits"), values: cfgs.clone() });
+                for (c, a) in cfgs.into_iter().zip(addrs) {
+                    pmp.push((c, wide(a)));
+                }
             }
         }
         let anchors = [context.prefix, context.suffix];
@@ -1444,18 +1493,29 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             Ty::Bool,
             and(and(proxy, scalar_access), or(not(retired.clone()), eq(post.clone(), privilege))),
         );
-        if context.suffix.is_none() {
-            if let Some(satp_guard) = last.register_write_guards.get("satp") {
-                if *satp_guard != Exp::Bool(false) {
-                    let exit_is_machine = or(proxy.clone(), eq(post.clone(), bits64(3, 2)));
-                    solver.assert(or(not(satp_guard.clone()), exit_is_machine));
-                    match last.post.get("satp") {
-                        Some(post_satp) => {
-                            let post_satp = wide(scalar(post_satp)?);
-                            solver.assert(or(not(satp_guard.clone()), satp_valid(config, &post_satp)));
-                        }
-                        None => solver.assert(not(satp_guard.clone())),
+        if let Some(suffix) = context.suffix {
+            if suffix.checks.written_registers.contains("satp") {
+                let exit_is_machine = or(proxy.clone(), eq(post.clone(), bits64(3, 2)));
+                solver.assert(exit_is_machine);
+                let installable = suffix
+                    .post_registers
+                    .get("satp")
+                    .and_then(|v| sample::csr_value(v).ok())
+                    .is_some_and(|post_satp| satp_installable(config, post_satp));
+                if !installable {
+                    solver.assert(Exp::Bool(false));
+                }
+            }
+        } else if let Some(satp_guard) = last.register_write_guards.get("satp") {
+            if *satp_guard != Exp::Bool(false) {
+                let exit_is_machine = or(proxy.clone(), eq(post.clone(), bits64(3, 2)));
+                solver.assert(or(not(satp_guard.clone()), exit_is_machine));
+                match last.post.get("satp") {
+                    Some(post_satp) => {
+                        let post_satp = wide(scalar(post_satp)?);
+                        solver.assert(or(not(satp_guard.clone()), satp_valid(config, &post_satp)));
                     }
+                    None => solver.assert(not(satp_guard.clone())),
                 }
             }
         }
