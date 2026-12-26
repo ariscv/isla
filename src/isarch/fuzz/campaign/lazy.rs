@@ -33,6 +33,7 @@ pub(super) fn lazy_prestate<'ctx, B: BV>(
     seed: u64,
     sample_id: u64,
     timeout: Duration,
+    is_retry: bool,
 ) -> Attempt<Sample, ()> {
     let path = &resident.path;
     let deadline = Instant::now() + timeout;
@@ -59,6 +60,8 @@ pub(super) fn lazy_prestate<'ctx, B: BV>(
             },
             |LazySolver { solver, replay, idle, retire_cond, sparse_mem_prefs }| {
                 solver.reseed_randomized_witness(seed);
+                // 首次预算已超时的重试直接跳过软偏好，把整段重试预算留给退休臂与裸求解。
+                let active_sparse_prefs: &[Exp<Sym>] = if is_retry { &[] } else { sparse_mem_prefs };
                 // 命中的闲置偏好会提交到外层事务。求解模型与回放输入都必须在回滚前读取。
                 let tx = solver.start_transaction();
                 let mut retire_tx = None;
@@ -72,7 +75,7 @@ pub(super) fn lazy_prestate<'ctx, B: BV>(
                             samples::check_sat_with_sparse_preference(
                                 solver,
                                 idle,
-                                sparse_mem_prefs,
+                                active_sparse_prefs,
                                 Some(retire_deadline),
                             )
                             .map(Some)
@@ -81,10 +84,15 @@ pub(super) fn lazy_prestate<'ctx, B: BV>(
                             true
                         } else {
                             solver.rollback_transaction(retire_tx.take().unwrap());
-                            samples::check_sat_with_sparse_preference(solver, idle, sparse_mem_prefs, Some(deadline))?
+                            samples::check_sat_with_sparse_preference(
+                                solver,
+                                idle,
+                                active_sparse_prefs,
+                                Some(deadline),
+                            )?
                         }
                     } else {
-                        samples::check_sat_with_sparse_preference(solver, idle, sparse_mem_prefs, Some(deadline))?
+                        samples::check_sat_with_sparse_preference(solver, idle, active_sparse_prefs, Some(deadline))?
                     };
                     if !sat {
                         return Ok(Err(MutationMiss::Exhausted(())));
@@ -235,6 +243,7 @@ mod tests {
                 seed,
                 100 + seed,
                 Duration::from_secs(5),
+                false,
             ) {
                 Attempt::Generated(sample) => {
                     assert_eq!(sample.pre_registers.get("g"), Some(&json!({"bool": true})));
@@ -255,6 +264,7 @@ mod tests {
             1,
             200,
             Duration::from_secs(5),
+            false,
         ) {
             Attempt::Generated(sample) => {
                 assert_eq!(sample.pre_registers.get("g"), Some(&json!({"bool": false})));
@@ -264,8 +274,18 @@ mod tests {
             _ => panic!("退休臂 UNSAT 的混合路径必须正常回退产出异常样本"),
         }
 
-        match lazy_prestate(&mut cache, &ctx, &pure_trap, &shared, &target, Some(&isa), 2, 300, Duration::from_secs(5))
-        {
+        match lazy_prestate(
+            &mut cache,
+            &ctx,
+            &pure_trap,
+            &shared,
+            &target,
+            Some(&isa),
+            2,
+            300,
+            Duration::from_secs(5),
+            false,
+        ) {
             Attempt::Generated(sample) => {
                 assert_eq!(sample.pre_registers.get("x"), Some(&json!({"bits": "0101"})));
                 assert_eq!(sample.sample_id, 300);
@@ -339,6 +359,7 @@ mod tests {
             7,
             400,
             Duration::from_millis(400),
+            false,
         ) {
             Attempt::Generated(sample) => {
                 assert_eq!(sample.pre_registers.get("g"), Some(&json!({"bool": false})));
@@ -475,6 +496,7 @@ mod tests {
                 seed,
                 500 + seed,
                 Duration::from_secs(2),
+                false,
             ) {
                 Attempt::Generated(sample) => {
                     assert_eq!(sample.sample_id, 500 + seed);
@@ -671,6 +693,7 @@ mod tests {
             3,
             600,
             Duration::from_secs(5),
+            false,
         ) {
             Attempt::Generated(sample) => {
                 assert_eq!(sample.sample_id, 600);
@@ -693,13 +716,34 @@ mod tests {
         }
 
         assert!(matches!(
-            lazy_prestate(&mut cache, &ctx, &base_unsat, &shared, &target, Some(&isa), 5, 601, Duration::from_secs(5),),
+            lazy_prestate(
+                &mut cache,
+                &ctx,
+                &base_unsat,
+                &shared,
+                &target,
+                Some(&isa),
+                5,
+                601,
+                Duration::from_secs(5),
+                false,
+            ),
             Attempt::ProvenExhausted(())
         ));
     }
 
     #[test]
-    fn check_sat_with_sparse_preference_直接使用完整臂时限不二次折半() {
+    fn sparse_pref_subbudget按剩余时间四分之一精确切分() {
+        assert_eq!(samples::sparse_pref_subbudget(Duration::from_secs(60)), Duration::from_secs(15));
+        assert_eq!(samples::sparse_pref_subbudget(Duration::from_secs(30)), Duration::from_millis(7500));
+        assert_eq!(samples::sparse_pref_subbudget(Duration::from_millis(160)), Duration::from_millis(40));
+        assert_eq!(samples::sparse_pref_subbudget(Duration::from_nanos(3)), Duration::ZERO);
+    }
+
+    #[test]
+    fn check_sat_with_sparse_preference_子预算超时后回退执行裸求解且不吞取消或内部错误() {
+        use isla_lib::error::{ExecError, SmtError};
+
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::for_model());
         let info = SourceLoc::unknown();
@@ -711,18 +755,18 @@ mod tests {
         let one = bits64(1, 64);
         let prime = bits64(0xffff_ffff_ffff_ffc5, 64);
         solver.assert(Exp::Bvugt(Box::new(Exp::Var(a)), Box::new(one.clone())));
-        solver.assert(Exp::Bvugt(Box::new(Exp::Var(b)), Box::new(one)));
+        solver.assert(Exp::Bvugt(Box::new(Exp::Var(b)), Box::new(one.clone())));
         solver.assert_eq(
             Exp::Bvmul(
                 Box::new(Exp::ZeroExtend(64, Box::new(Exp::Var(a)))),
                 Box::new(Exp::ZeroExtend(64, Box::new(Exp::Var(b)))),
             ),
-            Exp::ZeroExtend(64, Box::new(prime)),
+            Exp::ZeroExtend(64, Box::new(prime.clone())),
         );
         let prefs = [Exp::Not(Box::new(Exp::Var(g1))), Exp::Not(Box::new(Exp::Var(g2)))];
 
-        // try_witness_preferences_core 直接独占完整 arm_deadline：到期后外层软时限已同步耗尽，
-        // 回落路径被 soft_deadline_expired 零开销短路，不会因二次折半在同臂内再发起第二次受保护求解。
+        // 1. 160ms 臂内软偏好仅获得 40ms（remaining / 4）子预算：子预算超时后不被 DeferredQuery 饿死，
+        //    立即在剩余 120ms 臂预算内回退执行第 2 次裸 check_sat_for_witness（calls == 2）。
         isla_lib::smt::reset_path_smt_stats();
         let arm_deadline = Instant::now() + Duration::from_millis(160);
         let outcome = isla_lib::smt::with_interruptible_query_until(arm_deadline, || {
@@ -730,6 +774,163 @@ mod tests {
         })
         .unwrap();
         assert_eq!(outcome, None);
-        assert_eq!(isla_lib::smt::path_smt_stats().calls, 1);
+        assert_eq!(isla_lib::smt::path_smt_stats().calls, 2);
+
+        // 2. 内部错误/资源耗尽（非子预算软超时，如 rlimit=1）绝不被吞掉，原样向上传播 Err。
+        let mut rlimit_cfg = Config::for_model();
+        rlimit_cfg.set_param_value("rlimit", "1");
+        let rlimit_ctx = Context::new(rlimit_cfg);
+        let mut rlimit_solver = Solver::<B64>::new_for_randomized_witness(&rlimit_ctx, 13);
+        let rg1 = rlimit_solver.declare_const(Ty::Bool, info);
+        let rg2 = rlimit_solver.declare_const(Ty::Bool, info);
+        let ra = rlimit_solver.declare_bitvector(64, info);
+        let rb = rlimit_solver.declare_bitvector(64, info);
+        rlimit_solver.assert(Exp::Bvugt(Box::new(Exp::Var(ra)), Box::new(one.clone())));
+        rlimit_solver.assert(Exp::Bvugt(Box::new(Exp::Var(rb)), Box::new(one)));
+        rlimit_solver.assert_eq(
+            Exp::Bvmul(
+                Box::new(Exp::ZeroExtend(64, Box::new(Exp::Var(ra)))),
+                Box::new(Exp::ZeroExtend(64, Box::new(Exp::Var(rb)))),
+            ),
+            Exp::ZeroExtend(64, Box::new(prime)),
+        );
+        let rprefs = [Exp::Not(Box::new(Exp::Var(rg1))), Exp::Not(Box::new(Exp::Var(rg2)))];
+        let err = samples::check_sat_with_sparse_preference(
+            &mut rlimit_solver,
+            &None,
+            &rprefs,
+            Some(Instant::now() + Duration::from_secs(10)),
+        )
+        .expect_err("rlimit 资源耗尽不是子预算软超时，绝不得被吞掉");
+        assert!(matches!(err, ExecError::Smt(SmtError::Z3ResourceExhausted(_)) | ExecError::Unproven(_)));
+
+        // 3. 内部错误（如 ExecError::Type）绝不被子预算包装吞掉，原样向上传播。
+        let internal_err = isla_lib::smt::with_interruptible_query_until(
+            Instant::now() + Duration::from_secs(10),
+            || -> Result<Option<bool>, ExecError> { Err(ExecError::Type("internal_error".into(), info)) },
+        )
+        .expect_err("内部错误绝不得被子预算包装吞掉");
+        assert!(matches!(internal_err, ExecError::Type(msg, _) if msg == "internal_error"));
+    }
+
+    #[test]
+    fn lazy_prestate_is_retry跳过软偏好直走裸求解() {
+        use isla_lib::smt::{ReadOpts, WriteOpts};
+        use std::collections::BTreeMap;
+
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let shared = SharedState::<B64>::empty(Symtab::new());
+        let target = RV64::default();
+        let isa = Riscv64Isa::new();
+        let ctx = Context::new(Config::for_model());
+        let info = SourceLoc::unknown();
+
+        // 构造含 2 个条件访存守卫的路径：g_opt 为 32 个自由布尔变量析取，且 g_opt = true 时绑定 64-bit 素数因数分解：
+        // - is_retry = false：启用软偏好，!g_opt 立即剪除重型分支并产出合法样本（g_opt == false）；
+        // - is_retry = true：跳过软偏好直走裸求解，在随机相位下 g_opt = true 触发重型分支，200ms 内确定性返回 Deferred。
+        let mut solver = Solver::<B64>::new(&ctx);
+        let g1 = solver.declare_const(Ty::Bool, info);
+        let g_opt = solver.declare_const(Ty::Bool, info);
+        let write_ok = solver.declare_const(Ty::Bool, info);
+        let read_val = solver.declare_bitvector(8, info);
+        let write_val = solver.declare_bitvector(8, info);
+        let flags: Vec<_> = (0..32).map(|_| solver.declare_const(Ty::Bool, info)).collect();
+        let any_flag = flags.into_iter().map(Exp::Var).reduce(|a, b| Exp::Or(Box::new(a), Box::new(b))).unwrap();
+        solver.assert_eq(Exp::Var(g_opt), any_flag);
+        solver.assert(Exp::Var(write_ok));
+        solver.assert_eq(Exp::Var(read_val), bits64(0x11, 8));
+        solver.assert_eq(Exp::Var(write_val), bits64(0x22, 8));
+        let a = solver.declare_bitvector(64, info);
+        let b = solver.declare_bitvector(64, info);
+        let one = bits64(1, 64);
+        let prime = bits64(0xffff_ffff_ffff_ffc5, 64);
+        let hard = Exp::And(
+            Box::new(Exp::Bvugt(Box::new(Exp::Var(a)), Box::new(one.clone()))),
+            Box::new(Exp::And(
+                Box::new(Exp::Bvugt(Box::new(Exp::Var(b)), Box::new(one))),
+                Box::new(Exp::Eq(
+                    Box::new(Exp::Bvmul(
+                        Box::new(Exp::ZeroExtend(64, Box::new(Exp::Var(a)))),
+                        Box::new(Exp::ZeroExtend(64, Box::new(Exp::Var(b)))),
+                    )),
+                    Box::new(Exp::ZeroExtend(64, Box::new(prime))),
+                )),
+            )),
+        );
+        solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(Exp::Var(g_opt)))), Box::new(hard)));
+        let path = ResidentPath {
+            coverage: ClauseCoverage::complete(1),
+            clause_id: "retry_skip_sparse".into(),
+            signature: 701,
+            checkpoint: checkpoint(&mut solver),
+            path: SamplePath {
+                terminal: Terminal::Normal,
+                pre: [("g1".into(), Val::Symbolic(g1)), ("g_opt".into(), Val::Symbolic(g_opt))].into(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: vec![
+                    Event::ReadMem {
+                        value: Val::Symbolic(read_val),
+                        read_kind: Val::Unit,
+                        address: Val::Bits(B64::new(0x8000_0040, 64)),
+                        bytes: 1,
+                        tag_value: None,
+                        opts: ReadOpts::default(),
+                        region: "ram",
+                    },
+                    Event::WriteMem {
+                        value: write_ok,
+                        write_kind: Val::Unit,
+                        address: Val::Bits(B64::new(0x8000_0048, 64)),
+                        data: Val::Symbolic(write_val),
+                        bytes: 1,
+                        tag_value: None,
+                        opts: WriteOpts::default(),
+                        region: "ram",
+                    },
+                ],
+                memory_guards: BTreeMap::from([(0, Exp::Var(g1)), (1, Exp::Var(g_opt))]),
+                register_write_guards: Default::default(),
+            },
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        };
+
+        let mut cache1 = SolverCache::new(4);
+        match lazy_prestate(
+            &mut cache1,
+            &ctx,
+            &path,
+            &shared,
+            &target,
+            Some(&isa),
+            9,
+            700,
+            Duration::from_secs(2),
+            false,
+        ) {
+            Attempt::Generated(sample) => {
+                assert_eq!(sample.sample_id, 700);
+                assert_eq!(sample.pre_registers.get("g_opt"), Some(&json!({"bool": false})));
+            }
+            _ => panic!("is_retry = false 必须启用软偏好剪除重型分支并产出样本"),
+        }
+
+        let mut cache2 = SolverCache::new(4);
+        assert!(matches!(
+            lazy_prestate(
+                &mut cache2,
+                &ctx,
+                &path,
+                &shared,
+                &target,
+                Some(&isa),
+                9,
+                701,
+                Duration::from_millis(200),
+                true,
+            ),
+            Attempt::Deferred
+        ));
     }
 }
