@@ -34,7 +34,6 @@ pub(super) enum Phase {
     Simulate,
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(super) enum AcquireOutcome {
     Acquired(CoreLease),
@@ -792,7 +791,6 @@ impl SharedCorePool {
     }
 
     /// 带超时的核租约获取，供空闲线程在等待超时后释放冷上下文。
-    #[allow(dead_code)]
     pub(super) fn acquire_timeout(self: &Arc<Self>, phase: Phase, timeout: Duration) -> AcquireOutcome {
         let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
         if state.closed {

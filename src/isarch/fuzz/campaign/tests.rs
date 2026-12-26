@@ -2474,6 +2474,7 @@ fn compact_journal_imports_legacy_rows_and_replays_all_feedback_modes() {
         rows.push_str(&row);
         rows.push('\n');
     }
+    legacy.flush();
     let old_bytes = legacy.len();
     drop(legacy);
     let mutants = source.join("mutants.jsonl");

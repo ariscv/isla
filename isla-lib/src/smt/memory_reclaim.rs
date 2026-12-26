@@ -2,13 +2,40 @@
 use crate::config::PathMergeMemoryConfig;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 use crate::log;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const MIB: u64 = 1024 * 1024;
+static BASELINE_RSS_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// 记录常驻只读数据（如多子句 DAG / `ShadowCatalog`）加载完毕后的进程基线 RSS，
+/// 后续内存预算判定基于 `rss - baseline` 增量与 Z3 分配量，避免常驻模型导致每任务误回收。
+pub fn record_baseline_rss() -> u64 {
+    let rss = process_rss_bytes();
+    BASELINE_RSS_BYTES.store(rss, Ordering::Relaxed);
+    rss
+}
+
+pub fn baseline_rss_bytes() -> u64 {
+    BASELINE_RSS_BYTES.load(Ordering::Relaxed)
+}
 
 impl PathMergeMemoryConfig {
     pub(crate) fn under_pressure(self, bytes: u64) -> bool {
         self.budget_mb != 0 && u128::from(bytes) >= u128::from(self.budget_mb) * u128::from(MIB)
+    }
+
+    pub(super) fn under_pressure_sample(self, sample: &MemorySample) -> bool {
+        if self.budget_mb == 0 {
+            return false;
+        }
+        let budget_bytes = u128::from(self.budget_mb) * u128::from(MIB);
+        let baseline = u128::from(BASELINE_RSS_BYTES.load(Ordering::Relaxed));
+        let rss = u128::from(sample.rss_bytes);
+        let rss_delta = rss.saturating_sub(baseline);
+        let dynamic_bytes = u128::from(sample.z3_bytes).max(rss_delta);
+        let hard_oom_cap = (baseline + budget_bytes).max(budget_bytes.saturating_mul(2));
+        dynamic_bytes >= budget_bytes || rss >= hard_oom_cap
     }
 
     pub(crate) fn idle_cache_timeout(self, bytes: u64) -> Option<Duration> {
@@ -77,7 +104,9 @@ impl MemorySample {
     }
 
     pub(super) fn estimated_bytes(&self) -> u64 {
-        self.z3_bytes.max(self.rss_bytes)
+        let baseline = BASELINE_RSS_BYTES.load(Ordering::Relaxed);
+        let rss_delta = self.rss_bytes.saturating_sub(baseline);
+        self.z3_bytes.max(rss_delta)
     }
 }
 
@@ -178,4 +207,22 @@ fn statm_rss_uses_resident_pages_and_system_page_size() {
 fn estimated_bytes_uses_larger_of_z3_and_rss() {
     assert_eq!(MemorySample { z3_bytes: 5_000_000_000, rss_bytes: 4_294_971_392 }.estimated_bytes(), 5_000_000_000);
     assert_eq!(MemorySample { z3_bytes: 3_000_000_000, rss_bytes: 4_295_032_832 }.estimated_bytes(), 4_295_032_832);
+}
+
+#[test]
+fn baseline_rss_deduction_avoids_false_recycle_and_keeps_oom_guard() {
+    let prev = BASELINE_RSS_BYTES.swap(10 * 1024 * MIB, Ordering::Relaxed);
+    let cfg = PathMergeMemoryConfig { budget_mb: 4096, cache_jobs: 16, cache_idle_ms: 1000, trim_interval_secs: 60 };
+    // 常驻 10 GiB + 增量 1 GiB (< 4 GiB 预算)：不触发压力回收。
+    let ok_sample = MemorySample { z3_bytes: 512 * MIB, rss_bytes: 11 * 1024 * MIB };
+    assert_eq!(ok_sample.estimated_bytes(), 1024 * MIB);
+    assert_eq!(cfg.under_pressure_sample(&ok_sample), false);
+    // 增量达到 4 GiB（总 RSS 14 GiB）：触发压力回收。
+    let over_delta = MemorySample { z3_bytes: 512 * MIB, rss_bytes: 14 * 1024 * MIB };
+    assert_eq!(over_delta.estimated_bytes(), 4096 * MIB);
+    assert_eq!(cfg.under_pressure_sample(&over_delta), true);
+    // Z3 自身分配达到 4 GiB：触发压力回收。
+    let over_z3 = MemorySample { z3_bytes: 4096 * MIB, rss_bytes: 11 * 1024 * MIB };
+    assert_eq!(cfg.under_pressure_sample(&over_z3), true);
+    BASELINE_RSS_BYTES.store(prev, Ordering::Relaxed);
 }

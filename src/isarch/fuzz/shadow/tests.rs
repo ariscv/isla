@@ -2,7 +2,7 @@ use super::*;
 use crate::isarch::fuzz::classifier::Solvers;
 use isla_lib::{
     ir::{SharedState, Symtab},
-    smt::{checkpoint, Config, Context},
+    smt::{checkpoint, Config, Context, ManagedContext},
 };
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -535,17 +535,19 @@ fn 固定种子同簇轮换子句和路径且跨堆混排不虚构依赖() {
     let mut strategies = BTreeSet::new();
     let mut cross_cluster_mix_hits = 0;
     for seed in 0..8 {
-        let ShadowSynthesizeOutcome::Synthesized(_, spec, _, stats) = catalog.synthesize_or_grow(
-            &sample,
-            FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
-            0,
-            ShadowGrowthConfig { initial_max_len: 2, ..Default::default() },
-            &isa,
-            &mut ChaCha8Rng::seed_from_u64(seed),
-            &paths,
-            &mut ctx,
-            Duration::from_secs(5),
-        ) else {
+        let ShadowSynthesizeOutcome::Synthesized(_, spec, _, stats) = ctx.with_context(|smt_ctx| {
+            catalog.synthesize_or_grow(
+                &sample,
+                FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
+                0,
+                ShadowGrowthConfig { initial_max_len: 2, ..Default::default() },
+                &isa,
+                &mut ChaCha8Rng::seed_from_u64(seed),
+                &paths,
+                smt_ctx,
+                Duration::from_secs(5),
+            )
+        }) else {
             panic!("预期成功生成阴影指令");
         };
         assert_eq!(spec.topology, "independent");
@@ -569,17 +571,19 @@ fn 固定种子同簇轮换子句和路径且跨堆混排不虚构依赖() {
     // 两条指令的窗口也应能同时容纳独立浮点节点和真实的整数依赖。
     sample.checks.written_registers.insert("x5".into());
     for seed in 0..8 {
-        let ShadowSynthesizeOutcome::Synthesized(_, spec, _, stats) = catalog.synthesize_or_grow(
-            &sample,
-            FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
-            0,
-            ShadowGrowthConfig { initial_max_len: 2, ..Default::default() },
-            &isa,
-            &mut ChaCha8Rng::seed_from_u64(seed),
-            &paths,
-            &mut ctx,
-            Duration::from_secs(5),
-        ) else {
+        let ShadowSynthesizeOutcome::Synthesized(_, spec, _, stats) = ctx.with_context(|smt_ctx| {
+            catalog.synthesize_or_grow(
+                &sample,
+                FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
+                0,
+                ShadowGrowthConfig { initial_max_len: 2, ..Default::default() },
+                &isa,
+                &mut ChaCha8Rng::seed_from_u64(seed),
+                &paths,
+                smt_ctx,
+                Duration::from_secs(5),
+            )
+        }) else {
             panic!("预期成功生成阴影指令");
         };
         if stats["strategy"] == "CrossClusterMix" {
@@ -1716,18 +1720,20 @@ fn 阴影编码求解失败后允许重试() {
     let (shared, paths) = build_fixture_paths();
     let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
     let encode = |managed: &mut ManagedContext| {
-        catalog.materialize_node(
-            0,
-            &[Some("x1"), Some("x2")],
-            Some("x3"),
-            &[],
-            0,
-            &isa,
-            &mut ChaCha8Rng::seed_from_u64(42),
-            &paths,
-            managed,
-            Duration::from_secs(5),
-        )
+        managed.with_context(|smt_ctx| {
+            catalog.materialize_node(
+                0,
+                &[Some("x1"), Some("x2")],
+                Some("x3"),
+                &[],
+                0,
+                &isa,
+                &mut ChaCha8Rng::seed_from_u64(42),
+                &paths,
+                smt_ctx,
+                Duration::from_secs(5),
+            )
+        })
     };
     let mut config = Config::for_model();
     config.solver_options.no_smt = true;
@@ -1752,11 +1758,33 @@ fn 原生与随机阴影保留窗口统计且未决求解不报耗尽() {
     let config = ShadowGrowthConfig { initial_max_len: 2, ..Default::default() };
     let synthesize = |random, ctx: &mut ManagedContext| {
         let mut rng = ChaCha8Rng::seed_from_u64(19);
-        if random {
-            catalog.synthesize_random(&parent, slots, 0, config, &isa, &mut rng, &paths, ctx, Duration::from_secs(5))
-        } else {
-            catalog.synthesize_or_grow(&parent, slots, 0, config, &isa, &mut rng, &paths, ctx, Duration::from_secs(5))
-        }
+        ctx.with_context(|smt_ctx| {
+            if random {
+                catalog.synthesize_random(
+                    &parent,
+                    slots,
+                    0,
+                    config,
+                    &isa,
+                    &mut rng,
+                    &paths,
+                    smt_ctx,
+                    Duration::from_secs(5),
+                )
+            } else {
+                catalog.synthesize_or_grow(
+                    &parent,
+                    slots,
+                    0,
+                    config,
+                    &isa,
+                    &mut rng,
+                    &paths,
+                    smt_ctx,
+                    Duration::from_secs(5),
+                )
+            }
+        })
     };
     let mut no_smt = Config::for_model();
     no_smt.solver_options.no_smt = true;
@@ -1915,17 +1943,19 @@ fn early_trap_x0_dst_rematerializes_and_shadow_auto_grows() {
         allow_incremental_grow: true,
         ..Default::default()
     };
-    let ShadowSynthesizeOutcome::Synthesized(mut evolved, mut spec, rematerialized, _) = catalog.synthesize_or_grow(
-        &trap_x0,
-        FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
-        0,
-        grow_cfg,
-        &isa,
-        &mut rng,
-        &paths,
-        &mut ctx,
-        Duration::from_secs(5),
-    ) else {
+    let ShadowSynthesizeOutcome::Synthesized(mut evolved, mut spec, rematerialized, _) = ctx.with_context(|smt_ctx| {
+        catalog.synthesize_or_grow(
+            &trap_x0,
+            FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
+            0,
+            grow_cfg,
+            &isa,
+            &mut rng,
+            &paths,
+            smt_ctx,
+            Duration::from_secs(5),
+        )
+    }) else {
         panic!("早陷入 rd=x0 父样本必须合成阴影");
     };
     assert!(rematerialized, "早陷入 rd=x0 父样本应标记已重求解主指令");
@@ -1941,17 +1971,19 @@ fn early_trap_x0_dst_rematerializes_and_shadow_auto_grows() {
     let mut saw_unverified_incremental = false;
     for round in 1..=10 {
         evolved.shadow = Some(spec.clone());
-        let ShadowSynthesizeOutcome::Synthesized(next_sample, next_spec, _, stats) = catalog.synthesize_or_grow(
-            &evolved,
-            FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
-            round,
-            grow_cfg,
-            &isa,
-            &mut rng,
-            &paths,
-            &mut ctx,
-            Duration::from_secs(5),
-        ) else {
+        let ShadowSynthesizeOutcome::Synthesized(next_sample, next_spec, _, stats) = ctx.with_context(|smt_ctx| {
+            catalog.synthesize_or_grow(
+                &evolved,
+                FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
+                round,
+                grow_cfg,
+                &isa,
+                &mut rng,
+                &paths,
+                smt_ctx,
+                Duration::from_secs(5),
+            )
+        }) else {
             panic!("反馈驱动阴影自动生长必须成功");
         };
         assert!(next_spec.fallthrough.len() <= grow_cfg.max_len);
@@ -2640,17 +2672,19 @@ fn incremental_grow_returns_unknown_when_no_node_added_under_no_smt() {
     let mut saw_unproven_or_err = false;
     for seed in 0..32u64 {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let outcome = catalog.synthesize_or_grow(
-            &parent,
-            slots,
-            1,
-            grow_cfg,
-            &isa,
-            &mut rng,
-            &paths,
-            &mut ctx,
-            Duration::from_secs(5),
-        );
+        let outcome = ctx.with_context(|smt_ctx| {
+            catalog.synthesize_or_grow(
+                &parent,
+                slots,
+                1,
+                grow_cfg,
+                &isa,
+                &mut rng,
+                &paths,
+                smt_ctx,
+                Duration::from_secs(5),
+            )
+        });
         assert!(
             !matches!(outcome, ShadowSynthesizeOutcome::Synthesized(..) | ShadowSynthesizeOutcome::NoCandidate),
             "增量生长在 no_smt 未新增节点时绝不能原样返回 Synthesized 或误报 NoCandidate"
@@ -3170,17 +3204,19 @@ fn rematerialized_early_trap_certifies_in_place_without_full_scan() {
     }
 
     let mut rng = ChaCha8Rng::seed_from_u64(20261220);
-    let ShadowSynthesizeOutcome::Synthesized(mut evolved, spec, rematerialized, _) = catalog.synthesize_or_grow(
-        &trap_x0,
-        FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
-        0,
-        ShadowGrowthConfig::default(),
-        &isa,
-        &mut rng,
-        &paths,
-        &mut ctx,
-        Duration::from_secs(5),
-    ) else {
+    let ShadowSynthesizeOutcome::Synthesized(mut evolved, spec, rematerialized, _) = ctx.with_context(|smt_ctx| {
+        catalog.synthesize_or_grow(
+            &trap_x0,
+            FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
+            0,
+            ShadowGrowthConfig::default(),
+            &isa,
+            &mut rng,
+            &paths,
+            smt_ctx,
+            Duration::from_secs(5),
+        )
+    }) else {
         panic!("早陷入 rd=x0 父样本必须合成阴影");
     };
     assert!(rematerialized);
@@ -4331,33 +4367,37 @@ fn extract_encoding_bytes_timeout_propagates_to_unknown_and_recovers_on_retry() 
 
     // 2. 经生产 materialize_node 路径验证未决结果不污染缓存，恢复预算后重试成功。
     TEST_EXPIRE_EXTRACT_TIMEOUT.set(true);
-    let first = catalog.materialize_node(
-        0,
-        &[Some("x1"), Some("x2")],
-        Some("x3"),
-        &[],
-        0,
-        &isa,
-        &mut ChaCha8Rng::seed_from_u64(42),
-        &paths,
-        &mut managed,
-        Duration::from_secs(5),
-    );
+    let first = managed.with_context(|smt_ctx| {
+        catalog.materialize_node(
+            0,
+            &[Some("x1"), Some("x2")],
+            Some("x3"),
+            &[],
+            0,
+            &isa,
+            &mut ChaCha8Rng::seed_from_u64(42),
+            &paths,
+            smt_ctx,
+            Duration::from_secs(5),
+        )
+    });
     assert!(matches!(first, NodeOutcome::Unknown));
     assert!(catalog.encoding_cache.lock().unwrap().is_empty());
 
-    let retry = catalog.materialize_node(
-        0,
-        &[Some("x1"), Some("x2")],
-        Some("x3"),
-        &[],
-        0,
-        &isa,
-        &mut ChaCha8Rng::seed_from_u64(42),
-        &paths,
-        &mut managed,
-        Duration::from_secs(5),
-    );
+    let retry = managed.with_context(|smt_ctx| {
+        catalog.materialize_node(
+            0,
+            &[Some("x1"), Some("x2")],
+            Some("x3"),
+            &[],
+            0,
+            &isa,
+            &mut ChaCha8Rng::seed_from_u64(42),
+            &paths,
+            smt_ctx,
+            Duration::from_secs(5),
+        )
+    });
     assert!(matches!(retry, NodeOutcome::Ready(_)));
     assert_eq!(catalog.encoding_cache.lock().unwrap().len(), 1);
 }

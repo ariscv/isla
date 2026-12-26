@@ -329,6 +329,7 @@ pub(super) struct CampaignOutput<'a> {
     pub(super) attempts: usize,
     pub(super) certified: usize,
     last_emitted_scores: Option<Vec<f64>>,
+    last_prior_weights: [f64; SemanticPriorClass::COUNT],
     dag_cov_live: Option<std::sync::Arc<std::sync::Mutex<(crate::isarch::fuzz::dag_coverage::DagCoverageReport, u64)>>>,
     feedback_diagnostics: Option<Value>,
 }
@@ -528,6 +529,7 @@ impl<'a> CampaignOutput<'a> {
             attempts: 0,
             certified: 0,
             last_emitted_scores: None,
+            last_prior_weights: [0.0; SemanticPriorClass::COUNT],
             dag_cov_live: None,
             feedback_diagnostics: None,
         };
@@ -755,6 +757,13 @@ impl<'a> CampaignOutput<'a> {
         let hw_only_sample = (hw_only_class.is_some() && can_admit && effective)
             .then(|| (input.sample.clone(), corpus::input_key(&input.sample)));
 
+        let finding_ok =
+            finding.as_ref().is_none_or(|finding| finding["filtered"] != true && finding["duplicate"] != true);
+        let pre_data_obs = (effective && finding_ok && self.selection.enabled("data_diversity")).then(|| {
+            let sample_for_obs = certified_sample.as_ref().map(|(s, _)| s).unwrap_or(&input.sample);
+            DataObservation::from_sample(sample_for_obs)
+        });
+
         let mut chain_gain = None;
         let (added, shadow_inspect, new_coverage, mut scores, data_obs, dag_payload_classes) = {
             let mut state = schedule.state.lock().unwrap();
@@ -808,10 +817,7 @@ impl<'a> CampaignOutput<'a> {
                 .map(ClassIdentity::path_key)
                 .or_else(|| model.as_ref().map(|m| m.identity.path_key()));
             let sample_for_obs = certified_sample.as_ref().map(|(s, _)| s).unwrap_or(&input.sample);
-            let finding_ok =
-                finding.as_ref().is_none_or(|finding| finding["filtered"] != true && finding["duplicate"] != true);
-            let data_obs = (effective && finding_ok && state.feedback.data_diversity.is_some())
-                .then(|| DataObservation::from_sample(sample_for_obs));
+            let data_obs = pre_data_obs.filter(|_| state.feedback.data_diversity.is_some());
             let outcome = state.feedback.record_observation_with_data(
                 model.as_ref(),
                 data_obs.as_ref(),
@@ -828,7 +834,7 @@ impl<'a> CampaignOutput<'a> {
                         let parent_sample = input
                             .parent_entry
                             .and_then(|(p, e)| state.entries.get(p).and_then(|v| v.get(e)))
-                            .map(|entry| &entry.sample);
+                            .map(|entry| entry.sample.as_ref());
                         crate::isarch::fuzz::drvfuzz::label_sample_sequence(&input.sample, parent_sample, isa)
                     };
                     let drv_novel = state.drvfuzz_transitions.record_states(&states);
@@ -1023,13 +1029,25 @@ impl<'a> CampaignOutput<'a> {
             } else if !cancelled {
                 state.progress.invalid_attempt();
             }
+            let prior_weights_shifted = effective
+                && state.prior_tracker.is_enabled()
+                && SemanticPriorClass::ALL.iter().any(|&c| {
+                    let curr = state.prior_tracker.weight(c);
+                    let prev = self.last_prior_weights[c.index()];
+                    prev <= 0.0 || (curr - prev).abs() > prev.abs() * 0.05
+                });
             let global_score_changed = state.rounds.completed != prev_round
                 || was_new_dynamic_class
-                || (effective && state.prior_tracker.is_enabled())
+                || prior_weights_shifted
                 || (new_coverage != 0 && state.feedback.mode.is_vector())
                 || (new_coverage != 0 && state.feedback.model.is_some())
                 || model.as_ref().is_some_and(|m| !m.context.is_empty());
             if global_score_changed {
+                if state.prior_tracker.is_enabled() {
+                    for c in SemanticPriorClass::ALL {
+                        self.last_prior_weights[c.index()] = state.prior_tracker.weight(c);
+                    }
+                }
                 state.update_scores(classes);
             } else {
                 if let Some(class) = actual_class {

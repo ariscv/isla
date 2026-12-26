@@ -2,7 +2,7 @@
 #[cfg(test)]
 use super::mutator::solve_attempt;
 use super::{
-    balance::{CoreLease, DutCpuParallelismGuard, Phase, SharedCorePool},
+    balance::{AcquireOutcome, CoreLease, DutCpuParallelismGuard, Phase, SharedCorePool},
     classifier::Solvers,
     corpus::{self, ClassIdentity, Directory},
     data_diversity::DataObservation,
@@ -450,7 +450,7 @@ impl MutationOperator {
 
 #[cfg_attr(test, derive(Clone))]
 pub struct CorpusEntry {
-    pub sample: Sample,
+    pub sample: Arc<Sample>,
     input_id: String,
     origin: &'static str,
     slots: ShadowSlots,
@@ -689,7 +689,7 @@ impl CorpusEntry {
         smt_parent_eligible: bool,
     ) -> Self {
         Self {
-            sample,
+            sample: Arc::new(sample),
             input_id,
             origin,
             slots,
@@ -2343,27 +2343,28 @@ fn consume(
             }
         }
         let mut progressed = false;
+        let mut completed_batch = Vec::new();
         if let Some(hardware) = hardware.as_mut() {
             if difftest::cancelled_requested() || schedule.deadline_exceeded(options) || fatal_error.is_some() {
                 hardware.cancel();
             }
-            if let Some((index, result)) = hardware.try_recv() {
+            // 先把所有已就绪硬件结果一次收完，立即腾出全部 in_flight 槽位。
+            while let Some((index, result)) = hardware.try_recv() {
                 let submission = in_flight.remove(&index).expect("收到未派发或重复的硬件结果");
                 if hardware.pending() == 0 {
                     hardware_seconds += busy_since.take().unwrap().elapsed().as_secs_f64();
                 }
-                match result {
-                    Ok(result) => {
-                        assert_eq!(result.submit_index, index);
-                        let completed = result.observation.status == super::platform::observation::RunStatus::Completed;
+                match &result {
+                    Ok(res) => {
+                        assert_eq!(res.submit_index, index);
+                        let completed = res.observation.status == super::platform::observation::RunStatus::Completed;
                         if completed {
                             if let Some(pool) = core_pool {
-                                pool.record_execute(result.execution_time, result.dut_cpu_cores());
+                                pool.record_execute(res.execution_time, res.dut_cpu_cores());
                             }
                             if let Some(guard) = cpu_guard.as_mut() {
-                                let wall_secs =
-                                    result.dut_wall_secs.unwrap_or_else(|| result.execution_time.as_secs_f64());
-                                if let Err(err) = guard.observe(wall_secs, result.dut_cpu_percent()) {
+                                let wall_secs = res.dut_wall_secs.unwrap_or_else(|| res.execution_time.as_secs_f64());
+                                if let Err(err) = guard.observe(wall_secs, res.dut_cpu_percent()) {
                                     eprintln!("[FUZZ_DUT_CPU_GUARD] {err}");
                                     fatal_error.get_or_insert(err);
                                     schedule.stop("dut-cpu-underutilized");
@@ -2371,14 +2372,12 @@ fn consume(
                                 }
                             }
                         }
-                        writer.record(options, classes, schedule, submission, Some(result));
                     }
-                    Err(payload) => {
+                    Err(_) => {
                         schedule.stop("worker-panic");
-                        drop(submission);
-                        panic.get_or_insert(payload);
                     }
                 }
+                completed_batch.push((index, submission, result));
                 progressed = true;
             }
         }
@@ -2392,65 +2391,89 @@ fn consume(
         if let Some(hardware) = hardware.as_mut() {
             hardware.ensure_worker_pool(needed_build, needed_sim);
         }
-        if let Some(queue) =
-            prepared.as_ref().filter(|_| hardware.as_ref().is_none_or(|hw| hw.pending() < max_in_flight))
-        {
-            match queue.try_recv() {
-                Ok(mut submission) => {
-                    if let Some(pool) = core_pool {
-                        pool.set_ready_prepared(queue.len());
-                    }
-                    if !schedule.producer_stop.requested() && !difftest::cancelled_requested() {
-                        let index = next_id;
-                        submission.input.assign_sample_id(index as u64);
-                        match (hardware.as_mut(), &submission.input.judged, submission.input.hardware_only) {
-                            (Some(hardware), Some(row), false) => {
-                                assert!(submission.input.certificate.is_some(), "正式 SMT 样本上硬件前必须认证");
-                                let mut sample: Sample = submission
-                                    .input
-                                    .judged_sample
-                                    .clone()
-                                    .unwrap_or_else(|| serde_json::from_value(row["sample"].clone()).unwrap());
-                                if sample.shadow.as_ref().is_some_and(|s| s.is_chained()) {
-                                    assert!(submission
+        // 在无分歧风险（或未启用 stop_on_bugs）时先立刻补发满硬件队列，消除多 worker 同时完成时的派发空洞。
+        let defer_dispatch_for_bug_stop = options.stop_on_bugs.is_some()
+            && completed_batch.iter().any(|(_, _, r)| !r.as_ref().is_ok_and(|res| res.observation.agree));
+        if !defer_dispatch_for_bug_stop && fatal_error.is_none() {
+            loop {
+                let Some(queue) =
+                    prepared.as_ref().filter(|_| hardware.as_ref().is_none_or(|hw| hw.pending() < max_in_flight))
+                else {
+                    break;
+                };
+                match queue.try_recv() {
+                    Ok(mut submission) => {
+                        if let Some(pool) = core_pool {
+                            pool.set_ready_prepared(queue.len());
+                        }
+                        if !schedule.producer_stop.requested() && !difftest::cancelled_requested() {
+                            let index = next_id;
+                            submission.input.assign_sample_id(index as u64);
+                            match (hardware.as_mut(), &submission.input.judged, submission.input.hardware_only) {
+                                (Some(hardware), Some(row), false) => {
+                                    assert!(submission.input.certificate.is_some(), "正式 SMT 样本上硬件前必须认证");
+                                    let mut sample: Sample = submission
                                         .input
-                                        .sample
-                                        .shadow
-                                        .as_ref()
-                                        .is_some_and(|s| s.chain_is_certified()));
-                                    sample.shadow.clone_from(&submission.input.sample.shadow);
+                                        .judged_sample
+                                        .clone()
+                                        .unwrap_or_else(|| serde_json::from_value(row["sample"].clone()).unwrap());
+                                    if sample.shadow.as_ref().is_some_and(|s| s.is_chained()) {
+                                        assert!(submission
+                                            .input
+                                            .sample
+                                            .shadow
+                                            .as_ref()
+                                            .is_some_and(|s| s.chain_is_certified()));
+                                        sample.shadow.clone_from(&submission.input.sample.shadow);
+                                    }
+                                    let started = Instant::now();
+                                    if hardware.submit_one(index, sample) {
+                                        busy_since.get_or_insert(started);
+                                        assert!(in_flight.insert(index, submission).is_none());
+                                        next_id = next_id.checked_add(1).expect("样本编号耗尽");
+                                    }
                                 }
-                                let started = Instant::now();
-                                if hardware.submit_one(index, sample) {
-                                    busy_since.get_or_insert(started);
-                                    assert!(in_flight.insert(index, submission).is_none());
+                                (Some(hardware), None, true) => {
+                                    let sample = submission.input.sample.clone();
+                                    let started = Instant::now();
+                                    if hardware.submit_one(index, sample) {
+                                        busy_since.get_or_insert(started);
+                                        assert!(in_flight.insert(index, submission).is_none());
+                                        next_id = next_id.checked_add(1).expect("样本编号耗尽");
+                                    }
+                                }
+                                _ => {
+                                    writer.record(options, classes, schedule, submission, None);
                                     next_id = next_id.checked_add(1).expect("样本编号耗尽");
                                 }
-                            }
-                            (Some(hardware), None, true) => {
-                                let sample = submission.input.sample.clone();
-                                let started = Instant::now();
-                                if hardware.submit_one(index, sample) {
-                                    busy_since.get_or_insert(started);
-                                    assert!(in_flight.insert(index, submission).is_none());
-                                    next_id = next_id.checked_add(1).expect("样本编号耗尽");
-                                }
-                            }
-                            _ => {
-                                writer.record(options, classes, schedule, submission, None);
-                                next_id = next_id.checked_add(1).expect("样本编号耗尽");
                             }
                         }
+                        progressed = true;
+                        if hardware.is_none() {
+                            break;
+                        }
                     }
-                    progressed = true;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    drop(prepared.take());
-                    if let Some(pool) = core_pool {
-                        pool.set_ready_prepared(0);
+                    Err(TryRecvError::Disconnected) => {
+                        drop(prepared.take());
+                        if let Some(pool) = core_pool {
+                            pool.set_ready_prepared(0);
+                        }
+                        break;
                     }
+                    Err(TryRecvError::Empty) => break,
                 }
-                Err(TryRecvError::Empty) => (),
+            }
+        }
+        // 按接收顺序逐条结算本批硬件结果的反馈与落盘，严格保持编号与 stop-on-bugs 语义不变。
+        for (_index, submission, result) in completed_batch {
+            match result {
+                Ok(result) => {
+                    writer.record(options, classes, schedule, submission, Some(result));
+                }
+                Err(payload) => {
+                    drop(submission);
+                    panic.get_or_insert(payload);
+                }
             }
         }
         if prepared.is_none() && in_flight.is_empty() {
@@ -3130,6 +3153,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
     } else {
         None
     };
+    // 记录常驻 DAG / ShadowCatalog 加载完毕后的基线 RSS，避免常驻内存触发每任务误回收。
+    isla_lib::smt::memory_reclaim::record_baseline_rss();
     // Start the campaign timer right before the producer/consumer fuzzing loop so every arm
     // receives its full `--fuzz-time-limit` budget regardless of ShadowCatalog/corpus startup.
     let started = Instant::now();
@@ -3257,14 +3282,21 @@ pub(super) fn run_with_chain_classes<B: BV>(
         });
         let histories = &histories;
         let paths_by_key = &paths_by_key;
+        enum ProduceExit {
+            Done,
+            WaitLease(Box<(Scheduled, Option<usize>, Reservation)>),
+        }
         let produce = move |prepared_tx: Sender<Submission>| {
             let guard = CampaignStopGuard::new(schedule, "producer-panic");
             let _checks = program_control::CheckScope::enter(program_checks);
             let mut preparation = Preparation::default();
-            let mut managed = ManagedContext::new(Config::for_model());
-            managed.run_scopes(|ctx, budget| {
-                    // 放入作用域内，确保 ScopeAction::Recycle 时与 managed 一起释放所有 Z3/Bitwuzla 上下文。
-                    let mut context = ManagedContext::new(Config::for_model());
+            let mut deferred_task: Option<(Scheduled, Option<usize>, Reservation, Option<CoreLease>)> = None;
+            loop {
+                if schedule.producer_stop.requested() || difftest::cancelled_requested() {
+                    break;
+                }
+                let mut managed = ManagedContext::new(Config::for_model());
+                let exit = managed.run_scopes(|ctx, budget| {
                     let classify = |sample: &Sample, certified, solvers: Solvers<'_, '_, B>| {
                         #[cfg(test)]
                         if paths.is_empty() {
@@ -3296,16 +3328,22 @@ pub(super) fn run_with_chain_classes<B: BV>(
                     mutators.isa = isa;
                     #[cfg(feature = "fuzz-ablation")]
                     mutators.set_structured_bitvec(options.ablation.structured_mut);
-                    let mut completed_job = false;
+                    let mut did_smt_job = false;
                     'produce: loop {
-                        // 在领取下一项任务前统一结算，覆盖重复候选、耗尽和提前 continue 的分支。
-                        if completed_job && budget.record_job() {
-                            return ScopeAction::Recycle;
+                        // 仅在真正执行过 SMT 求解的任务后记账，避免去重/耗尽/空转白白消耗 cache_jobs。
+                        if did_smt_job {
+                            did_smt_job = false;
+                            if budget.record_job() {
+                                return ScopeAction::Recycle;
+                            }
                         }
-                        completed_job = true;
-                        let (scheduled, cluster_id, mut reservation) = {
-                            let mut state = schedule.state.lock().unwrap();
-                            loop {
+                        let (scheduled, cluster_id, mut reservation, pre_lease) =
+                            if let Some((s, c, r, lease)) = deferred_task.take() {
+                                (s, c, r, lease)
+                            } else {
+                                let (s, c, r) = {
+                                    let mut state = schedule.state.lock().unwrap();
+                                    loop {
                                 if schedule.producer_stop.requested() || difftest::cancelled_requested() {
                                     break 'produce;
                                 }
@@ -4035,14 +4073,35 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 state = schedule.changed.wait(state).unwrap();
                             }
                         };
-                        let solve_lease = match core_pool {
-                            Some(pool) => match pool.acquire(Phase::Solve) {
-                                Some(lease) => Some(lease),
-                                None => break 'produce,
+                        (s, c, r, None)
+                    };
+                        let solve_lease = match pre_lease {
+                            Some(lease) => Some(lease),
+                            None => match core_pool {
+                                Some(pool) => match pool.acquire_timeout(Phase::Solve, Duration::from_secs(5)) {
+                                    AcquireOutcome::Acquired(lease) => Some(lease),
+                                    AcquireOutcome::Closed => break 'produce,
+                                    AcquireOutcome::TimedOut => {
+                                        return ScopeAction::Done(ProduceExit::WaitLease(Box::new((
+                                            scheduled,
+                                            cluster_id,
+                                            reservation,
+                                        ))));
+                                    }
+                                },
+                                None => None,
                             },
-                            None => None,
                         };
                         let solve_started = Instant::now();
+                        if matches!(
+                            scheduled,
+                            Scheduled::LazyPrestate { .. }
+                                | Scheduled::Shadow { .. }
+                                | Scheduled::PathJump { .. }
+                        ) || matches!(scheduled, Scheduled::Mutation { operator, .. } if operator.requires_smt_parent())
+                        {
+                            did_smt_job = true;
+                        }
                         if let Scheduled::Shadow {
                             mut job,
                             slots,
@@ -4208,7 +4267,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 isa.expect("Shadow 需要 ISA 能力实现"),
                                                 &mut job.rng,
                                                 paths,
-                                                &mut context,
+                                                ctx,
                                                 smt_timeout,
                                             ),
                                             super::options::ShadowMode::Random => shadow_catalog.synthesize_random(
@@ -4219,7 +4278,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                                 isa.expect("Shadow 需要 ISA 能力实现"),
                                                 &mut job.rng,
                                                 paths,
-                                                &mut context,
+                                                ctx,
                                                 smt_timeout,
                                             ),
                                         };
@@ -4232,7 +4291,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                             isa.expect("Shadow 需要 ISA 能力实现"),
                                             &mut job.rng,
                                             paths,
-                                            &mut context,
+                                            ctx,
                                             smt_timeout,
                                         );
                                         synthesized
@@ -4608,7 +4667,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 let mut claimed = None;
                                 let mut unmutable = true;
                                 for _ in 0..4 {
-                                    let mut candidate = job.parent.clone();
+                                    let mut candidate = (*job.parent).clone();
                                     let changes = super::drvfuzz::apply_sdmodel_mutation(
                                         &mut candidate,
                                         isa.expect("DRVFuzz 需要 ISA 能力实现"),
@@ -4692,7 +4751,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 let mut claimed = None;
                                 let mut unmutable = true;
                                 for _ in 0..4 {
-                                    let mut candidate = job.parent.clone();
+                                    let mut candidate = (*job.parent).clone();
                                     let (changes, mut_stats) = super::simfuzz::apply_simfuzz_block_mutation(
                                         &mut candidate,
                                         isa,
@@ -5101,7 +5160,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         if direct_seed {
                                             // 认证取得确定结果后再提交耗尽状态，避免未决认证永久消耗唯一一次直送机会。
                                             direct_seed_claim = Some((parent_entry, within_id.path_signature));
-                                            let mut direct = job.parent.clone();
+                                            let mut direct = (*job.parent).clone();
                                             direct.sample_id = 0;
                                             job.record["changes"] = json!([{"seed_direct": true}]);
                                             (direct, job.record, Some(parent_entry), None)
@@ -5228,7 +5287,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         if direct_seed {
                                             // 认证取得确定结果后再提交耗尽状态，避免未决认证永久消耗唯一一次直送机会。
                                             direct_seed_claim = Some((parent_entry, target_identity.path_signature));
-                                            let mut direct = job.parent.clone();
+                                            let mut direct = (*job.parent).clone();
                                             direct.sample_id = 0;
                                             job.record["changes"] = json!([{"seed_direct": true}]);
                                             (direct, job.record, Some(parent_entry), None)
@@ -5454,8 +5513,19 @@ pub(super) fn run_with_chain_classes<B: BV>(
                             break;
                         }
                     }
-                    ScopeAction::Done(())
+                    ScopeAction::Done(ProduceExit::Done)
                 });
+                drop(managed);
+                match exit {
+                    Some(ProduceExit::WaitLease(boxed)) => {
+                        let (scheduled, cluster_id, reservation) = *boxed;
+                        let Some(pool) = core_pool else { break };
+                        let Some(lease) = pool.acquire(Phase::Solve) else { break };
+                        deferred_task = Some((scheduled, cluster_id, reservation, Some(lease)));
+                    }
+                    _ => break,
+                }
+            }
             guard.disarm();
             preparation
         };

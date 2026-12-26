@@ -70,7 +70,7 @@ mod shadow {
         bitvector::BV,
         executor::samples::{Sample, ShadowSpec},
         ir::SharedState,
-        smt::ManagedContext,
+        smt::Context,
     };
     use rand::RngCore;
 
@@ -125,7 +125,7 @@ mod shadow {
             _: &dyn crate::isarch::isa::Isa,
             _: &mut impl RngCore,
             _: &[ResidentPath<B>],
-            _: &mut ManagedContext,
+            _: &Context,
             _: std::time::Duration,
         ) -> ShadowSynthesizeOutcome {
             ShadowSynthesizeOutcome::NoCandidate
@@ -141,7 +141,7 @@ mod shadow {
             _: &dyn crate::isarch::isa::Isa,
             _: &mut impl RngCore,
             _: &[ResidentPath<B>],
-            _: &mut ManagedContext,
+            _: &Context,
             _: std::time::Duration,
         ) -> ShadowSynthesizeOutcome {
             ShadowSynthesizeOutcome::NoCandidate
