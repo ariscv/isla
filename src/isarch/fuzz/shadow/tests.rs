@@ -1033,39 +1033,46 @@ fn chain_lsu_窗口三模式地址引导与退休优先和访存优先排序() {
     use isla_lib::source_loc::SourceLoc;
 
     // 1. 3 种写后地址偏移模式等权轮换与次组配对。
-    assert_eq!(MemAddrHintMode::pick(0), MemAddrHintMode::Exact);
+    assert_eq!(MemAddrHintMode::pick(0), MemAddrHintMode::ByteOverlap);
     assert_eq!(MemAddrHintMode::pick(1), MemAddrHintMode::Same32BNonExact);
     assert_eq!(MemAddrHintMode::pick(2), MemAddrHintMode::Same64BNonExact);
-    assert_eq!(MemAddrHintMode::pick(3), MemAddrHintMode::Exact);
-    assert_eq!(MemAddrHintMode::Exact.secondary(), MemAddrHintMode::Same64BNonExact);
-    assert_eq!(MemAddrHintMode::Same32BNonExact.secondary(), MemAddrHintMode::Exact);
-    assert_eq!(MemAddrHintMode::Same64BNonExact.secondary(), MemAddrHintMode::Exact);
+    assert_eq!(MemAddrHintMode::pick(3), MemAddrHintMode::ByteOverlap);
+    assert_eq!(MemAddrHintMode::ByteOverlap.secondary(), MemAddrHintMode::Same64BNonExact);
+    assert_eq!(MemAddrHintMode::Same32BNonExact.secondary(), MemAddrHintMode::ByteOverlap);
+    assert_eq!(MemAddrHintMode::Same64BNonExact.secondary(), MemAddrHintMode::ByteOverlap);
 
-    // 用 Z3 验证 3 种模式约束在 A=0x8000_1000 上的精确集合语义：
-    // - Exact：仅接纳 0x8000_1000，拒绝 +8/+32；
-    // - Same32BNonExact：拒绝 0x8000_1000 与 +32，接纳 +8（同 32B 非同址）；
-    // - Same64BNonExact：拒绝 0x8000_1000 与 +64，接纳 +8 与 +32（同 64B 非同址）。
+    // 用 Z3 验证 3 种模式约束的精确集合语义：
+    // - ByteOverlap：w=0x1004, n=8 时，0x1000（部分重叠）、0x1004（精确）、0x0ffd（反向部分重叠）均 SAT，
+    //   0x1005、0x0ffc 与 n=0 均 UNSAT；
+    // - Same32BNonExact：在 A=0x8000_1000 上拒绝 0x8000_1000 与 +32，接纳 +8（同 32B 非同址）；
+    // - Same64BNonExact：在 A=0x8000_1000 上拒绝 0x8000_1000 与 +64，接纳 +8 与 +32（同 64B 非同址）。
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let info = SourceLoc::unknown();
-    let target_addr = 0x8000_1000u64;
-    let check_mode_addr = |mode: MemAddrHintMode, addr: u64| -> bool {
+    let check_mode_addr = |mode: MemAddrHintMode, target: u64, access_bytes: u32, addr: u64| -> bool {
         let mut solver = Solver::<B64>::new(&ctx);
         let sym = solver.declare_bitvector(64, info);
-        let c = mode.constraint(&Exp::Var(sym), target_addr);
+        let c = mode.constraint(&Exp::Var(sym), target, access_bytes);
         solver.assert(c);
         solver.assert_eq(Exp::Var(sym), bits64(addr, 64));
         solver.check_sat(info) == SmtResult::Sat
     };
-    assert!(check_mode_addr(MemAddrHintMode::Exact, target_addr));
-    assert!(!check_mode_addr(MemAddrHintMode::Exact, target_addr + 8));
-    assert!(!check_mode_addr(MemAddrHintMode::Same32BNonExact, target_addr));
-    assert!(check_mode_addr(MemAddrHintMode::Same32BNonExact, target_addr + 8));
-    assert!(!check_mode_addr(MemAddrHintMode::Same32BNonExact, target_addr + 32));
-    assert!(!check_mode_addr(MemAddrHintMode::Same64BNonExact, target_addr));
-    assert!(check_mode_addr(MemAddrHintMode::Same64BNonExact, target_addr + 8));
-    assert!(check_mode_addr(MemAddrHintMode::Same64BNonExact, target_addr + 32));
-    assert!(!check_mode_addr(MemAddrHintMode::Same64BNonExact, target_addr + 64));
+    let overlap_w = 0x1004u64;
+    assert!(check_mode_addr(MemAddrHintMode::ByteOverlap, overlap_w, 8, 0x1000));
+    assert!(check_mode_addr(MemAddrHintMode::ByteOverlap, overlap_w, 8, 0x1004));
+    assert!(check_mode_addr(MemAddrHintMode::ByteOverlap, overlap_w, 8, 0x0ffd));
+    assert!(!check_mode_addr(MemAddrHintMode::ByteOverlap, overlap_w, 8, 0x1005));
+    assert!(!check_mode_addr(MemAddrHintMode::ByteOverlap, overlap_w, 8, 0x0ffc));
+    assert!(!check_mode_addr(MemAddrHintMode::ByteOverlap, overlap_w, 0, 0x1004));
+
+    let target_addr = 0x8000_1000u64;
+    assert!(!check_mode_addr(MemAddrHintMode::Same32BNonExact, target_addr, 8, target_addr));
+    assert!(check_mode_addr(MemAddrHintMode::Same32BNonExact, target_addr, 8, target_addr + 8));
+    assert!(!check_mode_addr(MemAddrHintMode::Same32BNonExact, target_addr, 8, target_addr + 32));
+    assert!(!check_mode_addr(MemAddrHintMode::Same64BNonExact, target_addr, 8, target_addr));
+    assert!(check_mode_addr(MemAddrHintMode::Same64BNonExact, target_addr, 8, target_addr + 8));
+    assert!(check_mode_addr(MemAddrHintMode::Same64BNonExact, target_addr, 8, target_addr + 32));
+    assert!(!check_mode_addr(MemAddrHintMode::Same64BNonExact, target_addr, 8, target_addr + 64));
 
     // 2. prefer_mem_hazard=true 时，即使 SameClusterBurst 下 STORE(cluster=0) 与 LOAD(cluster=2) 异簇，
     //    退休 LOAD 仍严格排在退休 STORE 与异常 LOAD 之前。
