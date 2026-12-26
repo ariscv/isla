@@ -184,6 +184,13 @@ int main(int argc,char **argv){
         expected.push(format!("ECFG3_NATIVE child_status={child_status}"));
         expected.push("ECFG3_REF pc=0x58 mcause=0 mtval=0x0 mepc=0x0 x2=0x0 outcome=64 mstatus=0x1800".to_owned());
         assert_eq!(stderr.lines().collect::<Vec<_>>(), expected, "{key}={value}");
+        if diagnostic.is_none() {
+            // 验证 SIGALRM 超时退出前 1 MiB 块缓冲已完整刷盘，无半行截断。
+            let trace = std::fs::read_to_string(output.join("native-nemu-trace.jsonl")).unwrap();
+            let parsed: Vec<Value> = trace.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            assert_eq!(parsed.first().and_then(|v| v["event"].as_str()), Some("start"));
+            assert_eq!(parsed.last().and_then(|v| v["event"].as_str()), Some("step"));
+        }
     }
 }
 

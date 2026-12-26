@@ -2375,6 +2375,7 @@ fn consume(
                     }
                     Err(_) => {
                         schedule.stop("worker-panic");
+                        hardware.cancel();
                     }
                 }
                 completed_batch.push((index, submission, result));
@@ -2408,14 +2409,29 @@ fn consume(
                             writer: &mut CampaignOutput,
                             panic_slot: &mut Option<Box<dyn std::any::Any + Send>>| {
             let had_records = !batch.is_empty();
-            for (_index, submission, result) in batch {
+            for (index, submission, result) in batch {
                 match result {
                     Ok(result) => {
                         writer.record(options, classes, schedule, submission, Some(result));
                     }
                     Err(payload) => {
-                        drop(submission);
                         panic_slot.get_or_insert(payload);
+                        let reason = "硬件 worker 异常退出".to_owned();
+                        let observation = super::platform::DifftestObservation::from_sides(
+                            submission.input.sample.sample_id,
+                            "worker-error".into(),
+                            None,
+                            super::platform::SideObservation::unobserved("DUT", "worker", &reason),
+                            super::platform::SideObservation::unobserved("REF", "worker", &reason),
+                            super::platform::observation::RunStatus::InfraError(reason),
+                        );
+                        writer.record(
+                            options,
+                            classes,
+                            schedule,
+                            submission,
+                            Some(ExecutionResult::new(index, observation)),
+                        );
                     }
                 }
             }
@@ -4266,6 +4282,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                     ShadowAttempt::Chained => {
                                         #[cfg(feature = "fuzz-shadow")]
                                         {
+                                            did_smt_job = true;
                                             shadow_catalog.synthesize_chained_sequence(
                                                 &job.parent,
                                                 novelty_credit,
@@ -4352,6 +4369,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 let expected_guard = if matches!(slots, ShadowAttempt::Chained) {
                                     #[cfg(feature = "fuzz-shadow")]
                                     {
+                                        did_smt_job = true;
                                         let result = isla_lib::smt::with_interruptible_timeout(smt_timeout, || {
                                             super::shadow::prove_chain_with_steps_and_context(
                                                 &candidate,
@@ -4897,6 +4915,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                 let attempt = if force_deferred {
                                     Attempt::Deferred
                                 } else {
+                                    did_smt_job = true;
                                     lazy::lazy_prestate(
                                         &mut lazy_solvers,
                                         ctx,
@@ -5005,6 +5024,7 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                             }
                                         };
                                         let cross_res = solve_jump_target(deadline, Instant::now(), || {
+                                            did_smt_job = true;
                                             let mutator =
                                                 mutators.for_path(resident, facts.get(pidx), ctx, shared, target)?;
                                             mutator.generate_cross_path(
@@ -5148,8 +5168,8 @@ pub(super) fn run_with_chain_classes<B: BV>(
                                         "operator": "A",
                                         "target_identity": &within_id,
                                     });
-                                    did_smt_job = true;
                                     let candidate = solve_jump_target(deadline, Instant::now(), || {
+                                        did_smt_job = true;
                                         let mutator =
                                             mutators.for_path(resident, facts.get(pidx), ctx, shared, target)?;
                                         mutator.generate_with_reason(&job.parent, &within_record, &mut job.rng)

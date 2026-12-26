@@ -417,9 +417,8 @@ impl PoolState {
     fn pool_sizes(&self) -> (usize, usize, usize) {
         let budget_cores = (self.budget_mcpu / MCPU_PER_CORE).max(1);
         let sim_slots = self.max_sim_slots();
-        let solve_threads =
-            self.solve_cap.or(self.initial_producers).map_or(budget_cores, |init| init.max(budget_cores)).max(1);
-        let sim_threads = self.sim_cap.or(self.initial_workers).map_or(sim_slots, |init| init.max(sim_slots)).max(1);
+        let solve_threads = self.solve_cap.or(self.initial_producers).unwrap_or(budget_cores).max(1);
+        let sim_threads = self.sim_cap.or(self.initial_workers).unwrap_or(sim_slots).max(1);
         let build_threads = match self.mode {
             ControlMode::AutoBalance => sim_threads.clamp(2, 8).min(budget_cores.max(1)),
             ControlMode::Manual => sim_threads.clamp(1, 8),
@@ -556,6 +555,8 @@ impl PoolState {
                 self.budget_mcpu = core_budget * MCPU_PER_CORE;
                 self.solve_cap = None;
                 self.sim_cap = None;
+                self.initial_producers = None;
+                self.initial_workers = None;
             }
             ControlDirective::Manual { producers, workers } => {
                 let next_p = producers.unwrap_or_else(|| self.final_producers()).max(1);

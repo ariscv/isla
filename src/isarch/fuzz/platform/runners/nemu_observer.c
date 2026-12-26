@@ -18,6 +18,13 @@ enum {
  REG_MTVAL = 69, REG_MCAUSE = 73, REG_SATP = 75, REG_PC = 82, REG_COUNT = 175
 };
 static int observed;
+static volatile sig_atomic_t g_nemu_timed_out = 0;
+static void handle_nemu_alarm(int sig) {
+ (void)sig;
+ g_nemu_timed_out = 1;
+ signal(SIGALRM, SIG_DFL);
+ alarm(1);
+}
 static uint64_t limit_from_env(const char *name) {
  const char *value = getenv(name);
  if (!value) return 0;
@@ -47,7 +54,8 @@ static void native(uint64_t *before) {
   }
   uint64_t max_steps = limit_from_env("ISLA_NEMU_MAX_STEPS");
   if (timeout) {
-   struct sigaction action = {.sa_handler = SIG_DFL};
+   g_nemu_timed_out = 0;
+   struct sigaction action = {.sa_handler = handle_nemu_alarm};
    sigset_t signals;
    sigemptyset(&action.sa_mask);
    sigemptyset(&signals);
@@ -69,13 +77,26 @@ static void native(uint64_t *before) {
   fprintf(f,"{\"event\":\"start\",\"pc\":%lu,\"mode\":%lu,\"mstatus\":%lu,\"satp\":%lu,\"guided_exec\":false}\n",state[REG_PC],state[REG_MODE],state[REG_MSTATUS],state[REG_SATP]);
   uint64_t low=strtoull(getenv("EXIT_LOW"),0,0), high=strtoull(getenv("EXIT_HIGH"),0,0);
   for(uint64_t step=0;;step++){
+   if(g_nemu_timed_out)break;
    copy(state,false,false);
+   if(g_nemu_timed_out)break;
    fprintf(f,"{\"event\":\"step\",\"step\":%" PRIu64 ",\"pc\":%lu,\"mcause\":%lu,\"mtval\":%lu,\"mepc\":%lu,\"x2\":%lu,\"outcome\":%lu,\"mstatus\":%lu}\n",step,state[REG_PC],state[REG_MCAUSE],state[REG_MTVAL],state[REG_MEPC],state[2],state[REG_OUTCOME],state[REG_MSTATUS]);
-   if(state[REG_PC]>=low && state[REG_PC]<=high){uint32_t ins;mem(state[REG_PC],&ins,4,false);if(ins==0x0005006b){fclose(f);_exit(0);}}
+   if(state[REG_PC]>=low && state[REG_PC]<=high){
+    uint32_t ins=0;
+    mem(state[REG_PC],&ins,4,false);
+    if(g_nemu_timed_out)break;
+    if(ins==0x0005006b){fclose(f);_exit(0);}
+   }
    if(max_steps && step==max_steps)break;
    exec(1);
   }
-  fclose(f);_exit(6);
+  fflush(f);fclose(f);
+  if(g_nemu_timed_out){
+   alarm(0);
+   signal(SIGALRM, SIG_DFL);
+   raise(SIGALRM);
+  }
+  _exit(6);
  }
  int status;
  pid_t waited;
