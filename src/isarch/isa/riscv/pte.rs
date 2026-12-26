@@ -1,4 +1,4 @@
-const PPN_MASK: u64 = 0xFFF_FFFF_FFF;
+const PPN_MASK: u64 = (1u64 << 44) - 1;
 
 #[derive(Debug)]
 pub struct RiscvPte {

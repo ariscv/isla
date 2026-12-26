@@ -216,60 +216,6 @@ pub trait RISCV<B: BV>: Target<B> {
     fn harness_reserved(&self) -> Option<[u64; 2]> {
         None
     }
-    fn ppn_from_pa(&self, pa: u64) -> u64 {
-        pa >> 12
-    }
-
-    fn pa_from_ppn(&self, ppn: u64) -> u64 {
-        ppn << 12
-    }
-
-    // 页表常量使用既有默认值，各实现可按需覆盖。
-    fn page_size(&self) -> u64 {
-        4096
-    }
-    fn page_shift(&self) -> u64 {
-        12
-    }
-    fn pte_size(&self) -> u64 {
-        8
-    }
-    fn ptes_per_level(&self) -> u64 {
-        512
-    }
-    fn page_table_size(&self) -> u64 {
-        self.ptes_per_level() * self.pte_size()
-    }
-    fn pte_v(&self) -> u64 {
-        1
-    }
-    fn pte_r(&self) -> u64 {
-        2
-    }
-    fn pte_w(&self) -> u64 {
-        4
-    }
-    fn pte_x(&self) -> u64 {
-        8
-    }
-    fn pte_u(&self) -> u64 {
-        16
-    }
-    fn pte_a(&self) -> u64 {
-        64
-    }
-    fn pte_d(&self) -> u64 {
-        128
-    }
-    fn vpn_bits(&self) -> u64 {
-        9
-    }
-    fn sv39_levels(&self) -> u64 {
-        3
-    }
-    fn sv48_levels(&self) -> u64 {
-        4
-    }
 
     fn apply_pmp_rules_to_config(
         &self,

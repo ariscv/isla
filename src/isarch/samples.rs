@@ -13,11 +13,17 @@ use isla_lib::source_loc::SourceLoc;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+/// 入口合成向量寄存器。`struct_field` 为 `Some(name)` 时按 Sail 单字段结构体向量元素写出。
+pub struct ReplayVector {
+    pub struct_field: Option<&'static str>,
+    pub values: Vec<Exp<isla_lib::smt::Sym>>,
+}
+
 /// 同一求解模型中确定的附加安装槽。按地址合并，不能覆盖已有的前态或已提交写。
 #[derive(Default)]
 pub struct ReplayPlan {
     pub slots: Vec<(Exp<isla_lib::smt::Sym>, Exp<isla_lib::smt::Sym>, Exp<isla_lib::smt::Sym>)>,
-    pub vectors: BTreeMap<String, Vec<Exp<isla_lib::smt::Sym>>>,
+    pub vectors: BTreeMap<String, ReplayVector>,
 }
 
 impl ReplayPlan {
@@ -44,13 +50,17 @@ impl ReplayPlan {
             return Ok(());
         }
         model.set_complete_model(true);
-        for (name, values) in &self.vectors {
+        for (name, vector_spec) in &self.vectors {
             let mut vector = Vec::new();
-            for value in values {
+            for value in &vector_spec.values {
                 let Exp::Bits64(v) = model.get_exp(value)?.unwrap_exp() else {
                     panic!("入口向量元素必须是位向量")
                 };
-                vector.push(serde_json::json!({"bits":format!("{:0width$b}",v.lower_u64(),width=v.len() as usize)}));
+                let bits = serde_json::json!({"bits":format!("{:0width$b}",v.lower_u64(),width=v.len() as usize)});
+                vector.push(match vector_spec.struct_field {
+                    Some(field) => serde_json::json!({"struct": { field: bits }}),
+                    None => bits,
+                });
             }
             let reg = serde_json::json!({"vector":vector});
             assert!(sample.pre_registers.insert(name.clone(), reg).is_none());

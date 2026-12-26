@@ -970,7 +970,7 @@ mod tests {
     #[test]
     fn pte_flag_masks() {
         let pte = RiscvPte::new(0xFFFF_FFFF_FFFF, 0xFF);
-        assert_eq!(pte.ppn(), 0xFFF_FFFF_FFF);
+        assert_eq!(pte.ppn(), 0xFFF_FFFF_FFFF);
         assert_eq!(pte.flags(), 0xFF);
     }
 
@@ -985,19 +985,18 @@ mod tests {
 
     #[test]
     fn pte_individual_flags() {
-        let r = rv64();
-        let pte_v = RiscvPte::new(0, r.pte_v());
+        let pte_v = RiscvPte::new(0, 1);
         assert!(pte_v.is_valid());
         assert!(!pte_v.has_read());
 
-        let pte_r = RiscvPte::new(0, r.pte_r());
+        let pte_r = RiscvPte::new(0, 2);
         assert!(!pte_r.is_valid());
         assert!(pte_r.has_read());
 
-        let pte_w = RiscvPte::new(0, r.pte_w());
+        let pte_w = RiscvPte::new(0, 4);
         assert!(pte_w.has_write());
 
-        let pte_x = RiscvPte::new(0, r.pte_x());
+        let pte_x = RiscvPte::new(0, 8);
         assert!(pte_x.has_execute());
     }
 
@@ -1011,9 +1010,8 @@ mod tests {
 
     #[test]
     fn pte_roundtrip() {
-        let r = rv64();
         let ppn = 0xABCD;
-        let flags = r.pte_v() | r.pte_r() | r.pte_w() | r.pte_a() | r.pte_d();
+        let flags = 1 | 2 | 4 | 64 | 128;
         let pte = RiscvPte::new(ppn, flags);
         let reconstructed = RiscvPte::new(pte.ppn(), pte.flags());
         assert_eq!(pte.bits, reconstructed.bits);
@@ -1049,27 +1047,6 @@ mod tests {
         let va = (0x1u64 << 12) | (0x2u64 << 21) | (0x3u64 << 30) | (0x4u64 << 39);
         let indices = rv64().sv48_vpn_indices(va);
         assert_eq!(indices, [1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn ppn_pa_roundtrip() {
-        let pa = 0x8000_1000u64;
-        let rv64 = rv64();
-        let ppn = rv64.ppn_from_pa(pa);
-        assert_eq!(ppn, 0x8000_1);
-        assert_eq!(rv64.pa_from_ppn(ppn), pa);
-    }
-
-    #[test]
-    fn ppn_from_pa_strips_offset() {
-        assert_eq!(rv64().ppn_from_pa(0x8000_1234), 0x8000_1);
-    }
-
-    #[test]
-    fn pa_from_ppn_aligned() {
-        let rv64 = rv64();
-        let pa = rv64.pa_from_ppn(0x1234);
-        assert_eq!(pa % rv64.page_size(), 0);
     }
 
     fn expected_riscv_registers() -> Vec<String> {
@@ -1511,20 +1488,6 @@ mod tests {
                 state[register_name]
             );
         }
-    }
-
-    #[test]
-    fn rv64_constants() {
-        let r = rv64();
-        assert_eq!(r.page_size(), 4096);
-        assert_eq!(r.page_shift(), 12);
-        assert_eq!(r.ptes_per_level(), 512);
-        assert_eq!(r.page_table_size(), 512 * 8);
-        assert_eq!(1u64 << r.page_shift(), r.page_size());
-        assert_eq!(r.pte_v(), 1);
-        assert_eq!(r.pte_r(), 2);
-        assert_eq!(r.pte_w(), 4);
-        assert_eq!(r.pte_x(), 8);
     }
 
     /// mstatus 形状（struct zMstatus { zbits: bits(64) }）的最小夹具——

@@ -493,11 +493,7 @@ mod tests {
 
     #[test]
     fn pte_flags_in_page_table() {
-        let rv64: RV64<B64> = RV64::default();
-        let pte = crate::isarch::target::RiscvPte::new(
-            rv64.ppn_from_pa(0x8000_0000),
-            rv64.pte_v() | rv64.pte_r() | rv64.pte_w() | rv64.pte_x() | rv64.pte_a() | rv64.pte_d() | rv64.pte_u(),
-        );
+        let pte = crate::isarch::target::RiscvPte::new(0x8000_0000 >> 12, 1 | 2 | 4 | 8 | 16 | 64 | 128);
 
         assert!(pte.is_valid());
         assert!(pte.has_read());
