@@ -3576,3 +3576,43 @@ fn group_switch_indexes_only_the_changed_suffix() {
     }
     assert_eq!(counts, [131, 3, 0]);
 }
+
+#[test]
+fn finite_domain_for_compact_signed_ranges() {
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let loc = SourceLoc::unknown();
+
+    // 1. 紧致正区间 1..=8（含 SignExtend -> Extract -> SignExtend 保值转换链）
+    let pos = solver.declare_bitvector(64, loc);
+    solver.assert(Bvsgt(Box::new(Var(pos)), Box::new(bits64(0, 64))));
+    solver.assert(Bvsle(Box::new(Var(pos)), Box::new(bits64(8, 64))));
+    let ext1 = solver.define_bitvector(SignExtend(64, Box::new(Var(pos))), loc);
+    let trunc = solver.define_bitvector(Extract(63, 0, Box::new(Var(ext1))), loc);
+    let ext2 = solver.define_bitvector(SignExtend(64, Box::new(Var(trunc))), loc);
+
+    let expected_pos64: Vec<_> = (1..=8u64).map(|v| bits64(v, 64)).collect();
+    assert_eq!(solver.finite_domain(pos), FiniteDomain::Bounded(expected_pos64));
+    let expected_pos128: Vec<_> =
+        (1..=8i128).map(|v| Bits((0..128u32).map(|bit| (v >> bit) & 1 == 1).collect())).collect();
+    assert_eq!(solver.finite_domain(ext2), FiniteDomain::Bounded(expected_pos128));
+
+    // 2. 含负紧致区间 -2..=2
+    let signed_sym = solver.declare_bitvector(64, loc);
+    solver.assert(Bvsge(Box::new(Var(signed_sym)), Box::new(Bits64(B64::get_slice_int(64, -2, 0)))));
+    solver.assert(Bvsle(Box::new(Var(signed_sym)), Box::new(bits64(2, 64))));
+    let expected_signed: Vec<_> = (-2..=2i128).map(|v| Bits64(B64::get_slice_int(64, v, 0))).collect();
+    assert_eq!(solver.finite_domain(signed_sym), FiniteDomain::Bounded(expected_signed));
+
+    // 3. 超界区间（跨度 256 > u8::MAX）仍返回 Unknown
+    let wide = solver.declare_bitvector(64, loc);
+    solver.assert(Bvsge(Box::new(Var(wide)), Box::new(bits64(0, 64))));
+    solver.assert(Bvsle(Box::new(Var(wide)), Box::new(bits64(256, 64))));
+    assert_eq!(solver.finite_domain(wide), FiniteDomain::Unknown);
+
+    // 4. 无约束窄位宽符号仍返回 Unknown，不被位宽边界误枚举
+    let unconstrained_u8 = solver.declare_bitvector(8, loc);
+    assert_eq!(solver.finite_domain(unconstrained_u8), FiniteDomain::Unknown);
+}

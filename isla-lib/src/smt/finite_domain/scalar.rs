@@ -188,7 +188,7 @@ impl ArmFacts {
             + self.derived.values().flatten().map(exp_heap_bytes).sum::<usize>()
     }
 
-    fn signed_range(&self, sym: Sym) -> RangeInclusive<i128> {
+    pub(super) fn signed_range(&self, sym: Sym) -> RangeInclusive<i128> {
         let mut min = i128::MIN;
         let mut max = i128::MAX;
         for range in [self.ordinary.ranges.get(&sym), self.guards.ranges.get(&sym)].into_iter().flatten() {
@@ -415,7 +415,7 @@ impl ArmFacts {
         result
     }
 
-    fn update<B: BV>(&mut self, solver: &Solver<B>, prefix: &PathConditions<'_, B>) {
+    pub(super) fn update<B: BV>(&mut self, solver: &Solver<B>, prefix: &PathConditions<'_, B>) {
         for assertion in prefix.ordinary_suffix(self.ordinary.marks.len()) {
             self.ordinary.record(assertion, prefix, solver);
             self.derived.clear();
