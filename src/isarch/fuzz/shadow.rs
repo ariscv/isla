@@ -1672,6 +1672,7 @@ pub struct ShadowCatalog<B: BV = B64> {
     cluster_index: BTreeMap<SemanticClusterKey, BTreeMap<String, Vec<usize>>>,
     encoding_checkpoints: Vec<Option<Checkpoint<B>>>,
     encoding_cache: Mutex<HashMap<(usize, Vec<(u32, u64)>, u8), Option<Vec<u8>>>>,
+    pub(super) prepend_cursors: Mutex<HashMap<(u64, String, bool), usize>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1695,6 +1696,7 @@ impl<B: BV> ShadowCatalog<B> {
             cluster_index: BTreeMap::new(),
             encoding_checkpoints: Vec::new(),
             encoding_cache: Mutex::new(HashMap::new()),
+            prepend_cursors: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1810,6 +1812,7 @@ impl<B: BV> ShadowCatalog<B> {
             cluster_index,
             encoding_checkpoints,
             encoding_cache: Mutex::new(HashMap::new()),
+            prepend_cursors: Mutex::new(HashMap::new()),
         }
     }
 

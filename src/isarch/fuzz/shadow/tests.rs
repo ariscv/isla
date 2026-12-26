@@ -1002,25 +1002,56 @@ fn choose_chain_is_prepend按配置比例选择且无候选时关闭() {
 }
 
 #[test]
-fn adaptive_prefix_chain_percent尊重显式开关与冷启动并按实测成功率自适应钳制() {
-    // 1. 显式 0 / 100 边界开关严格生效，不受实测计数影响。
-    assert_eq!(super::adaptive_prefix_chain_percent(0, 50, 50, 50, 0), 0);
-    assert_eq!(super::adaptive_prefix_chain_percent(100, 68, 0, 12, 5), 100);
-    assert_eq!(super::adaptive_prefix_chain_percent(150, 68, 0, 12, 5), 100);
+fn adaptive_prefix_chain_percent尊重显式开关与冷启动并按成本感知产出率自适应钳制() {
+    // 1. 显式 0 / 100 边界开关严格生效，不受实测计数与 CPU 耗时影响。
+    assert_eq!(
+        super::adaptive_prefix_chain_percent(0, 50, 50, Duration::from_secs(10), 50, 0, Duration::from_secs(50)),
+        0
+    );
+    assert_eq!(
+        super::adaptive_prefix_chain_percent(100, 68, 0, Duration::from_secs(60), 12, 5, Duration::from_secs(2)),
+        100
+    );
+    assert_eq!(
+        super::adaptive_prefix_chain_percent(150, 68, 0, Duration::from_secs(60), 12, 5, Duration::from_secs(2)),
+        100
+    );
 
     // 2. 冷启动（总尝试 < 8）严格维持初始先验。
-    assert_eq!(super::adaptive_prefix_chain_percent(70, 0, 0, 0, 0), 70);
-    assert_eq!(super::adaptive_prefix_chain_percent(70, 5, 0, 2, 2), 70);
+    assert_eq!(super::adaptive_prefix_chain_percent(70, 0, 0, Duration::ZERO, 0, 0, Duration::ZERO), 70);
+    assert_eq!(
+        super::adaptive_prefix_chain_percent(70, 5, 0, Duration::from_secs(30), 2, 2, Duration::from_secs(1)),
+        70
+    );
 
-    // 3. 倒接 0/68 + 前向 5/12 时降至 7；更极端 0/200 + 15/20 精确钳制到下界 5。
-    assert_eq!(super::adaptive_prefix_chain_percent(70, 68, 0, 12, 5), 7);
-    assert_eq!(super::adaptive_prefix_chain_percent(70, 200, 0, 20, 15), 5);
+    // 3. 高 CPU 零产出倒接（0 成功 / 30s CPU）vs 低成本前向（1 成功 / 1s CPU）精确降至 7；
+    //    更极端 0 成功 / 60s CPU vs 5 成功 / 2s CPU 精确钳制到下界 5。
+    assert_eq!(
+        super::adaptive_prefix_chain_percent(70, 10, 0, Duration::from_secs(30), 2, 1, Duration::from_secs(1)),
+        7
+    );
+    assert_eq!(
+        super::adaptive_prefix_chain_percent(70, 68, 0, Duration::from_secs(60), 12, 5, Duration::from_secs(2)),
+        5
+    );
 
-    // 4. 倒接 50/100 + 前向 0/20 时精确钳制到上界 95。
-    assert_eq!(super::adaptive_prefix_chain_percent(70, 100, 50, 20, 0), 95);
+    // 4. 成功次数相同（各 10 次）但倒接耗时 10 倍（100s vs 10s）时，按单位 CPU 产出率精确降至 20。
+    assert_eq!(
+        super::adaptive_prefix_chain_percent(70, 10, 10, Duration::from_secs(100), 10, 10, Duration::from_secs(10)),
+        20
+    );
 
-    // 5. 双方成功率相等（20/40 vs 20/40）时精确保持先验 70。
-    assert_eq!(super::adaptive_prefix_chain_percent(70, 40, 20, 40, 20), 70);
+    // 5. 高产出低耗时倒接（50 成功 / 10s）vs 零产出高耗时前向（0 成功 / 30s）精确钳制到上界 95。
+    assert_eq!(
+        super::adaptive_prefix_chain_percent(70, 50, 50, Duration::from_secs(10), 20, 0, Duration::from_secs(30)),
+        95
+    );
+
+    // 6. 双方单位 CPU 产出率相等（20 成功 / 40s vs 20 成功 / 40s）时精确保持先验 70。
+    assert_eq!(
+        super::adaptive_prefix_chain_percent(70, 20, 20, Duration::from_secs(40), 20, 20, Duration::from_secs(40)),
+        70
+    );
 }
 
 #[test]

@@ -4187,14 +4187,17 @@ fn 活前导和死路径分别耗尽() {
     let mut rng = rand::rngs::mock::StepRng::new(1, 0);
     assert!(matches!(entry.choose_shadow(&mut rng), ShadowAttempt::Chained));
     for _ in 0..SHADOW_EXHAUST_LIMIT {
-        *entry.failures(ShadowAttempt::Chained) += 1;
+        *entry.failures(ShadowAttempt::Chained, true) += 1;
     }
-    assert_eq!((entry.shadow_failures, entry.chain_failures), (0, SHADOW_EXHAUST_LIMIT));
+    assert_eq!(
+        (entry.shadow_failures, entry.prepend_chain_failures, entry.forward_chain_failures),
+        (0, SHADOW_EXHAUST_LIMIT, 0)
+    );
     assert!(matches!(entry.choose_shadow(&mut rng), ShadowAttempt::Dead(_)));
     assert_eq!(entry.shadow_choices(), (true, false));
     entry.shadow_failures = SHADOW_EXHAUST_LIMIT;
     assert_eq!(entry.shadow_choices(), (false, false));
-    entry.chain_failures = 0;
+    entry.prepend_chain_failures = 0;
     entry.slots = ShadowSlots::ChainedOnly;
     assert_eq!(entry.shadow_choices(), (false, true));
     entry.slots = ShadowSlots::Unreplayable;
@@ -6898,6 +6901,7 @@ fn 前向链父本只从可顺序退休样本中选择且不破坏死路径阴�
             &mut rng_chain,
             false,
             false,
+            &[],
             #[cfg(feature = "fuzz-mab")]
             None,
         )
@@ -6926,6 +6930,7 @@ fn 前向链父本只从可顺序退休样本中选择且不破坏死路径阴�
             &mut rng_forward,
             false,
             false,
+            &[],
             #[cfg(feature = "fuzz-mab")]
             None,
         ) else {
@@ -6954,6 +6959,7 @@ fn 前向链父本只从可顺序退休样本中选择且不破坏死路径阴�
                 &mut rng_forward,
                 false,
                 false,
+                &[],
                 #[cfg(feature = "fuzz-mab")]
                 None,
             )
@@ -7087,6 +7093,7 @@ fn schedule_shadow根据链方向实测计数自适应下调倒接配比() {
                     &mut rng,
                     false,
                     false,
+                    &[],
                     #[cfg(feature = "fuzz-mab")]
                     None,
                 )
@@ -7107,20 +7114,22 @@ fn schedule_shadow根据链方向实测计数自适应下调倒接配比() {
     let cold_prepends = count_prepend(&mut state);
     assert_eq!(cold_prepends, 67);
 
-    // 记入 0/68 倒接与 5/12 前向后，自适应配比钳制到 20%，前向链占比大幅提升。
+    // 记入 0/68 倒接（60s CPU）与 5/12 前向（2s CPU）后，成本感知配比钳制到下界 5%，前向链占比大幅提升。
     for _ in 0..68 {
-        state.record_chain_direction_outcome(true, false);
+        state.record_chain_direction_outcome(true, false, Duration::from_secs(1));
     }
     for i in 0..12 {
-        state.record_chain_direction_outcome(false, i < 5);
+        state.record_chain_direction_outcome(false, i < 5, Duration::from_millis(200));
     }
     assert_eq!(state.prepend_attempts, 68);
     assert_eq!(state.prepend_successes, 0);
+    assert_eq!(state.prepend_cpu, Duration::from_secs(68));
     assert_eq!(state.forward_attempts, 12);
     assert_eq!(state.forward_successes, 5);
+    assert_eq!(state.forward_cpu, Duration::from_millis(2400));
 
     let adapted_prepends = count_prepend(&mut state);
-    assert_eq!(adapted_prepends, 8);
+    assert_eq!(adapted_prepends, 6);
 }
 
 #[cfg(feature = "fuzz-shadow")]
@@ -7150,10 +7159,10 @@ fn prepend_concrete_timeout与纯异常类未命中倒接配额时不强塞倒�
     state.prepend_enabled = true;
     state.prefix_chain_percent = 70;
     for _ in 0..68 {
-        state.record_chain_direction_outcome(true, false);
+        state.record_chain_direction_outcome(true, false, Duration::from_secs(1));
     }
     for i in 0..12 {
-        state.record_chain_direction_outcome(false, i < 5);
+        state.record_chain_direction_outcome(false, i < 5, Duration::from_millis(200));
     }
 
     let mut rng = random_stream(0, "exc-no-fallback", 0);
@@ -7167,6 +7176,7 @@ fn prepend_concrete_timeout与纯异常类未命中倒接配额时不强塞倒�
             &mut rng,
             false,
             false,
+            &[],
             #[cfg(feature = "fuzz-mab")]
             None,
         ) {
@@ -7175,8 +7185,8 @@ fn prepend_concrete_timeout与纯异常类未命中倒接配额时不强塞倒�
             _ => panic!("纯异常类只应按配额走倒接或返回 None"),
         }
     }
-    assert_eq!(prepends, 8);
-    assert_eq!(skipped, 92);
+    assert_eq!(prepends, 7);
+    assert_eq!(skipped, 93);
 }
 
 #[cfg(feature = "fuzz-shadow")]
@@ -7223,10 +7233,10 @@ fn shadow_skip_无smt目标或mab阴影臂必须跳过且全池仅剩倒接类�
     state.prepend_enabled = true;
     state.prefix_chain_percent = 70;
     for _ in 0..68 {
-        state.record_chain_direction_outcome(true, false);
+        state.record_chain_direction_outcome(true, false, Duration::from_secs(1));
     }
     for i in 0..12 {
-        state.record_chain_direction_outcome(false, i < 5);
+        state.record_chain_direction_outcome(false, i < 5, Duration::from_millis(200));
     }
 
     let mut rng = random_stream(0, "only-prepend-class", 0);
@@ -7245,6 +7255,7 @@ fn shadow_skip_无smt目标或mab阴影臂必须跳过且全池仅剩倒接类�
                 &mut rng,
                 false,
                 true,
+                &[],
                 #[cfg(feature = "fuzz-mab")]
                 None,
             ) {
@@ -7403,4 +7414,174 @@ fn classify_until_stop_and_solve_jump_target_defer_nonfatal_smt_errors() {
         Err(ExecError::Unproven(SmtError::DeferredQuery { source_loc: loc, purpose: "guard_retry_budget" }))
     });
     assert!(matches!(jump_outcome, Attempt::Deferred));
+}
+
+#[cfg(feature = "fuzz-shadow")]
+#[test]
+fn 前向链配额跨类沿order_slice精确选中合格父类且只记账实际派发父类() {
+    let mut classes = Vec::with_capacity(10);
+    let mut entries = Vec::with_capacity(10);
+    for idx in 0..10usize {
+        classes.push(ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: format!("C{idx}"),
+            path_signature: idx as u64 + 1,
+            guard_vector: "0".into(),
+        });
+        let mut sample = super::super::tests::example_sample();
+        sample.sample_id = 100 + idx as u64;
+        let mut entry = CorpusEntry::new(sample, format!("in:{idx}"), "initial", ShadowSlots::ChainedOnly, true);
+        entry.chain_available = true;
+        // 前 9 个类（0..9）仅支持倒接、不可前向延伸；仅最后一个类（9）支持前向延伸。
+        entry.forward_chain_available = idx == 9;
+        entries.push(vec![entry]);
+    }
+
+    let mut state = Schedule::new(entries, FeedbackState::new(&FeedbackSelection::None), true, Instant::now());
+    state.classes = classes;
+    state.shadow_enabled = true;
+    state.chain_limit = 6;
+    state.prepend_enabled = true;
+    // 严格把 9 个不可前向类排在 order_slice() 前面，唯一可前向类（9）排在末尾。
+    state.weighted.as_mut().unwrap().set_scores((0..10).map(|i| (10 - i) as f64).collect());
+    assert_eq!(state.weighted.as_ref().unwrap().order_slice(), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+    // 1. 配额归属前向（prefix_chain_percent = 0）时，从队首不可前向类 0 发起调度，
+    //    必须沿 order_slice() 跨类精确选中类 9，且仅更新实际派发父类 9 的 selections / scheduled / in_flight。
+    state.prefix_chain_percent = 0;
+    let mut rng = random_stream(0, "cross-class-forward", 0);
+    let (scheduled, dispatched_parent, mutation) = state
+        .schedule_shadow(
+            0,
+            0,
+            1,
+            &mut rng,
+            false,
+            false,
+            &[],
+            #[cfg(feature = "fuzz-mab")]
+            None,
+        )
+        .expect("跨类前向链配额必须命中唯一可前向延伸类 9");
+    assert_eq!(dispatched_parent, Some(9));
+    assert_eq!(mutation, None);
+    match scheduled {
+        Scheduled::Shadow { job, slots, prepend, parent_entry, identity, .. } => {
+            assert!(matches!(slots, ShadowAttempt::Chained));
+            assert!(!prepend);
+            assert_eq!(parent_entry, (9, 0));
+            assert_eq!(identity.clause_id, "C9");
+            assert_eq!(job.parent.sample_id, 109);
+        }
+        _ => panic!("必须调度 Scheduled::Shadow"),
+    }
+    let actual = dispatched_parent.unwrap();
+    state.weighted.as_mut().unwrap().scheduled(actual);
+    state.rounds.in_flight[actual] += 1;
+
+    for c in 0..9usize {
+        assert_eq!(state.entries[c][0].selections, 0);
+        assert_eq!(state.weighted.as_ref().unwrap().count(c), 0);
+        assert_eq!(state.rounds.in_flight[c], 0);
+    }
+    assert_eq!(state.entries[9][0].selections, 1);
+    assert_eq!(state.weighted.as_ref().unwrap().count(9), 1);
+    assert_eq!(state.rounds.in_flight[9], 1);
+
+    // 2. 显式 100% 倒接（prefix_chain_percent = 100）严格保留原语义：仍在类 0 派发倒接，不跨类抢占类 9。
+    state.prefix_chain_percent = 100;
+    let (scheduled, dispatched_parent, _) = state
+        .schedule_shadow(
+            0,
+            0,
+            2,
+            &mut rng,
+            false,
+            false,
+            &[],
+            #[cfg(feature = "fuzz-mab")]
+            None,
+        )
+        .expect("prefix_chain_percent=100 必须直接在类 0 派发倒接");
+    assert_eq!(dispatched_parent, Some(0));
+    match scheduled {
+        Scheduled::Shadow { slots, prepend, parent_entry, .. } => {
+            assert!(matches!(slots, ShadowAttempt::Chained));
+            assert!(prepend);
+            assert_eq!(parent_entry, (0, 0));
+        }
+        _ => panic!("必须调度倒接 Scheduled::Shadow"),
+    }
+    assert_eq!(state.entries[0][0].selections, 1);
+    assert_eq!(state.entries[9][0].selections, 1);
+}
+
+#[cfg(feature = "fuzz-shadow")]
+#[test]
+fn 倒接确定性失败耗尽不污染同一条目的前向链调度资格() {
+    let class = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "zADDI".into(),
+        path_signature: 42,
+        guard_vector: "0".into(),
+    };
+    let mut entry = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "both".into(),
+        "initial",
+        ShadowSlots::ChainedOnly,
+        true,
+    );
+    entry.chain_available = true;
+    entry.forward_chain_available = true;
+
+    let mut state =
+        Schedule::new(vec![vec![entry]], FeedbackState::new(&FeedbackSelection::None), false, Instant::now());
+    state.classes = vec![class];
+    state.shadow_enabled = true;
+    state.chain_limit = 6;
+    state.prepend_enabled = true;
+    state.prefix_chain_percent = 100;
+
+    // 倒接方向累计确定性失败达到耗尽上限：绝不能耗尽同一条目的前向链资格。
+    for _ in 0..SHADOW_EXHAUST_LIMIT {
+        *state.entries[0][0].failures(ShadowAttempt::Chained, true) += 1;
+    }
+    assert!(!state.entries[0][0].prepend_chain_eligible());
+    assert!(state.entries[0][0].forward_chain_eligible());
+    assert_eq!(state.entry_shadow_choices(&state.entries[0][0]), (false, true));
+    assert!(state.shadow_eligible(0, 0, true));
+
+    // 即使 prefix_chain_percent=100，因倒接已耗尽，同一条目仍必须正常调度前向链。
+    let mut rng = random_stream(0, "prepend-exhaust-forward-alive", 0);
+    let (scheduled, dispatched_parent, _) = state
+        .schedule_shadow(
+            0,
+            0,
+            1,
+            &mut rng,
+            false,
+            false,
+            &[],
+            #[cfg(feature = "fuzz-mab")]
+            None,
+        )
+        .expect("倒接耗尽后前向链方向仍必须可调度");
+    assert_eq!(dispatched_parent, Some(0));
+    match scheduled {
+        Scheduled::Shadow { slots, prepend, parent_entry, .. } => {
+            assert!(matches!(slots, ShadowAttempt::Chained));
+            assert!(!prepend);
+            assert_eq!(parent_entry, (0, 0));
+        }
+        _ => panic!("必须调度前向链 Scheduled::Shadow"),
+    }
+
+    // 前向链失败只增加 forward_chain_failures，前向链成功只清除 forward_chain_failures，不污染 prepend_chain_failures。
+    *state.entries[0][0].failures(ShadowAttempt::Chained, false) += 3;
+    assert_eq!(state.entries[0][0].forward_chain_failures, 3);
+    assert_eq!(state.entries[0][0].prepend_chain_failures, SHADOW_EXHAUST_LIMIT);
+    *state.entries[0][0].failures(ShadowAttempt::Chained, false) = 0;
+    assert_eq!(state.entries[0][0].forward_chain_failures, 0);
+    assert_eq!(state.entries[0][0].prepend_chain_failures, SHADOW_EXHAUST_LIMIT);
 }

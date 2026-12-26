@@ -370,7 +370,8 @@ pub(crate) use timeout_report::silent_smt_timeout_enabled;
 pub use timeout_report::{SmtTimeoutAction, SmtTimeoutDumpConfig, SMT_TIMEOUT_PANIC_PREFIX};
 mod z3_timeout;
 pub use z3_timeout::{
-    check_interruptible_query, with_interruptible_query, with_interruptible_query_until, with_interruptible_timeout,
+    check_interruptible_query, current_interruptible_deadline, with_interruptible_query,
+    with_interruptible_query_until, with_interruptible_timeout,
 };
 mod z3_version;
 use dump::{timeout_dump_from_checkpoint, SmtDumpRequest, Z3SymbolNamer};

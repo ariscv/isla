@@ -130,7 +130,12 @@ pub(super) fn generate<B: BV>(
     let replay = target.bind_replay(&paths, Default::default(), shared, solver)?;
     let idle = crate::isarch::samples::idle_preference(paths[0], target, shared, solver);
     let sparse_mem_prefs = crate::isarch::samples::sparse_memory_preferences(&paths, &replay, solver)?;
-    if !crate::isarch::samples::check_sat_with_sparse_preference(solver, &idle, &sparse_mem_prefs, None)? {
+    if !crate::isarch::samples::check_sat_with_sparse_preference(
+        solver,
+        &idle,
+        &sparse_mem_prefs,
+        isla_lib::smt::current_interruptible_deadline(),
+    )? {
         return Ok(Rejected(JudgeReject::NoMatch));
     }
 

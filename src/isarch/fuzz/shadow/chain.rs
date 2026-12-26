@@ -277,16 +277,19 @@ pub(in crate::isarch::fuzz) fn choose_chain_is_prepend(
     has_leading_clauses && (rng_u64 % 100) < prepend_percent.min(100)
 }
 
-/// 基于当前 campaign 实测的前向链/倒接成功与尝试计数自适应调整前缀链占比（100% 模型无关）：
+/// 基于当前 campaign 实测的前向链/倒接成功数与累计求解 CPU 时间自适应调整前缀链占比（100% 模型无关）：
 /// - `base_percent == 0` / `>= 100` 严格尊重显式开关；
 /// - 累计尝试不足 8 次（冷启动）时维持 `base_percent` 初始先验；
-/// - 样本充足后按 Laplace 平滑成功率与先验加权计算份额，并钳制在 `[5, 95]` 防止任一方向完全饿死。
+/// - 样本充足后按平滑单位 CPU 产出率 `(successes + 1) / (cpu_secs + 1)` 与先验加权计算份额，
+///   并钳制在 `[5, 95]` 防止任一方向完全饿死，避免高耗时零产出倒接挤占前向配额。
 pub(in crate::isarch::fuzz) fn adaptive_prefix_chain_percent(
     base_percent: u64,
     prepend_attempts: usize,
     prepend_successes: usize,
+    prepend_cpu: Duration,
     forward_attempts: usize,
     forward_successes: usize,
+    forward_cpu: Duration,
 ) -> u64 {
     if base_percent == 0 {
         return 0;
@@ -297,12 +300,12 @@ pub(in crate::isarch::fuzz) fn adaptive_prefix_chain_percent(
     if prepend_attempts.saturating_add(forward_attempts) < 8 {
         return base_percent;
     }
-    let p_pre = (prepend_successes as f64 + 1.0) / (prepend_attempts as f64 + 2.0);
-    let p_fwd = (forward_successes as f64 + 1.0) / (forward_attempts as f64 + 2.0);
+    let rate_pre = (prepend_successes as f64 + 1.0) / (prepend_cpu.as_secs_f64() + 1.0);
+    let rate_fwd = (forward_successes as f64 + 1.0) / (forward_cpu.as_secs_f64() + 1.0);
     let prior_pre = base_percent as f64 / 100.0;
     let prior_fwd = 1.0 - prior_pre;
-    let w_pre = prior_pre * p_pre;
-    let w_fwd = prior_fwd * p_fwd;
+    let w_pre = prior_pre * rate_pre;
+    let w_fwd = prior_fwd * rate_fwd;
     let pct = (100.0 * w_pre / (w_pre + w_fwd)).round() as u64;
     pct.clamp(5, 95)
 }

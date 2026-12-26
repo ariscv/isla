@@ -96,7 +96,12 @@ fn concrete<B: BV>(
     )?;
     let idle = crate::isarch::samples::idle_preference(p, target, shared, solver);
     let sparse_mem_prefs = crate::isarch::samples::sparse_memory_preferences(&[p], &replay, solver)?;
-    if !crate::isarch::samples::check_sat_with_sparse_preference(solver, &idle, &sparse_mem_prefs, None)? {
+    if !crate::isarch::samples::check_sat_with_sparse_preference(
+        solver,
+        &idle,
+        &sparse_mem_prefs,
+        isla_lib::smt::current_interruptible_deadline(),
+    )? {
         return Ok(CertifyOutcome::Rejected(JudgeReject::NoMatch));
     }
     let mode = if path.records.is_empty() { "fork" } else { "merge" };
@@ -209,6 +214,7 @@ impl<B: BV> ShadowCatalog<B> {
                 }
             }
         }
+        let is_symbolic = joint.is_some();
         let raw_indices = self.by_clause.get(clause).map(Vec::as_slice).unwrap_or_default();
         let shuffled;
         let indices: &[usize] = if let Some(limit) = budget {
@@ -224,6 +230,12 @@ impl<B: BV> ShadowCatalog<B> {
                 let mut rng = ChaCha8Rng::seed_from_u64(seed);
                 eligible.shuffle(&mut rng);
             }
+            if eligible.len() > 1 {
+                let cursor_key = (anchor.sample_id, clause.to_owned(), is_symbolic);
+                let start = self.prepend_cursors.lock().unwrap().get(&cursor_key).copied().unwrap_or(0);
+                let offset = start % eligible.len();
+                eligible.rotate_left(offset);
+            }
             shuffled = eligible;
             &shuffled
         } else {
@@ -232,67 +244,8 @@ impl<B: BV> ShadowCatalog<B> {
         let mut unknown = (!view.complete_at(Some((pc, pc_name)), None)).then_some(UnknownReason::IncompleteCoverage);
         let mut checked_lengths = BTreeSet::new();
         let mut attempt = 0;
-        for &index in indices {
-            if let Err(err) = isla_lib::smt::check_interruptible_query() {
-                return if matches!(err, ExecError::ProgramStopped) || program_control::stopping() {
-                    CancelledOrError(CertifyFatal::Stopped)
-                } else {
-                    Unknown(UnknownReason::SoftTimeout)
-                };
-            }
-            if !self.signatures[index].can_retire {
-                continue;
-            }
-            if budget.is_some_and(|n| attempt >= n) {
-                return BudgetExhausted { had_unknown: unknown.is_some() };
-            }
-            attempt += 1;
-            let path = &view.paths[index];
-            if matches!(path.coverage.position,PathPositionSemantics::Fixed{pc:old} if old!=pc)
-                || matches!(path.path.pre.get(pc_name),Some(Val::Bits(v)) if v.lower_u64()!=pc)
-            {
-                unknown = Some(UnknownReason::Relocation);
-                continue;
-            }
-            let Some(bits) =
-                self.signatures[index].encoding_bits.filter(|&bits| isa.is_valid_shadow_encoding_width(bits))
-            else {
-                unknown = Some(UnknownReason::StateConflict);
-                continue;
-            };
-            let Some(next) = pc.checked_add(u64::from(bits / 8)) else {
-                continue;
-            };
-            if width < 64 && next >> width != 0 {
-                continue;
-            }
-            // 即使前导全部不可满足，也必须有资格排除目标槽位上遗漏的竞争子句。
-            if checked_lengths.insert(bits) {
-                let mut slot = next;
-                for bytes in &suffix {
-                    if !view.complete_at(Some((slot, pc_name)), None) {
-                        unknown = Some(UnknownReason::IncompleteCoverage);
-                    }
-                    let Some(end) = slot.checked_add(bytes.len() as u64) else {
-                        unknown = Some(UnknownReason::AddressConflict);
-                        break;
-                    };
-                    slot = end;
-                }
-            }
-            if !path.path.pre.contains_key(pc_name)
-                || !path.path.pre.contains_key(next_name)
-                || !path.path.post.contains_key(next_name)
-            {
-                unknown = Some(UnknownReason::StateConflict);
-                continue;
-            }
-            let candidate = Candidate { path, anchor, suffix: &suffix, pc, next, width, shared, target, isa };
-            for tail in symbolic::combinations(&choices, program_control::stopping) {
-                let tail = match tail {
-                    Ok(tail) => tail,
-                    Err(error) => return CancelledOrError(error),
-                };
+        let outcome = (|| {
+            for &index in indices {
                 if let Err(err) = isla_lib::smt::check_interruptible_query() {
                     return if matches!(err, ExecError::ProgramStopped) || program_control::stopping() {
                         CancelledOrError(CertifyFatal::Stopped)
@@ -300,105 +253,172 @@ impl<B: BV> ShadowCatalog<B> {
                         Unknown(UnknownReason::SoftTimeout)
                     };
                 }
-                let generated = if let Some((q, solver)) = &mut joint {
-                    let tx = solver.start_transaction();
-                    let result = symbolic::generate(candidate, q, &tail, view, solver);
-                    solver.rollback_transaction(tx);
-                    result
-                } else {
-                    solvers.with_checkpoint_solver(
-                        path,
-                        |solver| concrete(candidate, solver),
-                        |outcome| !matches!(outcome, CertifyOutcome::Unknown(_)),
-                    )
+                if !self.signatures[index].can_retire {
+                    continue;
+                }
+                if budget.is_some_and(|n| attempt >= n) {
+                    return BudgetExhausted { had_unknown: unknown.is_some() };
+                }
+                attempt += 1;
+                let path = &view.paths[index];
+                if matches!(path.coverage.position,PathPositionSemantics::Fixed{pc:old} if old!=pc)
+                    || matches!(path.path.pre.get(pc_name),Some(Val::Bits(v)) if v.lower_u64()!=pc)
+                {
+                    unknown = Some(UnknownReason::Relocation);
+                    continue;
+                }
+                let Some(bits) =
+                    self.signatures[index].encoding_bits.filter(|&bits| isa.is_valid_shadow_encoding_width(bits))
+                else {
+                    unknown = Some(UnknownReason::StateConflict);
+                    continue;
                 };
-                let (result, classes) = match generated {
-                    Ok(CertifyOutcome::Rejected(_)) => continue,
-                    Ok(CertifyOutcome::Unknown(reason)) => {
-                        if matches!(reason, UnknownReason::SoftTimeout) {
-                            if let Err(err) = isla_lib::smt::check_interruptible_query() {
-                                return if matches!(err, ExecError::ProgramStopped) || program_control::stopping() {
-                                    CancelledOrError(CertifyFatal::Stopped)
-                                } else {
-                                    Unknown(reason)
-                                };
-                            }
+                let Some(next) = pc.checked_add(u64::from(bits / 8)) else {
+                    continue;
+                };
+                if width < 64 && next >> width != 0 {
+                    continue;
+                }
+                // 即使前导全部不可满足，也必须有资格排除目标槽位上遗漏的竞争子句。
+                if checked_lengths.insert(bits) {
+                    let mut slot = next;
+                    for bytes in &suffix {
+                        if !view.complete_at(Some((slot, pc_name)), None) {
+                            unknown = Some(UnknownReason::IncompleteCoverage);
                         }
-                        unknown = Some(reason);
-                        continue;
-                    }
-                    Ok(CertifyOutcome::Accepted(Witness { input, classes })) => (
-                        prove_chain_with_steps_and_context(
-                            &input,
-                            false,
-                            view,
-                            shared,
-                            target,
-                            isa,
-                            Some(isa),
-                            solvers.reborrow(),
-                        ),
-                        classes,
-                    ),
-                    Err(e) => (Err(e), None),
-                };
-                let result = match result {
-                    Ok(row) => Ok(row),
-                    Err(e) => CertifyOutcome::from_error(e),
-                };
-                match result {
-                    Ok(CertifyOutcome::Accepted(mut proof)) => {
-                        let anchor_matches = match classes {
-                            Some(classes) => {
-                                classes[0].guard_vector() == proof.judged.guard_vector
-                                    && classes[1..] == proof.chain_step_classes
-                            }
-                            None => anchor.pre_registers.iter().all(|(name, value)| {
-                                matches!(name.as_str(), "$encoding" | "$instruction")
-                                    || isa.is_program_counter_register(name)
-                                    || (!proof.steps[0].checks.nondeterministic_registers.contains(name)
-                                        && proof.steps[1].pre_registers.get(name) == Some(value))
-                            }),
+                        let Some(end) = slot.checked_add(bytes.len() as u64) else {
+                            unknown = Some(UnknownReason::AddressConflict);
+                            break;
                         };
-                        if proof.judged.path_signature != path.signature
-                            || proof.judged.sample.clause_id != path.clause_id
-                            || proof.steps[1].path_signature != anchor.path_signature
-                            || proof.steps[1].clause_id != anchor.clause_id
-                            || !anchor_matches
-                        {
-                            unknown = Some(UnknownReason::StateConflict);
+                        slot = end;
+                    }
+                }
+                if !path.path.pre.contains_key(pc_name)
+                    || !path.path.pre.contains_key(next_name)
+                    || !path.path.post.contains_key(next_name)
+                {
+                    unknown = Some(UnknownReason::StateConflict);
+                    continue;
+                }
+                let candidate = Candidate { path, anchor, suffix: &suffix, pc, next, width, shared, target, isa };
+                for tail in symbolic::combinations(&choices, program_control::stopping) {
+                    let tail = match tail {
+                        Ok(tail) => tail,
+                        Err(error) => return CancelledOrError(error),
+                    };
+                    if let Err(err) = isla_lib::smt::check_interruptible_query() {
+                        return if matches!(err, ExecError::ProgramStopped) || program_control::stopping() {
+                            CancelledOrError(CertifyFatal::Stopped)
+                        } else {
+                            Unknown(UnknownReason::SoftTimeout)
+                        };
+                    }
+                    let generated = if let Some((q, solver)) = &mut joint {
+                        let tx = solver.start_transaction();
+                        let result = symbolic::generate(candidate, q, &tail, view, solver);
+                        solver.rollback_transaction(tx);
+                        result
+                    } else {
+                        solvers.with_checkpoint_solver(
+                            path,
+                            |solver| concrete(candidate, solver),
+                            |outcome| !matches!(outcome, CertifyOutcome::Unknown(_)),
+                        )
+                    };
+                    let (result, classes) = match generated {
+                        Ok(CertifyOutcome::Rejected(_)) => continue,
+                        Ok(CertifyOutcome::Unknown(reason)) => {
+                            if matches!(reason, UnknownReason::SoftTimeout) {
+                                if let Err(err) = isla_lib::smt::check_interruptible_query() {
+                                    return if matches!(err, ExecError::ProgramStopped) || program_control::stopping() {
+                                        CancelledOrError(CertifyFatal::Stopped)
+                                    } else {
+                                        Unknown(reason)
+                                    };
+                                }
+                            }
+                            unknown = Some(reason);
                             continue;
                         }
-                        let id = super::super::super::ClassIdentity {
-                            scenario_config_id: scenario.into(),
-                            clause_id: path.clause_id.clone(),
-                            path_signature: path.signature,
-                            guard_vector: proof.judged.guard_vector.clone(),
-                        };
-                        proof.judged.sample.class_id = directory.classes.get(&id).map(|pair| pair.0);
-                        return Sat(proof);
-                    }
-                    Ok(CertifyOutcome::Unknown(r)) => {
-                        if matches!(r, UnknownReason::SoftTimeout) {
-                            if let Err(err) = isla_lib::smt::check_interruptible_query() {
-                                return if matches!(err, ExecError::ProgramStopped) || program_control::stopping() {
-                                    CancelledOrError(CertifyFatal::Stopped)
-                                } else {
-                                    Unknown(r)
-                                };
+                        Ok(CertifyOutcome::Accepted(Witness { input, classes })) => (
+                            prove_chain_with_steps_and_context(
+                                &input,
+                                false,
+                                view,
+                                shared,
+                                target,
+                                isa,
+                                Some(isa),
+                                solvers.reborrow(),
+                            ),
+                            classes,
+                        ),
+                        Err(e) => (Err(e), None),
+                    };
+                    let result = match result {
+                        Ok(row) => Ok(row),
+                        Err(e) => CertifyOutcome::from_error(e),
+                    };
+                    match result {
+                        Ok(CertifyOutcome::Accepted(mut proof)) => {
+                            let anchor_matches = match classes {
+                                Some(classes) => {
+                                    classes[0].guard_vector() == proof.judged.guard_vector
+                                        && classes[1..] == proof.chain_step_classes
+                                }
+                                None => anchor.pre_registers.iter().all(|(name, value)| {
+                                    matches!(name.as_str(), "$encoding" | "$instruction")
+                                        || isa.is_program_counter_register(name)
+                                        || (!proof.steps[0].checks.nondeterministic_registers.contains(name)
+                                            && proof.steps[1].pre_registers.get(name) == Some(value))
+                                }),
+                            };
+                            if proof.judged.path_signature != path.signature
+                                || proof.judged.sample.clause_id != path.clause_id
+                                || proof.steps[1].path_signature != anchor.path_signature
+                                || proof.steps[1].clause_id != anchor.clause_id
+                                || !anchor_matches
+                            {
+                                unknown = Some(UnknownReason::StateConflict);
+                                continue;
                             }
+                            let id = super::super::super::ClassIdentity {
+                                scenario_config_id: scenario.into(),
+                                clause_id: path.clause_id.clone(),
+                                path_signature: path.signature,
+                                guard_vector: proof.judged.guard_vector.clone(),
+                            };
+                            proof.judged.sample.class_id = directory.classes.get(&id).map(|pair| pair.0);
+                            return Sat(proof);
                         }
-                        unknown = Some(r);
+                        Ok(CertifyOutcome::Unknown(r)) => {
+                            if matches!(r, UnknownReason::SoftTimeout) {
+                                if let Err(err) = isla_lib::smt::check_interruptible_query() {
+                                    return if matches!(err, ExecError::ProgramStopped) || program_control::stopping() {
+                                        CancelledOrError(CertifyFatal::Stopped)
+                                    } else {
+                                        Unknown(r)
+                                    };
+                                }
+                            }
+                            unknown = Some(r);
+                        }
+                        Ok(CertifyOutcome::Rejected(JudgeReject::UninstallableLayout)) => {
+                            unknown = Some(UnknownReason::AddressConflict)
+                        }
+                        Ok(CertifyOutcome::Rejected(_)) => unknown = Some(UnknownReason::StateConflict),
+                        Err(e) => return CancelledOrError(e),
                     }
-                    Ok(CertifyOutcome::Rejected(JudgeReject::UninstallableLayout)) => {
-                        unknown = Some(UnknownReason::AddressConflict)
-                    }
-                    Ok(CertifyOutcome::Rejected(_)) => unknown = Some(UnknownReason::StateConflict),
-                    Err(e) => return CancelledOrError(e),
                 }
             }
+            unknown.map_or(ProvenUnsat, Unknown)
+        })();
+        if budget.is_some() && indices.len() > 1 && attempt > 0 {
+            let mut cursors = self.prepend_cursors.lock().unwrap();
+            let cursor = cursors.entry((anchor.sample_id, clause.to_owned(), is_symbolic)).or_insert(0);
+            *cursor = (*cursor + attempt) % indices.len();
         }
-        unknown.map_or(ProvenUnsat, Unknown)
+        outcome
     }
 }
 
@@ -446,7 +466,7 @@ fn prepend_有界预算下确定性打乱候选且不超过预算() {
         smt::{
             checkpoint,
             smtlib::{bits64, Exp},
-            Config, Context,
+            Config, Context, EnumId, EnumMember,
         },
         source_loc::SourceLoc,
     };
@@ -454,7 +474,12 @@ fn prepend_有界预算下确定性打乱候选且不超过预算() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let mut symtab = Symtab::new();
     let ctor_retire = symtab.intern(Box::leak(zencode::encode("Retire_Success").into_boxed_str()));
-    let shared = SharedState::<B64>::empty(symtab);
+    let priv_ty = symtab.intern(Box::leak(zencode::encode("Privilege").into_boxed_str()));
+    let priv_machine = symtab.intern(Box::leak(zencode::encode("Machine").into_boxed_str()));
+    let mut shared = SharedState::<B64>::empty(symtab);
+    shared.type_info.enums.insert(priv_ty, vec![priv_machine]);
+    shared.type_info.enum_members.insert(priv_machine, (0, 1, priv_ty));
+    let val_machine = Val::Enum(EnumMember { enum_id: EnumId::from_name(priv_ty), member: 0 });
     let target = RV64::default();
     let isa = Riscv64Isa::with_replay(RiscvReplayConfig {
         xlen: 64,
@@ -513,6 +538,8 @@ fn prepend_有界预算下确定性打乱候选且不超过预算() {
                     ("$encoding".into(), Val::Bits(B64::new(0x0000_0013 | (sig << 7), 32))),
                     ("PC".into(), Val::Symbolic(pc)),
                     ("nextPC".into(), Val::Symbolic(next)),
+                    ("cur_privilege".into(), val_machine.clone()),
+                    ("mstatus".into(), Val::Bits(B64::new(0, 64))),
                     ("x1".into(), Val::Symbolic(x1_in)),
                 ]
                 .into(),
@@ -551,6 +578,8 @@ fn prepend_有界预算下确定性打乱候选且不超过预算() {
                     ("$encoding".into(), Val::Bits(B64::new(0x0000_0033, 32))),
                     ("PC".into(), Val::Symbolic(pc)),
                     ("nextPC".into(), Val::Symbolic(next)),
+                    ("cur_privilege".into(), val_machine),
+                    ("mstatus".into(), Val::Bits(B64::new(0, 64))),
                     ("x1".into(), Val::Symbolic(x1)),
                 ]
                 .into(),
@@ -668,8 +697,28 @@ fn prepend_有界预算下确定性打乱候选且不超过预算() {
     assert_eq!(sat_ids, vec![6, 14, 15, 16]);
     assert_eq!(exhausted_ids, vec![0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23]);
 
-    // 同一 sample_id 重复调用必须确定性复现相同结果。
+    // 同一锚点跨派发沿确定性排列轮转：
+    // - sample_id=6 首次已从位置 0 命中 sig=6，游标推进到 1；
+    //   第 2..=6 次尝试剩余 5 个不兼容候选全部返回 BudgetExhausted，第 7 次绕回位置 0 再次命中 sig=6。
     let sat_anchor = make_anchor(sat_ids[0]);
+    for _ in 0..5 {
+        assert!(matches!(
+            catalog.prepend(
+                "LEAD",
+                &sat_anchor,
+                Some(1),
+                view,
+                &shared,
+                &target,
+                &isa,
+                &directory,
+                "test-prepend-budget",
+                Solvers::Scan(&mut managed),
+                None,
+            ),
+            BackwardChainOutcome::BudgetExhausted { had_unknown: false }
+        ));
+    }
     assert!(matches!(
         catalog.prepend(
             "LEAD",
@@ -686,9 +735,14 @@ fn prepend_有界预算下确定性打乱候选且不超过预算() {
         ),
         BackwardChainOutcome::Sat(p) if p.judged.path_signature == 6
     ));
+
+    // - sample_id=0 首次（位置 0）返回 BudgetExhausted，后续跨派发轮转必在其余 5 步内的固定步数命中 sig=6；
+    // - 且联合符号模式（prepend_with_symbolic）与具体态模式的轮转游标完全独立，
+    //   具体态游标推进后，符号模式对 sample_id=6 的首次调用仍从位置 0 直接命中 sig=6。
     let exhausted_anchor = make_anchor(exhausted_ids[0]);
-    assert!(matches!(
-        catalog.prepend(
+    let mut hit_step = None;
+    for step in 1..6usize {
+        match catalog.prepend(
             "LEAD",
             &exhausted_anchor,
             Some(1),
@@ -700,6 +754,59 @@ fn prepend_有界预算下确定性打乱候选且不超过预算() {
             "test-prepend-budget",
             Solvers::Scan(&mut managed),
             None,
+        ) {
+            BackwardChainOutcome::Sat(p) => {
+                assert_eq!(p.judged.path_signature, 6);
+                hit_step = Some(step);
+                break;
+            }
+            BackwardChainOutcome::BudgetExhausted { had_unknown: false } => {}
+            BackwardChainOutcome::BudgetExhausted { had_unknown: true } => {
+                panic!("sample_id=0 轮转第 {step} 步实际 BudgetExhausted(had_unknown=true)")
+            }
+            BackwardChainOutcome::ProvenUnsat => panic!("sample_id=0 轮转第 {step} 步实际 ProvenUnsat"),
+            BackwardChainOutcome::Unknown(r) => panic!("sample_id=0 轮转第 {step} 步实际 Unknown({r:?})"),
+            BackwardChainOutcome::CancelledOrError(e) => {
+                panic!("sample_id=0 轮转第 {step} 步实际 CancelledOrError({e:?})")
+            }
+        }
+    }
+    assert_eq!(hit_step, Some(1));
+    // 此时 sample_id=6 的具体态游标为 1（下一次具体态为 BudgetExhausted），
+    // 但联合符号模式游标尚未推进（仍为 0），因此首次符号倒接直接命中 sig=6，
+    // 而紧接着第二次符号倒接轮转到位置 1 返回 BudgetExhausted。
+    match catalog.prepend_with_symbolic(
+        "LEAD",
+        &sat_anchor,
+        Some(1),
+        view,
+        &shared,
+        &target,
+        &isa,
+        &directory,
+        "test-prepend-budget",
+        Solvers::Scan(&mut managed),
+    ) {
+        BackwardChainOutcome::Sat(p) => assert_eq!(p.judged.path_signature, 6),
+        BackwardChainOutcome::BudgetExhausted { had_unknown } => {
+            panic!("首次符号倒接实际 BudgetExhausted({had_unknown})")
+        }
+        BackwardChainOutcome::ProvenUnsat => panic!("首次符号倒接实际 ProvenUnsat"),
+        BackwardChainOutcome::Unknown(r) => panic!("首次符号倒接实际 Unknown({r:?})"),
+        BackwardChainOutcome::CancelledOrError(e) => panic!("首次符号倒接实际 CancelledOrError({e:?})"),
+    }
+    assert!(matches!(
+        catalog.prepend_with_symbolic(
+            "LEAD",
+            &sat_anchor,
+            Some(1),
+            view,
+            &shared,
+            &target,
+            &isa,
+            &directory,
+            "test-prepend-budget",
+            Solvers::Scan(&mut managed),
         ),
         BackwardChainOutcome::BudgetExhausted { had_unknown: false }
     ));
