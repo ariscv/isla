@@ -1045,6 +1045,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if matches!(answer, FiniteDomain::Unknown) && !stopping() {
             (answer, unique_only) = self.combined_finite_domain(prefix, sym, unique_range);
         }
+        if matches!(answer, FiniteDomain::Unknown) && !stopping() {
+            answer = self.compact_signed_range_domain(prefix, sym);
+            unique_only = false;
+        }
         if stopping() {
             return FiniteDomain::Unknown;
         }
@@ -1052,6 +1056,97 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             prefix.index.domains.borrow_mut().insert(if unique_only { unique_key } else { key }, answer.clone());
         }
         answer
+    }
+
+    fn signed_range_literals(width: u32, lower: i128, upper: i128) -> Bound {
+        if !(1..=128).contains(&width) {
+            return None;
+        }
+        let signed_max = i128::MAX >> (128 - width);
+        let lower = lower.max(!signed_max);
+        let upper = upper.min(signed_max);
+        if !upper.checked_sub(lower).is_some_and(|span| (0..=i128::from(u8::MAX)).contains(&span)) {
+            return None;
+        }
+        let literal = |value: i128| {
+            if width <= 64 {
+                Exp::Bits64(B64::get_slice_int(width, value, 0))
+            } else {
+                Exp::Bits((0..width).map(|bit| value >> bit & 1 == 1).collect())
+            }
+        };
+        Some((lower..=upper).map(literal).collect())
+    }
+
+    /// 当精确投影与组合图均无结果时，复用当前前缀已证明的紧致有符号小区间（跨度 <= 255），
+    /// 并沿保值位宽转换（Var / SignExtend / 非负 ZeroExtend / 不越界低位 Extract）传播区间。
+    fn compact_signed_range_domain(&self, prefix: &PathConditions<'_, B>, sym: Sym) -> FiniteDomain {
+        enum PreservingCast {
+            Identity,
+            SignExtend,
+            ZeroExtend,
+            LowExtract(u32),
+        }
+
+        let Some(width) = self.length(sym).filter(|width| (1..=128).contains(width)) else {
+            return FiniteDomain::Unknown;
+        };
+        prefix.index.arm_facts.borrow_mut().update(self, prefix);
+        let facts = prefix.index.arm_facts.borrow();
+
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cur = sym;
+        while seen.insert(cur) {
+            let Some(def) = prefix.definition(cur) else { break };
+            let next = match def {
+                Exp::Var(inner) => Some((*inner, PreservingCast::Identity)),
+                Exp::SignExtend(_, inner) => match inner.as_ref() {
+                    Exp::Var(src) => Some((*src, PreservingCast::SignExtend)),
+                    _ => None,
+                },
+                Exp::ZeroExtend(_, inner) => match inner.as_ref() {
+                    Exp::Var(src) => Some((*src, PreservingCast::ZeroExtend)),
+                    _ => None,
+                },
+                Exp::Extract(hi, 0, inner) => match inner.as_ref() {
+                    Exp::Var(src) => hi.checked_add(1).map(|w| (*src, PreservingCast::LowExtract(w))),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some((inner, cast)) = next else { break };
+            chain.push((cur, cast));
+            cur = inner;
+        }
+
+        let src_range = facts.signed_range(cur);
+        let mut lo = *src_range.start();
+        let mut hi = *src_range.end();
+        for (node, cast) in chain.into_iter().rev() {
+            let preserved = match cast {
+                PreservingCast::Identity | PreservingCast::SignExtend => true,
+                PreservingCast::ZeroExtend => lo >= 0,
+                PreservingCast::LowExtract(w) if (1..=128).contains(&w) => {
+                    let w_max = i128::MAX >> (128 - w);
+                    lo >= !w_max && hi <= w_max
+                }
+                PreservingCast::LowExtract(_) => false,
+            };
+            if !preserved {
+                lo = i128::MIN;
+                hi = i128::MAX;
+            }
+            let node_range = facts.signed_range(node);
+            lo = lo.max(*node_range.start());
+            hi = hi.min(*node_range.end());
+        }
+        drop(facts);
+
+        if lo == i128::MIN && hi == i128::MAX {
+            return FiniteDomain::Unknown;
+        }
+        Self::signed_range_literals(width, lo, hi).map_or(FiniteDomain::Unknown, FiniteDomain::Bounded)
     }
 
     pub(crate) fn project_loop_domain(&self, target: Sym, project_assertions: bool) -> FiniteDomain {
@@ -1079,18 +1174,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     fn loop_input_bound(&self, prefix: &PathConditions<'_, B>, source: Sym) -> Bound {
         let width = self.length(source).filter(|width| (1..=128).contains(width))?;
         let signed = self.known_signed_range(source).expect("循环投影使用同一个有效前缀");
-        let signed_max = i128::MAX >> (128 - width);
-        let lower = (*signed.start()).max(!signed_max);
-        let upper = (*signed.end()).min(signed_max);
-        if upper.checked_sub(lower).is_some_and(|span| (0..=i128::from(u8::MAX)).contains(&span)) {
-            let literal = |value: i128| {
-                if width <= 64 {
-                    Exp::Bits64(B64::get_slice_int(width, value, 0))
-                } else {
-                    Exp::Bits((0..width).map(|bit| value >> bit & 1 == 1).collect())
-                }
-            };
-            return Some((lower..=upper).map(literal).collect());
+        if let Some(values) = Self::signed_range_literals(width, *signed.start(), *signed.end()) {
+            return Some(values);
         }
         let anchor = Exp::Var(source);
         let mut memo = ahash::AHashMap::new();
