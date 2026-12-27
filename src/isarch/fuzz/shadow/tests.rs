@@ -1037,11 +1037,15 @@ fn chain_lsu_窗口三模式地址引导与退休优先和访存优先排序() {
     };
     use isla_lib::source_loc::SourceLoc;
 
-    // 1. 3 种写后地址偏移模式等权轮换与次组配对。
+    // 1. 3 种写后地址偏移模式按 50% / 25% / 25% 四象限映射与次组配对。
     assert_eq!(MemAddrHintMode::pick(0), MemAddrHintMode::SpanOverlap);
-    assert_eq!(MemAddrHintMode::pick(1), MemAddrHintMode::Same32BDisjoint);
-    assert_eq!(MemAddrHintMode::pick(2), MemAddrHintMode::Same64BDisjoint);
-    assert_eq!(MemAddrHintMode::pick(3), MemAddrHintMode::SpanOverlap);
+    assert_eq!(MemAddrHintMode::pick(1), MemAddrHintMode::SpanOverlap);
+    assert_eq!(MemAddrHintMode::pick(2), MemAddrHintMode::Same32BDisjoint);
+    assert_eq!(MemAddrHintMode::pick(3), MemAddrHintMode::Same64BDisjoint);
+    assert_eq!(MemAddrHintMode::pick(4), MemAddrHintMode::SpanOverlap);
+    assert_eq!(MemAddrHintMode::pick(5), MemAddrHintMode::SpanOverlap);
+    assert_eq!(MemAddrHintMode::pick(6), MemAddrHintMode::Same32BDisjoint);
+    assert_eq!(MemAddrHintMode::pick(7), MemAddrHintMode::Same64BDisjoint);
     assert_eq!(MemAddrHintMode::SpanOverlap.secondary(), MemAddrHintMode::Same64BDisjoint);
     assert_eq!(MemAddrHintMode::Same32BDisjoint.secondary(), MemAddrHintMode::SpanOverlap);
     assert_eq!(MemAddrHintMode::Same64BDisjoint.secondary(), MemAddrHintMode::SpanOverlap);
