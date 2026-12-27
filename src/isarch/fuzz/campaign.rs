@@ -1530,6 +1530,35 @@ impl Schedule {
         path_jump: bool,
     ) -> Option<usize> {
         let plain_cost = if path_jump { feedback_none && !self.dag_guided_sched } else { feedback_none };
+        if plain_cost {
+            return candidates.into_iter().min_by_key(|&idx| (self.entries[parent][idx].selections, idx));
+        }
+        // 未探条目（selections == 0）始终优先于已探条目；不再用 `0.0 / rarity == 0.0` 抹零退化为盲目 FIFO，
+        // 而是按 (同 path_signature 类内已选次数最小, 上下文稀有度最高, 同 path_signature 条目数最小, idx 最小) 排序。
+        let unprobed: Vec<usize> =
+            candidates.iter().copied().filter(|&idx| self.entries[parent][idx].selections == 0).collect();
+        if unprobed.len() == 1 {
+            return Some(unprobed[0]);
+        }
+        if !unprobed.is_empty() {
+            let mut path_stats: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+            for entry in &self.entries[parent] {
+                let (sel_sum, count) = path_stats.entry(entry.sample.path_signature).or_insert((0, 0));
+                *sel_sum = sel_sum.saturating_add(entry.selections);
+                *count += 1;
+            }
+            return unprobed.into_iter().min_by(|&a, &b| {
+                let (a_sel, a_cnt) = path_stats[&self.entries[parent][a].sample.path_signature];
+                let (b_sel, b_cnt) = path_stats[&self.entries[parent][b].sample.path_signature];
+                let a_rarity = self.entry_context_rarity_boost(parent, a);
+                let b_rarity = self.entry_context_rarity_boost(parent, b);
+                a_sel
+                    .cmp(&b_sel)
+                    .then_with(|| b_rarity.total_cmp(&a_rarity))
+                    .then_with(|| a_cnt.cmp(&b_cnt))
+                    .then_with(|| a.cmp(&b))
+            });
+        }
         let stale_penalty = |item: &CorpusEntry| {
             if path_jump && self.dag_guided_sched {
                 item.stale_near_streak.min(4)
@@ -1542,14 +1571,10 @@ impl Schedule {
             candidates.into_iter().min_by(|&a, &b| {
                 let cost = |idx: usize| {
                     let item = &self.entries[parent][idx];
-                    if plain_cost {
-                        item.selections as f64
-                    } else {
-                        let vec_energy: f64 = w.iter().zip(&item.children_vector_gain).map(|(wd, gd)| wd * gd).sum();
-                        let dominance = 1.0 + vec_energy + (item.children_new_disagreements as f64) * 2.0;
-                        let rarity = self.entry_context_rarity_boost(parent, idx);
-                        (item.selections.saturating_add(stale_penalty(item)) as f64) / (dominance * rarity)
-                    }
+                    let vec_energy: f64 = w.iter().zip(&item.children_vector_gain).map(|(wd, gd)| wd * gd).sum();
+                    let dominance = 1.0 + vec_energy + (item.children_new_disagreements as f64) * 2.0;
+                    let rarity = self.entry_context_rarity_boost(parent, idx);
+                    (item.selections.saturating_add(stale_penalty(item)) as f64) / (dominance * rarity)
                 };
                 cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
             })
@@ -1557,26 +1582,18 @@ impl Schedule {
             candidates.into_iter().min_by(|&a, &b| {
                 let cost = |idx: usize| {
                     let item = &self.entries[parent][idx];
-                    if plain_cost {
-                        item.selections as f64
-                    } else {
-                        let credit = item.children_novel_buckets + item.children_new_disagreements;
-                        let rarity = self.entry_context_rarity_boost(parent, idx);
-                        (item.selections.saturating_add(stale_penalty(item)) as f64) * 8.0
-                            / ((8 + credit.min(8)) as f64 * rarity)
-                    }
+                    let credit = item.children_novel_buckets + item.children_new_disagreements;
+                    let rarity = self.entry_context_rarity_boost(parent, idx);
+                    (item.selections.saturating_add(stale_penalty(item)) as f64) * 8.0
+                        / ((8 + credit.min(8)) as f64 * rarity)
                 };
                 cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
             })
         } else {
             candidates.into_iter().min_by_key(|&entry| {
                 let item = &self.entries[parent][entry];
-                if plain_cost {
-                    item.selections
-                } else {
-                    let credit = item.children_novel_buckets + item.children_new_disagreements;
-                    item.selections.saturating_add(stale_penalty(item)).saturating_mul(8) / (8 + credit.min(8))
-                }
+                let credit = item.children_novel_buckets + item.children_new_disagreements;
+                item.selections.saturating_add(stale_penalty(item)).saturating_mul(8) / (8 + credit.min(8))
             })
         }
     }

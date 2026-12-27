@@ -7788,3 +7788,54 @@ fn forward_chain_probed_forces_first_chained_to_forward_unless_prefix_locked_100
     }
     assert!(!locked.entries[0][0].forward_chain_probed);
 }
+
+#[test]
+fn rank_parent_candidates_unprobed_prefers_rare_path_over_fifo() {
+    let make_entry = |id: usize, sig: u64| {
+        let mut sample = super::super::tests::example_sample();
+        sample.sample_id = id as u64;
+        sample.path_signature = sig;
+        CorpusEntry::new(sample, format!("entry:{id}"), "novel", ShadowSlots::ChainedOnly, true)
+    };
+
+    // 前 5 条来自同一高频 path_signature=100，第 6 条（索引 5）来自新稀有 path_signature=200，均 selections == 0。
+    let entries = vec![
+        make_entry(0, 100),
+        make_entry(1, 100),
+        make_entry(2, 100),
+        make_entry(3, 100),
+        make_entry(4, 100),
+        make_entry(5, 200),
+    ];
+    let class = ClassIdentity {
+        scenario_config_id: "s".into(),
+        clause_id: "STORE".into(),
+        path_signature: 100,
+        guard_vector: "0".into(),
+    };
+    let mut state = Schedule::new(vec![entries], FeedbackState::new(&FeedbackSelection::All), false, Instant::now());
+    state.classes = vec![class];
+
+    let all: Vec<usize> = (0..6).collect();
+    // 1. 非 plain_cost 下，未探条目按 path_count 更稀缺优先选中索引 5，而非盲目 FIFO 选索引 0。
+    assert_eq!(state.rank_parent_candidates(0, all.clone(), false, false), Some(5));
+    assert_eq!(state.rank_parent_candidates(0, all.clone(), false, true), Some(5));
+
+    // 2. plain_cost（feedback_none=true 且非 dag_guided_sched）保持原有确定性 FIFO 行为，选索引 0。
+    assert_eq!(state.rank_parent_candidates(0, all.clone(), true, false), Some(0));
+    assert_eq!(state.rank_parent_candidates(0, all.clone(), true, true), Some(0));
+
+    // 3. 若索引 5 已被选中 1 次，剩余未探条目（索引 0..5）仍严格优先于已探条目（索引 5）。
+    state.entries[0][5].selections = 1;
+    assert_eq!(state.rank_parent_candidates(0, all.clone(), false, false), Some(0));
+
+    // 4. 再加入一条同属于 path_signature=200 的未探条目（索引 6）：
+    //    此时 sig=100（path_selections=0, path_count=5）与 sig=200（path_selections=1, path_count=2）均有未探条目，
+    //    path_selections_in_class 最小（0 < 1）优先选中 sig=100 的首个未探条目（索引 0）；
+    //    若将 sig=100 的条目 0 也设为 selections=2，则 sig=200（path_selections=1 < 2）的未探条目（索引 6）胜出。
+    state.entries[0].push(make_entry(6, 200));
+    let all7: Vec<usize> = (0..7).collect();
+    assert_eq!(state.rank_parent_candidates(0, all7.clone(), false, false), Some(0));
+    state.entries[0][0].selections = 2;
+    assert_eq!(state.rank_parent_candidates(0, all7, false, false), Some(6));
+}

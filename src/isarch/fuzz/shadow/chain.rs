@@ -1040,8 +1040,8 @@ fn classify_step_exec_error(err: ExecError) -> StepSolveOutcome {
 
 /// 写后访存地址引导模式：基于极大连续已写区间 `[span_lo, span_lo + m)` 与候选访问长度 `n`，
 /// 在真·区间重叠（`bvult(bvsub(bvadd(a, n - 1), span_lo), m + n - 1)`）、同 32B 真·零字节重叠
-/// 与同 64B 真·零字节重叠间等权轮换，天然覆盖精确同址、前向/反向部分重叠、子字前递、非对齐跨边界
-/// 以及同缓存行真不重叠的相邻 LSU 窗口。
+/// 与同 64B 真·零字节重叠间按 50% / 25% / 25% 均衡配比，天然覆盖精确同址、前向/反向部分重叠、
+/// 子字前递、非对齐跨边界以及同缓存行真不重叠的相邻 LSU 窗口。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::isarch::fuzz) enum MemAddrHintMode {
     SpanOverlap,
@@ -1051,9 +1051,9 @@ pub(in crate::isarch::fuzz) enum MemAddrHintMode {
 
 impl MemAddrHintMode {
     pub(in crate::isarch::fuzz) fn pick(rng_u64: u64) -> Self {
-        match rng_u64 % 3 {
-            0 => Self::SpanOverlap,
-            1 => Self::Same32BDisjoint,
+        match rng_u64 % 4 {
+            0 | 1 => Self::SpanOverlap,
+            2 => Self::Same32BDisjoint,
             _ => Self::Same64BDisjoint,
         }
     }
